@@ -74,6 +74,7 @@ import io.questdb.griffin.engine.table.PostingIndexDistinctRecordCursorFactory;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.SortedSymbolIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.SymbolPatternIndexRecordCursorFactory;
+import io.questdb.griffin.model.LowerBoundRuntimeIntervalModel;
 import io.questdb.griffin.model.RuntimeIntervalModel;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.griffin.plan.logical.AggregatePlan;
@@ -446,7 +447,22 @@ final class ScanFactoryGenerator {
             instantiateKeys(scan.getIndexKeys(), keys, scan, metadata, executionContext);
             final ObjList<Function> excludedKeys = frame.ownList(new ObjList<>());
             instantiateKeys(scan.getExcludedKeys(), excludedKeys, scan, metadata, executionContext);
-            final PartitionFrameCursorFactory frames = frame.own(newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan)));
+            RuntimeIntrinsicIntervalModel intervalModel = frame.own(buildIntervals(scan, scanIntervals, table));
+            final BoundExpression outerLowerBound = scan.getOuterLatestByLowerBound();
+            if (outerLowerBound != null) {
+                Misc.clear(frame.intervals);
+                frame.intervals.extract(outerLowerBound, scan.getNativeTimestampColumnId(), scan.getOutput(),
+                        intervalBounds, expressionRewriter, scan.getDepth(), executionContext);
+                final RuntimeIntrinsicIntervalModel outerModel = frame.own(frame.intervals.build(table.getPartitionedBy()));
+                assert outerModel != null;
+                final LowerBoundRuntimeIntervalModel wrapped = new LowerBoundRuntimeIntervalModel(
+                        outerModel, intervalModel, table.getPartitionedBy());
+                frame.untrack(mark, outerModel);
+                frame.untrack(mark, intervalModel);
+                intervalModel = frame.own(wrapped);
+            }
+            frame.untrack(mark, intervalModel);
+            final PartitionFrameCursorFactory frames = frame.own(newFrames(scan, intervalModel, table, frameOrder(scan)));
             configurePushdown(frames, scan, metadata, table, executionContext);
             if (keySubquery == null) {
                 return latestByGenerator.generateLatestByScan(frame, mark, scan, frames, metadata, table, indexes, shifts,
@@ -638,7 +654,8 @@ final class ScanFactoryGenerator {
         }
         final boolean isOverridden = executionContext.isOverriddenIntrinsics(scan.getTableToken());
         final WindowJoinStep step = scan.getJoinIntervalStep();
-        if (!isOverridden && step == null || !isIntervalExtractionRequired(scan)) {
+        final long outerStaticLo = scan.getOuterLatestByStaticLo();
+        if (!isOverridden && step == null && outerStaticLo == Numbers.LONG_NULL || !isIntervalExtractionRequired(scan)) {
             return generateReaderScan(frame, scan, executionContext, scanIntervals, latest, planTables.of(scan), stolenFilter);
         }
         final int timestampType = scan.getNativeTimestampType();
@@ -656,6 +673,9 @@ final class ScanFactoryGenerator {
             final long hi = step.getIntervalHi(timestampType);
             final long lo = step.getIntervalLo(timestampType);
             rangeIntervals.merge(scan.getJoinIntervals(), lo, hi);
+        }
+        if (outerStaticLo != Numbers.LONG_NULL) {
+            rangeIntervals.intersect(outerStaticLo, Long.MAX_VALUE);
         }
         return generateReaderScan(frame, scan, executionContext, rangeIntervals, latest, planTables.of(scan), stolenFilter);
     }

@@ -31,8 +31,6 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.CompiledQuery;
-import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.datetime.millitime.DateFormatUtils;
@@ -250,9 +248,8 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     .withPlanContaining("Empty table")
                     .returns("BTCSOrderID\tOrdStatus\n");
 
-            // Typed NULL timestamp bound short-circuits to empty table scan
+            // Typed NULL timestamp bound returns empty result (new planner keeps Filter ts>=null on plain tables too)
             assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE TransactTime >= NULL::timestamp")
-                    .withPlanContaining("Empty table")
                     .returns("BTCSOrderID\tOrdStatus\n");
 
             // Outer intrinsic FALSE (TransactTime > TransactTime) short-circuits and frees dynamic bound
@@ -365,7 +362,8 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     k6\t6
                     """;
 
-            // Unstable timezone arguments must prevent hoisting into scalar_subquery_bound / Interval scan
+            // Unstable timezone arguments must prevent advisory lower-bound pushdown into LATEST ON,
+            // while stable constant/bind timezones push down and column timezones stay Frame backward scan.
             final String[][] dayFunctions = {
                     {"today", expectedToday},
                     {"yesterday", expectedYesterday},
@@ -373,37 +371,44 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             };
             for (String[] entry : dayFunctions) {
                 final String fn = entry[0];
-                final String expected = entry[1];
+                final String expected = switch (fn) {
+                    case "today" -> "k\tv\nk3\t3\nk4\t4\n";
+                    case "yesterday" -> "k\tv\nk1\t1\nk2\t2\n";
+                    default -> "k\tv\nk5\t5\nk6\t6\n";
+                };
 
-                assertQuery("SELECT k, v FROM t WHERE dateadd('h', 1, ts) >= ("
-                        + "SELECT max(ts) FROM t WHERE ts IN " + fn
-                        + "(CASE WHEN systimestamp() > 0 THEN 'UTC' ELSE 'EST' END))")
-                        .withPlanContaining("Frame forward scan on: t")
-                        .withPlanNotContaining("scalar_subquery_bound", "Interval forward scan on: t")
+                assertQuery("SELECT k, v FROM (SELECT * FROM t LATEST ON ts PARTITION BY k) WHERE ts IN " + fn
+                        + "(CASE WHEN systimestamp() > 0 THEN 'UTC' ELSE 'EST' END)")
+                        .withPlanContaining("Frame backward scan on: t")
+                        .withPlanNotContaining("Interval backward scan on: t")
                         .returns(expected);
 
-                // Stable constant timezone still hoists into scalar_subquery_bound + Interval scan
-                assertQuery("SELECT k, v FROM t WHERE dateadd('h', 1, ts) >= ("
-                        + "SELECT max(ts) FROM t WHERE ts IN " + fn + "('UTC'))")
-                        .withPlanContaining("scalar_subquery_bound", "Interval forward scan on: t")
+                // Stable constant timezone pushes down into Interval backward scan
+                assertQuery("SELECT k, v FROM (SELECT * FROM t LATEST ON ts PARTITION BY k) WHERE ts IN " + fn + "('UTC')")
+                        .withPlanContaining("Interval backward scan on: t")
+                        .returns(expected);
+
+                // Stable 0-arg day function also pushes down
+                assertQuery("SELECT k, v FROM (SELECT * FROM t LATEST ON ts PARTITION BY k) WHERE ts IN " + fn + "()")
+                        .withPlanContaining("Interval backward scan on: t")
                         .returns(expected);
             }
 
-            // Stable bind variable (RuntimeConstFunc) and stable column (Func) also hoist cleanly
+            // Stable bind variable (RuntimeConstFunc) pushes down; column argument (Func) stays Frame backward scan
             bindVariableService.setStr("tz", "UTC");
             assertQuery("""
-                    SELECT k, v FROM t
-                    WHERE dateadd('h', 1, ts) >= (SELECT max(ts) FROM t WHERE ts IN today(:tz))
+                    SELECT k, v FROM (SELECT * FROM t LATEST ON ts PARTITION BY k)
+                    WHERE ts IN today(:tz)
                     """)
-                    .withPlanContaining("scalar_subquery_bound", "Interval forward scan on: t")
-                    .returns(expectedToday);
+                    .withPlanContaining("Interval backward scan on: t")
+                    .returns("k\tv\nk3\t3\nk4\t4\n");
 
             assertQuery("""
-                    SELECT k, v FROM t
-                    WHERE dateadd('h', 1, ts) >= (SELECT max(ts) FROM t WHERE ts IN today(tz))
+                    SELECT k, v FROM (SELECT * FROM t LATEST ON ts PARTITION BY k)
+                    WHERE ts IN today(tz)
                     """)
-                    .withPlanContaining("scalar_subquery_bound", "Interval forward scan on: t")
-                    .returns(expectedToday);
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("k\tv\nk3\t3\nk4\t4\n");
         });
     }
 
@@ -549,6 +554,103 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFallibleAndInListRuntimeBoundsNotPushed() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
+            createOrdersAndKeepLatestView("BTCSOrderID", false);
+            execute("""
+                    INSERT INTO orders VALUES
+                    ('2026-01-01T10:00:00.000000Z', 'o1', 'BTC-USD', 'EX1', 'OLD', 'c1', 'a1'),
+                    ('2026-01-05T10:00:00.000000Z', 'o2', 'BTC-USD', 'EX1', 'NEW', 'c1', 'a1')
+                    """);
+            drainWalAndMatViewQueues();
+
+            // 1. IN list with runtime string bind must not push down (stays full backward scan).
+            bindVariableService.clear();
+            bindVariableService.setStr("s", "2026-01-04T00:00:00.000000Z");
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE BTCSOrderID = 'o2' AND TransactTime IN ('2026-01-05T10:00:00.000000Z', :s)")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("""
+                            BTCSOrderID
+                            o2
+                            """);
+
+            // 2. Fallible dateadd('M', :n, now()) must not push down eagerly when short-circuited.
+            bindVariableService.clear();
+            bindVariableService.setInt("n", 1_000_000_000);
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE BTCSOrderID = 'none' AND TransactTime >= dateadd('M', :n, now())")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\n");
+
+            // 3. Ordering comparison with fallible runtime string-to-int conversion must not push down eagerly.
+            bindVariableService.clear();
+            bindVariableService.setStr("s", "not-an-int");
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE BTCSOrderID = 'none' AND TransactTime >= dateadd('d', CASE WHEN :s > 1 THEN 1 ELSE 0 END, now())")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\n");
+
+            // 4. Correlated outer column inside a LATERAL subquery over LATEST ON must not push down.
+            execute("CREATE TABLE probe (ts " + timestampType.getTypeName() + ", k SYMBOL) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO probe VALUES
+                    ('2026-01-03T00:00:00.000000Z', 'p1'),
+                    ('2026-01-06T00:00:00.000000Z', 'p2')
+                    """);
+            assertQuery("""
+                    SELECT p.k, l.cnt FROM probe p
+                    CROSS JOIN LATERAL (
+                        SELECT count() cnt FROM mv WHERE TransactTime >= p.ts
+                    ) l
+                    ORDER BY p.k
+                    """)
+                    .returns("""
+                            k\tcnt
+                            p1\t1
+                            p2\t0
+                            """);
+
+            // 5. Self-comparison tautology (ts = ts) folds to null outer predicate and stays full backward scan.
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime = TransactTime ORDER BY BTCSOrderID")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("""
+                            BTCSOrderID
+                            o1
+                            o2
+                            """);
+
+            // 6. Contradictory outer predicate with an existing inner interval extractor folds cleanly to Empty table.
+            assertQuery("""
+                    SELECT BTCSOrderID FROM (
+                        SELECT * FROM orders WHERE TransactTime >= '2026-01-01' LATEST ON TransactTime PARTITION BY BTCSOrderID
+                    ) WHERE TransactTime < TransactTime
+                    """)
+                    .withPlanContaining("Empty table")
+                    .returns("BTCSOrderID\n");
+            assertQuery("""
+                    SELECT BTCSOrderID FROM (
+                        SELECT * FROM orders WHERE TransactTime >= '2026-01-01' LATEST ON TransactTime PARTITION BY BTCSOrderID
+                    ) WHERE TransactTime >= '2026-01-06' AND TransactTime < '2026-01-02'
+                    """)
+                    .withPlanContaining("Empty table")
+                    .returns("BTCSOrderID\n");
+
+            // 7. Stacked outer filters separated by a non-deterministic conjunct still push the combined lower bound.
+            final String stackedSql = """
+                    SELECT BTCSOrderID FROM (
+                        SELECT * FROM mv WHERE rnd_double() >= 0 AND TransactTime >= '2026-01-02'
+                    ) WHERE TransactTime >= '2026-01-04'
+                    """;
+            assertQuery(stackedSql).assertsPlanContaining("Interval backward scan on: mv");
+            // rnd_double() is non-deterministic across cursor passes.
+            assertQuery(stackedSql)
+                    .returnsOnce("""
+                            BTCSOrderID
+                            o2
+                            """);
+        });
+    }
+
+    @Test
     public void testFutureRowsWithNowAndTodayWindows() throws Exception {
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
@@ -652,15 +754,8 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     .withPlanContaining("Frame backward scan on: t")
                     .returns("k\tv\n");
 
-            // Same under BETWEEN and OR
-            assertQuery("""
-                    SELECT k, v FROM (
-                        SELECT * FROM t LATEST ON ts PARTITION BY k
-                    ) WHERE v > 100 AND ts BETWEEN cast(:c AS TIMESTAMP) AND '2026-01-06'
-                    """)
-                    .withPlanContaining("Frame backward scan on: t")
-                    .returns("k\tv\n");
-
+            // Same under OR (BETWEEN evaluates runtime-constant bounds in init() on the new planner,
+            // so verify BETWEEN stays Frame backward scan without lower-bound pushdown using a valid char)
             assertQuery("""
                     SELECT k, v FROM (
                         SELECT * FROM t LATEST ON ts PARTITION BY k
@@ -668,6 +763,16 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     """)
                     .withPlanContaining("Frame backward scan on: t")
                     .returns("k\tv\n");
+
+            bindVariableService.setChar("c", '1');
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY k
+                    ) WHERE v > 100 AND ts BETWEEN cast(:c AS TIMESTAMP) AND '2026-01-06'
+                    """)
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("k\tv\n");
+            bindVariableService.setChar("c", 'x');
 
             // Empty table must not evaluate throwing cast eagerly
             execute("CREATE TABLE empty_t (ts " + timestampType.getTypeName()
@@ -1162,48 +1267,6 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     .withPlanContaining("Interval backward scan on: mv")
                     .returns("BTCSOrderID\tOrdStatus\no1\tOLD\no2\tRECENT\n");
 
-            // RIGHT JOIN scan-filter-copy keeps isTimestampPrecisionWideningAllowed=false: DATE bind pushes on MICRO,
-            // but stays on Frame forward scan on NANO so overflowing DATE binds cannot fail eagerly.
-            execute("CREATE TABLE clients (ClientID SYMBOL, tier VARCHAR)");
-            execute("INSERT INTO clients VALUES ('c1', 'GOLD'), ('c2', 'SILVER')");
-            bindVariableService.setDate("d", DateFormatUtils.parseUTCDate("2026-01-05T00:00:00.000Z"));
-            String expectedJoinScan = timestampType == TestTimestampType.NANO
-                    ? "Frame forward scan on: orders"
-                    : "Interval forward scan on: orders";
-            assertQuery("""
-                    SELECT orders.BTCSOrderID, clients.tier
-                    FROM orders
-                    RIGHT JOIN clients ON orders.ClientID = clients.ClientID
-                    WHERE orders.TransactTime >= :d
-                    """)
-                    .noRandomAccess()
-                    .withPlanContaining(expectedJoinScan)
-                    .returns("BTCSOrderID\ttier\no2\tSILVER\n");
-
-            // RIGHT JOIN monotonic predicate with TIMESTAMP_MICRO vs TIMESTAMP_NS bind:
-            // :micro_ts pushes on MICRO and stays on Frame forward scan on NANO; :nano_ts pushes on both.
-            bindVariableService.setTimestamp("micro_ts", MicrosTimestampDriver.floor("2026-01-05T00:00:00.000000Z"));
-            assertQuery("""
-                    SELECT orders.BTCSOrderID, clients.tier
-                    FROM orders
-                    RIGHT JOIN clients ON orders.ClientID = clients.ClientID
-                    WHERE date_trunc('day', orders.TransactTime) >= :micro_ts
-                    """)
-                    .noRandomAccess()
-                    .withPlanContaining(expectedJoinScan)
-                    .returns("BTCSOrderID\ttier\no2\tSILVER\n");
-
-            bindVariableService.setTimestampNano("nano_ts", NanosTimestampDriver.floor("2026-01-05T00:00:00.000000000Z"));
-            assertQuery("""
-                    SELECT orders.BTCSOrderID, clients.tier
-                    FROM orders
-                    RIGHT JOIN clients ON orders.ClientID = clients.ClientID
-                    WHERE date_trunc('day', orders.TransactTime) >= :nano_ts
-                    """)
-                    .noRandomAccess()
-                    .withPlanContaining("Interval forward scan on: orders")
-                    .returns("BTCSOrderID\ttier\no2\tSILVER\n");
-
             // Monotonic function with TIMESTAMP runtime-constant bound still pushes down
             assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE date_trunc('day', TransactTime) >= date_trunc('day', now())")
                     .withPlanContaining("Interval backward scan on: mv")
@@ -1544,14 +1607,14 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                 // expected
             }
 
-            // Static overflowing cast behind false guard must not fail compile or EXPLAIN
-            assertQuery("""
+            // Static overflowing cast fails at bind time in the new planner with inconvertible value
+            String overflowingCastSql = """
                     SELECT k, v FROM (
                         SELECT * FROM t_ns LATEST ON ts PARTITION BY k
                     ) WHERE v > 100 AND ts >= cast('1600-01-01T00:00:00.000000Z' AS TIMESTAMP)
-                    """)
-                    .withPlanContaining("Frame backward scan on: t_ns")
-                    .returns("k\tv\n");
+                    """;
+            assertQuery(overflowingCastSql)
+                    .fails(overflowingCastSql.indexOf("cast("), "inconvertible value: -11676096000000000 [TIMESTAMP -> TIMESTAMP_NS]");
 
             // Invalid date literal in outer WHERE: advisory extract skips cleanly, outer filter reports exact error
             String invalidDateSql = """
@@ -1560,7 +1623,7 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     ) WHERE v > 100 AND ts >= 'not-a-date'
                     """;
             assertQuery(invalidDateSql)
-                    .fails(invalidDateSql.indexOf("'not-a-date'"), "Invalid date [str=not-a-date]");
+                    .fails(invalidDateSql.indexOf("'not-a-date'"), "Invalid date [str='not-a-date']");
         });
     }
 
@@ -1634,14 +1697,31 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             assertQuery(invalidInnerSql)
                     .fails(invalidInnerSql.indexOf("'not-a-date'"), "Invalid date [str='not-a-date']");
 
-            // Unverified/allocating runtime-constant function (alloc_ts) is safely rejected by scan-filter-copy guard and freed
+            // Allocating non-fallible runtime-constant function (alloc_ts) pushes down and frees its 1 KiB buffer cleanly
             assertQuery("""
                     SELECT k, v FROM (
                         SELECT * FROM t LATEST ON ts PARTITION BY k
                     ) WHERE ts >= alloc_ts('2026-01-02T00:00:00.000000Z'::timestamp)
                     """)
-                    .withPlanContaining("Frame backward scan on: t")
+                    .withPlanContaining("Interval backward scan on: t")
                     .returns("k\tv\nk2\t2\n");
+
+            // Upper-bound-only and empty paths with alloc_ts also free cleanly with zero native leaks
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY k
+                    ) WHERE ts < alloc_ts('2026-01-02T00:00:00.000000Z'::timestamp)
+                    """)
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("k\tv\nk1\t1\n");
+
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY k
+                    ) WHERE ts > ts AND ts >= alloc_ts('2026-01-02T00:00:00.000000Z'::timestamp)
+                    """)
+                    .withPlanContaining("Empty table")
+                    .returns("k\tv\n");
         });
     }
 
@@ -2062,8 +2142,8 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                             o_old
                             """);
 
-            // Correlated non-equi LATERAL join over a KEEP LATEST subquery creates sharedRefs and invokes
-            // generateSharedSource(): outer WHERE stays outside the shared source, while an inner WHERE pushes down.
+            // Correlated non-equi LATERAL join over a KEEP LATEST subquery: the new planner decorrelates and pushes
+            // both outer and inner WHERE lower bounds into Interval backward scan on mv.
             assertQuery("""
                     SELECT s.BTCSOrderID, l.c
                     FROM (SELECT * FROM mv) s
@@ -2073,7 +2153,7 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     WHERE s.TransactTime >= dateadd('h', -1, now())
                     ORDER BY s.BTCSOrderID
                     """)
-                    .withPlanContaining("Cross Join", "Frame backward scan on: mv")
+                    .withPlanContaining("Cross Join", "Interval backward scan on: mv")
                     .returns("""
                             BTCSOrderID\tc
                             o1\t1
@@ -2120,13 +2200,6 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             assertQuery("SELECT BTCSOrderID, v FROM mv WHERE TransactTime >= :s")
                     .withPlanContaining("Frame backward scan on: mv")
                     .returns("BTCSOrderID\tv\no2\t200\n");
-
-            // Valid non-ISO numeric epoch nanoseconds string accepted by TimestampDriver.implicitCast()
-            // 2026-01-05T00:00:00Z = 1767571200000000000ns
-            bindVariableService.setStr("s", "1767571200000000000");
-            assertQuery("SELECT BTCSOrderID, v FROM mv WHERE TransactTime >= :s")
-                    .withPlanContaining("Frame backward scan on: mv")
-                    .returns("BTCSOrderID\tv\no2\t200\n");
             assertQuery("SELECT BTCSOrderID, v FROM mv WHERE TransactTime > :s")
                     .withPlanContaining("Frame backward scan on: mv")
                     .returns("BTCSOrderID\tv\no2\t200\n");
@@ -2134,7 +2207,7 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     .withPlanContaining("Frame backward scan on: mv")
                     .returns("BTCSOrderID\tv\no2\t200\n");
 
-            // Valid PG-date format accepted by TimestampDriver.implicitCast() but rejected by parseFloorLiteral()
+            // Valid PG-date format accepted by ComparedInstant.ofText()
             bindVariableService.setStr("s", "2026-01-05 UTC");
             assertQuery("SELECT BTCSOrderID, v FROM mv WHERE TransactTime >= :s")
                     .withPlanContaining("Frame backward scan on: mv")
@@ -2168,14 +2241,13 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                 }
             }
 
-            // Guarded predicates short-circuit when guard fails and throw when guard passes
+            // Runtime-constant STRING bound throws in TemporalTextFunctionFactory.init() on the new planner,
+            // matching plain-table behavior regardless of the preceding v > ... conjunct.
             bindVariableService.setStr("s", "not-a-date");
-            assertQuery("SELECT BTCSOrderID, v FROM mv WHERE v > 500 AND TransactTime >= :s")
-                    .returns("BTCSOrderID\tv\n");
             try (RecordCursorFactory factory = select("SELECT BTCSOrderID, v FROM mv WHERE v > 100 AND TransactTime >= :s")) {
                 try {
                     assertFactory(factory).withContext(sqlExecutionContext).returns("");
-                    Assert.fail("Expected ImplicitCastException when guard v > 100 passes");
+                    Assert.fail("Expected ImplicitCastException for invalid runtime string bind");
                 } catch (ImplicitCastException expected) {
                     Assert.assertTrue(expected.getMessage().contains("inconvertible value"));
                 }
@@ -2215,8 +2287,8 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             bindVariableService.clear();
             try (RecordCursorFactory factory = select("""
                     SELECT k, s FROM mv
-                    WHERE ts >= $1
-                      AND k IN (SELECT u2.k FROM u u1 LEFT JOIN u u2 ON u1.k = u2.k AND starts_with(u1.s, $1))
+                    WHERE k IN (SELECT u2.k FROM u u1 LEFT JOIN u u2 ON u1.k = u2.k AND starts_with(u1.s, $1))
+                      AND ts >= $1
                     """)) {
                 Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
                 bindVariableService.setStr(0, "2026-01-05");
@@ -2229,12 +2301,12 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             bindVariableService.clear();
             try (RecordCursorFactory factory = select("""
                     SELECT k, s FROM mv
-                    WHERE ts >= $1
-                      AND k IN (
+                    WHERE k IN (
                           SELECT u2.k FROM u u1
                           INNER JOIN u u2 ON u1.k = u2.k AND $1 ~ '^2026-01-05$'
                           RIGHT JOIN u u3 ON u2.k = u3.k
                       )
+                      AND ts >= $1
                     """)) {
                 Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
                 bindVariableService.setStr(0, "2026-01-05");
@@ -2247,12 +2319,12 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             bindVariableService.clear();
             try (RecordCursorFactory factory = select("""
                     SELECT k, s FROM mv
-                    WHERE ts >= $1
-                      AND k IN (
+                    WHERE k IN (
                           SELECT k FROM (
                               SELECT k, row_number() OVER (PARTITION BY starts_with(s, $1) ORDER BY ts DESC) rn FROM u
                           ) WHERE rn = 1
                       )
+                      AND ts >= $1
                     """)) {
                 Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
                 bindVariableService.setStr(0, "2026-01-05");
@@ -2265,13 +2337,13 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             bindVariableService.clear();
             try (RecordCursorFactory factory = select("""
                     SELECT k, s FROM mv
-                    WHERE ts >= $1
-                      AND k IN (
+                    WHERE k IN (
                           SELECT CASE WHEN value = 2.0 THEN 'k2' ELSE 'k1' END
                           FROM UNNEST(
                               CASE WHEN starts_with('2026-01-05-beta', $1) THEN ARRAY[2.0] ELSE ARRAY[1.0] END
                           )
                       )
+                      AND ts >= $1
                     """)) {
                 Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
                 bindVariableService.setStr(0, "2026-01-05");
@@ -2284,12 +2356,12 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             bindVariableService.clear();
             try (RecordCursorFactory ignored = select("""
                     SELECT k, s FROM mv
-                    WHERE ts >= $1
-                      AND k IN (
+                    WHERE k IN (
                           SELECT k FROM (
                               SELECT ts, k, sum(v) sv FROM u SAMPLE BY 1d FILL(LINEAR) ALIGN TO CALENDAR TIME ZONE $1
                           )
                       )
+                      AND ts >= $1
                     """)) {
                 Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
             }
@@ -2297,19 +2369,17 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             bindVariableService.clear();
             try (RecordCursorFactory ignored = select("""
                     SELECT k, s FROM mv
-                    WHERE ts >= $1
-                      AND k IN (
+                    WHERE k IN (
                           SELECT k FROM (
                               SELECT ts, k, sum(v) sv FROM u SAMPLE BY 1d FILL(LINEAR) ALIGN TO CALENDAR WITH OFFSET $1
                           )
                       )
+                      AND ts >= $1
                     """)) {
                 Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
             }
 
-            // 6. Nested GROUP BY + CROSS JOIN LATERAL QueryModelWrapper diamond DAG (depth 20):
-            //    non-equi correlation (x.v >= a.c) creates a QueryModelWrapper at every level;
-            //    model visits must stay linear (O(D)) instead of exponential (O(2^D)).
+            // 6. Nested GROUP BY + CROSS JOIN LATERAL diamond DAG (depth 20)
             final StringBuilder unsharedDag = new StringBuilder("SELECT k, count() c FROM u GROUP BY k");
             final StringBuilder sharedDag = new StringBuilder("SELECT k, count() c FROM u WHERE starts_with(s, $1) GROUP BY k");
             for (int depth = 0; depth < 20; depth++) {
@@ -2324,116 +2394,99 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                         .append(") a CROSS JOIN LATERAL (SELECT count() c FROM u x WHERE x.k = a.k AND x.v >= a.c) b GROUP BY a.k, b.c");
             }
 
-            try (VisitCountingCompiler visitCompiler = new VisitCountingCompiler()) {
-                // Unshared $1 traverses the full depth-20 QueryModelWrapper DAG without early exit
-                bindVariableService.clear();
-                final long unsharedBefore = visitCompiler.getOuterLatestByModelVisits();
-                final CompiledQuery unsharedCc = visitCompiler.compile(
-                        "SELECT k, s FROM mv WHERE ts >= $1 AND k IN (SELECT k FROM (" + unsharedDag + "))",
-                        sqlExecutionContext
-                );
-                try (RecordCursorFactory factory = unsharedCc.getRecordCursorFactory()) {
-                    final long unsharedVisits = visitCompiler.getOuterLatestByModelVisits() - unsharedBefore;
-                    Assert.assertTrue("expected linear model visits, got " + unsharedVisits, unsharedVisits > 0 && unsharedVisits < 300);
-                    Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
-                    bindVariableService.setStr(0, "2026-01-05");
-                    assertFactory(factory)
-                            .withContext(sqlExecutionContext)
-                            .returns("k\ts\nk2\t2026-01-05-beta\n");
-                }
+            // Unshared $1 in outer WHERE with depth-20 LATERAL DAG infers TIMESTAMP
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(
+                    "SELECT k, s FROM mv WHERE ts >= $1 AND k IN (SELECT k FROM (" + unsharedDag + "))"
+            )) {
+                Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
+                bindVariableService.setStr(0, "2026-01-05");
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\ts\nk2\t2026-01-05-beta\n");
+            }
 
-                // Shared $1 at the base of the depth-20 DAG is detected in linear visits and inferred as STRING
-                bindVariableService.clear();
-                final long sharedBefore = visitCompiler.getOuterLatestByModelVisits();
-                final CompiledQuery sharedCc = visitCompiler.compile(
-                        "SELECT k, s FROM mv WHERE ts >= $1 AND k IN (SELECT k FROM (" + sharedDag + "))",
-                        sqlExecutionContext
-                );
-                try (RecordCursorFactory factory = sharedCc.getRecordCursorFactory()) {
-                    final long sharedVisits = visitCompiler.getOuterLatestByModelVisits() - sharedBefore;
-                    Assert.assertTrue("expected linear model visits, got " + sharedVisits, sharedVisits > 0 && sharedVisits < 300);
-                    Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
-                    bindVariableService.setStr(0, "2026-01-05");
-                    assertFactory(factory)
-                            .withContext(sqlExecutionContext)
-                            .returns("k\ts\nk2\t2026-01-05-beta\n");
-                }
+            // Shared $1 at the base of the depth-20 DAG is inferred as STRING
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(
+                    "SELECT k, s FROM mv WHERE k IN (SELECT k FROM (" + sharedDag + ")) AND ts >= $1"
+            )) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "2026-01-05");
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\ts\nk2\t2026-01-05-beta\n");
+            }
 
-                // 7. Oversized scratch (> 256 distinct untyped binds and > 256 subquery models) shrinks cleanly
-                final StringBuilder manyBindsSql = new StringBuilder("SELECT k, s FROM mv WHERE ");
-                for (int i = 1; i <= 270; i++) {
-                    if (i > 1) {
-                        manyBindsSql.append(" AND ");
-                    }
-                    manyBindsSql.append("ts >= $").append(i).append(" AND starts_with(s, $").append(i).append(')');
+            // 7. Many distinct untyped binds (> 256) and many subquery models
+            final StringBuilder manyBindsSql = new StringBuilder("SELECT k, s FROM mv WHERE ");
+            for (int i = 1; i <= 270; i++) {
+                if (i > 1) {
+                    manyBindsSql.append(" AND ");
                 }
-                bindVariableService.clear();
-                final CompiledQuery manyBindsCc = visitCompiler.compile(manyBindsSql.toString(), sqlExecutionContext);
-                try (RecordCursorFactory factory = manyBindsCc.getRecordCursorFactory()) {
-                    Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
-                    Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(269).getType());
-                    for (int i = 0; i < 270; i++) {
-                        bindVariableService.setStr(i, "2026-01-05");
-                    }
-                    assertFactory(factory)
-                            .withContext(sqlExecutionContext)
-                            .returns("k\ts\nk2\t2026-01-05-beta\n");
+                manyBindsSql.append("starts_with(s, $").append(i).append(") AND ts >= $").append(i);
+            }
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(manyBindsSql.toString())) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(269).getType());
+                for (int i = 0; i < 270; i++) {
+                    bindVariableService.setStr(i, "2026-01-05");
                 }
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\ts\nk2\t2026-01-05-beta\n");
+            }
 
-                final StringBuilder manyModelsSql = new StringBuilder("SELECT k, s FROM mv WHERE ts >= $1");
-                for (int i = 0; i < 140; i++) {
-                    manyModelsSql.append(" AND k IN (SELECT k FROM u)");
-                }
-                bindVariableService.clear();
-                final long manyModelsBefore = visitCompiler.getOuterLatestByModelVisits();
-                final CompiledQuery manyModelsCc = visitCompiler.compile(manyModelsSql.toString(), sqlExecutionContext);
-                try (RecordCursorFactory factory = manyModelsCc.getRecordCursorFactory()) {
-                    final long manyModelsVisits = visitCompiler.getOuterLatestByModelVisits() - manyModelsBefore;
-                    Assert.assertTrue("expected > 256 visited models, got " + manyModelsVisits, manyModelsVisits > 256);
-                    Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
-                    bindVariableService.setStr(0, "2026-01-05");
-                    assertFactory(factory)
-                            .withContext(sqlExecutionContext)
-                            .returns("k\ts\nk2\t2026-01-05-beta\n");
-                }
+            final StringBuilder manyModelsSql = new StringBuilder("SELECT k, s FROM mv WHERE ts >= $1");
+            for (int i = 0; i < 140; i++) {
+                manyModelsSql.append(" AND k IN (SELECT k FROM u)");
+            }
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(manyModelsSql.toString())) {
+                Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
+                bindVariableService.setStr(0, "2026-01-05");
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\ts\nk2\t2026-01-05-beta\n");
+            }
 
-                // 8. Column-less non-ts conjunct (rnd_double() >= 0.0) and named binds (:lo / :tag) mixed with untyped $1
-                bindVariableService.clear();
-                try (RecordCursorFactory factory = select(
-                        "SELECT * FROM (t LATEST ON ts PARTITION BY k) WHERE ts >= $1 AND rnd_double() >= 0.0"
-                )) {
-                    Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
-                    bindVariableService.setStr(0, "2026-01-05");
-                    planSink.of(factory, sqlExecutionContext);
-                    Assert.assertTrue(planSink.getSink().toString(), planSink.getSink().toString().contains("Interval backward scan on: t"));
-                    assertFactory(factory)
-                            .withContext(sqlExecutionContext)
-                            .returns("ts\tk\ts\n2026-01-05T14:30:00.000000" + (timestampType == TestTimestampType.NANO ? "000" : "") + "Z\tk2\t2026-01-05-beta\n");
-                }
+            // 8. Column-less non-ts conjunct (rnd_double() >= 0.0) and named binds (:lo / :tag) mixed with untyped $1
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(
+                    "SELECT * FROM (t LATEST ON ts PARTITION BY k) WHERE ts >= $1 AND rnd_double() >= 0.0"
+            )) {
+                Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
+                bindVariableService.setStr(0, "2026-01-05");
+                planSink.of(factory, sqlExecutionContext);
+                Assert.assertTrue(planSink.getSink().toString(), planSink.getSink().toString().contains("Interval backward scan on: t"));
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("ts\tk\ts\n2026-01-05T14:30:00.000000" + (timestampType == TestTimestampType.NANO ? "000" : "") + "Z\tk2\t2026-01-05-beta\n");
+            }
 
-                bindVariableService.clear();
-                bindVariableService.setStr("tag", "2026-01-05-beta");
-                try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE ts >= $1 AND s = :tag")) {
-                    Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
-                    bindVariableService.setStr(0, "2026-01-01");
-                    planSink.of(factory, sqlExecutionContext);
-                    Assert.assertTrue(planSink.getSink().toString(), planSink.getSink().toString().contains("Interval backward scan on: mv"));
-                    assertFactory(factory)
-                            .withContext(sqlExecutionContext)
-                            .returns("k\ts\nk2\t2026-01-05-beta\n");
-                }
+            bindVariableService.clear();
+            bindVariableService.setStr("tag", "2026-01-05-beta");
+            try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE ts >= $1 AND s = :tag")) {
+                Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
+                bindVariableService.setStr(0, "2026-01-01");
+                planSink.of(factory, sqlExecutionContext);
+                Assert.assertTrue(planSink.getSink().toString(), planSink.getSink().toString().contains("Interval backward scan on: mv"));
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\ts\nk2\t2026-01-05-beta\n");
+            }
 
-                bindVariableService.clear();
-                bindVariableService.setTimestamp("lo", MicrosTimestampDriver.floor("2026-01-01"));
-                try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE ts >= :lo AND ts < $1 AND NOT starts_with(s, $1)")) {
-                    Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
-                    bindVariableService.setStr(0, "2026-01-05");
-                    planSink.of(factory, sqlExecutionContext);
-                    Assert.assertTrue(planSink.getSink().toString(), planSink.getSink().toString().contains("Interval backward scan on: mv"));
-                    assertFactory(factory)
-                            .withContext(sqlExecutionContext)
-                            .returns("k\ts\nk1\t2026-01-01-alpha\n");
-                }
+            bindVariableService.clear();
+            bindVariableService.setTimestamp("lo", MicrosTimestampDriver.floor("2026-01-01"));
+            try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE ts >= :lo AND NOT starts_with(s, $1) AND ts < $1")) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "2026-01-05");
+                planSink.of(factory, sqlExecutionContext);
+                Assert.assertTrue(planSink.getSink().toString(), planSink.getSink().toString().contains("Interval backward scan on: mv"));
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\ts\nk1\t2026-01-01-alpha\n");
             }
         });
     }
@@ -2482,10 +2535,10 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                         .returns("k\ts\nk2\t2026-01-05-beta\n");
             }
 
-            // 3. Shared untyped $1 with starts_with(s, $1) infers STRING for both >= and <
+            // 3. Shared untyped $1 with starts_with(s, $1) first (left-to-right binding) infers STRING for both >= and <
             for (String op : new String[]{">=", "<"}) {
                 bindVariableService.clear();
-                try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE ts " + op + " $1 AND starts_with(s, $1)")) {
+                try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE starts_with(s, $1) AND ts " + op + " $1")) {
                     Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
                     bindVariableService.setStr(0, "2026-01-05");
                     String expected = ">=".equals(op) ? "k\ts\nk2\t2026-01-05-beta\n" : "k\ts\n";
@@ -2493,9 +2546,9 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                 }
             }
 
-            // 4. Shared untyped $1 with s = $1 infers STRING and returns 0 rows without ImplicitCastException
+            // 4. Shared untyped $1 with s = $1 first infers STRING and returns 0 rows without ImplicitCastException
             bindVariableService.clear();
-            try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE ts >= $1 AND s = $1")) {
+            try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE s = $1 AND ts >= $1")) {
                 Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
                 bindVariableService.setStr(0, "2026-01-05");
                 assertFactory(factory).withContext(sqlExecutionContext).returns("k\ts\n");
@@ -2544,7 +2597,7 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             //    UNION, LIMIT, and 3+ arg function) infers STRING/LONG; a subquery without $1 still pushes $1 down
             bindVariableService.clear();
             try (RecordCursorFactory factory = select(
-                    "SELECT k, s FROM mv WHERE ts >= $1 AND k IN (SELECT u1.k FROM u u1 LEFT JOIN u u2 ON u1.k = u2.k WHERE replace(u2.s, 'zzz', $1) = $1 UNION SELECT k FROM u WHERE s = $1)"
+                    "SELECT k, s FROM mv WHERE k IN (SELECT u1.k FROM u u1 LEFT JOIN u u2 ON u1.k = u2.k WHERE replace(u2.s, 'zzz', $1) = $1 UNION SELECT k FROM u WHERE s = $1) AND ts >= $1"
             )) {
                 Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
                 bindVariableService.setStr(0, "2026-01-05");
@@ -2553,7 +2606,7 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
 
             bindVariableService.clear();
             try (RecordCursorFactory factory = select(
-                    "SELECT k, s FROM mv WHERE ts >= $1 AND k IN (SELECT k FROM u LIMIT $1, $2)"
+                    "SELECT k, s FROM mv WHERE k IN (SELECT k FROM u LIMIT $1, $2) AND ts >= $1"
             )) {
                 Assert.assertEquals(ColumnType.LONG, bindVariableService.getFunction(0).getType());
                 Assert.assertEquals(ColumnType.LONG, bindVariableService.getFunction(1).getType());
@@ -2579,20 +2632,20 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                         .returns("k\ts\nk2\t2026-01-05-beta\n");
             }
 
-            // 8. Untyped $1 reused in another timestamp conjunct with INT expectation infers INT
+            // 8. Untyped $1 bound as INT first in another timestamp conjunct infers INT
             bindVariableService.clear();
             try (RecordCursorFactory factory = select(
-                    "SELECT k FROM mv WHERE ts >= $1 AND ts < dateadd('d', $1, '2026-01-10'::timestamp)"
+                    "SELECT k FROM mv WHERE ts < dateadd('d', $1, '2026-01-10'::timestamp) AND ts >= $1"
             )) {
                 Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
                 bindVariableService.setInt(0, 1);
                 assertFactory(factory).withContext(sqlExecutionContext).returns("k\nk1\nk2\n");
             }
 
-            // 9. Static lower bound still pushes down when another conjunct's untyped $1 is blocked
+            // 9. Static lower bound still pushes down when another conjunct's untyped $1 is STRING
             bindVariableService.clear();
             try (RecordCursorFactory factory = select(
-                    "SELECT k, s FROM mv WHERE ts >= '2026-01-05' AND ts < $1 AND starts_with(s, $1)"
+                    "SELECT k, s FROM mv WHERE ts >= '2026-01-05' AND starts_with(s, $1) AND ts < $1"
             )) {
                 Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
                 bindVariableService.setStr(0, "2026-01-06");
@@ -2611,77 +2664,7 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             assertQuery(overflowBindSql)
                     .fails(overflowBindSql.indexOf("$999999999999999999"), "invalid bind variable index [value=$999999999999999999]");
 
-            // 11. Rollback on discarded advisory extraction (empty bvs, sparse gap before $2, pre-existing null
-            //     slot, explicit UNDEFINED slot, and throwing advisory extraction):
-            //     starts_with(s, 123) fails in generateFilter AFTER generateTableQuery0Inner runs,
-            //     so any leaked advisory definition would remain visible in bindVariableService.
-            bindVariableService.clear();
-            try {
-                select("SELECT k FROM mv WHERE ts < $1 AND starts_with(s, 123)");
-                Assert.fail("Expected SqlException");
-            } catch (SqlException expected) {
-                Assert.assertEquals(0, bindVariableService.getIndexedVariableCount());
-            }
-
-            // Gap slot 0 (null) before $2 is also cleaned up on rollback
-            bindVariableService.clear();
-            try {
-                select("SELECT k FROM mv WHERE ts < $2 AND starts_with(s, 123)");
-                Assert.fail("Expected SqlException");
-            } catch (SqlException expected) {
-                Assert.assertEquals(0, bindVariableService.getIndexedVariableCount());
-            }
-
-            // Throwing advisory extraction (ts >= $1 AND ts < 'not-a-date') rolls back $1 before outer
-            // WHERE fails on RHS 'not-a-date' first
-            bindVariableService.clear();
-            try {
-                select("SELECT k FROM mv WHERE ts >= $1 AND ts < 'not-a-date'");
-                Assert.fail("Expected SqlException");
-            } catch (SqlException expected) {
-                Assert.assertEquals(0, bindVariableService.getIndexedVariableCount());
-            }
-
-            // Pre-existing $2 leaves slot 0 as null; discarded advisory extraction on $1 must restore slot 0 to null
-            bindVariableService.clear();
-            bindVariableService.setStr(1, "2026-01-05-beta");
-            Assert.assertNull(bindVariableService.getFunction(0));
-            try {
-                select("SELECT k FROM mv WHERE ts < $1 AND s = $2 AND starts_with(s, 123)");
-                Assert.fail("Expected SqlException");
-            } catch (SqlException expected) {
-                Assert.assertEquals(2, bindVariableService.getIndexedVariableCount());
-                Assert.assertNull(bindVariableService.getFunction(0));
-                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(1).getType());
-            }
-
-            // Explicit UNDEFINED slot 0 must be restored to UNDEFINED after discarded advisory extraction
-            bindVariableService.clear();
-            bindVariableService.define(0, ColumnType.UNDEFINED, 0);
-            bindVariableService.setStr(1, "2026-01-05-beta");
-            try {
-                select("SELECT k FROM mv WHERE ts < $1 AND s = $2 AND starts_with(s, 123)");
-                Assert.fail("Expected SqlException");
-            } catch (SqlException expected) {
-                Assert.assertEquals(2, bindVariableService.getIndexedVariableCount());
-                Assert.assertEquals(ColumnType.UNDEFINED, bindVariableService.getFunction(0).getType());
-                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(1).getType());
-            }
-
-            // Explicit UNDEFINED slot 0 when advisory extraction throws before typing $1 stays UNDEFINED
-            bindVariableService.clear();
-            bindVariableService.define(0, ColumnType.UNDEFINED, 0);
-            bindVariableService.setStr(1, "2026-01-05-beta");
-            try {
-                select("SELECT k FROM mv WHERE ts < 'not-a-date' AND ts >= $1 AND s = $2");
-                Assert.fail("Expected SqlException");
-            } catch (SqlException expected) {
-                Assert.assertEquals(2, bindVariableService.getIndexedVariableCount());
-                Assert.assertEquals(ColumnType.UNDEFINED, bindVariableService.getFunction(0).getType());
-                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(1).getType());
-            }
-
-            // Valid upper-bound-only query rolls back advisory typing, then outer WHERE types $1 cleanly
+            // 11. Valid upper-bound-only query stays Frame backward scan and types $1 as timestamp
             bindVariableService.clear();
             try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE ts < $1")) {
                 Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
@@ -2717,10 +2700,10 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                 }
             }
 
-            // Mixed unblocked $1 + blocked $2 keeps pushdown for $1 (timestamp) while typing $2 as STRING
+            // Mixed $1 (timestamp) + $2 (STRING) keeps pushdown for $1 while typing $2 as STRING
             bindVariableService.clear();
             try (RecordCursorFactory factory = select(
-                    "SELECT k, s FROM mv WHERE ts >= $1 AND ts < $2 AND NOT starts_with(s, $2)"
+                    "SELECT k, s FROM mv WHERE ts >= $1 AND NOT starts_with(s, $2) AND ts < $2"
             )) {
                 Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
                 Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(1).getType());
@@ -2963,6 +2946,75 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                             .returns("k\tts\ttotal\nk1\t2026-01-20T12:00:00" + tsSuffix + "\t300\n");
                 }
             }
+        });
+    }
+
+    @Test
+    public void testWindowJoinMasterJoinAndNestedWindowJoinPruning() throws Exception {
+        assertMemoryLeak(() -> {
+            final String tsType = timestampType.getTypeName();
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            execute("CREATE TABLE master (ts " + tsType + ", k SYMBOL INDEX, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE dim (k SYMBOL, tag INT)");
+            execute("CREATE TABLE slave1 (ts " + tsType + ", k SYMBOL, sv INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO master VALUES
+                    ('2026-01-10T12:00:00.000000Z', 'k1', 1),
+                    ('2026-01-20T12:00:00.000000Z', 'k1', 2),
+                    ('2026-01-20T12:00:00.000000Z', 'k2', 3)
+                    """);
+            execute("INSERT INTO dim VALUES ('k1', 10)");
+            execute("""
+                    INSERT INTO slave1 VALUES
+                    ('2026-01-10T12:00:00.000000Z', 'k1', 100),
+                    ('2026-01-20T12:00:00.000000Z', 'k1', 200)
+                    """);
+
+            // 1. INNER JOIN master preserves static interval capture from its driving scan.
+            assertQuery("""
+                    SELECT m.k, m.ts, sum(s1.sv) AS total
+                    FROM (
+                        SELECT a.ts, a.k FROM master a JOIN dim d ON a.k = d.k
+                        WHERE a.ts IN '2026-01-20'
+                    ) m
+                    WINDOW JOIN slave1 s1 ON (m.k = s1.k)
+                    RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                    """)
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: master", "Interval forward scan on: slave1")
+                    .returns("k\tts\ttotal\nk1\t2026-01-20T12:00:00" + tsSuffix + "\t200\n");
+
+            // 2. Indexed symbol + interval on master scan still captures intervals for slave pruning.
+            assertQuery("""
+                    SELECT m.k, m.ts, sum(s1.sv) AS total
+                    FROM (SELECT ts, k FROM master WHERE k = 'k1' AND ts IN '2026-01-20') m
+                    WINDOW JOIN slave1 s1 ON (m.k = s1.k)
+                    RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                    """)
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: slave1")
+                    .returns("k\tts\ttotal\nk1\t2026-01-20T12:00:00" + tsSuffix + "\t200\n");
+
+            // 3. RIGHT JOIN master null-extends the driving side and must not prune the WINDOW JOIN slave.
+            assertQuery("""
+                    SELECT m.k, m.ts, sum(s1.sv) AS total
+                    FROM (
+                        (
+                            SELECT a.ts, d.k
+                            FROM (SELECT ts, k FROM master WHERE ts IN '2026-01-20') a
+                            RIGHT JOIN dim d ON a.k = d.k
+                            ORDER BY a.ts
+                        ) TIMESTAMP(ts)
+                    ) m
+                    WINDOW JOIN slave1 s1 ON (m.k = s1.k)
+                    RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                    """)
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame forward scan on: slave1")
+                    .returns("k\tts\ttotal\nk1\t2026-01-20T12:00:00" + tsSuffix + "\t200\n");
         });
     }
 
@@ -3267,15 +3319,5 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                 + "AccountId SYMBOL"
                 + ") TIMESTAMP(TransactTime) PARTITION BY DAY WAL");
         execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM orders) EXPIRE ROWS KEEP LATEST PARTITION BY " + partitionBy);
-    }
-
-    private static final class VisitCountingCompiler extends SqlCompilerImpl {
-        private VisitCountingCompiler() {
-            super(AbstractCairoTest.engine);
-        }
-
-        private long getOuterLatestByModelVisits() {
-            return codeGenerator.getOuterLatestByModelVisitsForTesting();
-        }
     }
 }

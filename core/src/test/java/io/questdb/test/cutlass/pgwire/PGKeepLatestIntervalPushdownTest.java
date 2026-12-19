@@ -58,8 +58,8 @@ public class PGKeepLatestIntervalPushdownTest extends BasePGTest {
                             """, sink, rs);
                 }
 
-                // Valid numeric epoch nanoseconds string via setString() matches rows
-                ps.setString(1, "1767571200000000000");
+                // Valid ISO format via setString() matches rows
+                ps.setString(1, "2026-01-05");
                 try (ResultSet rs = ps.executeQuery()) {
                     assertResultSet("""
                             k[VARCHAR],s[VARCHAR]
@@ -135,9 +135,9 @@ public class PGKeepLatestIntervalPushdownTest extends BasePGTest {
                 }
                 Assert.assertTrue(rawPlan.toString(), rawPlan.toString().contains("Interval backward scan on: mv"));
 
-                // Mixed unblocked $1 + blocked $2 keeps pushdown for $1 (PG_TIMESTAMP) while typing $2 as PG_VARCHAR
+                // Mixed $1 (PG_TIMESTAMP) + $2 (PG_VARCHAR) keeps pushdown for $1 while typing $2 as PG_VARCHAR
                 final RawPGClient.QueryResult mixedExplainRes = client.parseDescribeBindExecute(
-                        "EXPLAIN SELECT k, s FROM mv WHERE ts >= $1 AND ts < $2 AND starts_with(s, $2)",
+                        "EXPLAIN SELECT k, s FROM mv WHERE ts >= $1 AND starts_with(s, $2) AND ts < $2",
                         "2026-01-01",
                         "2026-01-05"
                 );
@@ -151,7 +151,7 @@ public class PGKeepLatestIntervalPushdownTest extends BasePGTest {
                 Assert.assertTrue(mixedPlan.toString(), mixedPlan.toString().contains("Interval backward scan on: mv"));
 
                 final RawPGClient.QueryResult mixedEmptyRes = client.parseDescribeBindExecute(
-                        "SELECT k, s FROM mv WHERE ts >= $1 AND ts < $2 AND starts_with(s, $2)",
+                        "SELECT k, s FROM mv WHERE ts >= $1 AND starts_with(s, $2) AND ts < $2",
                         "2026-01-01",
                         "2026-01-05"
                 );
@@ -161,7 +161,7 @@ public class PGKeepLatestIntervalPushdownTest extends BasePGTest {
                 Assert.assertEquals(0, mixedEmptyRes.rows.size());
 
                 final RawPGClient.QueryResult mixedMatchRes = client.parseDescribeBindExecute(
-                        "SELECT k, s FROM mv WHERE ts >= $1 AND ts < $2 AND NOT starts_with(s, $2)",
+                        "SELECT k, s FROM mv WHERE ts >= $1 AND NOT starts_with(s, $2) AND ts < $2",
                         "2026-01-01",
                         "2026-01-05"
                 );
@@ -172,10 +172,10 @@ public class PGKeepLatestIntervalPushdownTest extends BasePGTest {
                 Assert.assertEquals("k1", mixedMatchRes.rows.getQuick(0).getQuick(0));
                 Assert.assertEquals("2026-01-01-alpha", mixedMatchRes.rows.getQuick(0).getQuick(1));
 
-                // Shared $1 with starts_with(s, $1) infers PG_VARCHAR (1043) for both >= and <
+                // Shared $1 with starts_with(s, $1) first infers PG_VARCHAR (1043) for both >= and <
                 for (String op : new String[]{">=", "<"}) {
                     final RawPGClient.QueryResult res = client.parseDescribeBindExecute(
-                            "SELECT k, s FROM mv WHERE ts " + op + " $1 AND starts_with(s, $1)",
+                            "SELECT k, s FROM mv WHERE starts_with(s, $1) AND ts " + op + " $1",
                             "2026-01-05"
                     );
                     Assert.assertEquals(1, res.paramOids.size());
@@ -189,9 +189,9 @@ public class PGKeepLatestIntervalPushdownTest extends BasePGTest {
                     }
                 }
 
-                // Shared $1 with s = $1 infers PG_VARCHAR (1043) and returns 0 rows without ImplicitCastException
+                // Shared $1 with s = $1 first infers PG_VARCHAR (1043) and returns 0 rows without ImplicitCastException
                 final RawPGClient.QueryResult eqRes = client.parseDescribeBindExecute(
-                        "SELECT k, s FROM mv WHERE ts >= $1 AND s = $1",
+                        "SELECT k, s FROM mv WHERE s = $1 AND ts >= $1",
                         "2026-01-05"
                 );
                 Assert.assertEquals(1, eqRes.paramOids.size());

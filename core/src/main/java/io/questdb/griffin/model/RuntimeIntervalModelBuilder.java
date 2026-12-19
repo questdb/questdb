@@ -166,6 +166,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         return intervalApplied;
     }
 
+    public boolean hasLowerBoundConstraint() {
+        return intervalApplied && RuntimeIntervalModel.hasLowerBoundConstraint(staticIntervals, dynamicRangeList);
+    }
+
     public void intersect(long lo, Function hi, short adjustment, int functionPosition) {
         addDynamicInterval(lo, 0, adjustment, IntervalDynamicIndicator.IS_HI_DYNAMIC, IntervalOperation.INTERSECT, hi, functionPosition);
     }

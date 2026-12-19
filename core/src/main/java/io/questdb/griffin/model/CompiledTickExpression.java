@@ -403,13 +403,6 @@ public class CompiledTickExpression extends UntypedFunction {
         return true;
     }
 
-    // init() reads the timestamp snapshot frozen by SqlExecutionContext.initNow() at
-    // statement entry, so every init() within one execution observes the same intervals.
-    @Override
-    public boolean isStableWithinExecution() {
-        return true;
-    }
-
     @Override
     public void toPlan(PlanSink sink) {
         sink.val("tick('").val(expression).val("')");

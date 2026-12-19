@@ -34,6 +34,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
+import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.IntList;
@@ -43,10 +44,17 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.model.IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
 
 public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
+    /**
+     * Inert placeholder used by {@link io.questdb.griffin.IntervalAnalysis} for an upper-bound-only
+     * monotonic timestamp inverter so {@link #hasLowerBoundConstraint(LongList, ObjList)} can
+     * distinguish it from lower-bounded inverters without allocating a function.
+     */
+    public static final Function MONOTONIC_UPPER_ONLY_PLACEHOLDER = new TimestampConstant(Numbers.LONG_NULL, ColumnType.TIMESTAMP_MICRO);
     private static final Log LOG = LogFactory.getLog(RuntimeIntervalModel.class);
     private final ComparedInstant comparedInstant = new ComparedInstant();
     // Parse positions of cursor functions and interval text, in encounter order: a cursor scalar
@@ -172,11 +180,12 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     }
 
     /**
-     * Returns true when this interval model can constrain the lower bound above
-     * {@link Numbers#LONG_NULL} (or yield an empty interval set). Upper-bound-only and
-     * pure-subtraction models return false so callers can skip pointless lower-bound pushdown.
+     * Returns true when an interval model with the given encoded {@code intervals} and
+     * {@code dynamicRangeList} can constrain the lower bound above {@link Numbers#LONG_NULL}
+     * (or yield an empty interval set). Upper-bound-only and pure-subtraction models return false
+     * so callers can skip pointless lower-bound pushdown.
      */
-    public boolean hasLowerBoundConstraint() {
+    public static boolean hasLowerBoundConstraint(LongList intervals, @Nullable ObjList<Function> dynamicRangeList) {
         final int size = intervals.size();
         if (size == 0) {
             return true;
@@ -205,7 +214,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                     }
                 }
                 case CompiledTickExpression ignored -> isEntryLowerBounded = true;
-                case TimestampMonotonicInverter inverter -> isEntryLowerBounded = inverter.hasLowerBound();
+                case Function f when f == MONOTONIC_UPPER_ONLY_PLACEHOLDER -> isEntryLowerBounded = false;
                 default -> {
                     final short dynamicHiLo = IntervalUtils.getEncodedDynamicIndicator(intervals, i);
                     if (dynamicHiLo == IntervalDynamicIndicator.IS_LO_SEPARATE_DYNAMIC) {

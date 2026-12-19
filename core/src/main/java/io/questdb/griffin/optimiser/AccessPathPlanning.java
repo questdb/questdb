@@ -34,6 +34,9 @@ import io.questdb.griffin.IntervalAnalysis;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SymbolKeyExtractor;
+import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
+import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
+import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.regex.MatchSymbolFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
@@ -43,8 +46,10 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
@@ -53,23 +58,31 @@ import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.NullValue;
+import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
+import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortKeys;
+import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
+import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Decides how every scan of a query level, and of each sub-query it reads, reads its table, once
@@ -116,9 +129,13 @@ final class AccessPathPlanning implements Mutable {
     private final IntervalAnalysis intervals;
     private final SymbolKeyExtractor keys;
     private final OperatorPlanning operatorPlanning;
+    private final IntervalAnalysis outerIntervals;
     private final ObjList<Subquery> subqueries = new ObjList<>();
     private final IntList tableColumnIndexes;
     private final ConjunctTest unfoldedConjuncts = this::isUnfoldedConjunct;
+    private final ConjunctTest advisoryLatestByConjuncts = this::isAdvisoryLatestByConjunct;
+    private final ExpressionVisitor advisoryNodeChecker = this::checkAdvisoryNode;
+    private int advisoryTimestampColumnId = -1;
     private IntList countKeyCounts;
     private IntList countKeyIds;
     private final ExpressionVisitor keyValueCounter = this::countKeyValueConjunct;
@@ -131,10 +148,11 @@ final class AccessPathPlanning implements Mutable {
      */
     private final ObjList<AggregatePlan> walkedProducers = new ObjList<>();
     private int captureLevel = -1;
+    private @Nullable ScanPlan captureScan;
     private int depth;
     private int falseComparisonPosition = -1;
     private ScanPlan horizonSlaveScan;
-    private boolean isCapturing;
+    private @Nullable BoundExpression pendingOuterLatestByPredicate;
     private WindowJoinStep pendingStep;
     private TableAccessInfo table;
 
@@ -154,6 +172,7 @@ final class AccessPathPlanning implements Mutable {
         this.capturedTypes = capturedTypes;
         this.tableColumnIndexes = tableColumnIndexes;
         this.intervals = new IntervalAnalysis(configuration);
+        this.outerIntervals = new IntervalAnalysis(configuration);
         this.keys = new SymbolKeyExtractor(conjuncts, excludedConjuncts);
     }
 
@@ -163,15 +182,19 @@ final class AccessPathPlanning implements Mutable {
         cursors.clear();
         walkedProducers.clear();
         capturedIntervals.clear();
+        advisoryTimestampColumnId = -1;
         captureLevel = -1;
+        captureScan = null;
         depth = 0;
         falseComparisonPosition = -1;
         horizonSlaveScan = null;
-        isCapturing = false;
+        pendingOuterLatestByPredicate = null;
         pendingStep = null;
         table = null;
         intervals.clear();
         intervals.of(ColumnType.TIMESTAMP_MICRO);
+        outerIntervals.clear();
+        outerIntervals.of(ColumnType.TIMESTAMP_MICRO);
         keys.clear();
         countKeyCounts = null;
         countKeyIds = null;
@@ -267,8 +290,62 @@ final class AccessPathPlanning implements Mutable {
         return scan.getLimitHi() == null ? scan.getLimitLo() : null;
     }
 
-    private void capture(boolean hasModel) {
-        if (!isCapturing || !hasModel) {
+    private static @Nullable ScanPlan findMasterIntervalScan(LogicalPlan plan, int columnId) {
+        if (columnId < 0) {
+            return null;
+        }
+        while (true) {
+            switch (plan) {
+                case ScanPlan scan -> {
+                    return columnId == scan.getNativeTimestampColumnId() ? scan : null;
+                }
+                case ProjectPlan project -> {
+                    final ColumnExpression column = LogicalPlans.passedColumn(project, columnId);
+                    if (column == null || column.isCast() || !column.isDirectReference()) {
+                        return null;
+                    }
+                    columnId = column.getColumnId();
+                    plan = project.getChild();
+                }
+                case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, SortPlan _, WindowPlan _ ->
+                        plan = plan.inputAt(0);
+                case JoinPlan join -> {
+                    final LogicalPlan first = join.getOrderedInputs().getQuick(0).getInput();
+                    if (first == null || first.getOutput().getColumnIndexById(columnId) < 0
+                            || LogicalPlans.lastMasterNullingStep(join) >= 0) {
+                        return null;
+                    }
+                    plan = first;
+                }
+                default -> {
+                    return null;
+                }
+            }
+        }
+    }
+
+    private static boolean isAdvisoryArgumentSafe(FunctionExpression call, int index) {
+        final BoundExpression argument = call.argumentAt(index);
+        final int type = argument.getDataType();
+        if (NullValue.ofArgument(argument, NullValue.NOT_NULL, Fallibility.parameterType(call.getOverload(), index, argument)) == NullValue.MAY_FAIL
+                || call.isCast() && index == 0 && NullValue.ofCast(NullValue.UNKNOWN, NullValue.NOT_NULL, type, call.getDataType()) == NullValue.MAY_FAIL) {
+            return false;
+        }
+        if (argument instanceof ConstantExpression) {
+            return true;
+        }
+        if (call.getOverload().getFactory() instanceof OrderingFunctionFactory factory && factory.getComparedType() != ColumnType.UNDEFINED
+                && NullValue.ofArgument(argument, NullValue.NOT_NULL, factory.getComparedType()) == NullValue.MAY_FAIL) {
+            return false;
+        }
+        // Coarse time (DATE / TIMESTAMP_MICRO) compared with TIMESTAMP_NS can throw ImplicitCastException
+        // when out of nanosecond range; LowerBoundRuntimeIntervalModel catches ImplicitCastException and
+        // falls back to the un-narrowed base scan so outer filter short-circuiting and errors stay exact.
+        return true;
+    }
+
+    private void capture(ScanPlan scan, boolean hasModel) {
+        if (scan != captureScan || !hasModel) {
             return;
         }
         final LongList captured = capturedIntervals.getQuick(captureLevel);
@@ -277,6 +354,42 @@ final class AccessPathPlanning implements Mutable {
             captured.add(intervals.getStaticIntervals());
         }
         capturedTypes.setQuick(captureLevel, intervals.getTimestampType());
+    }
+
+    private TreeWalk checkAdvisoryNode(BoundExpression expression) {
+        if (expression instanceof CursorExpression || expression instanceof OuterColumnExpression) {
+            return TreeWalk.STOP;
+        }
+        if (expression instanceof ColumnExpression column) {
+            return column.getColumnId() == advisoryTimestampColumnId && !column.isCast() ? TreeWalk.CONTINUE : TreeWalk.STOP;
+        }
+        if (expression instanceof FunctionExpression call) {
+            final FunctionFactory factory = call.getOverload().getFactory();
+            if (factory instanceof TemporalTextFunctionFactory && !(call.argumentAt(0) instanceof ConstantExpression)) {
+                return TreeWalk.STOP;
+            }
+            if (factory instanceof InTimestampTimestampFunctionFactory) {
+                for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
+                    final BoundExpression arg = call.argumentAt(i);
+                    if (!(arg instanceof ConstantExpression) && ColumnType.isSymbolOrStringOrVarchar(arg.getDataType())) {
+                        return TreeWalk.STOP;
+                    }
+                }
+            }
+            if (factory.isFallible(call.getArguments())) {
+                return TreeWalk.STOP;
+            }
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!isAdvisoryArgumentSafe(call, i)) {
+                    return TreeWalk.STOP;
+                }
+            }
+        }
+        return TreeWalk.CONTINUE;
+    }
+
+    private boolean isAdvisoryLatestByConjunct(BoundExpression conjunct) {
+        return !LogicalPlans.isUnstableWithinExecution(conjunct) && conjunct.walk(advisoryNodeChecker);
     }
 
     /**
@@ -646,14 +759,20 @@ final class AccessPathPlanning implements Mutable {
         return true;
     }
 
-    private void planScan(ScanPlan scan, BoundExpression predicate, LatestByPlan latest, boolean isTimestampRequired) throws SqlException {
+    private void planScan(
+            ScanPlan scan,
+            BoundExpression predicate,
+            LatestByPlan latest,
+            @Nullable BoundExpression outerLatestByPredicate,
+            boolean isTimestampRequired
+    ) throws SqlException {
         final WindowJoinStep step = pendingStep;
         pendingStep = null;
         scan.clearAccessPath();
         scan.setDepth(depth);
         table = null;
         try {
-            planTableScan(scan, predicate, latest, step, isTimestampRequired);
+            planTableScan(scan, predicate, latest, outerLatestByPredicate, step, isTimestampRequired);
             ParquetPushdownPlanning.plan(scan, context.isParquetRowGroupPruningEnabled());
         } finally {
             table = null;
@@ -682,18 +801,21 @@ final class AccessPathPlanning implements Mutable {
                 }
                 subqueries.add(subquery);
                 final int savedDepth = depth;
-                final boolean wasCapturing = isCapturing;
+                final ScanPlan savedCaptureScan = captureScan;
+                final BoundExpression savedOuterLatestBy = pendingOuterLatestByPredicate;
                 final WindowJoinStep savedStep = pendingStep;
                 final int enclosingFrameLo = operatorPlanning.enterFrame();
                 depth = savedDepth + 1;
-                isCapturing = false;
+                captureScan = null;
+                pendingOuterLatestByPredicate = null;
                 pendingStep = null;
                 try {
                     operatorPlanning.countSharedConsumers(subquery.getRoot());
                     walk(subquery.getRoot(), false);
                 } finally {
                     depth = savedDepth;
-                    isCapturing = wasCapturing;
+                    captureScan = savedCaptureScan;
+                    pendingOuterLatestByPredicate = savedOuterLatestBy;
                     pendingStep = savedStep;
                     operatorPlanning.exitFrame(enclosingFrameLo);
                 }
@@ -712,6 +834,7 @@ final class AccessPathPlanning implements Mutable {
             ScanPlan scan,
             BoundExpression predicate,
             LatestByPlan latest,
+            @Nullable BoundExpression outerLatestByPredicate,
             WindowJoinStep step,
             boolean isTimestampRequired
     ) throws SqlException {
@@ -765,6 +888,56 @@ final class AccessPathPlanning implements Mutable {
             scan.setAccessPath(ScanPlan.AccessPath.UPDATE_STUB, null);
             return;
         }
+        // Preserve LatestByAllIndexed when only an outer lower bound introduces an interval on an
+        // unfiltered LATEST ON scan; an inner WHERE, override, or join merge still disables it.
+        final boolean hasInnerExtractor = hasExtractor;
+        if (latest != null && outerLatestByPredicate != null) {
+            final int nativeTsId = scan.getNativeTimestampColumnId();
+            if (output.getColumnIndexById(nativeTsId) >= 0) {
+                final BoundExpression eligibleOuter;
+                advisoryTimestampColumnId = nativeTsId;
+                try {
+                    eligibleOuter = context.getRewriter().retainConjuncts(outerLatestByPredicate, advisoryLatestByConjuncts);
+                } finally {
+                    advisoryTimestampColumnId = -1;
+                }
+                if (eligibleOuter != null) {
+                    final BoundExpression foldedOuter = foldSelfComparisons(eligibleOuter);
+                    if (LogicalPlans.constantTruth(foldedOuter) == 0) {
+                        if (!hasExtractor) {
+                            intervals.of(timestampType);
+                            hasExtractor = true;
+                        }
+                        intervals.intersectEmpty();
+                    } else if (foldedOuter != null) {
+                        outerIntervals.analyse(foldedOuter, nativeTsId, timestampType, depth, context.getRewriter());
+                        if (outerIntervals.hasIntervalFilters()) {
+                            if (outerIntervals.isStatic()) {
+                                if (outerIntervals.isIntrinsicFalse() || outerIntervals.getStaticIntervals().size() == 0) {
+                                    if (!hasExtractor) {
+                                        intervals.of(timestampType);
+                                        hasExtractor = true;
+                                    }
+                                    intervals.intersectEmpty();
+                                } else {
+                                    final long minLo = outerIntervals.getStaticIntervals().getQuick(0);
+                                    if (minLo > Numbers.LONG_NULL) {
+                                        if (!hasExtractor) {
+                                            intervals.of(timestampType);
+                                            hasExtractor = true;
+                                        }
+                                        intervals.intersect(minLo, Long.MAX_VALUE);
+                                        scan.setOuterLatestByStaticLo(minLo);
+                                    }
+                                }
+                            } else if (outerIntervals.hasLowerBoundConstraint()) {
+                                scan.setOuterLatestByLowerBound(context.getRewriter().copy(foldedOuter));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         final boolean hasModel = hasExtractor && intervals.hasIntervalFilters();
         scan.setIntervalScan(hasExtractor ? intervals.getIntervalScan() : ScanPlan.IntervalScan.NONE, intervals.getStaticIntervals());
         table = context.getTableAccessInfo(scan);
@@ -785,8 +958,8 @@ final class AccessPathPlanning implements Mutable {
             return;
         }
         if (latest != null) {
-            planLatestBy(scan, latest, residual, latestKeys, within, hasExtractor);
-            capture(hasModel);
+            planLatestBy(scan, latest, residual, latestKeys, within, hasInnerExtractor);
+            capture(scan, hasModel);
             return;
         }
         final BoundExpression frameResidual = residual;
@@ -795,7 +968,7 @@ final class AccessPathPlanning implements Mutable {
         }
         if (isHorizonSlave) {
             scan.setAccessPath(ScanPlan.AccessPath.PAGE_FRAMES, isLiveView ? frameResidual : residual);
-            capture(hasModel);
+            capture(scan, hasModel);
             return;
         }
         if (residual != null && !scan.hasHint(ScanPlan.HINT_NO_INDEX)) {
@@ -811,12 +984,12 @@ final class AccessPathPlanning implements Mutable {
                 scan.setKeySubquery(keySubquery);
                 scan.setIndex(keys.getColumnId(), ScanPlan.IndexRead.INDEX);
                 scan.setAccessPath(ScanPlan.AccessPath.SYMBOL_SUBQUERY, residual);
-                capture(hasModel);
+                capture(scan, hasModel);
                 return;
             }
             if (!keys.hasKey() && configuration.isSymbolPatternIndexEnabled() && !scan.isUpdate()
                     && !scan.hasHint(ScanPlan.HINT_NO_SYMBOL_PATTERN_INDEX) && planPattern(scan, residual)) {
-                capture(hasModel);
+                capture(scan, hasModel);
                 return;
             }
             if (keys.hasKey()) {
@@ -826,7 +999,7 @@ final class AccessPathPlanning implements Mutable {
                     if (scan.getAccessPath() != ScanPlan.AccessPath.EMPTY) {
                         scan.setFrameResidual(frameResidual);
                     }
-                    capture(hasModel);
+                    capture(scan, hasModel);
                     return;
                 }
                 residual = restoreExclusions(residual);
@@ -844,7 +1017,7 @@ final class AccessPathPlanning implements Mutable {
         } else {
             scan.setAccessPath(ScanPlan.AccessPath.PAGE_FRAMES, isLiveView ? frameResidual : residual);
         }
-        capture(hasModel);
+        capture(scan, hasModel);
     }
 
     private BoundExpression restoreExclusions(BoundExpression residual) throws SqlException {
@@ -901,6 +1074,8 @@ final class AccessPathPlanning implements Mutable {
      * node's consumer, then the operators of the node.
      */
     private void walk(LogicalPlan plan, boolean isTimestampRequired) throws SqlException {
+        final BoundExpression outerLatestByPredicate = pendingOuterLatestByPredicate;
+        pendingOuterLatestByPredicate = null;
         if (plan instanceof AggregatePlan producer && producer.getReaderCount() > 0) {
             if (walkedProducers.indexOf(producer) > -1) {
                 return;
@@ -908,21 +1083,32 @@ final class AccessPathPlanning implements Mutable {
             walkedProducers.add(producer);
         }
         switch (plan) {
-            case ScanPlan scan -> planScan(scan, null, null, isTimestampRequired);
+            case ScanPlan scan -> planScan(scan, null, null, null, isTimestampRequired);
             // A client-side WAL UPDATE does not fuse its predicate, yet raises the bound errors WAL application raises.
             case FilterPlan filter when filter.getChild() instanceof ScanPlan scan -> {
-                planScan(scan, filter.getPredicate(), null, operatorPlanning.requiresInputTimestamp(filter, 0, isTimestampRequired));
+                planScan(scan, filter.getPredicate(), null, null, operatorPlanning.requiresInputTimestamp(filter, 0, isTimestampRequired));
                 planSubqueries(scan);
             }
-            case LatestByPlan latest -> walkLatestBy(latest, isTimestampRequired);
+            case FilterPlan filter when filter.getChild() instanceof LatestByPlan
+                    || filter.getChild() instanceof FilterPlan
+                    || filter.getChild() instanceof ProjectPlan project && LogicalPlans.isColumnProjection(project) -> {
+                pendingOuterLatestByPredicate = outerLatestByPredicate == null
+                        ? filter.getPredicate()
+                        : context.getRewriter().combineConjunction(outerLatestByPredicate, filter.getPredicate(), filter.getPosition());
+                walk(filter.getChild(), operatorPlanning.requiresInputTimestamp(filter, 0, isTimestampRequired));
+            }
+            case ProjectPlan project when outerLatestByPredicate != null && LogicalPlans.isColumnProjection(project) -> {
+                pendingOuterLatestByPredicate = context.getRewriter().copyRemappedColumns(outerLatestByPredicate, project);
+                walk(project.getChild(), operatorPlanning.requiresInputTimestamp(project, 0, isTimestampRequired));
+            }
+            case LatestByPlan latest -> walkLatestBy(latest, outerLatestByPredicate, isTimestampRequired);
             case AggregatePlan aggregate -> walkAggregate(aggregate, isTimestampRequired);
             case DomainReadPlan read -> walk(read.getProducer(), false);
             case JoinPlan join -> walkJoin(join, isTimestampRequired);
             case WindowJoinPlan windowJoin -> walkWindowJoin(windowJoin, isTimestampRequired);
             case HorizonJoinPlan horizon -> walkHorizon(horizon, isTimestampRequired);
             case GuardedReadPlan read -> walkGuardedRead(read, isTimestampRequired);
-            case SampleByPlan sample ->
-                    walk(PlanToFactoryRules.sampleByBase(sample), operatorPlanning.requiresInputTimestamp(sample, 0, isTimestampRequired));
+            case SampleByPlan sample -> walk(PlanToFactoryRules.sampleByBase(sample), operatorPlanning.requiresInputTimestamp(sample, 0, isTimestampRequired));
             default -> {
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
                     walk(plan.inputAt(i), operatorPlanning.requiresInputTimestamp(plan, i, isTimestampRequired));
@@ -949,15 +1135,15 @@ final class AccessPathPlanning implements Mutable {
     }
 
     private void walkGuardedRead(GuardedReadPlan read, boolean isTimestampRequired) throws SqlException {
-        final boolean wasCapturing = isCapturing;
+        final ScanPlan savedCaptureScan = captureScan;
         // An execution reads either input, so the intervals of neither bound the rows of the other.
-        isCapturing = false;
+        captureScan = null;
         try {
             for (int i = 0, n = read.inputCount(); i < n; i++) {
                 walk(read.inputAt(i), operatorPlanning.requiresInputTimestamp(read, i, isTimestampRequired));
             }
         } finally {
-            isCapturing = wasCapturing;
+            captureScan = savedCaptureScan;
         }
     }
 
@@ -983,11 +1169,11 @@ final class AccessPathPlanning implements Mutable {
 
     private void walkJoin(JoinPlan join, boolean isTimestampRequired) throws SqlException {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
-        final boolean wasCapturing = isCapturing;
+        final ScanPlan savedCaptureScan = captureScan;
         try {
             walk(ordered.getQuick(0).getInput(), operatorPlanning.requiresInputTimestamp(join, 0, isTimestampRequired));
             operatorPlanning.addGeneratedInput(ordered.getQuick(0));
-            isCapturing = false;
+            captureScan = null;
             for (int i = 1, n = ordered.size(); i < n; i++) {
                 final JoinInput step = ordered.getQuick(i);
                 if (step.getInput() != null) {
@@ -996,16 +1182,16 @@ final class AccessPathPlanning implements Mutable {
                 }
             }
         } finally {
-            isCapturing = wasCapturing;
+            captureScan = savedCaptureScan;
         }
     }
 
-    private void walkLatestBy(LatestByPlan latest, boolean isTimestampRequired) throws SqlException {
+    private void walkLatestBy(LatestByPlan latest, @Nullable BoundExpression outerPredicate, boolean isTimestampRequired) throws SqlException {
         final LogicalPlan input = latest.getChild();
         final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
         final boolean isInputTimestampRequired = operatorPlanning.requiresInputTimestamp(latest, 0, isTimestampRequired);
         if (scan != null) {
-            planScan(scan, input instanceof FilterPlan filter ? filter.getPredicate() : null, latest, isInputTimestampRequired);
+            planScan(scan, input instanceof FilterPlan filter ? filter.getPredicate() : null, latest, outerPredicate, isInputTimestampRequired);
             planScanSubqueries(input, scan);
             return;
         }
@@ -1013,7 +1199,7 @@ final class AccessPathPlanning implements Mutable {
     }
 
     private void walkWindowJoin(WindowJoinPlan windowJoin, boolean isTimestampRequired) throws SqlException {
-        final boolean wasCapturing = isCapturing;
+        final ScanPlan savedCaptureScan = captureScan;
         final int level = ++captureLevel;
         if (capturedIntervals.size() == level) {
             capturedIntervals.add(new LongList());
@@ -1021,9 +1207,10 @@ final class AccessPathPlanning implements Mutable {
         capturedIntervals.getQuick(level).clear();
         capturedTypes.extendAndSet(level, MODEL_NONE);
         try {
-            isCapturing = true;
-            walk(windowJoin.getMaster(), operatorPlanning.requiresInputTimestamp(windowJoin, 0, isTimestampRequired));
-            isCapturing = false;
+            final LogicalPlan master = windowJoin.getMaster();
+            captureScan = findMasterIntervalScan(master, master.getOutput().getTimestampColumnId());
+            walk(master, operatorPlanning.requiresInputTimestamp(windowJoin, 0, isTimestampRequired));
+            captureScan = null;
             for (int i = 0, n = windowJoin.getSteps().size(); i < n; i++) {
                 final WindowJoinStep step = windowJoin.getSteps().getQuick(i);
                 pendingStep = capturedTypes.getQuick(level) != MODEL_NONE && step.isTableSource() && !step.isDynamic() ? step : null;
@@ -1032,7 +1219,7 @@ final class AccessPathPlanning implements Mutable {
             }
         } finally {
             captureLevel--;
-            isCapturing = wasCapturing;
+            captureScan = savedCaptureScan;
             pendingStep = null;
         }
     }
@@ -1056,8 +1243,9 @@ final class AccessPathPlanning implements Mutable {
         cursors.clear();
         walkedProducers.clear();
         captureLevel = -1;
+        captureScan = null;
         horizonSlaveScan = null;
-        isCapturing = false;
+        pendingOuterLatestByPredicate = null;
         pendingStep = null;
         this.depth = depth;
         operatorPlanning.clear();

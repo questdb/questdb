@@ -140,8 +140,9 @@ public final class LowerBoundRuntimeIntervalModel implements RuntimeIntrinsicInt
     }
 
     @Override
-    public boolean isStableWithinExecution() {
-        return lowerBoundSource.isStableWithinExecution() && (baseModel == null || baseModel.isStableWithinExecution());
+    public boolean isLegacyStableWithinExecution() {
+        return lowerBoundSource.isLegacyStableWithinExecution()
+                && (baseModel == null || baseModel.isLegacyStableWithinExecution());
     }
 
     @Override

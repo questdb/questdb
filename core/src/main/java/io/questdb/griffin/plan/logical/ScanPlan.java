@@ -31,6 +31,7 @@ import io.questdb.cairo.view.ViewRead;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
 import org.jetbrains.annotations.Nullable;
@@ -98,6 +99,8 @@ public final class ScanPlan extends LeafPlan {
     private int nativeTimestampColumnId = -1;
     private int nativeTimestampType = ColumnType.UNDEFINED;
     private long nativeTimestampUpperBound = Long.MAX_VALUE;
+    private @Nullable BoundExpression outerLatestByLowerBound;
+    private long outerLatestByStaticLo = Numbers.LONG_NULL;
     private BoundExpression residual;
     private FilterPlan.Algorithm residualAlgorithm;
     private TableRowCountProbe rowCountProbe;
@@ -168,6 +171,8 @@ public final class ScanPlan extends LeafPlan {
         latestKeyValueCounts.clear();
         maxRowCount = Long.MAX_VALUE;
         minRowCount = 0;
+        outerLatestByLowerBound = null;
+        outerLatestByStaticLo = Numbers.LONG_NULL;
         residual = null;
         residualAlgorithm = null;
         isResidualJitEligible = false;
@@ -426,6 +431,24 @@ public final class ScanPlan extends LeafPlan {
         return nativeTimestampUpperBound;
     }
 
+    /**
+     * Eligible dynamic outer timestamp predicate pushed as an advisory lower bound into a LATEST BY
+     * scan, or null when no dynamic outer lower bound applies.
+     */
+    public @Nullable BoundExpression getOuterLatestByLowerBound() {
+        checkAccessPath("ScanPlan.outerLatestByLowerBound");
+        return outerLatestByLowerBound;
+    }
+
+    /**
+     * Static lower bound extracted from an outer timestamp predicate above a LATEST BY scan, or
+     * {@link Numbers#LONG_NULL} when no static outer lower bound applies.
+     */
+    public long getOuterLatestByStaticLo() {
+        checkAccessPath("ScanPlan.outerLatestByStaticLo");
+        return outerLatestByStaticLo;
+    }
+
     public IntList getReferencedColumnIndexes() {
         return referencedColumnIndexes;
     }
@@ -655,7 +678,7 @@ public final class ScanPlan extends LeafPlan {
      */
     public boolean isIntervalScan() {
         checkAccessPath("ScanPlan.isIntervalScan");
-        return intervalScan != IntervalScan.NONE;
+        return intervalScan != IntervalScan.NONE || outerLatestByLowerBound != null;
     }
 
     /**
@@ -879,6 +902,14 @@ public final class ScanPlan extends LeafPlan {
         nativeTimestampUpperBound = upperBound;
     }
 
+    public void setOuterLatestByLowerBound(@Nullable BoundExpression predicate) {
+        this.outerLatestByLowerBound = predicate;
+    }
+
+    public void setOuterLatestByStaticLo(long lo) {
+        this.outerLatestByStaticLo = lo;
+    }
+
     public void setRandomAccess(boolean isRandomAccess) {
         this.isRandomAccess = isRandomAccess;
     }
@@ -969,6 +1000,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.columnId("nativeTimestampColumnId", nativeTimestampColumnId);
         visitor.fact("nativeTimestampType", nativeTimestampType);
         visitor.fact("nativeTimestampUpperBound", nativeTimestampUpperBound);
+        visitor.fact("outerLatestByStaticLo", outerLatestByStaticLo);
         pushdown.visitFacts(visitor);
         visitor.fact("residualAlgorithm", residualAlgorithm);
         visitor.fact("rowCountProbe", rowCountProbe);
@@ -988,6 +1020,7 @@ public final class ScanPlan extends LeafPlan {
         indexColumnId = PlanReads.columnId(indexColumnId, -1, visitor);
         residual = PlanReads.expression(residual, visitor);
         frameResidual = PlanReads.expression(frameResidual, visitor);
+        outerLatestByLowerBound = PlanReads.expression(outerLatestByLowerBound, visitor);
         PlanReads.expressions(indexKeys, visitor);
         PlanReads.expressions(excludedKeys, visitor);
         keySubquery = (CursorExpression) PlanReads.expression(keySubquery, visitor);

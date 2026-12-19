@@ -461,6 +461,7 @@ public final class PlanVerifier {
             }
             predicate(output, scan.getResidual());
             predicate(output, scan.getFrameResidual());
+            predicate(output, scan.getOuterLatestByLowerBound());
             for (int i = 0, n = scan.getIndexKeys().size(); i < n; i++) {
                 expression(output, scan.getIndexKeys().getQuick(i));
             }

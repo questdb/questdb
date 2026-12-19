@@ -143,6 +143,20 @@ public final class IntervalExtractor implements Mutable {
         return intervals.getStaticIntervals();
     }
 
+    /**
+     * Intersects a static {@code [lo, hi]} timestamp range into the accumulated intervals.
+     */
+    public void intersect(long lo, long hi) {
+        assert timestampType != 0 : "interval extractor not initialized";
+        intervals.intersect(lo, hi);
+        isIntrinsicFalse |= intervals.isEmptySet();
+    }
+
+    public void intersectEmpty() {
+        intervals.intersectEmpty();
+        isIntrinsicFalse = true;
+    }
+
     public boolean isIntrinsicFalse() {
         return isIntrinsicFalse;
     }
@@ -595,11 +609,6 @@ public final class IntervalExtractor implements Mutable {
             return predicate;
         }
         return null;
-    }
-
-    private void intersectEmpty() {
-        intervals.intersectEmpty();
-        isIntrinsicFalse = true;
     }
 
     private BoundExpression intersectIn(

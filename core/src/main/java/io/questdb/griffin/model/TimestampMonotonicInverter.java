@@ -197,13 +197,6 @@ public class TimestampMonotonicInverter extends UntypedFunction {
         }
     }
 
-    public boolean hasLowerBound() {
-        // Non-BETWEEN inverters only set one side (or both sides to the same dynamic bound for '='),
-        // so loConst is only finite when isBetween is true.
-        assert isBetween || loConst == Numbers.LONG_NULL;
-        return isBetween || loBound != null;
-    }
-
     @Override
     public boolean isNonDeterministic() {
         return true;
@@ -212,13 +205,6 @@ public class TimestampMonotonicInverter extends UntypedFunction {
     @Override
     public boolean isRuntimeConstant() {
         return true;
-    }
-
-    @Override
-    public boolean isStableWithinExecution() {
-        return head.isStableWithinExecution()
-                && (loBound == null || loBound.isStableWithinExecution())
-                && (hiBound == null || hiBound.isStableWithinExecution());
     }
 
     @Override
