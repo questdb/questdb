@@ -37,7 +37,7 @@ import io.questdb.griffin.engine.table.parquet.ParquetEncoding;
 import io.questdb.griffin.engine.table.ShowCreateTableRecordCursorFactory;
 import io.questdb.griffin.model.CreateTableColumnModel;
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
@@ -56,14 +56,18 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
     private final ObjList<CharSequence> columnNames = new ObjList<>();
     private long batchO3MaxLag = -1;
     private long batchSize = -1;
+    private int dedupMode = TableUtils.DEDUP_MODE_UPSERT;
     private int defaultSymbolCapacity;
+    private long expiryCleanupIntervalMicros;
+    private String expiryPredicate;
+    private int expiryPredicatePosition;
     private boolean ignoreIfExists = false;
     private ExpressionNode likeTableNameExpr;
     private int maxUncommittedRows;
     private long o3MaxLag = -1;
     private ExpressionNode partitionByExpr;
     // transient field, unoptimized AS SELECT model, used in toSink()
-    private IQueryModel selectModel;
+    private QueryModel selectModel;
     private CharSequence selectText;
     private int selectTextPosition;
     private int tableFormat = TableUtils.TABLE_FORMAT_NATIVE;
@@ -77,6 +81,21 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
     private CharSequence volumeAlias;
     private int volumePosition;
     private boolean walEnabled;
+
+    /**
+     * Whether a CAST clause of CREATE TABLE ... AS SELECT may store a column of type {@code from} as type
+     * {@code to}: types of one cast group cast to each other, and every other pair follows
+     * {@link ColumnType#isConvertibleFrom}. The record copier implements every pair this accepts.
+     */
+    public static boolean isCompatibleCast(int from, int to) {
+        if (from == to || isIPv4Cast(from, to)) {
+            return true;
+        }
+        if (!hasCastGroup(from) || !hasCastGroup(to)) {
+            return ColumnType.isConvertibleFrom(from, to);
+        }
+        return castGroups.getQuick(ColumnType.tagOf(from)) == castGroups.getQuick(ColumnType.tagOf(to));
+    }
 
     public void addColumnModel(CharSequence columnName, CreateTableColumnModel model) throws SqlException {
         if (columnModels.get(columnName) != null) {
@@ -110,7 +129,10 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                     volumePosition,
                     ttlHoursOrMonths,
                     ttlPosition,
+                    expiryPredicate,
+                    expiryCleanupIntervalMicros,
                     tableFormat,
+                    dedupMode,
                     walEnabled,
                     defaultSymbolCapacity,
                     maxUncommittedRows,
@@ -121,6 +143,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                     tableKind,
                     autoIncludeTs
             );
+            op.setExpiryPredicatePosition(expiryPredicatePosition);
             return op;
         }
 
@@ -162,10 +185,14 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                 maxUncommittedRows,
                 ttlHoursOrMonths,
                 ttlPosition,
+                expiryPredicate,
+                expiryCleanupIntervalMicros,
                 tableFormat,
+                dedupMode,
                 walEnabled,
                 autoIncludeTs
         );
+        op.setExpiryPredicatePosition(expiryPredicatePosition);
         return op;
     }
 
@@ -176,6 +203,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         columnModels.clear();
         batchO3MaxLag = -1;
         batchSize = -1;
+        dedupMode = TableUtils.DEDUP_MODE_UPSERT;
         tableFormat = TableUtils.TABLE_FORMAT_NATIVE;
         tableFormatPosition = 0;
         defaultSymbolCapacity = 0;
@@ -194,6 +222,9 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         volumePosition = 0;
         ttlHoursOrMonths = 0;
         ttlPosition = 0;
+        expiryPredicate = null;
+        expiryPredicatePosition = 0;
+        expiryCleanupIntervalMicros = 0;
         walEnabled = false;
         tableKind = TableUtils.TABLE_KIND_REGULAR_TABLE;
     }
@@ -219,7 +250,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
     }
 
     @Override
-    public IQueryModel getQueryModel() {
+    public QueryModel getQueryModel() {
         return selectModel;
     }
 
@@ -269,6 +300,24 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         return walEnabled;
     }
 
+    // Prints the column definitions, as CREATE TABLE and the column list of CREATE MATERIALIZED VIEW write them.
+    void columnsToSink(CharSink<?> sink) {
+        for (int i = 0, n = columnNames.size(); i < n; i++) {
+            if (i > 0) {
+                sink.putAscii(", ");
+            }
+            final CharSequence columnName = columnNames.getQuick(i);
+            final CreateTableColumnModel model = columnModels.get(columnName);
+            sink.put(columnName);
+            sink.putAscii(' ');
+            sink.put(ColumnType.nameOf(model.getColumnType()));
+            if (ColumnType.isSymbol(model.getColumnType())) {
+                symbolClauseToSink(sink, model);
+            }
+            parquetClauseToSink(sink, model);
+        }
+    }
+
     void ttlToSink(CharSink<?> sink) {
         if (ttlToSinkOverride != null) {
             ttlToSinkOverride.toSink(sink);
@@ -283,6 +332,10 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
 
     public void setBatchSize(long batchSize) {
         this.batchSize = batchSize;
+    }
+
+    public void setDedupMode(int dedupMode) {
+        this.dedupMode = dedupMode;
     }
 
     public void setDefaultSymbolCapacity(int defaultSymbolCapacity) {
@@ -310,7 +363,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
     }
 
     @Override
-    public void setSelectModel(IQueryModel selectModel) {
+    public void setSelectModel(QueryModel selectModel) {
         this.selectModel = selectModel;
     }
 
@@ -341,6 +394,15 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
 
     public void setTtlPosition(int ttlPosition) {
         this.ttlPosition = ttlPosition;
+    }
+
+    public void setExpiryPredicate(String expiryPredicate, int expiryPredicatePosition) {
+        this.expiryPredicate = expiryPredicate;
+        this.expiryPredicatePosition = expiryPredicatePosition;
+    }
+
+    public void setExpiryCleanupIntervalMicros(long expiryCleanupIntervalMicros) {
+        this.expiryCleanupIntervalMicros = expiryCleanupIntervalMicros;
     }
 
     public void setTtlToSinkOverride(Sinkable ttlToSinkOverride) {
@@ -405,21 +467,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                 sink.putAscii("like ");
                 sink.put(likeTableNameExpr.token);
             } else {
-                int count = columnNames.size();
-                for (int i = 0; i < count; i++) {
-                    if (i > 0) {
-                        sink.putAscii(", ");
-                    }
-                    CharSequence columnName = columnNames.getQuick(i);
-                    CreateTableColumnModel model = columnModels.get(columnName);
-                    sink.put(columnName);
-                    sink.putAscii(' ');
-                    sink.put(ColumnType.nameOf(model.getColumnType()));
-                    if (ColumnType.isSymbol(model.getColumnType())) {
-                        symbolClauseToSink(sink, model);
-                    }
-                    parquetClauseToSink(sink, model);
-                }
+                columnsToSink(sink);
             }
             sink.putAscii(')');
         }
@@ -442,7 +490,8 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
     }
 
     private static boolean hasCastGroup(int columnType) {
-        return ColumnType.tagOf(columnType) < castGroups.size();
+        final int tag = ColumnType.tagOf(columnType);
+        return tag < castGroups.size() && castGroups.getQuick(tag) != 0;
     }
 
     private static boolean isIPv4Cast(int from, int to) {
@@ -495,25 +544,10 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         }
     }
 
-    static boolean isCompatibleCast(int from, int to) {
-        if (from == to || isIPv4Cast(from, to)) {
-            return true;
-        }
-        if (!hasCastGroup(from) || !hasCastGroup(to)) {
-            // The group table stops at VARCHAR, so the decimal, array and NULL tags have no entry,
-            // and no single group could express a decimal's precision and scale or an array's
-            // dimensionality. Defer to isConvertibleFrom, the rule INSERT ... SELECT applies before it
-            // runs the same record copier.
-            return ColumnType.isConvertibleFrom(from, to);
-        }
-        return castGroups.getQuick(ColumnType.tagOf(from)) == castGroups.getQuick(ColumnType.tagOf(to));
-    }
-
     static {
         castGroups.extendAndSet(ColumnType.BOOLEAN, 2);
         castGroups.extendAndSet(ColumnType.BYTE, 1);
         castGroups.extendAndSet(ColumnType.SHORT, 1);
-        castGroups.extendAndSet(ColumnType.CHAR, 1);
         castGroups.extendAndSet(ColumnType.INT, 1);
         castGroups.extendAndSet(ColumnType.LONG, 1);
         castGroups.extendAndSet(ColumnType.FLOAT, 1);

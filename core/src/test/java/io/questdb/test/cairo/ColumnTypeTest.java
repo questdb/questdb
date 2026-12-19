@@ -88,6 +88,14 @@ public class ColumnTypeTest {
     }
 
     @Test
+    public void testDecodeKnownArrayDimensionality() {
+        Assert.assertEquals(2, ColumnType.decodeKnownArrayDimensionality(ColumnType.encodeArrayType(ColumnType.DOUBLE, 2)));
+        Assert.assertEquals(-1, ColumnType.decodeKnownArrayDimensionality(ColumnType.encodeArrayTypeWithWeakDims(ColumnType.DOUBLE, true)));
+        Assert.assertEquals(-1, ColumnType.decodeKnownArrayDimensionality(ColumnType.UNDEFINED));
+        Assert.assertEquals(-1, ColumnType.decodeKnownArrayDimensionality(ColumnType.NULL));
+    }
+
+    @Test
     public void testGetDecimalTypeCombinatorics() {
         // Combinations of precision, scale -> expected type
         int[][] combinations = {
@@ -244,6 +252,17 @@ public class ColumnTypeTest {
         Assert.assertFalse(ColumnType.isDecimal(ColumnType.VARCHAR));
         Assert.assertFalse(ColumnType.isDecimal(ColumnType.INTERVAL));
         Assert.assertFalse(ColumnType.isDecimal(ColumnType.GEOHASH));
+    }
+
+    @Test
+    public void testIsGeoHashOfArrayOfEveryDimensionality() {
+        // an array type keeps its dimensionality in the bits that hold the geohash flag of a geohash type
+        for (int nDims = 1; nDims <= ColumnType.ARRAY_NDIMS_LIMIT; nDims++) {
+            Assert.assertFalse(String.valueOf(nDims), ColumnType.isGeoHash(ColumnType.encodeArrayType(ColumnType.DOUBLE, nDims)));
+        }
+        for (int bits = 1; bits <= ColumnType.GEOLONG_MAX_BITS; bits++) {
+            Assert.assertTrue(String.valueOf(bits), ColumnType.isGeoHash(ColumnType.getGeoHashTypeWithBits(bits)));
+        }
     }
 
     private void callGetterForType(Function func, short type) {

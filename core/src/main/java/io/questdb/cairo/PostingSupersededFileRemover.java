@@ -29,53 +29,52 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.str.Path;
 
 /**
- * Deletes the sealed generations of one posting index that its live head superseded - the files a build in a
- * compaction staging directory started from. On a published partition that is the purge job's, once no reader can
- * still pin them; in a staging directory nobody reads yet, so they go straight away instead of being published into
- * the partition. Not thread-safe.
+ * Deletes the sealed generations of one posting index that its live head superseded - the files a build started from.
+ * On an index readers can open that is the purge job's, once no reader can still pin them. A build removes them
+ * straight away in a compaction staging directory nobody reads yet or in an index ADD INDEX has not committed.
+ * Not thread-safe.
  */
 final class PostingSupersededFileRemover implements PostingIndexUtils.SealedFileVisitor {
-    private final FilesFacade ff;
     private CharSequence columnName;
     private long columnNameTxn;
     private Path dir;
     private int dirLen;
+    private FilesFacade ff;
     private long liveSealTxn;
 
-    PostingSupersededFileRemover(FilesFacade ff) {
-        this.ff = ff;
-    }
-
+    // scanSealedFiles() reports the files of the instance columnNameTxn only
     @Override
-    public void onCoverDataFile(int includeIdx, long postingColumnNameTxn, long coveredColumnNameTxn, long sealTxn) {
-        if (postingColumnNameTxn == columnNameTxn && sealTxn != liveSealTxn) {
+    public void onCoverDataFile(int includeIdx, long coveredColumnNameTxn, long sealTxn) {
+        if (sealTxn != liveSealTxn) {
             ff.removeQuiet(PostingIndexUtils.coverDataFileName(
-                    dir.trimTo(dirLen), columnName, includeIdx, postingColumnNameTxn, coveredColumnNameTxn, sealTxn));
+                    dir.trimTo(dirLen), columnName, includeIdx, columnNameTxn, coveredColumnNameTxn, sealTxn));
             dir.trimTo(dirLen);
         }
     }
 
     @Override
-    public void onValueFile(long postingColumnNameTxn, long sealTxn) {
-        if (postingColumnNameTxn == columnNameTxn && sealTxn != liveSealTxn) {
-            ff.removeQuiet(PostingIndexUtils.valueFileName(dir.trimTo(dirLen), columnName, postingColumnNameTxn, sealTxn));
+    public void onValueFile(long sealTxn) {
+        if (sealTxn != liveSealTxn) {
+            ff.removeQuiet(PostingIndexUtils.valueFileName(dir.trimTo(dirLen), columnName, columnNameTxn, sealTxn));
             dir.trimTo(dirLen);
         }
     }
 
-    void remove(Path dir, int dirLen, CharSequence columnName, long columnNameTxn) {
+    void remove(FilesFacade ff, Path dir, int dirLen, CharSequence columnName, long columnNameTxn) {
         try {
             liveSealTxn = PostingIndexUtils.readSealTxnFromKeyFile(ff, PostingIndexUtils.keyFileName(dir.trimTo(dirLen), columnName, columnNameTxn));
             if (liveSealTxn < 0) {
                 // No readable head: keep everything rather than guess which generation is live.
                 return;
             }
+            this.ff = ff;
             this.dir = dir;
             this.dirLen = dirLen;
             this.columnName = columnName;
             this.columnNameTxn = columnNameTxn;
-            PostingIndexUtils.scanSealedFiles(ff, dir, dirLen, columnName, this);
+            PostingIndexUtils.scanSealedFiles(ff, dir, dirLen, columnName, columnNameTxn, this);
         } finally {
+            this.ff = null;
             this.dir = null;
             this.columnName = null;
             dir.trimTo(dirLen);

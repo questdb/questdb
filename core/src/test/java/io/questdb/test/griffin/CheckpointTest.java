@@ -42,9 +42,12 @@ import io.questdb.cairo.CheckpointListener;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.DatabaseCheckpointAgent;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.DeltaCheckpoint;
 import io.questdb.cairo.DurableEpochManifest;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SymbolCountProvider;
 import io.questdb.cairo.TableColumnMetadata;
@@ -56,17 +59,24 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.TxWriter;
+import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.idx.BitmapIndexUtils;
+import io.questdb.cairo.idx.PostingIndexChainEntry;
+import io.questdb.cairo.idx.PostingIndexChainWriter;
+import io.questdb.cairo.idx.PostingIndexUtils;
+
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewDefinition;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewState;
+import io.questdb.cairo.mv.MatViewStateReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
+import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryMR;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
@@ -100,6 +110,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.LongObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
@@ -108,6 +119,8 @@ import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestServerMain;
@@ -139,11 +152,18 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.PropertyKey.*;
 
 public class CheckpointTest extends AbstractCairoTest {
+    // The rows that the composite restore tests write with q = 'k'
+    private static final String ROWS_OF_K = """
+            v\tts
+            900001\t2024-01-01T05:00:30.000000Z
+            900002\t2024-01-01T05:01:30.000000Z
+            """;
     private static final TestFilesFacade testFilesFacade = new TestFilesFacade();
     private static Path path;
     private static Rnd rnd;
@@ -202,6 +222,8 @@ public class CheckpointTest extends AbstractCairoTest {
 
     @After
     public void tearDown() throws Exception {
+        DatabaseCheckpointAgent.setOnMatViewDefinitionCheckpointedForTesting(null);
+        DatabaseCheckpointAgent.setOnTableCheckpointedForTesting(null);
         super.tearDown();
         path.trimTo(rootLen);
         configuration.getFilesFacade().rmdir(path.slash());
@@ -283,6 +305,51 @@ public class CheckpointTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCheckpointDefinitionRetryWriteFailure() throws Exception {
+        // When an ALTER makes CHECKPOINT CREATE write a never-refreshed view again, and the write of the view's
+        // definition into the checkpoint fails, the checkpoint fails with the error of that checkpoint file. The live
+        // view keeps no state file and stays valid, and the next checkpoint succeeds.
+        assertMemoryLeak(() -> {
+            createNeverRefreshedMatView("SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final String checkpointDefinitionFile;
+            try (Path definitionPath = new Path()) {
+                checkpointDefinitionFile = definitionPath.of(configuration.getCheckpointRoot()).concat(configuration.getDbDirectory())
+                        .concat(viewToken).concat(MatViewDefinition.MAT_VIEW_DEFINITION_FILE_NAME).toString();
+            }
+            final AtomicBoolean isSeamRun = new AtomicBoolean();
+            DatabaseCheckpointAgent.setOnMatViewDefinitionCheckpointedForTesting(() -> {
+                try {
+                    execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                } catch (SqlException e) {
+                    throw new AssertionError(e);
+                }
+                drainWalQueue();
+                testFilesFacade.failingOpenRwFile = new Utf8String(checkpointDefinitionFile);
+                isSeamRun.set(true);
+            });
+            try {
+                execute("CHECKPOINT CREATE");
+                Assert.fail("the definition write must fail");
+            } catch (CairoException e) {
+                final StringSink expected = new StringSink();
+                expected.put("error creating checkpoint [table=").put(viewToken)
+                        .put(", error=could not open read-write [file=").put(checkpointDefinitionFile).put("]]");
+                TestUtils.assertEquals(expected, e.getFlyweightMessage());
+            } finally {
+                testFilesFacade.failingOpenRwFile = null;
+            }
+            Assert.assertTrue(isSeamRun.get());
+            assertNoLiveMatViewState(viewToken);
+            assertMatViewValid();
+            execute("CHECKPOINT CREATE");
+            Assert.assertEquals(1, readCheckpointedMatViewDefinition(configuration.getCheckpointRoot(), viewToken).getRefreshLimitHoursOrMonths());
+            execute("CHECKPOINT RELEASE");
+            assertNoLiveMatViewState(viewToken);
+        });
+    }
+
+    @Test
     public void testCheckpointListenerOnReleased() throws Exception {
         File dir = temp.newFolder("listener_release_test");
 
@@ -353,18 +420,19 @@ public class CheckpointTest extends AbstractCairoTest {
             });
             // At this point the view is caught up to the only base-table write in this test.
             // Read the mat_view seqTxn once, right before CHECKPOINT CREATE.
-            // Two valid startup interleavings exist:
+            // Two valid startup interleavings exist. Both start with the view state event that persists the base
+            // table id at the view's first refresh => seqTxn=1.
             // Path A (first refresh before wal_table1 INSERT is applied):
-            //   1) fromTxn=-1,toTxn=0 -> refreshSuccessNoRows() writes resetMatViewState() => seqTxn=1
-            //   2) follow-up refresh updates cached intervals via resetMatViewState() => seqTxn=2
-            //   3) data refresh writes commitMatView() => seqTxn=3
+            //   1) fromTxn=-1,toTxn=0 -> refreshSuccessNoRows() writes resetMatViewState() => seqTxn=2
+            //   2) follow-up refresh updates cached intervals via resetMatViewState() => seqTxn=3
+            //   3) data refresh writes commitMatView() => seqTxn=4
             // Path B (first refresh after wal_table1 INSERT is applied):
-            //   1) fromTxn=-1,toTxn=1 -> single data refresh writes commitMatView() => seqTxn=1
+            //   1) fromTxn=-1,toTxn=1 -> single data refresh writes commitMatView() => seqTxn=2
             // Not a TOCTOU in this test: after lastRefreshBaseTxn reaches 1 we do not perform any new base-table
             // commits, and this immediate view has no additional incremental work (fromTxn==toTxn).
             // So reading mat_view seqTxn once here and comparing it to checkpoint callback value is stable.
             long matViewSeqTxn = server.getEngine().getTableSequencerAPI().getTxnTracker(matViewToken).getSeqTxn();
-            Assert.assertTrue("mat_view seqTxn should be either 1 or 3, was " + matViewSeqTxn, matViewSeqTxn == 1L || matViewSeqTxn == 3L);
+            Assert.assertTrue("mat_view seqTxn should be either 2 or 4, was " + matViewSeqTxn, matViewSeqTxn == 2L || matViewSeqTxn == 4L);
 
             // Verify listener not called yet
             Assert.assertEquals("Listener should not be called before checkpoint", 0, events.size());
@@ -1244,6 +1312,62 @@ public class CheckpointTest extends AbstractCairoTest {
         assertCheckpointRestoreFlushesEachVolumeOnce(true);
     }
 
+    private void assertCheckpointCutsMatViewIntervalsAtTruncate(boolean hasRowAfterTruncate) throws Exception {
+        execute("create table base_price (sym varchar, price double, ts timestamp) timestamp(ts) partition by DAY WAL");
+        execute("create materialized view price_1h refresh manual as (select sym, last(price) as price, ts from base_price sample by 1h) partition by DAY");
+        execute("insert into base_price values ('BTC', 100.0, '2024-01-01T00:00:00.000000Z')");
+        drainWalQueue();
+        execute("refresh materialized view price_1h incremental");
+        drainWalAndMatViewQueues();
+
+        final TableToken baseTableToken = engine.verifyTableName("base_price");
+        final TableToken matViewToken = engine.verifyTableName("price_1h");
+
+        // The view caches the interval of a row written before the truncate.
+        execute("insert into base_price values ('BTC', 200.0, '2024-01-01T01:00:00.000000Z')");
+        drainWalQueue();
+        engine.getMatViewStateStore().enqueueUpdateRefreshIntervals(matViewToken);
+        drainWalAndMatViewQueues();
+        Assert.assertEquals(2, engine.getMatViewStateStore().getViewState(matViewToken).getRefreshIntervals().size());
+
+        // A row before the truncate that the cache has not seen, the truncate and, optionally, a row after it.
+        execute("insert into base_price values ('BTC', 250.0, '2024-01-01T01:30:00.000000Z')");
+        execute("truncate table base_price");
+        if (hasRowAfterTruncate) {
+            execute("insert into base_price values ('BTC', 300.0, '2024-01-01T02:00:00.000000Z')");
+        }
+        drainWalQueue();
+        final long seqTxnAfterTruncate = engine.getTableSequencerAPI().getTxnTracker(baseTableToken).getSeqTxn();
+
+        engine.checkpointCreate(sqlExecutionContext.getCircuitBreaker(), true);
+
+        try (
+                Path checkpointPath = new Path();
+                io.questdb.cairo.file.BlockFileReader reader = new io.questdb.cairo.file.BlockFileReader(configuration)
+        ) {
+            checkpointPath.of(configuration.getCheckpointRoot())
+                    .concat(configuration.getDbDirectory())
+                    .concat(matViewToken)
+                    .concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
+            reader.of(checkpointPath.$());
+            final io.questdb.cairo.mv.MatViewStateReader stateReader = new io.questdb.cairo.mv.MatViewStateReader();
+            stateReader.of(reader, matViewToken);
+
+            Assert.assertFalse(stateReader.isInvalid());
+            Assert.assertEquals(seqTxnAfterTruncate, stateReader.getRefreshIntervalsBaseTxn());
+            if (hasRowAfterTruncate) {
+                final long afterTruncateTs = MicrosTimestampDriver.floor("2024-01-01T02:00:00.000000Z");
+                Assert.assertEquals(2, stateReader.getRefreshIntervals().size());
+                Assert.assertEquals(afterTruncateTs, stateReader.getRefreshIntervals().getQuick(0));
+                Assert.assertEquals(afterTruncateTs, stateReader.getRefreshIntervals().getQuick(1));
+            } else {
+                Assert.assertEquals(0, stateReader.getRefreshIntervals().size());
+            }
+        }
+
+        execute("checkpoint release");
+    }
+
     // A table created IN VOLUME lives on another filesystem behind a soft link, so flushing the database root's
     // filesystem does not cover it. Two tables share one volume, and so one flush.
     private void assertCheckpointRestoreFlushesEachVolumeOnce(boolean isEntryTypeUnknown) throws Exception {
@@ -1514,6 +1638,145 @@ public class CheckpointTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .returns(expectedCount);
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreKeepsTableActiveOnShorterInPlaceParquetUpdate() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 200);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL INDEX TYPE POSTING INCLUDE (v), v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t SELECT dateadd('s', x::int, '2024-01-01T00:00:00')::timestamp, rnd_symbol('a', 'b', 'c'), x FROM long_sequence(2000)");
+            execute("INSERT INTO t VALUES ('2024-01-02T00:00:01', 'a', 1)");
+            drainWalQueue();
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+
+            final TableToken tableToken = engine.verifyTableName("t");
+            final String dbRoot = engine.getConfiguration().getDbRoot();
+            final File partDir = findParquetPartitionDir(new File(dbRoot, tableToken.getDirName()), "2024-01-01");
+            engine.clear();
+
+            final File dataParquet = new File(partDir, "data.parquet");
+            final long committedSize = dataParquet.length();
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(dataParquet, true)) {
+                fos.write(new byte[1 << 20]);
+            }
+            try (
+                    Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
+            }
+            Assert.assertEquals(committedSize + (1 << 20), dataParquet.length());
+
+            execute("INSERT INTO t VALUES ('2024-01-01T00:32:30.500000Z', 'b', 42)");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
+            assertQuery("SELECT count() FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n2002\n");
+            assertQuery("SELECT v FROM t WHERE s = 'b' AND v = 42")
+                    .noLeakCheck()
+                    .returns("v\n42\n");
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaActiveNativePartitionWithoutCatalog() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(false, false, false, "[s.d, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0, ts.d, v.d]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaActiveNativePartitionWithoutCatalogRebuildingIndexes() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(false, false, true, "[s.d, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0, ts.d, v.d]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaActiveParquetPartitionWithoutCatalog() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(true, false, false, "[_pm, data.parquet, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaActiveParquetPartitionWithoutCatalogRebuildingIndexes() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(true, false, true, "[_pm, data.parquet, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaPartitionWithRetiredNativeBase() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(false, true, false, "[s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0, ts.d, v.d]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaPartitionWithRetiredNativeBaseRebuildingIndexes() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(false, true, true, "[s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0, ts.d, v.d]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaPartitionWithRetiredParquetBase() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(true, true, false, "[_pm, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesDeltaPartitionWithRetiredParquetBaseRebuildingIndexes() throws Exception {
+        assertRestoreLeavesDeltaActivePartition(true, true, true, "[_pm, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesRemoteParquetPartition() throws Exception {
+        assertRestoreLeavesCatalogOwnedPartition(true, false, false, true, "[_pm, data.parquet, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+    }
+
+    @Test
+    public void testCheckpointRestoreLeavesRemoteParquetPartitionRebuildingIndexes() throws Exception {
+        assertRestoreLeavesCatalogOwnedPartition(true, false, true, true, "[_pm, data.parquet, s.pc0.0.0, s.pc1.0.0, s.pci, s.pv.0]");
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuiltPmClearsSealStampAndRemote() throws Exception {
+        // A _pm rebuilt from data.parquet takes the footer's stamp, not the one a seal wrote or an
+        // upload keyed, so the restore clears both marks: the partition falls back to released
+        // behaviour and uploads or dedups again. A partition whose _pm survives keeps them.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1.0, '2024-01-01T00:00:00.000000Z'),
+                    (2.0, '2024-01-02T00:00:00.000000Z'),
+                    (3.0, '2024-01-03T00:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'");
+            try (TableWriter writer = getWriter("t")) {
+                for (int i = 0; i < 2; i++) {
+                    writer.getTxWriter().setPartitionSealStamped(i, true);
+                    writer.getTxWriter().setPartitionRemote(i, true);
+                }
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+            }
+            final TableToken tableToken = engine.verifyTableName("t");
+            final String dbRoot = engine.getConfiguration().getDbRoot();
+            final File partDir = findParquetPartitionDir(new File(dbRoot, tableToken.getDirName()), "2024-01-01");
+            engine.clear();
+            Assert.assertTrue("failed to delete _pm", new File(partDir, "_pm").delete());
+
+            try (
+                    Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+            }
+
+            try (TableReader reader = engine.getReader(tableToken)) {
+                final TxReader tx = reader.getTxFile();
+                Assert.assertFalse("a rebuilt _pm loses the seal stamp", tx.isPartitionSealStamped(0));
+                Assert.assertFalse("and the upload", tx.isPartitionRemote(0));
+                Assert.assertTrue("an untouched _pm keeps the seal stamp", tx.isPartitionSealStamped(1));
+                Assert.assertTrue(tx.isPartitionRemote(1));
+            }
+            assertQuery("SELECT count() FROM t").noLeakCheck().expectSize().noRandomAccess().returns("count\n3\n");
         });
     }
 
@@ -2687,8 +2950,8 @@ public class CheckpointTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
             setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
 
-            createCompositeIndexedDay("ci_indexed", ", INDEX(s CAPACITY 8)");
-            createCompositeIndexedDay("ci_plain", "");
+            createCompositeIndexedDay("ci_indexed", ", INDEX(s CAPACITY 8)", true);
+            createCompositeIndexedDay("ci_plain", "", true);
 
             // The fixture is only worth anything while the day's files really do reach past its
             // live rows - that gap is exactly what the rebuild used to leave unindexed.
@@ -2730,6 +2993,951 @@ public class CheckpointTest extends AbstractCairoTest {
                     .withPlanContaining("Index forward scan")
                     .returns(expected);
             engine.checkpointRelease();
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreAutoSealMissingValueFile() throws Exception {
+        testCheckpointRestoreAutoSealValueFile(false);
+    }
+
+    @Test
+    public void testCheckpointRestoreAutoSealShortValueFile() throws Exception {
+        testCheckpointRestoreAutoSealValueFile(true);
+    }
+
+    @Test
+    public void testCheckpointRestorePostingIndexOpenFailureDoesNotRebuild() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL INDEX TYPE POSTING, v INT)");
+            execute("INSERT INTO t VALUES ('a', 1), (null, 2)");
+            final TableToken token = engine.verifyTableName("t");
+            engine.clear();
+            final AtomicInteger removedIndexFiles = new AtomicInteger();
+            final FilesFacade failingFacade = new TestFilesFacadeImpl() {
+                // Restore reads the chain head before it opens the writer; fail both opens
+                @Override
+                public long openRO(LPSZ name) {
+                    if (Utf8s.endsWithAscii(name, "s.pk")) {
+                        return -1;
+                    }
+                    return super.openRO(name);
+                }
+
+                @Override
+                public long openRW(LPSZ name, int opts) {
+                    if (Utf8s.endsWithAscii(name, "s.pk")) {
+                        return -1;
+                    }
+                    return super.openRW(name, opts);
+                }
+
+                @Override
+                public boolean removeQuiet(LPSZ name) {
+                    if (Utf8s.containsAscii(name, "s.p")) {
+                        removedIndexFiles.incrementAndGet();
+                    }
+                    return super.removeQuiet(name);
+                }
+            };
+            final CairoConfiguration wrappedConfig = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return failingFacade;
+                }
+            };
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(wrappedConfig)
+            ) {
+                try {
+                    restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+                    Assert.fail("expected posting index open failure");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "could not open read-write");
+                    TestUtils.assertContains(e.getFlyweightMessage(), "s.pk");
+                }
+            }
+            Assert.assertEquals("an unrelated I/O error must not trigger a destructive rebuild", 0, removedIndexFiles.get());
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
+                    .noRandomAccess().expectSize().returns("count\tsum\n1\t1\n");
+            execute("INSERT INTO t VALUES ('a', 3)");
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
+                    .noRandomAccess().expectSize().returns("count\tsum\n2\t4\n");
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreDropsPostingIndexGenerationNewerThanCheckpoint() throws Exception {
+        // A small commit appends a generation to the head entry instead of a new entry. A commit after the
+        // checkpoint leaves a head whose own txn is old and whose last generation is newer than the checkpoint.
+        // Restore must drop that generation, though the head entry itself is old enough to keep.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, "checkpoint");
+            execute("CREATE TABLE t (s SYMBOL INDEX TYPE POSTING, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+            for (int i = 1; i <= 3; i++) {
+                execute("INSERT INTO t VALUES ('a', " + i + ", '2024-01-01'::TIMESTAMP + " + i + ")");
+                drainWalQueue();
+            }
+            final File keyFile = new File(new File(new File(configuration.getDbRoot(), token.getDirName()), "2024-01-01"), "s.pk");
+            execute("CHECKPOINT CREATE");
+            final long[] checkpointHead = readPostingHead(keyFile);
+            execute("INSERT INTO t VALUES ('a', 4, '2024-01-01'::TIMESTAMP + 4)");
+            drainWalQueue();
+            engine.clear();
+            final long[] liveHead = readPostingHead(keyFile);
+            // The commit extended the head: same entry, one more generation
+            Assert.assertEquals(checkpointHead[0], liveHead[0]);
+            Assert.assertEquals(checkpointHead[1] + 1, liveHead[1]);
+            Assert.assertTrue(liveHead[2] > checkpointHead[2]);
+
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, "restored");
+            engine.checkpointRecover();
+            Assert.assertArrayEquals(checkpointHead, readPostingHead(keyFile));
+
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
+                    .noRandomAccess().expectSize().withPlanContaining("Index forward scan on: s")
+                    .returns("count\tsum\n3\t6\n");
+            execute("INSERT INTO t VALUES ('b', 5, '2024-01-01'::TIMESTAMP + 5)");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
+                    .noRandomAccess().expectSize().returns("count\tsum\n3\t6\n");
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'b'")
+                    .noRandomAccess().expectSize().returns("count\tsum\n1\t5\n");
+            engine.checkpointRelease();
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreDoesNotOpenUnchangedPostingIndexesForWriting() throws Exception {
+        // Opening a writer per POSTING index per partition made restore time grow with partitions times
+        // columns. An index with nothing newer than the checkpoint needs only a read of its head.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL INDEX TYPE POSTING INCLUDE(v), q SYMBOL INDEX TYPE POSTING, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('a', 'x', 1, '2024-01-01'),
+                    ('b', 'y', 2, '2024-01-01T01:00:00'),
+                    ('a', null, 3, '2024-01-02'),
+                    (null, 'x', 4, '2024-01-03')
+                    """);
+            execute("INSERT INTO t VALUES ('a', 'y', 5, '2024-01-03T01:00:00')");
+            final TableToken token = engine.verifyTableName("t");
+            engine.clear();
+            final AtomicInteger keyFileWriteOpens = new AtomicInteger();
+            final AtomicInteger keyFileReadOpens = new AtomicInteger();
+            final FilesFacade countingFacade = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (Utf8s.containsAscii(name, ".pk")) {
+                        keyFileReadOpens.incrementAndGet();
+                    }
+                    return super.openRO(name);
+                }
+
+                @Override
+                public long openRW(LPSZ name, int opts) {
+                    if (Utf8s.containsAscii(name, ".pk")) {
+                        keyFileWriteOpens.incrementAndGet();
+                    }
+                    return super.openRW(name, opts);
+                }
+            };
+            final CairoConfiguration countingConfig = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return countingFacade;
+                }
+            };
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(countingConfig)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+            }
+            Assert.assertEquals(0, keyFileWriteOpens.get());
+            // 3 partitions x 2 columns
+            Assert.assertEquals(6, keyFileReadOpens.get());
+            assertQuery("SELECT v FROM t WHERE s = 'a'").noRandomAccess().expectSize().returns("v\n1\n3\n5\n");
+            assertQuery("SELECT v FROM t WHERE q = 'y'").returns("v\n2\n5\n");
+            execute("INSERT INTO t VALUES ('a', 'y', 6, '2024-01-03T02:00:00')");
+            assertQuery("SELECT v FROM t WHERE s = 'a' AND q = 'y'").returns("v\n5\n6\n");
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreDoesNotReadGeometryOfCompositePartitionForColumnTopBelowLiveRows() throws Exception {
+        // A column that starts below the live rows of a partition has rows there whatever the geometry says. The
+        // restore reads the geometry of a COMPOSITE partition only for a column at or past its live rows: a read per
+        // partition and POSTING column would make restore time grow with both.
+        assertMemoryLeak(() -> {
+            createCompositeIndexedDay("t", ", INDEX(s TYPE POSTING)", false);
+            final TableToken token = engine.verifyTableName("t");
+            try (TableReader reader = engine.getReader(token)) {
+                final TxReader txFile = reader.getTxFile();
+                final TableReaderMetadata metadata = reader.getMetadata();
+                final long columnTopOfS = reader.getColumnVersionReader().getColumnTop(
+                        txFile.getPartitionTimestampByIndex(0),
+                        metadata.getWriterIndex(metadata.getColumnIndex("s"))
+                );
+                Assert.assertTrue(txFile.isPartitionComposite(0));
+                Assert.assertEquals("setup: s must start at the first row of the day", 0, columnTopOfS);
+            }
+            engine.clear();
+            final AtomicInteger geometryReadOpens = new AtomicInteger();
+            final AtomicInteger keyFileReadOpens = new AtomicInteger();
+            final FilesFacade countingFacade = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (Utf8s.containsAscii(name, Files.SEPARATOR + "_geometry")) {
+                        geometryReadOpens.incrementAndGet();
+                    } else if (Utf8s.containsAscii(name, Files.SEPARATOR + "s.pk")) {
+                        keyFileReadOpens.incrementAndGet();
+                    }
+                    return super.openRO(name);
+                }
+            };
+            final CairoConfiguration countingConfig = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return countingFacade;
+                }
+            };
+            restoreTableFiles(countingConfig, token);
+            // The restore read the head of the index of s in the day, and nothing of the day's geometry
+            Assert.assertEquals(1, keyFileReadOpens.get());
+            Assert.assertEquals(0, geometryReadOpens.get());
+            // v 800001..800010 and 810001..810010
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'kz'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Index forward scan on: s")
+                    .returns("count\tsum\n20\t16100110\n");
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreFailsOnCorruptPostingKeyFile() throws Exception {
+        // The head check reads what it can and leaves every unreadable .pk to the writer, which names the problem
+        testCheckpointRestoreCorruptPostingKeyFile(100, "Index file too short");
+        testCheckpointRestoreCorruptPostingKeyFile(-1, "Unsupported Posting index version");
+    }
+
+    @Test
+    public void testCheckpointRestoreFailsToReadGeometryOfCompositePartition() throws Exception {
+        // Column q starts past the live rows of the COMPOSITE day, so the restore reads the day's geometry to learn
+        // whether q has file rows there. The read fails after PartitionGeometryFile allocated its buffer, so a geometry
+        // left open would leak it. The repeated restore must rebuild the index the copy lost.
+        assertMemoryLeak(() -> {
+            createCompositeIndexedDay("t", "", false);
+            execute("ALTER TABLE t ADD COLUMN q SYMBOL INDEX TYPE POSTING");
+            drainWalQueue();
+            insertRowsOfQ();
+            final TableToken token = engine.verifyTableName("t");
+            final CompositeDayLayout day = readCompositeDayLayout(token);
+            assertColumnPastLiveRows(day);
+            engine.clear();
+            final String[] keyFiles = listFiles(day.dir(), "q.pk");
+            Assert.assertEquals(1, keyFiles.length);
+            Assert.assertTrue(new File(day.dir(), keyFiles[0]).delete());
+            final String[] valueFiles = listFiles(day.dir(), "q.pv");
+            final AtomicLong geometryFd = new AtomicLong(-1);
+            final AtomicInteger failures = new AtomicInteger();
+            final FilesFacade failingFacade = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    final long fd = super.openRO(name);
+                    if (Utf8s.containsAscii(name, Files.SEPARATOR + "_geometry")) {
+                        geometryFd.set(fd);
+                    }
+                    return fd;
+                }
+
+                @Override
+                public long read(long fd, long buf, long size, long offset) {
+                    if (fd == geometryFd.get()) {
+                        failures.incrementAndGet();
+                        return -1;
+                    }
+                    return super.read(fd, buf, size, offset);
+                }
+            };
+            final CairoConfiguration failingConfig = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return failingFacade;
+                }
+            };
+            try {
+                restoreTableFiles(failingConfig, token);
+                Assert.fail("expected the restore to fail");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "could not read partition geometry header");
+                TestUtils.assertContains(e.getFlyweightMessage(), "2024-01-01");
+            }
+            Assert.assertEquals(1, failures.get());
+            // Neither a key file nor the marker of a rebuild: the restore failed before it chose what to do
+            Assert.assertArrayEquals(new String[0], listFiles(day.dir(), "q.pk"));
+            Assert.assertArrayEquals(valueFiles, listFiles(day.dir(), "q.pv"));
+
+            restoreTableFiles(configuration, token);
+            Assert.assertArrayEquals(keyFiles, listFiles(day.dir(), "q.pk"));
+            assertQuery("SELECT v, ts FROM t WHERE q = 'k'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Index forward scan on: q")
+                    .returns(ROWS_OF_K);
+            execute("INSERT INTO t (v, s, ts, q) VALUES (900_010, 'k1', '2024-01-01T06:00:30', 'k')");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("SELECT v, ts FROM t WHERE q = 'k'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns(ROWS_OF_K + "900010\t2024-01-01T06:00:30.000000Z\n");
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreRemovesPostingIndexOfColumnWithNoRows() throws Exception {
+        // The first write of a column into a partition creates its .pk anew. The copy can catch it empty or before
+        // its header is written, and the column has nothing to index either way.
+        testCheckpointRestoreRemovesPostingIndexOfColumnWithNoRows(0, false);
+        testCheckpointRestoreRemovesPostingIndexOfColumnWithNoRows(100, false);
+        testCheckpointRestoreRemovesPostingIndexOfColumnWithNoRows(16_384, false);
+        // A readable .pk goes too, and so does the marker of an interrupted rebuild
+        testCheckpointRestoreRemovesPostingIndexOfColumnWithNoRows(-1, false);
+        testCheckpointRestoreRemovesPostingIndexOfColumnWithNoRows(-1, true);
+    }
+
+    @Test
+    public void testCheckpointRestoreRemovesPostingIndexOfColumnWithNoRowsFailsToRemoveKeyFile() throws Exception {
+        testCheckpointRestoreRemovesPostingIndexOfColumnWithNoRowsFailure(".pk", "could not remove file");
+    }
+
+    @Test
+    public void testCheckpointRestoreRemovesPostingIndexOfColumnWithNoRowsFailsToRemoveValueFile() throws Exception {
+        testCheckpointRestoreRemovesPostingIndexOfColumnWithNoRowsFailure(".pv", "could not remove posting index files of a column with no rows");
+    }
+
+    @Test
+    public void testCheckpointRestoreRemovesPostingIndexOfCompositeColumnWithNoRows() throws Exception {
+        testCheckpointRestoreRemovesPostingIndexOfCompositeColumnWithNoRows("POSTING", false);
+    }
+
+    @Test
+    public void testCheckpointRestoreRemovesPostingIndexOfCompositeColumnWithNoRowsOfOlderDay() throws Exception {
+        testCheckpointRestoreRemovesPostingIndexOfCompositeColumnWithNoRows("POSTING", true);
+    }
+
+    @Test
+    public void testCheckpointRestoreRemovesPostingIndexOfCompositeColumnWithNoRowsPostingDelta() throws Exception {
+        testCheckpointRestoreRemovesPostingIndexOfCompositeColumnWithNoRows("POSTING DELTA", false);
+    }
+
+    @Test
+    public void testCheckpointRestoreRemovesPostingIndexOfCompositeColumnWithNoRowsPostingEf() throws Exception {
+        testCheckpointRestoreRemovesPostingIndexOfCompositeColumnWithNoRows("POSTING EF", false);
+    }
+
+    @Test
+    public void testCheckpointRestorePostingIndexRebuildMarkerCreateFailure() throws Exception {
+        testCheckpointRestoreRepeatsInterruptedPostingIndexRebuild(false, "s.pk.rebuild", "could not create posting index rebuild marker");
+    }
+
+    @Test
+    public void testCheckpointRestoreRepeatsParquetPostingIndexRebuildStoppedAtKeyFile() throws Exception {
+        testCheckpointRestoreRepeatsInterruptedPostingIndexRebuild(true, "s.pk", "could not open");
+    }
+
+    @Test
+    public void testCheckpointRestoreRepeatsParquetPostingIndexRebuildStoppedAtValueFile() throws Exception {
+        testCheckpointRestoreRepeatsInterruptedPostingIndexRebuild(true, "s.pv.0", "could not create index");
+    }
+
+    @Test
+    public void testCheckpointRestoreRepeatsPostingIndexRebuildStoppedAtColumnData() throws Exception {
+        testCheckpointRestoreRepeatsInterruptedPostingIndexRebuild(false, "s.d", "could not open");
+    }
+
+    @Test
+    public void testCheckpointRestoreRepeatsPostingIndexRebuildStoppedAtKeyFile() throws Exception {
+        testCheckpointRestoreRepeatsInterruptedPostingIndexRebuild(false, "s.pk", "could not open");
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingCompositeValueFile() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
+            setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
+            createCompositeIndexedDay("ci_indexed", ", INDEX(s TYPE POSTING)", true);
+            createCompositeIndexedDay("ci_plain", "", true);
+            final TableToken token = engine.verifyTableName("ci_indexed");
+            final File partDir;
+            try (TableReader reader = engine.getReader(token); Path partitionPath = new Path().of(configuration.getDbRoot()).concat(token)) {
+                Assert.assertTrue(reader.getTxFile().isPartitionComposite(0));
+                TableUtils.setPathForNativePartition(partitionPath, reader.getMetadata().getTimestampType(), PartitionBy.DAY,
+                        reader.getTxFile().getPartitionTimestampByIndex(0), reader.getTxFile().getPartitionNameTxn(0));
+                partDir = new File(partitionPath.toString());
+            }
+            engine.clear();
+            removePostingValueFiles(partDir);
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+            }
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext,
+                    "SELECT v, ts FROM ci_plain WHERE s = 'kz'", "SELECT v, ts FROM ci_indexed WHERE s = 'kz'", LOG);
+            replaceRangeOfCompositeDay("ci_indexed");
+            replaceRangeOfCompositeDay("ci_plain");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext,
+                    "SELECT v, ts FROM ci_plain WHERE s = 'kz'", "SELECT v, ts FROM ci_indexed WHERE s = 'kz'", LOG);
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsCoveringIndexMissingKeyFileOfColumnPastLiveRows() throws Exception {
+        // The rebuild writes the covering sidecars of q over the file rows [top, E) of the COMPOSITE day too
+        assertMemoryLeak(() -> {
+            createCompositeIndexedDay("t", "", false);
+            execute("ALTER TABLE t ADD COLUMN q SYMBOL");
+            drainWalQueue();
+            execute("ALTER TABLE t ALTER COLUMN q ADD INDEX TYPE POSTING INCLUDE (v)");
+            drainWalQueue();
+            insertRowsOfQ();
+            final TableToken token = engine.verifyTableName("t");
+            final CompositeDayLayout day = readCompositeDayLayout(token);
+            assertColumnPastLiveRows(day);
+            engine.clear();
+            final String[] keyFiles = listFiles(day.dir(), "q.pk");
+            Assert.assertEquals(1, keyFiles.length);
+            Assert.assertTrue(new File(day.dir(), keyFiles[0]).delete());
+            restoreTableFiles(configuration, token);
+            Assert.assertArrayEquals(keyFiles, listFiles(day.dir(), "q.pk"));
+            assertQuery("SELECT v FROM t WHERE q = 'k'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("CoveringIndex on: q")
+                    .returns("""
+                            v
+                            900001
+                            900002
+                            """);
+            execute("INSERT INTO t (v, s, ts, q) VALUES (900_010, 'k1', '2024-01-01T06:00:30', 'k')");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("SELECT v FROM t WHERE q = 'k'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("CoveringIndex on: q")
+                    .returns("""
+                            v
+                            900001
+                            900002
+                            900010
+                            """);
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingKeyFileOfColumnPastLiveRows() throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexMissingKeyFileOfColumnPastLiveRows("POSTING", false);
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingKeyFileOfColumnPastLiveRowsOfOlderDay() throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexMissingKeyFileOfColumnPastLiveRows("POSTING", true);
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingKeyFileOfColumnPastLiveRowsPostingDelta() throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexMissingKeyFileOfColumnPastLiveRows("POSTING DELTA", false);
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingKeyFileOfColumnPastLiveRowsPostingEf() throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexMissingKeyFileOfColumnPastLiveRows("POSTING EF", false);
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingKeyFileOfColumnWithOneRowPastLiveRows() throws Exception {
+        // The one row of q is the last file row of the COMPOSITE day
+        assertMemoryLeak(() -> {
+            createCompositeIndexedDay("t", "", false);
+            execute("ALTER TABLE t ADD COLUMN q SYMBOL INDEX TYPE POSTING");
+            drainWalQueue();
+            execute("INSERT INTO t (v, s, ts, q) VALUES (900_001, 'k1', '2024-01-01T05:00:30', 'k')");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("t");
+            final CompositeDayLayout day = readCompositeDayLayout(token);
+            Assert.assertTrue(day.toString(), day.isComposite());
+            Assert.assertTrue("setup: q must start at or past the live rows, " + day, day.columnTopOfQ() >= day.liveRows());
+            Assert.assertEquals("setup: q must have one file row in the day, " + day, day.e() - 1, day.columnTopOfQ());
+            engine.clear();
+            final String[] keyFiles = listFiles(day.dir(), "q.pk");
+            Assert.assertEquals(1, keyFiles.length);
+            Assert.assertTrue(new File(day.dir(), keyFiles[0]).delete());
+            restoreTableFiles(configuration, token);
+            Assert.assertArrayEquals(keyFiles, listFiles(day.dir(), "q.pk"));
+            assertQuery("SELECT v, ts FROM t WHERE q = 'k'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Index forward scan on: q")
+                    .returns("""
+                            v\tts
+                            900001\t2024-01-01T05:00:30.000000Z
+                            """);
+            // v 1..240, 800001..800010 and 810001..810010
+            assertQuery("SELECT count(), sum(v) FROM t WHERE q IS NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tsum\n260\t16129030\n");
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingKeyFileOfColumnWithOnlyDeadRows() throws Exception {
+        // A write inside the rows of q moves them to a split partition, and leaves the COMPOSITE day with only dead
+        // file rows of q, past every live piece. The next O3 write into the day opens the index of q there.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
+            setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
+            createCompositeIndexedDay("t", "", false);
+            replaceRangeOfCompositeDay("t");
+            drainWalQueue();
+            execute("ALTER TABLE t ADD COLUMN q SYMBOL INDEX TYPE POSTING");
+            drainWalQueue();
+            insertRowsOfQ();
+            execute("INSERT INTO t (v, s, ts, q) VALUES (900_004, 'k2', '2024-01-01T05:01:00', 'k')");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("t");
+            final CompositeDayLayout day = readCompositeDayLayout(token);
+            assertColumnPastLiveRows(day);
+            Assert.assertTrue("setup: no live piece may reach the rows of q, " + day, day.liveFileExtent() <= day.columnTopOfQ());
+            engine.clear();
+            final String[] keyFiles = listFiles(day.dir(), "q.pk");
+            Assert.assertEquals(1, keyFiles.length);
+            Assert.assertTrue(new File(day.dir(), keyFiles[0]).delete());
+            restoreTableFiles(configuration, token);
+            Assert.assertArrayEquals(keyFiles, listFiles(day.dir(), "q.pk"));
+            assertQuery("SELECT v, ts FROM t WHERE q = 'k'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Index forward scan on: q")
+                    .returns("""
+                            v\tts
+                            900001\t2024-01-01T05:00:30.000000Z
+                            900004\t2024-01-01T05:01:00.000000Z
+                            900002\t2024-01-01T05:01:30.000000Z
+                            """);
+            // v 1..60 and 181..240 outlive the replaced range, which holds 830000..830002
+            assertQuery("SELECT count(), sum(v) FROM t WHERE q IS NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tsum\n123\t2504463\n");
+            execute("INSERT INTO t (v, s, ts, q) VALUES (900_020, 'k1', '2024-01-01T00:30:30', 'k')");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("SELECT v, ts FROM t WHERE q = 'k'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            900020\t2024-01-01T00:30:30.000000Z
+                            900001\t2024-01-01T05:00:30.000000Z
+                            900004\t2024-01-01T05:01:00.000000Z
+                            900002\t2024-01-01T05:01:30.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingNonPartitionedKeyFile() throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexNonPartitioned(true);
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingNonPartitionedValueFile() throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexNonPartitioned(false);
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexShortKeyFile() throws Exception {
+        // A .pk that ends before its chain region lost the head entry. Restore must not read past the end of the
+        // file, and must rebuild the index from the column data.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL INDEX TYPE POSTING, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final int rowCount = 400;
+            long sumA = 0;
+            for (int i = 1; i <= rowCount; i++) {
+                final boolean isA = i % 2 == 1;
+                execute("INSERT INTO t VALUES ('" + (isA ? "a" : "b") + "', " + i + ", '2024-01-01'::TIMESTAMP + " + i + ")");
+                if (isA) {
+                    sumA += i;
+                }
+            }
+            execute("INSERT INTO t VALUES ('b', 0, '2024-01-02')");
+            final TableToken token = engine.verifyTableName("t");
+            engine.clear();
+            final File keyFile = new File(new File(new File(configuration.getDbRoot(), token.getDirName()), "2024-01-01"), "s.pk");
+            final long headEntryOffset;
+            try (
+                    Path path = new Path().of(keyFile.getAbsolutePath());
+                    MemoryCMR keyMem = Vm.getCMRInstance(configuration.getFilesFacade(), path.$(), keyFile.length(), MemoryTag.MMAP_DEFAULT)
+            ) {
+                final PostingIndexChainWriter chain = new PostingIndexChainWriter();
+                chain.openExisting(keyMem);
+                headEntryOffset = chain.getHeadEntryOffset();
+            }
+            final long truncatedLength = PostingIndexUtils.KEY_FILE_RESERVED * 2L;
+            Assert.assertTrue("the head entry must lie past the truncated length", headEntryOffset >= truncatedLength);
+            try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(keyFile, "rw")) {
+                file.setLength(truncatedLength);
+            }
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+            }
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
+                    .noRandomAccess().expectSize().withPlanContaining("Index forward scan on: s")
+                    .returns("count\tsum\n" + rowCount / 2 + "\t" + sumA + "\n");
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'b'")
+                    .noRandomAccess().expectSize().returns("count\tsum\n" + (rowCount / 2 + 1) + "\t" + (rowCount * (rowCount + 1L) / 2 - sumA) + "\n");
+            execute("INSERT INTO t VALUES ('a', 1000, '2024-01-01T01:00:00')");
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
+                    .noRandomAccess().expectSize().returns("count\tsum\n" + (rowCount / 2 + 1) + "\t" + (sumA + 1000) + "\n");
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingCommittedValueFile() throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexValueFile(false, false);
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexShortCommittedValueFile() throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexValueFile(false, true);
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingCommittedKeyFile() throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexValueFile(false, false, true);
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingParquetKeyFile() throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexValueFile(true, false, true);
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexMissingParquetValueFile() throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexValueFile(true, false);
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexShortParquetValueFile() throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexValueFile(true, true);
+    }
+
+    @Test
+    public void testCheckpointRestoreDropsPostingIndexEntriesNewerThanCheckpoint() throws Exception {
+        // A composite partition takes merge-appends in place, so a commit that runs while a checkpoint is
+        // copied rewrites the posting index .pk of a partition the checkpoint also holds. A copy taken
+        // after the .pk changed but before the new value file appeared restored a chain whose head named
+        // a missing .pv, and the first commit to touch that partition after the restore suspended the table.
+        final String snapshotId = "00000000-0000-0000-0000-000000000000";
+        final String restartedId = "123e4567-e89b-12d3-a456-426614174005";
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, snapshotId);
+            setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
+            setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
+            // createCompositeIndexedDay writes 3 generations to s.pv.0; threshold 3 keeps s.pv.1 absent
+            // before the checkpoint and triggers an in-place seal into s.pv.1 on the post-checkpoint commit.
+            setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 3);
+
+            createCompositeIndexedDay("ci_indexed", ", INDEX(s TYPE POSTING)", true);
+            createCompositeIndexedDay("ci_plain", "", true);
+
+            final TableToken token = engine.verifyTableName("ci_indexed");
+            final String dayDir;
+            try (TableReader reader = engine.getReader(token)) {
+                Assert.assertTrue(reader.getTxFile().isPartitionComposite(0));
+                final Path p = Path.getThreadLocal(configuration.getDbRoot()).concat(token);
+                TableUtils.setPathForNativePartition(p, reader.getMetadata().getTimestampType(), PartitionBy.DAY,
+                        reader.getTxFile().getPartitionTimestampByIndex(0), reader.getTxFile().getPartitionNameTxn(0));
+                dayDir = p.toString();
+            }
+            Assert.assertFalse(new File(dayDir, "s.pv.1").exists());
+
+            execute("checkpoint create");
+
+            // The day is not the last partition and the commit shrinks it, so the posting seal
+            // rebuilds the chain in place into a new value file
+            replaceRangeOfCompositeDay("ci_indexed");
+            replaceRangeOfCompositeDay("ci_plain");
+            drainWalQueue();
+
+            // The copy captured the rewritten .pk, but not the value file the commit added
+            Assert.assertTrue(new File(dayDir, "s.pv.1").delete());
+
+            engine.clear();
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, restartedId);
+            engine.checkpointRecover();
+
+            // The restore rewound both tables to the checkpoint; this commit opens the day's posting index
+            replaceRangeOfCompositeDay("ci_indexed");
+            replaceRangeOfCompositeDay("ci_plain");
+            drainWalQueue();
+
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("ci_indexed")));
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("ci_plain")));
+            // The range [01:00, 03:00) lost both 'kz' strides and holds the 3 rows the commit wrote
+            final String expected = """
+                    count\tsum
+                    3\t2490003
+                    """;
+            for (String table : new String[]{"ci_plain", "ci_indexed"}) {
+                assertQuery("SELECT count(), sum(v) FROM " + table + " WHERE s = 'kz'")
+                        .noLeakCheck()
+                        .expectSize()
+                        .noRandomAccess()
+                        .returns(expected);
+            }
+            assertQuery("SELECT count(), sum(v) FROM ci_indexed WHERE s = 'kz'")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Index forward scan");
+            printSql("SELECT count(), sum(v), min(ts), max(ts) FROM ci_plain WHERE s = 'k1'");
+            assertQuery("SELECT count(), sum(v), min(ts), max(ts) FROM ci_indexed WHERE s = 'k1'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns(sink.toString());
+            engine.checkpointRelease();
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreDropsPostingIndexEntriesSkipsTablesWithoutIndexFiles() throws Exception {
+        // The restore walks every posting index the checkpoint holds and passes over what has none:
+        // a table without partitions, a non-partitioned table, a BITMAP index, a dropped indexed
+        // column, a column added after a partition was written, a parquet partition and a column
+        // with no rows in a partition that has no index files for it
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_empty (s SYMBOL, ts TIMESTAMP), INDEX(s TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t_none (s SYMBOL, d SYMBOL, b SYMBOL, v INT), INDEX(s TYPE POSTING), INDEX(d TYPE POSTING), INDEX(b)");
+            execute("INSERT INTO t_none VALUES ('a', 'x', 'm', 1), ('b', 'y', 'n', 2), ('a', 'z', 'm', 3)");
+            execute("ALTER TABLE t_none DROP COLUMN d");
+            execute("CREATE TABLE t_add (s SYMBOL, v INT, ts TIMESTAMP), INDEX(s TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_add VALUES
+                    ('a', 1, '2024-01-01T00:00:00.000000Z'),
+                    ('b', 2, '2024-01-02T00:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE t_add ADD COLUMN q SYMBOL INDEX TYPE POSTING");
+            // A parquet partition keeps its posting index files next to data.parquet
+            execute("CREATE TABLE t_pq (s SYMBOL, v INT, ts TIMESTAMP), INDEX(s TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_pq VALUES
+                    ('a', 1, '2024-01-01T00:00:00.000000Z'),
+                    ('b', 2, '2024-01-02T00:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE t_pq CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            // A column with no rows in a partition need not have a .pk there, so restore must not build one
+            execute("CREATE TABLE t_nopk (s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_nopk VALUES ('a', '2024-01-01T00:00:00.000000Z'), ('b', '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE t_nopk ADD COLUMN q SYMBOL INDEX TYPE POSTING");
+            final File noPkDir = new File(new File(configuration.getDbRoot(), engine.verifyTableName("t_nopk").getDirName()), "2024-01-02");
+            engine.clear();
+            removeFiles(noPkDir, "q.p");
+
+            for (String table : new String[]{"t_empty", "t_none", "t_add", "t_pq", "t_nopk"}) {
+                final TableToken token = engine.verifyTableName(table);
+                try (
+                        Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                        TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                ) {
+                    restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+                }
+            }
+            Assert.assertEquals(0, removeFiles(noPkDir, "q.p"));
+
+            execute("INSERT INTO t_empty VALUES ('a', '2024-01-01T00:00:00.000000Z')");
+            execute("INSERT INTO t_none VALUES ('a', 'n', 4)");
+            execute("INSERT INTO t_add VALUES ('a', 3, '2024-01-02T01:00:00.000000Z', 'k')");
+            execute("INSERT INTO t_nopk VALUES ('c', '2024-01-02T01:00:00.000000Z', 'k')");
+            assertQuery("SELECT s, ts FROM t_nopk WHERE q = 'k'")
+                    .timestamp("ts")
+                    .returns("""
+                            s\tts
+                            c\t2024-01-02T01:00:00.000000Z
+                            """);
+            assertQuery("SELECT count() FROM t_empty WHERE s = 'a'")
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n1\n");
+            assertQuery("SELECT v FROM t_none WHERE s = 'a'")
+                    .returns("v\n1\n3\n4\n");
+            assertQuery("SELECT v FROM t_none WHERE b = 'n'")
+                    .returns("v\n2\n4\n");
+            assertQuery("SELECT v, ts FROM t_add WHERE s = 'a'")
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            3\t2024-01-02T01:00:00.000000Z
+                            """);
+            assertQuery("SELECT v, ts FROM t_add WHERE q = 'k'")
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T01:00:00.000000Z
+                            """);
+            assertQuery("SELECT v, ts FROM t_pq WHERE s = 'a'")
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsIndexesOfMultiByteNames() throws Exception {
+        // The restore logs the table whose symbol maps it rebuilds and each column whose index it rebuilds, from native
+        // and parquet partitions alike. Names with 2-, 3- and 4-byte UTF-8 characters must reach the log as valid UTF-8:
+        // test log paranoia fails the restore on any other record.
+        final String snapshotId = "00000000-0000-0000-0000-000000000000";
+        final String restartedId = "123e4567-e89b-12d3-a456-426614174004";
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, snapshotId);
+            setProperty(PropertyKey.CAIRO_CHECKPOINT_RECOVERY_REBUILD_COLUMN_INDEXES, "true");
+            execute("""
+                    CREATE TABLE "cotações_日本" (
+                        "prix_unité" SYMBOL INDEX,
+                        "код" SYMBOL INDEX TYPE POSTING,
+                        "符号😀" SYMBOL INDEX TYPE POSTING INCLUDE (v),
+                        v LONG,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """);
+            execute("""
+                    INSERT INTO "cotações_日本" VALUES
+                    ('a', 'x', 'p', 1, '2024-01-01T00:00'),
+                    ('b', 'y', 'q', 2, '2024-01-01T12:00'),
+                    ('a', 'x', 'q', 3, '2024-01-02T00:00'),
+                    ('b', 'y', 'p', 4, '2024-01-02T12:00')
+                    """);
+            // The restore rebuilds the indexes of 2024-01-01 from parquet, and those of 2024-01-02 from native files.
+            execute("ALTER TABLE \"cotações_日本\" CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+
+            execute("CHECKPOINT CREATE");
+            engine.clear();
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, restartedId);
+            engine.checkpointRecover();
+
+            assertQuery("SELECT v FROM \"cotações_日本\" WHERE \"prix_unité\" = 'a'")
+                    .noLeakCheck()
+                    .withPlanContaining("on: prix_unité")
+                    .returns("""
+                            v
+                            1
+                            3
+                            """);
+            assertQuery("SELECT v FROM \"cotações_日本\" WHERE \"код\" = 'y'")
+                    .noLeakCheck()
+                    .withPlanContaining("on: код")
+                    .returns("""
+                            v
+                            2
+                            4
+                            """);
+            assertQuery("SELECT v FROM \"cotações_日本\" WHERE \"符号😀\" = 'p'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("CoveringIndex on: 符号😀")
+                    .returns("""
+                            v
+                            1
+                            4
+                            """);
+            engine.checkpointRelease();
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsIndexesOfParquetPartitionWithIndexRowMap() throws Exception {
+        // An in-place O3 update moves the row groups it rewrites to fresh index rows, so the footer carries an
+        // index row map. The restore must build the indexes in index rows, not in partition rows.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_O3_REWRITE_UNUSED_RATIO, "1.0");
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_O3_REWRITE_UNUSED_MAX_BYTES, Long.MAX_VALUE);
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t (
+                        val LONG,
+                        s1 SYMBOL INDEX,
+                        s2 SYMBOL INDEX TYPE POSTING,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """);
+            execute("""
+                    INSERT INTO t
+                    SELECT
+                        x,
+                        CASE x % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END,
+                        CASE x % 4 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END,
+                        dateadd('h', x::INT, '2024-01-01')
+                    FROM long_sequence(12)
+                    """);
+            execute("INSERT INTO t VALUES (100, 'a', 'a', '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            // Rewrites the first and the second row group in place.
+            execute("INSERT INTO t VALUES (-1, 'b', 'c', '2024-01-01T00:30:00.000000Z'), (-2, 'a', 'b', '2024-01-01T06:30:00.000000Z')");
+
+            TableToken tableToken = engine.verifyTableName("t");
+            try (TableReader reader = engine.getReader(tableToken)) {
+                reader.openPartition(0);
+                Assert.assertTrue("the footer must carry an index row map", reader.getAndInitParquetPartitionDecoder(0).metadata().hasIndexRowMap());
+            }
+
+            String dbRoot = engine.getConfiguration().getDbRoot();
+            File partDir = findParquetPartitionDir(new File(dbRoot, tableToken.getDirName()), "2024-01-01");
+            engine.clear();
+            // Delete the index files so the restore has to build them.
+            deleteFilesWithPrefix(partDir, "s1.k");
+            deleteFilesWithPrefix(partDir, "s1.v");
+            deleteFilesWithPrefix(partDir, "s2.p");
+            try (
+                    Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
+            }
+
+            for (String column : new String[]{"s1", "s2"}) {
+                for (String key : new String[]{"a", "b", "c"}) {
+                    final String select = "SELECT val, ts FROM t WHERE ts IN '2024-01-01' AND " + column;
+                    printSql(select + "::STRING = '" + key + "'");
+                    assertQuery(select + " = '" + key + "'")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("on: " + column)
+                            .returns(sink.toString());
+                }
+            }
         });
     }
 
@@ -2827,6 +4035,49 @@ public class CheckpointTest extends AbstractCairoTest {
                 Assert.assertNotNull(partitionPrefix + ": sym.pci sidecar missing", pci);
                 Assert.assertTrue(partitionPrefix + ": sym.pci sidecar missing", pci.length > 0);
             }
+            engine.checkpointRelease();
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexOfPartitionThatPredatesCoveredColumn() throws Exception {
+        // price was added after 2024-01-01 was written, so that partition has no file of it. The rebuild must take
+        // that from the column version and index every row there with a NULL price.
+        final String snapshotId = "00000000-0000-0000-0000-000000000000";
+        final String restartedId = "123e4567-e89b-12d3-a456-426614174000";
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, snapshotId);
+            setProperty(PropertyKey.CAIRO_CHECKPOINT_RECOVERY_REBUILD_COLUMN_INDEXES, "true");
+
+            execute("CREATE TABLE t_top (ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t_top VALUES ('2024-01-01T00:00:00', 'A'), ('2024-01-02T00:00:00', 'A')");
+            execute("ALTER TABLE t_top ADD COLUMN price DOUBLE");
+            execute("ALTER TABLE t_top ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (price)");
+            execute("INSERT INTO t_top VALUES ('2024-01-02T01:00:00', 'A', 5.0)");
+            engine.releaseAllWriters();
+
+            final String expected = """
+                    price
+                    null
+                    null
+                    5.0
+                    """;
+            assertQuery("SELECT price FROM t_top WHERE sym = 'A'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns(expected);
+
+            execute("checkpoint create");
+            engine.clear();
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, restartedId);
+            engine.checkpointRecover();
+
+            assertQuery("SELECT price FROM t_top WHERE sym = 'A'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns(expected);
             engine.checkpointRelease();
         });
     }
@@ -2968,10 +4219,7 @@ public class CheckpointTest extends AbstractCairoTest {
             TableToken tableToken = engine.verifyTableName("t_pi_parquet");
             String dbRoot = engine.getConfiguration().getDbRoot();
             File tableDir = new File(dbRoot, tableToken.getDirName());
-            File[] partDirs = tableDir.listFiles((_, n) -> n.startsWith("2024-01-01"));
-            Assert.assertNotNull("parquet partition dir missing", partDirs);
-            Assert.assertTrue("parquet partition dir missing", partDirs.length > 0);
-            File partDir = partDirs[0];
+            File partDir = findParquetPartitionDir(tableDir, "2024-01-01");
 
             File[] pciBefore = partDir.listFiles((_, n) -> n.startsWith("sym.pci"));
             Assert.assertNotNull("setup: sym.pci must exist after parquet conversion", pciBefore);
@@ -3009,6 +4257,65 @@ public class CheckpointTest extends AbstractCairoTest {
             // Covering query must keep returning the same rows.
             assertQuery("SELECT price FROM t_pi_parquet WHERE sym = 'A' ORDER BY ts")
                     .noLeakCheck()
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreRebuildsPostingIndexOnParquetPartitionKeepsCoveredValues() throws Exception {
+        // A parquet partition has no native column files, so the restore rebuild of its POSTING index must decode
+        // the covered values from the parquet file. Read from the missing .d files instead, every covered value,
+        // the auto-included designated timestamp too, came back as NULL through the covering index.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t_pi_parquet_cov (
+                        ts TIMESTAMP,
+                        sym SYMBOL INDEX TYPE POSTING INCLUDE (price),
+                        price DOUBLE
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("""
+                    INSERT INTO t_pi_parquet_cov VALUES
+                    ('2024-01-01T00:00:00', 'A', 1.0),
+                    ('2024-01-01T01:00:00', 'B', 2.0),
+                    ('2024-01-01T02:00:00', 'A', 3.0),
+                    ('2024-01-01T03:00:00', 'A', 4.0),
+                    ('2024-01-02T00:00:00', 'A', 5.0)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE t_pi_parquet_cov CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+
+            final String query = "SELECT ts, price FROM t_pi_parquet_cov WHERE sym = 'A' AND ts IN '2024-01-01'";
+            final String expected = """
+                    ts\tprice
+                    2024-01-01T00:00:00.000000Z\t1.0
+                    2024-01-01T02:00:00.000000Z\t3.0
+                    2024-01-01T03:00:00.000000Z\t4.0
+                    """;
+            assertQuery(query)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("CoveringIndex")
+                    .returns(expected);
+
+            final TableToken tableToken = engine.verifyTableName("t_pi_parquet_cov");
+            engine.clear();
+            try (
+                    Path tablePath = new Path().of(engine.getConfiguration().getDbRoot()).concat(tableToken).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
+            }
+
+            assertQuery(query)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("CoveringIndex")
                     .returns(expected);
         });
     }
@@ -3091,6 +4398,19 @@ public class CheckpointTest extends AbstractCairoTest {
 
             engine.checkpointRelease();
         });
+    }
+
+    @Test
+    public void testCheckpointRestoreRefusesDeltaFlaggedOnlyInCheckpoint() throws Exception {
+        // The partition was Delta at the capture and dropped before the copy: only the checkpoint
+        // _txn flags it, and restore must still find its Delta files.
+        assertRestoreRefusesDelta(true);
+    }
+
+    @Test
+    public void testCheckpointRestoreRefusesDeltaFlaggedOnlyInLiveTxn() throws Exception {
+        // The partition switched to Delta after the capture: only the live _txn flags it.
+        assertRestoreRefusesDelta(false);
     }
 
     @Test
@@ -3547,6 +4867,126 @@ public class CheckpointTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCheckpointRestoreReportsIndexRebuildFailureOfMultiByteColumn() throws Exception {
+        // The restore logs the column of an index it cannot rebuild, then fails with the rebuild's error. A column name
+        // with multi-byte characters must leave that log record valid UTF-8, or test log paranoia raises an error of
+        // its own in place of the rebuild's.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE x (
+                        "prix_unité" SYMBOL INDEX,
+                        "符号😀" SYMBOL INDEX TYPE POSTING INCLUDE (v),
+                        v LONG,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """);
+            execute("""
+                    INSERT INTO x VALUES
+                    ('a', 'p', 1, '2024-01-01T00:00'),
+                    ('b', 'q', 2, '2024-01-01T12:00'),
+                    ('a', 'q', 3, '2024-01-02T00:00'),
+                    ('b', 'p', 4, '2024-01-02T12:00')
+                    """);
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            final TableToken tableToken = engine.verifyTableName("x");
+            final File tableDir = new File(configuration.getDbRoot(), tableToken.getDirName());
+            final String parquetDir = findParquetPartitionDir(tableDir, "2024-01-01").getName();
+            final String nativeDir = findNativePartitionDir(tableDir, "2024-01-02", "prix_unité.d").getName();
+            final IndexFileFailingFacade failingFf = new IndexFileFailingFacade();
+            final CairoConfiguration failingConfiguration = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return failingFf;
+                }
+            };
+            // The partition directory and the file that cannot be created or opened, whether its creation (touch) fails
+            // rather than its open, and the error the restore reports.
+            final Object[][] failures = {
+                    // the key file of a native partition's index
+                    {nativeDir, "prix_unité.k", false, "could not open read-write [file="},
+                    // the value file of a native partition's index
+                    {nativeDir, "prix_unité.v", true, "could not create index value file [path="},
+                    // the writer of a native partition's index
+                    {nativeDir, "prix_unité.v", false, "could not open read-write [file="},
+                    // the writer of a parquet partition's index
+                    {parquetDir, "prix_unité.v", false, "could not open read-write [file="},
+                    // the writer of a parquet partition's covering index
+                    {parquetDir, "符号😀.pv.0", false, "could not open read-write [file="}
+            };
+            for (Object[] failure : failures) {
+                final String file = Files.SEPARATOR + (String) failure[0] + Files.SEPARATOR + failure[1];
+                engine.clear();
+                failingFf.arm(file, (Boolean) failure[2]);
+                try {
+                    rebuildIndexesOnRestore(failingConfiguration, tableToken);
+                    Assert.fail("the restore must fail on " + file);
+                } catch (CairoException e) {
+                    // The rebuild's own error, not one that a log record raised.
+                    TestUtils.assertContains(e.getFlyweightMessage(), "error in parallel task: [");
+                    TestUtils.assertContains(e.getFlyweightMessage(), "] " + failure[3]);
+                    TestUtils.assertContains(e.getFlyweightMessage(), file + ']');
+                } finally {
+                    failingFf.disarm();
+                }
+
+                // Once the file can be created and opened again, the restore rebuilds every index.
+                engine.clear();
+                rebuildIndexesOnRestore(configuration, tableToken);
+                assertQuery("SELECT v FROM x WHERE \"prix_unité\" = 'a'")
+                        .noLeakCheck()
+                        .withPlanContaining("on: prix_unité")
+                        .returns("""
+                                v
+                                1
+                                3
+                                """);
+                assertQuery("SELECT v FROM x WHERE \"符号😀\" = 'p'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("CoveringIndex on: 符号😀")
+                        .returns("""
+                                v
+                                1
+                                4
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreSkipsDeltaProbeWithoutDeltaState() throws Exception {
+        // Neither the checkpoint nor the live _txn flags Delta state, so restore looks into no
+        // partition directory for Delta files.
+        final AtomicInteger deltaProbes = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean exists(LPSZ path) {
+                if (Utf8s.endsWithAscii(path, Files.SEPARATOR + DeltaCheckpoint.DIRECTORY_NAME)) {
+                    deltaProbes.incrementAndGet();
+                }
+                return super.exists(path);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, "id1");
+            execute("create table test (ts timestamp, x long) timestamp(ts) partition by day");
+            execute("insert into test select timestamp_sequence('2023-09-20', 86400000000L), x from long_sequence(5)");
+            execute("checkpoint create");
+            execute("insert into test values ('2023-09-30', 6)");
+
+            engine.clear();
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, "id2");
+            deltaProbes.set(0);
+            engine.checkpointRecover();
+            Assert.assertEquals(0, deltaProbes.get());
+
+            assertQuery("select count() from test").noLeakCheck().expectSize().noRandomAccess().returns("count\n5\n");
+            engine.checkpointRelease();
+        });
+    }
+
+    @Test
     public void testCheckpointRestoresDroppedView() throws Exception {
         final String snapshotId = "id1";
         assertMemoryLeak(() -> {
@@ -3709,6 +5149,229 @@ public class CheckpointTest extends AbstractCairoTest {
             }
 
             execute("CHECKPOINT RELEASE;");
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreLoadsUnappliedRefreshBelowViewChange() throws Exception {
+        // A checkpoint taken while the view's WAL holds a refresh commit and a view SET TTL above it, both unapplied,
+        // restores them unapplied. The restored view loads the refresh commit's position, not the older one of the
+        // checkpoint's _mv.s, applies its WAL and refreshes on.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_price VALUES('a', 1.0, '2024-09-13T00:10')");
+            execute("CREATE MATERIALIZED VIEW price_1h AS (SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            Assert.assertEquals(1, engine.getMatViewStateStore().getViewState(viewToken).getLastRefreshBaseTxn());
+            execute("INSERT INTO base_price VALUES('b', 2.0, '2024-09-13T01:10')");
+            drainWalQueue();
+            // the refresh job commits the refresh of base txn 2, the WAL apply job does not apply it
+            drainMatViewQueue(engine);
+            Assert.assertEquals(2, engine.getMatViewStateStore().getViewState(viewToken).getLastRefreshBaseTxn());
+            execute("ALTER MATERIALIZED VIEW price_1h SET TTL 1000 DAYS");
+            Assert.assertTrue(engine.getTableSequencerAPI().getTxnTracker(viewToken).getWriterTxn() < engine.getTableSequencerAPI().getTxnTracker(viewToken).getSeqTxn());
+            final int baseTableId = engine.verifyTableName("base_price").getTableId();
+
+            execute("CHECKPOINT CREATE");
+
+            engine.clear();
+            engine.closeNameRegistry();
+            createTriggerFile();
+            engine.checkpointRecover();
+            engine.reloadTableNames();
+            engine.getMetadataCache().onStartupAsyncHydrator();
+            engine.buildViewGraphs();
+
+            final MatViewState viewState = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h"));
+            Assert.assertNotNull(viewState);
+            Assert.assertFalse(viewState.isInvalid());
+            Assert.assertEquals(2, viewState.getLastRefreshBaseTxn());
+            Assert.assertEquals(baseTableId, viewState.getBaseTableId());
+            execute("CHECKPOINT RELEASE");
+
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base_price VALUES('c', 3.0, '2024-09-13T02:10')");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT view_status, refresh_base_table_txn, base_table_txn FROM materialized_views() WHERE view_name = 'price_1h'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            view_status\trefresh_base_table_txn\tbase_table_txn
+                            valid\t3\t3
+                            """);
+            assertQuery("price_1h ORDER BY ts")
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tprice\tts
+                            a\t1.0\t2024-09-13T00:00:00.000000Z
+                            b\t2.0\t2024-09-13T01:00:00.000000Z
+                            c\t3.0\t2024-09-13T02:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoresMatViewBaseTableId() throws Exception {
+        // The view's persisted base table id survives a checkpoint restore, so the restored view keeps refreshing
+        // from its base table.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_price VALUES('a', 9.0, '2024-09-13T12:00')");
+            execute("CREATE MATERIALIZED VIEW price_1h AS SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h");
+            drainWalAndMatViewQueues();
+            final int baseTableId = engine.verifyTableName("base_price").getTableId();
+            Assert.assertEquals(baseTableId, engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h")).getBaseTableId());
+
+            execute("CHECKPOINT CREATE");
+
+            engine.clear();
+            engine.closeNameRegistry();
+            createTriggerFile();
+            engine.checkpointRecover();
+            engine.reloadTableNames();
+            engine.getMetadataCache().onStartupAsyncHydrator();
+            engine.buildViewGraphs();
+
+            final MatViewState viewState = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h"));
+            Assert.assertNotNull(viewState);
+            Assert.assertEquals(baseTableId, viewState.getBaseTableId());
+            Assert.assertFalse(viewState.isInvalid());
+            execute("CHECKPOINT RELEASE");
+
+            execute("INSERT INTO base_price VALUES('a', 10.0, '2024-09-13T13:00')");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT view_status FROM materialized_views() WHERE view_name = 'price_1h'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("view_status\nvalid\n");
+            assertQuery("price_1h ORDER BY ts")
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tprice\tts
+                            a\t9.0\t2024-09-13T12:00:00.000000Z
+                            a\t10.0\t2024-09-13T13:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoresMatViewFrozenBoundaryFloor() throws Exception {
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-09-13T12:30:00.000000Z");
+            execute(
+                    "CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) " +
+                            "TIMESTAMP(ts) PARTITION BY DAY WAL"
+            );
+            execute("INSERT INTO base_price VALUES('a', 9.0, '2024-09-13T12:00')");
+            drainWalQueue();
+            execute(
+                    "CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS " +
+                            "SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h"
+            );
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 DAYS");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+
+            final long expectedFloor = parseFloorPartialTimestamp("2024-09-11T12:00:00.000000Z");
+            TableToken viewToken = engine.verifyTableName("price_1h");
+            MatViewState viewState = engine.getMatViewStateStore().getViewState(viewToken);
+            Assert.assertNotNull(viewState);
+            Assert.assertEquals(expectedFloor, viewState.getLastRefreshFrozenBoundaryFloor());
+            Assert.assertEquals(48, viewState.getLastRefreshFrozenBoundaryLimitHoursOrMonths());
+
+            execute("CHECKPOINT CREATE");
+
+            engine.clear();
+            engine.closeNameRegistry();
+            createTriggerFile();
+            engine.checkpointRecover();
+            engine.reloadTableNames();
+            engine.getMetadataCache().onStartupAsyncHydrator();
+            engine.buildViewGraphs();
+
+            viewToken = engine.verifyTableName("price_1h");
+            viewState = engine.getMatViewStateStore().getViewState(viewToken);
+            Assert.assertNotNull(viewState);
+            Assert.assertEquals(expectedFloor, viewState.getLastRefreshFrozenBoundaryFloor());
+            Assert.assertEquals(48, viewState.getLastRefreshFrozenBoundaryLimitHoursOrMonths());
+            execute("CHECKPOINT RELEASE");
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoresMatViewFrozenZoneState() throws Exception {
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-09-13T12:30:00.000000Z");
+            execute(
+                    "CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) " +
+                            "TIMESTAMP(ts) PARTITION BY DAY WAL"
+            );
+            execute(
+                    "INSERT INTO base_price VALUES" +
+                            "('a', 5.0, '2024-09-10T12:00')" +
+                            ",('a', 7.0, '2024-09-12T12:00')" +
+                            ",('a', 9.0, '2024-09-13T12:00')"
+            );
+            drainWalQueue();
+            execute(
+                    "CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS " +
+                            "SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h"
+            );
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 DAYS");
+            drainWalQueue();
+
+            // Checkpoint the bootstrap window before the first refresh. The apply
+            // path must persist the frontier even though no refresh state exists yet.
+            execute("INSERT INTO price_1h VALUES('a', 1.0, '2024-09-10T18:00')");
+            drainWalQueue();
+
+            final long expectedFloor = Numbers.LONG_NULL;
+            final long expectedFrontier = parseFloorPartialTimestamp("2024-09-12T19:00:00.000000Z");
+            TableToken viewToken = engine.verifyTableName("price_1h");
+            MatViewState viewState = engine.getMatViewStateStore().getViewState(viewToken);
+            Assert.assertNotNull(viewState);
+            Assert.assertEquals(expectedFloor, viewState.getLastRefreshFrozenBoundaryFloor());
+            Assert.assertEquals(expectedFrontier, viewState.getBackfillFrontier());
+
+            execute("CHECKPOINT CREATE");
+
+            engine.clear();
+            engine.closeNameRegistry();
+            createTriggerFile();
+            engine.checkpointRecover();
+            engine.reloadTableNames();
+            engine.getMetadataCache().onStartupAsyncHydrator();
+            engine.buildViewGraphs();
+
+            viewToken = engine.verifyTableName("price_1h");
+            viewState = engine.getMatViewStateStore().getViewState(viewToken);
+            Assert.assertNotNull(viewState);
+            Assert.assertEquals(expectedFloor, viewState.getLastRefreshFrozenBoundaryFloor());
+            Assert.assertEquals(expectedFrontier, viewState.getBackfillFrontier());
+
+            // Retreat max(base_ts) after restore and verify the restored frozen
+            // state still prevents FULL refresh from deleting the backfill.
+            execute("ALTER TABLE base_price DROP PARTITION LIST '2024-09-13'");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+
+            assertQuery("price_1h ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            sym\tprice\tts
+                            a\t1.0\t2024-09-10T18:00:00.000000Z
+                            a\t7.0\t2024-09-12T12:00:00.000000Z
+                            """);
+            execute("CHECKPOINT RELEASE");
         });
     }
 
@@ -4125,11 +5788,12 @@ public class CheckpointTest extends AbstractCairoTest {
 
                 @Override
                 public long openRW(LPSZ name, int opts) {
-                    final long fd = super.openRW(name, opts);
-                    if (fd > -1 && Utf8s.containsAscii(name, tableToken.getDirName()) && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
-                        fds.add(fd);
-                    }
-                    return fd;
+                    return track(name, super.openRW(name, opts));
+                }
+
+                @Override
+                public long openRWExisting(LPSZ name) {
+                    return track(name, super.openRWExisting(name));
                 }
 
                 private void onFlush(long fd) {
@@ -4140,6 +5804,13 @@ public class CheckpointTest extends AbstractCairoTest {
                             throw new RuntimeException(e);
                         }
                     }
+                }
+
+                private long track(LPSZ name, long fd) {
+                    if (fd > -1 && Utf8s.containsAscii(name, tableToken.getDirName()) && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                        fds.add(fd);
+                    }
+                    return fd;
                 }
             };
             final byte[] image;
@@ -4318,6 +5989,51 @@ public class CheckpointTest extends AbstractCairoTest {
                             b\t20
                             """);
             engine.checkpointRelease();
+        });
+    }
+
+    @Test
+    public void testCheckpointRetriesLockedNeverRefreshedMatView() throws Exception {
+        // CHECKPOINT CREATE waits for a never-refreshed view whose readers are locked, and once they unlock, writes the
+        // view again, into the checkpoint: the live view keeps no state file and stays valid, the checkpoint holds the
+        // view's definition and no state, and the next checkpoint succeeds.
+        assertMemoryLeak(() -> {
+            final String viewSql = "SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h";
+            createNeverRefreshedMatView(viewSql);
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            engine.releaseInactive();
+            Assert.assertTrue(engine.lockReadersByTableToken(viewToken));
+            final AtomicBoolean isUnlockedAtCheck = new AtomicBoolean();
+            // the checkpoint's first check is the one of its wait for the locked view
+            try (NetworkSqlExecutionCircuitBreaker unlockingCircuitBreaker = new NetworkSqlExecutionCircuitBreaker(engine, circuitBreakerConfiguration) {
+                @Override
+                public void statefulThrowExceptionIfTrippedNoThrottle() {
+                    if (!isUnlockedAtCheck.get()) {
+                        engine.unlockReaders(viewToken);
+                        isUnlockedAtCheck.set(true);
+                    }
+                }
+
+                @Override
+                protected boolean testConnection(long fd) {
+                    return false;
+                }
+            }) {
+                engine.checkpointCreate(unlockingCircuitBreaker, false);
+            } finally {
+                if (!isUnlockedAtCheck.get()) {
+                    engine.unlockReaders(viewToken);
+                }
+            }
+            Assert.assertTrue(isUnlockedAtCheck.get());
+            assertNoLiveMatViewState(viewToken);
+            path.trimTo(rootLen).concat(viewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
+            Assert.assertFalse(TestFilesFacadeImpl.INSTANCE.exists(path.$()));
+            Assert.assertEquals(viewSql, readCheckpointedMatViewDefinition(configuration.getCheckpointRoot(), viewToken).getMatViewSql());
+            assertMatViewValid();
+            execute("CHECKPOINT RELEASE");
+            execute("CHECKPOINT CREATE");
+            execute("CHECKPOINT RELEASE");
         });
     }
 
@@ -4718,6 +6434,111 @@ public class CheckpointTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIncrementalCheckpointPrepareCutsMatViewIntervalsAtTruncate() throws Exception {
+        // The checkpoint merges the base's WAL gap into the view's cached intervals with the refresh's TRUNCATE cut:
+        // the interval of the row written before the truncate goes, from the cache and from the gap, and only the
+        // interval of the row written after it stays. The restored view keeps its rows from before the truncate.
+        assertMemoryLeak(() -> assertCheckpointCutsMatViewIntervalsAtTruncate(true));
+    }
+
+    @Test
+    public void testIncrementalCheckpointPrepareCutsMatViewIntervalsAtTruncateWithoutLaterRows() throws Exception {
+        // With no row after the truncate, the cut leaves the checkpointed cache empty.
+        assertMemoryLeak(() -> assertCheckpointCutsMatViewIntervalsAtTruncate(false));
+    }
+
+    @Test
+    public void testIncrementalCheckpointPrepareKeepsMatViewIntervalsWithoutDataInGap() throws Exception {
+        // A gap that holds no data transaction and no truncate adds no interval: the checkpoint keeps the view's
+        // cached interval and moves its cache position to the checkpoint's base txn.
+        assertMemoryLeak(() -> {
+            execute("create table base_price (sym varchar, price double, ts timestamp) timestamp(ts) partition by DAY WAL");
+            execute("create materialized view price_1h refresh manual as (select sym, last(price) as price, ts from base_price sample by 1h) partition by DAY");
+            execute("insert into base_price values ('BTC', 100.0, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+            execute("refresh materialized view price_1h incremental");
+            drainWalAndMatViewQueues();
+
+            final TableToken baseTableToken = engine.verifyTableName("base_price");
+            final TableToken matViewToken = engine.verifyTableName("price_1h");
+            execute("insert into base_price values ('BTC', 200.0, '2024-01-01T01:00:00.000000Z')");
+            drainWalQueue();
+            engine.getMatViewStateStore().enqueueUpdateRefreshIntervals(matViewToken);
+            drainWalAndMatViewQueues();
+
+            // An UPDATE that changes no row is a SQL transaction without data.
+            execute("update base_price set price = 0 where price < 0");
+            drainWalQueue();
+            final long seqTxn = engine.getTableSequencerAPI().getTxnTracker(baseTableToken).getSeqTxn();
+
+            engine.checkpointCreate(sqlExecutionContext.getCircuitBreaker(), true);
+            try (
+                    Path checkpointPath = new Path();
+                    io.questdb.cairo.file.BlockFileReader reader = new io.questdb.cairo.file.BlockFileReader(configuration)
+            ) {
+                checkpointPath.of(configuration.getCheckpointRoot())
+                        .concat(configuration.getDbDirectory())
+                        .concat(matViewToken)
+                        .concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
+                reader.of(checkpointPath.$());
+                final io.questdb.cairo.mv.MatViewStateReader stateReader = new io.questdb.cairo.mv.MatViewStateReader();
+                stateReader.of(reader, matViewToken);
+
+                Assert.assertEquals(seqTxn, stateReader.getRefreshIntervalsBaseTxn());
+                final long cachedTs = MicrosTimestampDriver.floor("2024-01-01T01:00:00.000000Z");
+                Assert.assertEquals(2, stateReader.getRefreshIntervals().size());
+                Assert.assertEquals(cachedTs, stateReader.getRefreshIntervals().getQuick(0));
+                Assert.assertEquals(cachedTs, stateReader.getRefreshIntervals().getQuick(1));
+            }
+            execute("checkpoint release");
+        });
+    }
+
+    @Test
+    public void testIncrementalCheckpointKeepsMatViewBackfillBucketEnd() throws Exception {
+        // The view's refresh lags its base at an incremental checkpoint, so the checkpoint rewrites the view's state
+        // with the base changes it misses. The rewrite keeps the bucket end of the applied backfill, [18:00, 19:00),
+        // which the period timer's refresh folds.
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-09-13T12:30:00.000000Z");
+            execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_price VALUES ('a', 5.0, '2024-09-10T12:00'), ('a', 9.0, '2024-09-13T12:00')");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 DAYS");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            // boundary min(09-13T12:00, 09-13T12:30) - 48h = 09-11T12:00
+            execute("INSERT INTO price_1h VALUES ('a', 1.0, '2024-09-10T18:00')");
+            execute("INSERT INTO base_price VALUES ('a', 10.0, '2024-09-13T13:00')");
+            drainWalQueue();
+            final long expectedBucketEnd = parseFloorPartialTimestamp("2024-09-10T19:00:00.000000Z");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final MatViewState viewState = engine.getMatViewStateStore().getViewState(viewToken);
+            Assert.assertNotNull(viewState);
+            Assert.assertEquals(expectedBucketEnd, viewState.getBackfillBucketEnd());
+            final long baseSeqTxn = engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName("base_price")).getSeqTxn();
+            Assert.assertTrue(viewState.getLastRefreshBaseTxn() < baseSeqTxn);
+
+            engine.checkpointCreate(sqlExecutionContext.getCircuitBreaker(), true);
+            try (Path checkpointPath = new Path(); BlockFileReader reader = new BlockFileReader(configuration)) {
+                checkpointPath.of(configuration.getCheckpointRoot())
+                        .concat(configuration.getDbDirectory())
+                        .concat(viewToken)
+                        .concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
+                reader.of(checkpointPath.$());
+                final MatViewStateReader stateReader = new MatViewStateReader().of(reader, viewToken);
+                // the checkpoint merged the missed base change into the view's refresh intervals
+                Assert.assertEquals(baseSeqTxn, stateReader.getRefreshIntervalsBaseTxn());
+                Assert.assertEquals(expectedBucketEnd, stateReader.getBackfillBucketEnd());
+                Assert.assertEquals(viewState.getBackfillFrontier(), stateReader.getBackfillFrontier());
+            }
+            execute("CHECKPOINT RELEASE");
+        });
+    }
+
+    @Test
     public void testIncrementalCheckpointPrepareRefreshesMatViewIntervals() throws Exception {
         assertMemoryLeak(() -> {
 
@@ -4993,6 +6814,43 @@ public class CheckpointTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRestoreOntoAnotherColdRootKeepsTxnVerifying() throws Exception {
+        // A restore onto another cold storage root clears REMOTE in _txn's live record in place, with no commit.
+        // The next open must still verify that record.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE remote_cleared (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO remote_cleared VALUES (1, '2020-01-01T00:00'), (2, '2020-01-02T00:00')");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("remote_cleared");
+            try (TableWriter writer = engine.getWriter(token, "upload")) {
+                writer.getTxWriter().setPartitionRemote(0, true);
+                writer.getTxWriter().bumpPartitionTableVersion();
+                writer.commit();
+            }
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            try (
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration);
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash()
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false, true);
+            }
+            TxReader.resetBodyChecksumFallbackCount();
+            try (
+                    Path txnPath = new Path().of(configuration.getDbRoot()).concat(token).concat(TableUtils.TXN_FILE_NAME);
+                    TxReader reader = new TxReader(configuration.getFilesFacade())
+            ) {
+                reader.ofRO(txnPath.$(), ColumnType.TIMESTAMP, PartitionBy.DAY);
+                Assert.assertTrue(reader.unsafeLoadAll());
+                Assert.assertFalse(reader.unsafeIsLiveAreaTorn());
+                Assert.assertFalse(reader.isPartitionRemote(0));
+            }
+            Assert.assertEquals(0, TxReader.getBodyChecksumFallbackCount());
+            assertQuery("SELECT x FROM remote_cleared").expectSize().returns("x\n1\n2\n");
+        });
+    }
+
+    @Test
     public void testRunWalPurgeJobLockTimeout() throws Exception {
         configureCircuitBreakerTimeoutOnFirstCheck(); // trigger timeout on first check
         assertMemoryLeak(() -> {
@@ -5023,6 +6881,40 @@ public class CheckpointTest extends AbstractCairoTest {
                 execute("checkpoint release");
                 Assert.assertFalse(engine.isWalPurgeJobLocked());
             }
+        });
+    }
+
+    @Test
+    public void testSnapshotPrepareRetriesAlteredNeverRefreshedMatView() throws Exception {
+        // When an ALTER makes SNAPSHOT PREPARE write a never-refreshed view again, it writes the view into the legacy
+        // snapshot, not into the live view: the snapshot holds the altered definition and no state, the live view keeps
+        // no state file and stays valid, and the next snapshot succeeds.
+        assertMemoryLeak(() -> {
+            createNeverRefreshedMatView("SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final AtomicBoolean isSeamRun = new AtomicBoolean();
+            DatabaseCheckpointAgent.setOnMatViewDefinitionCheckpointedForTesting(() -> {
+                try {
+                    execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                } catch (SqlException e) {
+                    throw new AssertionError(e);
+                }
+                drainWalQueue();
+                isSeamRun.set(true);
+            });
+            execute("SNAPSHOT PREPARE");
+            Assert.assertTrue(isSeamRun.get());
+            Assert.assertEquals(1, readCheckpointedMatViewDefinition(configuration.getLegacyCheckpointRoot(), viewToken).getRefreshLimitHoursOrMonths());
+            try (Path snapshotStatePath = new Path()) {
+                snapshotStatePath.of(configuration.getLegacyCheckpointRoot()).concat(configuration.getDbDirectory())
+                        .concat(viewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME);
+                Assert.assertFalse(TestFilesFacadeImpl.INSTANCE.exists(snapshotStatePath.$()));
+            }
+            assertNoLiveMatViewState(viewToken);
+            assertMatViewValid();
+            execute("SNAPSHOT COMPLETE");
+            execute("SNAPSHOT PREPARE");
+            execute("SNAPSHOT COMPLETE");
         });
     }
 
@@ -5400,6 +7292,301 @@ public class CheckpointTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testCheckpointCreateConcurrentWithBaseFullRefreshThroughDefinitionRetryIncremental() throws Exception {
+        assertCheckpointConcurrentWithBase(true, true, true);
+    }
+
+    @Test
+    public void testCheckpointCreateConcurrentWithBaseFullRefreshThroughDefinitionRetryRegular() throws Exception {
+        assertCheckpointConcurrentWithBase(false, true, true);
+    }
+
+    @Test
+    public void testCheckpointCreateConcurrentWithBaseNewlyCreatedBase() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_b1 (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_b1 VALUES ('a', 1.0, '2024-09-10T00:00:00.000000Z')");
+            execute("CREATE MATERIALIZED VIEW price_1h AS (SELECT sym, last(price) AS price, ts FROM base_b1 SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            final AtomicBoolean isSeamRun = new AtomicBoolean();
+            DatabaseCheckpointAgent.setOnMatViewDefinitionCheckpointedForTesting(() -> {
+                try {
+                    execute("CREATE TABLE base_b2_new (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO base_b2_new VALUES ('a', 10.0, '2024-09-10T00:00:00.000000Z'), ('b', 20.0, '2024-09-10T01:00:00.000000Z')");
+                    drainWalQueue();
+                    execute("ALTER MATERIALIZED VIEW price_1h WITH BASE base_b2_new AS (SELECT sym, last(price) AS price, ts FROM base_b2_new SAMPLE BY 1h)");
+                    drainWalAndMatViewQueues();
+                    execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                    drainWalAndMatViewQueues();
+                    isSeamRun.set(true);
+                } catch (SqlException e) {
+                    throw new AssertionError(e);
+                }
+            });
+
+            execute("CHECKPOINT CREATE");
+            Assert.assertTrue(isSeamRun.get());
+
+            // Restore from checkpoint and verify newly created base_b2_new is included and price_1h is valid.
+            engine.clear();
+            engine.closeNameRegistry();
+            createTriggerFile();
+            engine.checkpointRecover();
+            engine.reloadTableNames();
+            engine.getMetadataCache().onStartupAsyncHydrator();
+            engine.buildViewGraphs();
+            drainWalAndMatViewQueues();
+
+            final TableToken restoredViewToken = engine.verifyTableName("price_1h");
+            final TableToken restoredBaseToken = engine.verifyTableName("base_b2_new");
+            final MatViewState restoredState = engine.getMatViewStateStore().getViewState(restoredViewToken);
+            Assert.assertNotNull(restoredState);
+            Assert.assertFalse(restoredState.isInvalid());
+            Assert.assertEquals("base_b2_new", restoredState.getViewDefinition().getBaseTableName());
+            Assert.assertTrue(restoredState.getLastRefreshBaseTxn() <= engine.getTableSequencerAPI().lastTxn(restoredBaseToken));
+
+            assertQuery("price_1h ORDER BY ts, sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            sym\tprice\tts
+                            a\t10.0\t2024-09-10T00:00:00.000000Z
+                            b\t20.0\t2024-09-10T01:00:00.000000Z
+                            """);
+
+            engine.checkpointRelease();
+        });
+    }
+
+    @Test
+    public void testCheckpointCreateConcurrentWithBaseResumeSkipBacklogIncremental() throws Exception {
+        assertCheckpointConcurrentWithBase(true, false, false);
+    }
+
+    @Test
+    public void testCheckpointCreateConcurrentWithBaseResumeSkipBacklogRegular() throws Exception {
+        assertCheckpointConcurrentWithBase(false, false, false);
+    }
+
+    @Test
+    public void testCheckpointCreateWithDependencyLoopDoesNotHang() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_loop (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_loop VALUES ('a', 1.0, '2024-09-10T00:00:00.000000Z')");
+            execute("CREATE MATERIALIZED VIEW v1 AS (SELECT sym, last(price) AS price, ts FROM base_loop SAMPLE BY 1h) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW v2 AS (SELECT sym, last(price) AS price, ts FROM v1 SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            final TableToken v1Token = engine.verifyTableName("v1");
+            final MatViewDefinition v1Def = engine.getDependentViewGraph().getViewDefinition(v1Token);
+            Assert.assertNotNull(v1Def);
+            final MatViewDefinition cyclicV1Def = v1Def.updateSql(
+                    "v2",
+                    "SELECT sym, last(price) AS price, ts FROM v2 SAMPLE BY 1h",
+                    ColumnType.TIMESTAMP,
+                    v1Def.getSqlDefinitionSeqTxn() + 1
+            );
+            engine.getDependentViewGraph().updateViewDefinition(v1Token, cyclicV1Def);
+            Assert.assertTrue(engine.getDependentViewGraph().isOnDependencyLoop(cyclicV1Def));
+
+            execute("CHECKPOINT CREATE");
+            execute("CHECKPOINT RELEASE");
+        });
+    }
+
+    @Test
+    public void testCheckpointCreateWithMissingNonWalOrRegularViewBaseDoesNotRetry() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_src (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_src VALUES ('a', 1.0, '2024-09-10T00:00:00.000000Z')");
+            execute("CREATE MATERIALIZED VIEW mv_missing AS (SELECT sym, last(price) AS price, ts FROM base_src SAMPLE BY 1h) PARTITION BY DAY");
+            execute("CREATE TABLE base_nonwal (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv_nonwal AS (SELECT sym, last(price) AS price, ts FROM base_nonwal SAMPLE BY 1h) PARTITION BY DAY");
+            execute("CREATE TABLE base_view (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv_view AS (SELECT sym, last(price) AS price, ts FROM base_view SAMPLE BY 1h) PARTITION BY DAY");
+            execute("CREATE TABLE helper (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalAndMatViewQueues();
+
+            // Drop all three base tables and replace two with a non-WAL table and a regular view.
+            execute("DROP TABLE base_src");
+            execute("DROP TABLE base_nonwal");
+            execute("DROP TABLE base_view");
+            drainWalAndMatViewQueues();
+            execute("CREATE TABLE base_nonwal (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE VIEW base_view AS (SELECT ts, x FROM helper)");
+            drainWalAndViewQueues();
+
+            final AtomicInteger helperCheckpoints = new AtomicInteger();
+            DatabaseCheckpointAgent.setOnTableCheckpointedForTesting(token -> {
+                if ("helper".equals(token.getTableName())) {
+                    helperCheckpoints.incrementAndGet();
+                }
+            });
+            try {
+                execute("CHECKPOINT CREATE");
+            } finally {
+                DatabaseCheckpointAgent.setOnTableCheckpointedForTesting(null);
+            }
+            Assert.assertEquals("Phase 1 must not retry when base is missing, non-WAL, or a regular view", 1, helperCheckpoints.get());
+            execute("CHECKPOINT RELEASE");
+        });
+    }
+
+    private static void assertNoLiveMatViewState(TableToken viewToken) {
+        try (Path statePath = new Path()) {
+            Assert.assertFalse(TableUtils.isMatViewStateFileExists(configuration, statePath, viewToken.getDirName()));
+        }
+    }
+
+    private void assertCheckpointConcurrentWithBase(
+            boolean isIncrementalBackup,
+            boolean isDefinitionRetryPath,
+            boolean useRefreshFull
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_b1 (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_b1 VALUES ('a', 1.0, '2024-09-10T00:00:00.000000Z')");
+            execute("CREATE MATERIALIZED VIEW price_1h AS (SELECT sym, last(price) AS price, ts FROM base_b1 SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final TableToken b2Token = createBaseOrderedBeforeView(viewToken);
+            final String b2Name = b2Token.getTableName();
+            execute("INSERT INTO " + b2Name + " VALUES ('a', 10.0, '2024-09-10T00:00:00.000000Z')");
+            drainWalQueue();
+            Assert.assertEquals(1, engine.getTableSequencerAPI().lastTxn(b2Token));
+
+            final AtomicBoolean isRaceInjected = new AtomicBoolean();
+            final AtomicInteger b2CheckpointCount = new AtomicInteger();
+            final Runnable injectRace = () -> {
+                if (!isRaceInjected.compareAndSet(false, true)) {
+                    return;
+                }
+                try {
+                    execute("ALTER MATERIALIZED VIEW price_1h WITH BASE " + b2Name + " AS (SELECT sym, last(price) AS price, ts FROM " + b2Name + " SAMPLE BY 1h)");
+                    execute("INSERT INTO " + b2Name + " VALUES ('b', 20.0, '2024-09-10T01:00:00.000000Z')");
+                    drainWalAndMatViewQueues();
+                    if (useRefreshFull) {
+                        execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                    } else {
+                        execute("REFRESH MATERIALIZED VIEW price_1h RESUME SKIP BACKLOG");
+                    }
+                    drainWalAndMatViewQueues();
+                    execute("INSERT INTO " + b2Name + " VALUES ('c', 30.0, '2024-09-10T02:00:00.000000Z')");
+                    drainWalAndMatViewQueues();
+                } catch (SqlException e) {
+                    throw new AssertionError(e);
+                }
+            };
+
+            if (isDefinitionRetryPath) {
+                DatabaseCheckpointAgent.setOnTableCheckpointedForTesting(token -> {
+                    if (token.equals(b2Token)) {
+                        b2CheckpointCount.incrementAndGet();
+                    }
+                });
+                DatabaseCheckpointAgent.setOnMatViewDefinitionCheckpointedForTesting(injectRace);
+            } else {
+                DatabaseCheckpointAgent.setOnTableCheckpointedForTesting(token -> {
+                    if (token.equals(b2Token)) {
+                        if (b2CheckpointCount.incrementAndGet() == 1) {
+                            injectRace.run();
+                        }
+                    }
+                });
+            }
+
+            try {
+                if (isIncrementalBackup) {
+                    engine.checkpointCreate(sqlExecutionContext.getCircuitBreaker(), true);
+                } else {
+                    execute("CHECKPOINT CREATE");
+                }
+            } finally {
+                DatabaseCheckpointAgent.setOnTableCheckpointedForTesting(null);
+                DatabaseCheckpointAgent.setOnMatViewDefinitionCheckpointedForTesting(null);
+            }
+
+            Assert.assertTrue("race seam must have fired", isRaceInjected.get());
+            Assert.assertEquals("base table must have been checkpointed twice (Pass 1 + Pass 2)", 2, b2CheckpointCount.get());
+            final long expectedB2SeqTxn = engine.getTableSequencerAPI().lastTxn(b2Token);
+            Assert.assertEquals(3, expectedB2SeqTxn);
+            if (isIncrementalBackup) {
+                Assert.assertEquals(expectedB2SeqTxn, engine.getBackupSeqPartLock().getLockedSeqTxn(b2Token));
+            }
+
+            // Write an extra post-checkpoint row to b2 and price_1h so recovery genuinely rolls back to the checkpoint cut.
+            execute("INSERT INTO " + b2Name + " VALUES ('d', 40.0, '2024-09-10T03:00:00.000000Z')");
+            drainWalAndMatViewQueues();
+
+            // Restore from checkpoint.
+            engine.clear();
+            engine.closeNameRegistry();
+            createTriggerFile();
+            engine.checkpointRecover();
+            engine.reloadTableNames();
+            engine.getMetadataCache().onStartupAsyncHydrator();
+            engine.buildViewGraphs();
+            drainWalAndMatViewQueues();
+
+            final TableToken restoredViewToken = engine.verifyTableName("price_1h");
+            final TableToken restoredB2Token = engine.verifyTableName(b2Name);
+            final MatViewState restoredState = engine.getMatViewStateStore().getViewState(restoredViewToken);
+            Assert.assertNotNull(restoredState);
+            Assert.assertFalse("restored view must remain valid", restoredState.isInvalid());
+            Assert.assertEquals(b2Name, restoredState.getViewDefinition().getBaseTableName());
+            Assert.assertEquals(expectedB2SeqTxn, engine.getTableSequencerAPI().lastTxn(restoredB2Token));
+            Assert.assertEquals(expectedB2SeqTxn, restoredState.getLastRefreshBaseTxn());
+
+            assertQuery(b2Name + " ORDER BY ts, sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            sym\tprice\tts
+                            a\t10.0\t2024-09-10T00:00:00.000000Z
+                            b\t20.0\t2024-09-10T01:00:00.000000Z
+                            c\t30.0\t2024-09-10T02:00:00.000000Z
+                            """);
+
+            assertQuery("price_1h ORDER BY ts, sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns(useRefreshFull ? """
+                            sym\tprice\tts
+                            a\t10.0\t2024-09-10T00:00:00.000000Z
+                            b\t20.0\t2024-09-10T01:00:00.000000Z
+                            c\t30.0\t2024-09-10T02:00:00.000000Z
+                            """ : """
+                            sym\tprice\tts
+                            a\t1.0\t2024-09-10T00:00:00.000000Z
+                            c\t30.0\t2024-09-10T02:00:00.000000Z
+                            """);
+
+            engine.checkpointRelease();
+        });
+    }
+
+    private TableToken createBaseOrderedBeforeView(TableToken viewToken) throws SqlException {
+        final ObjHashSet<TableToken> tables = new ObjHashSet<>();
+        final ObjList<TableToken> ordered = new ObjList<>();
+        for (int i = 0; i < 64; i++) {
+            final String name = "base_b2_" + i;
+            execute("CREATE TABLE " + name + " (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken candidate = engine.verifyTableName(name);
+            engine.getTableTokens(tables, false);
+            engine.getDependentViewGraph().orderByDependentViews(tables, ordered);
+            if (ordered.indexOf(candidate) < ordered.indexOf(viewToken)) {
+                return candidate;
+            }
+        }
+        throw new AssertionError("could not place a replacement base table before " + viewToken);
+    }
+
     private static void configureCircuitBreakerTimeoutOnFirstCheck() {
         circuitBreaker.setTimeout(-100);
         circuitBreakerConfiguration = new DefaultSqlExecutionCircuitBreakerConfiguration() {
@@ -5469,6 +7656,132 @@ public class CheckpointTest extends AbstractCairoTest {
             // countCheck at offset +24 remains unchanged
             // This creates: valueCount=11, countCheck=10 (torn write simulation)
         }
+    }
+
+    // The Delta catalog owns a Delta-active partition's base and indexes. A base that a compaction retired leaves
+    // neither its POSTING index nor its data in the partition directory, and a partition whose catalog setup has not
+    // committed HAS_DELTA keeps its base data. The restore repairs the ordinary partition's missing .pk only.
+    private void assertRestoreLeavesCatalogOwnedPartition(
+            boolean isParquet,
+            boolean hasDelta,
+            boolean isRebuildingIndexes,
+            boolean isRemotelyServed,
+            String expectedDeltaPartitionFiles
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL INDEX TYPE POSTING INCLUDE (v), v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('a', 1, '2024-01-01T00:00:00'),
+                    ('b', 2, '2024-01-01T01:00:00'),
+                    ('a', 3, '2024-01-02T00:00:00'),
+                    ('b', 4, '2024-01-02T01:00:00')
+                    """);
+            if (isParquet) {
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            }
+            final long deltaPartitionTimestamp = MicrosTimestampDriver.floor("2024-01-01");
+            try (TableWriter writer = getWriter("t")) {
+                final int partitionIndex = writer.getPartitionIndexByTimestamp(deltaPartitionTimestamp);
+                if (!isParquet) {
+                    // The Delta switch stamps a native base; the offset-3 word of a parquet partition is its file size.
+                    writer.getTxWriter().setPartitionSeqTxn(partitionIndex, 1);
+                }
+                if (isRemotelyServed) {
+                    writer.getTxWriter().setPartitionParquetGenerated(partitionIndex, false);
+                    writer.getTxWriter().setPartitionRemote(partitionIndex, true);
+                } else {
+                    writer.getTxWriter().setPartitionDeltaActiveByTimestamp(deltaPartitionTimestamp);
+                    writer.getTxWriter().setPartitionHasDelta(partitionIndex, hasDelta);
+                }
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+            }
+            final TableToken tableToken = engine.verifyTableName("t");
+            final File tableDir = new File(configuration.getDbRoot(), tableToken.getDirName());
+            final File deltaPartitionDir = isParquet
+                    ? findParquetPartitionDir(tableDir, "2024-01-01")
+                    : findNativePartitionDir(tableDir, "2024-01-01", "s.d");
+            final File ordinaryPartitionDir = findNativePartitionDir(tableDir, "2024-01-02", "s.d");
+            engine.clear();
+            Assert.assertTrue(new File(deltaPartitionDir, "s.pk").delete());
+            if (hasDelta) {
+                Assert.assertTrue(new File(deltaPartitionDir, isParquet ? "data.parquet" : "s.d").delete());
+            }
+            Assert.assertTrue(new File(ordinaryPartitionDir, "s.pk").delete());
+            Assert.assertEquals(expectedDeltaPartitionFiles, Arrays.toString(listFiles(deltaPartitionDir, "")));
+
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(tableToken).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), isRebuildingIndexes);
+            }
+
+            Assert.assertEquals(expectedDeltaPartitionFiles, Arrays.toString(listFiles(deltaPartitionDir, "")));
+            Assert.assertTrue(new File(ordinaryPartitionDir, "s.pk").exists());
+            // The Delta catalog serves the Delta-active partition, and OSS has no Delta reader: query the ordinary one.
+            assertQuery("SELECT count(), sum(v) FROM t WHERE ts IN '2024-01-02' AND s = 'a'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("CoveringIndex")
+                    .returns("count\tsum\n1\t3\n");
+        });
+    }
+
+    private void assertRestoreLeavesDeltaActivePartition(
+            boolean isParquet,
+            boolean hasDelta,
+            boolean isRebuildingIndexes,
+            String expectedDeltaPartitionFiles
+    ) throws Exception {
+        assertRestoreLeavesCatalogOwnedPartition(isParquet, hasDelta, isRebuildingIndexes, false, expectedDeltaPartitionFiles);
+    }
+
+    private void assertRestoreRefusesDelta(boolean flaggedAtCapture) throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, "id1");
+            execute("create table test (ts timestamp, x long) timestamp(ts) partition by day");
+            execute("insert into test select timestamp_sequence('2023-09-20', 86400000000L), x from long_sequence(3)");
+            final TableToken tableToken = engine.verifyTableName("test");
+            final long partitionTimestamp = MicrosTimestampDriver.floor("2023-09-21");
+            if (flaggedAtCapture) {
+                setPartitionDeltaActive(partitionTimestamp);
+            }
+            final File partitionDir = findNativePartitionDir(
+                    new File(configuration.getDbRoot(), tableToken.getDirName()), "2023-09-21", "x.d");
+            execute("checkpoint create");
+            try {
+                if (flaggedAtCapture) {
+                    execute("alter table test drop partition list '2023-09-21'");
+                } else {
+                    setPartitionDeltaActive(partitionTimestamp);
+                }
+                Assert.assertTrue(new File(partitionDir, DeltaCheckpoint.DIRECTORY_NAME).mkdirs());
+
+                engine.clear();
+                setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, "id2");
+                try {
+                    engine.checkpointRecover();
+                    Assert.fail();
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Delta checkpoint recovery is not supported");
+                }
+            } finally {
+                engine.checkpointRelease();
+            }
+        });
+    }
+
+    // A base table with one row, and the view price_1h over it that has never refreshed: REFRESH MANUAL DEFERRED takes
+    // no refresh at creation, so the view has no state file.
+    private static void createNeverRefreshedMatView(String viewSql) throws SqlException {
+        execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("INSERT INTO base_price VALUES ('a', 1.0, '2024-09-13T00:10')");
+        execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + viewSql + ") PARTITION BY DAY");
+        drainWalAndMatViewQueues();
+        assertNoLiveMatViewState(engine.verifyTableName("price_1h"));
     }
 
     private static void createTableWithRowsAfterCheckpoint(String tableName) throws SqlException {
@@ -5556,6 +7869,36 @@ public class CheckpointTest extends AbstractCairoTest {
         }
     }
 
+    // The definition that the checkpoint under the root, a checkpoint or a legacy snapshot, holds for the view.
+    private static MatViewDefinition readCheckpointedMatViewDefinition(CharSequence checkpointRoot, TableToken viewToken) {
+        try (Path checkpointDbPath = new Path(); BlockFileReader reader = new BlockFileReader(configuration)) {
+            checkpointDbPath.of(checkpointRoot).concat(configuration.getDbDirectory());
+            final MatViewDefinition definition = new MatViewDefinition();
+            MatViewDefinition.readFrom(engine, definition, reader, checkpointDbPath, checkpointDbPath.size(), viewToken);
+            return definition;
+        }
+    }
+
+    // Runs the restore's rebuild of the table's files, the indexes of every partition included.
+    private static void rebuildIndexesOnRestore(CairoConfiguration restoreConfiguration, TableToken tableToken) {
+        try (
+                Path tablePath = new Path().of(restoreConfiguration.getDbRoot()).concat(tableToken).slash();
+                TableSnapshotRestore restoreAgent = new TableSnapshotRestore(restoreConfiguration)
+        ) {
+            restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
+        }
+    }
+
+    private void assertMatViewValid() throws Exception {
+        assertQuery("SELECT view_name, view_status, invalidation_reason FROM materialized_views()")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("""
+                        view_name\tview_status\tinvalidation_reason
+                        price_1h\tvalid\t
+                        """);
+    }
+
     private void assertSequencerReadColumnOrder(TableToken tableToken, int... expected) {
         try (Path path = new Path(); SequencerMetadata metadata = new SequencerMetadata(configuration, true)) {
             path.of(configuration.getDbRoot()).concat(tableToken.getDirName()).concat(WalUtils.SEQ_DIR);
@@ -5609,6 +7952,16 @@ public class CheckpointTest extends AbstractCairoTest {
             out[i] = buf.getInt();
         }
         return out;
+    }
+
+    private static void setPartitionDeltaActive(long partitionTimestamp) {
+        try (TableWriter writer = getWriter("test")) {
+            // The Delta switch stamps a native base, and a checkpoint keeps only stamped native words.
+            writer.getTxWriter().setPartitionSeqTxn(writer.getPartitionIndexByTimestamp(partitionTimestamp), 1);
+            writer.getTxWriter().setPartitionDeltaActiveByTimestamp(partitionTimestamp);
+            writer.bumpPartitionTableVersion();
+            writer.commit();
+        }
     }
 
     private static TestServerMain startServerMain(String root, String... envKeyValues) {
@@ -5856,26 +8209,608 @@ public class CheckpointTest extends AbstractCairoTest {
         });
     }
 
+    // Column q of the COMPOSITE day starts at or past its live rows, and has file rows below E: rows the live row
+    // count alone does not show
+    private static void assertColumnPastLiveRows(CompositeDayLayout day) {
+        Assert.assertTrue(day.toString(), day.isComposite());
+        Assert.assertTrue("setup: q must start at or past the live rows, " + day, day.columnTopOfQ() >= day.liveRows());
+        Assert.assertTrue("setup: q must have file rows in the day, " + day, day.columnTopOfQ() < day.e());
+    }
+
     /**
      * A day of one row a minute, then two backdated strides rewritten at the shared files' tail. The
      * strides carry a key of their own, 'kz', and land at :30 seconds so no two 'kz' rows share a
      * timestamp. Same shape as {@code CompositeIndexedAsOfJoinTest.createCompositeQuotes}: the day ends
      * up several pieces over one set of column files, with the relocated pieces above the live rows.
+     * Without {@code hasLaterDay}, 2024-01-01 stays the last partition, and the strides are still O3
+     * into it.
      */
-    private static void createCompositeIndexedDay(String table, String index) throws Exception {
+    private static void createCompositeIndexedDay(String table, String index, boolean hasLaterDay) throws Exception {
         execute("CREATE TABLE " + table + " AS (" +
                 " SELECT x::INT v, ('k' || ((x % 2) + 1))::SYMBOL s," +
                 " timestamp_sequence('2024-01-01', 60_000_000L) ts" +
                 " FROM long_sequence(240))" + index + " TIMESTAMP(ts) PARTITION BY DAY WAL");
-        // A later day, so 2024-01-01 is never the active partition and the batches below are O3.
-        execute("INSERT INTO " + table + " VALUES (90_000, 'k1', '2024-01-03T00:00:00.000000Z')");
-        drainWalQueue();
+        if (hasLaterDay) {
+            // A later day, so 2024-01-01 is never the active partition and the batches below are O3.
+            execute("INSERT INTO " + table + " VALUES (90_000, 'k1', '2024-01-03T00:00:00.000000Z')");
+            drainWalQueue();
+        }
         execute("INSERT INTO " + table + " SELECT x::INT + 800_000, 'kz'," +
                 " timestamp_sequence('2024-01-01T02:00:30', 60_000_000L) FROM long_sequence(10)");
         drainWalQueue();
         execute("INSERT INTO " + table + " SELECT x::INT + 810_000, 'kz'," +
                 " timestamp_sequence('2024-01-01T01:00:30', 60_000_000L) FROM long_sequence(10)");
         drainWalQueue();
+    }
+
+    // Rows of table t past every other row of 2024-01-01: two of key 'k' and one of key 'j'
+    private static void insertRowsOfQ() throws Exception {
+        execute("""
+                INSERT INTO t (v, s, ts, q) VALUES
+                (900_001, 'k1', '2024-01-01T05:00:30', 'k'),
+                (900_002, 'k2', '2024-01-01T05:01:30', 'k'),
+                (900_003, 'k1', '2024-01-01T05:02:30', 'j')
+                """);
+        drainWalQueue();
+    }
+
+    // Removes the files of partitionDir whose names start with prefix and returns how many it removed
+    private static int removeFiles(File partitionDir, String prefix) throws IOException {
+        try (var files = java.nio.file.Files.list(partitionDir.toPath())) {
+            final AtomicInteger removed = new AtomicInteger();
+            files.filter(file -> file.getFileName().toString().startsWith(prefix))
+                    .forEach(file -> {
+                        Assert.assertTrue(file.toFile().delete());
+                        removed.incrementAndGet();
+                    });
+            return removed.get();
+        }
+    }
+
+    private static String[] listFiles(File partitionDir, String prefix) {
+        final String[] names = partitionDir.list((_, name) -> name.startsWith(prefix));
+        Assert.assertNotNull(names);
+        Arrays.sort(names);
+        return names;
+    }
+
+    private static void removePostingValueFiles(File partitionDir) throws IOException {
+        Assert.assertTrue("partition must have a posting value file", removeFiles(partitionDir, "s.pv.") > 0);
+    }
+
+    // The first partition of the table and the top of its column q there, a file row
+    private static CompositeDayLayout readCompositeDayLayout(TableToken token) {
+        try (TableReader reader = engine.getReader(token); Path partitionPath = new Path().of(configuration.getDbRoot()).concat(token)) {
+            final TxReader txFile = reader.getTxFile();
+            final TableReaderMetadata metadata = reader.getMetadata();
+            final long partitionTimestamp = txFile.getPartitionTimestampByIndex(0);
+            TableUtils.setPathForNativePartition(partitionPath, metadata.getTimestampType(), PartitionBy.DAY,
+                    partitionTimestamp, txFile.getPartitionNameTxn(0));
+            return new CompositeDayLayout(
+                    txFile.isPartitionComposite(0),
+                    txFile.getPartitionSize(0),
+                    reader.getGeometry().getLiveFileExtent(0),
+                    reader.getGeometry().getE(0),
+                    reader.getColumnVersionReader().getColumnTop(partitionTimestamp, metadata.getWriterIndex(metadata.getColumnIndex("q"))),
+                    new File(partitionPath.toString())
+            );
+        }
+    }
+
+    // Returns the head entry txn, its generation count and the txn of its last generation
+    private static long[] readPostingHead(File keyFile) {
+        try (
+                Path path = new Path().of(keyFile.getAbsolutePath());
+                MemoryCMR keyMem = Vm.getCMRInstance(configuration.getFilesFacade(), path.$(), keyFile.length(), MemoryTag.MMAP_DEFAULT)
+        ) {
+            final PostingIndexChainWriter chain = new PostingIndexChainWriter();
+            chain.openExisting(keyMem);
+            Assert.assertTrue(chain.hasHead());
+            final PostingIndexChainEntry.Snapshot head = new PostingIndexChainEntry.Snapshot();
+            chain.loadHeadEntry(keyMem, head);
+            final long lastGenTxn = keyMem.getLong(PostingIndexChainEntry.resolveGenDirOffset(
+                    chain.getHeadEntryOffset(), head.genCount - 1, head.coveringFormat, head.coverCount
+            ) + PostingIndexUtils.GEN_DIR_OFFSET_TXN_AT_SEAL);
+            return new long[]{head.txnAtSeal, head.genCount, lastGenTxn};
+        }
+    }
+
+    private static void replaceRangeOfCompositeDay(String table) {
+        try (WalWriter ww = engine.getWalWriter(engine.verifyTableName(table))) {
+            final long lo = MicrosTimestampDriver.floor("2024-01-01T01:00:00.000000Z");
+            for (int i = 0; i < 3; i++) {
+                final TableWriter.Row row = ww.newRow(lo + 15 * 60_000_000L + 30_000_000L + i * 30 * 60_000_000L);
+                row.putInt(0, 830_000 + i);
+                row.putSym(1, "kz");
+                row.append();
+            }
+            ww.commitWithParams(lo, MicrosTimestampDriver.floor("2024-01-01T03:00:00.000000Z"), WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+        }
+    }
+
+    private static void restoreTableFiles(CairoConfiguration restoreConfiguration, TableToken token) {
+        try (
+                Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                TableSnapshotRestore restoreAgent = new TableSnapshotRestore(restoreConfiguration)
+        ) {
+            restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+        }
+    }
+
+    private void testCheckpointRestoreAutoSealValueFile(boolean isValueFileShort) throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, "checkpoint");
+            setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+            execute("CREATE TABLE t (s SYMBOL INDEX TYPE POSTING INCLUDE(v), v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+            final File partDir = new File(new File(configuration.getDbRoot(), token.getDirName()), "2024-01-01");
+            for (int i = 1; i <= 127; i++) {
+                execute("INSERT INTO t VALUES (" + (i % 2 == 0 ? "null" : "'a'") + ", " + i + ", '2024-01-01'::TIMESTAMP + " + i + ")");
+                drainWalQueue();
+            }
+            Assert.assertTrue(new File(partDir, "s.pv.0").exists());
+            final File newValueFile = new File(partDir, "s.pv.1");
+            Assert.assertFalse(newValueFile.exists());
+            execute("CHECKPOINT CREATE");
+            execute("INSERT INTO t VALUES (null, 128, '2024-01-01'::TIMESTAMP + 128)");
+            drainWalQueue();
+            engine.clear();
+            Assert.assertTrue(newValueFile.exists());
+            // The live copy captured .pk after the seal but missed all or part of its new value file.
+            if (isValueFileShort) {
+                try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(newValueFile, "rw")) {
+                    file.setLength(1);
+                }
+            } else {
+                Assert.assertTrue(newValueFile.delete());
+            }
+            Assert.assertTrue(new File(partDir, "s.pv.0").exists());
+            setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, "restored");
+            engine.checkpointRecover();
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
+                    .noRandomAccess().expectSize().withPlanContaining("CoveringIndex on: s")
+                    .returns("count\tsum\n64\t4096\n");
+            assertQuery("SELECT count() FROM t WHERE s IS NULL")
+                    .noRandomAccess().expectSize().returns("count\n63\n");
+            execute("INSERT INTO t VALUES ('a', 129, '2024-01-01'::TIMESTAMP + 129)");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
+                    .noRandomAccess().expectSize().returns("count\tsum\n65\t4225\n");
+            // Recovery discards the post-checkpoint WAL transaction; only the new insert survives.
+            assertQuery("SELECT count() FROM t WHERE s IS NULL")
+                    .noRandomAccess().expectSize().returns("count\n63\n");
+            engine.checkpointRelease();
+        });
+    }
+
+    // Corrupts the .pk of the first partition: truncates it to keyFileLength, or with -1 overwrites its
+    // format version, then expects restore to fail with expectedError.
+    private void testCheckpointRestoreCorruptPostingKeyFile(long keyFileLength, String expectedError) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL INDEX TYPE POSTING, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('a', 1, '2024-01-01'), ('b', 2, '2024-01-02')");
+            final TableToken token = engine.verifyTableName("t");
+            engine.clear();
+            final File keyFile = new File(new File(new File(configuration.getDbRoot(), token.getDirName()), "2024-01-01"), "s.pk");
+            try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(keyFile, "rw")) {
+                if (keyFileLength >= 0) {
+                    file.setLength(keyFileLength);
+                } else {
+                    // Both header pages carry the format version
+                    for (long page : new long[]{PostingIndexUtils.PAGE_A_OFFSET, PostingIndexUtils.PAGE_B_OFFSET}) {
+                        file.seek(page + PostingIndexUtils.V2_HEADER_OFFSET_FORMAT_VERSION);
+                        file.writeLong(-1L);
+                    }
+                }
+            }
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                try {
+                    restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+                    Assert.fail("expected the restore to fail");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+                }
+            }
+            execute("DROP TABLE t");
+        });
+    }
+
+    // q is added after the rows of both partitions, so it has no rows in either; only the active partition
+    // 2024-01-02 has index files for it
+    private File createTableWithEmptyPostingColumn(boolean hasRebuildMarker) throws Exception {
+        execute("CREATE TABLE t (s SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO t VALUES ('a', 1, '2024-01-01'), ('b', 2, '2024-01-02')");
+        execute("ALTER TABLE t ADD COLUMN q SYMBOL INDEX TYPE POSTING");
+        engine.clear();
+        final File partDir = new File(new File(configuration.getDbRoot(), engine.verifyTableName("t").getDirName()), "2024-01-02");
+        final String[] keyFiles = listFiles(partDir, "q.pk");
+        Assert.assertEquals(1, keyFiles.length);
+        Assert.assertTrue("setup: q must have a value file", listFiles(partDir, "q.pv").length > 0);
+        if (hasRebuildMarker) {
+            // An earlier restore that stopped inside a rebuild of the index leaves its marker
+            Assert.assertTrue(new File(partDir, keyFiles[0] + ".rebuild").createNewFile());
+        }
+        return partDir;
+    }
+
+    private void assertEmptyPostingColumnRestored(File partDir) throws Exception {
+        Assert.assertArrayEquals(new String[0], listFiles(partDir, "q.p"));
+        execute("INSERT INTO t VALUES ('c', 3, '2024-01-02T01:00:00', 'k')");
+        assertQuery("SELECT v, ts FROM t WHERE q = 'k'")
+                .timestamp("ts")
+                .withPlanContaining("on: q")
+                .returns("""
+                        v\tts
+                        3\t2024-01-02T01:00:00.000000Z
+                        """);
+        assertQuery("SELECT v FROM t WHERE q IS NULL")
+                .returns("v\n1\n2\n");
+        execute("DROP TABLE t");
+    }
+
+    private void testCheckpointRestoreRemovesPostingIndexOfColumnWithNoRows(long keyFileLength, boolean hasRebuildMarker) throws Exception {
+        assertMemoryLeak(() -> {
+            final File partDir = createTableWithEmptyPostingColumn(hasRebuildMarker);
+            if (keyFileLength >= 0) {
+                // Zero bytes after the length cut: no header
+                try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(new File(partDir, listFiles(partDir, "q.pk")[0]), "rw")) {
+                    file.setLength(0);
+                    file.setLength(keyFileLength);
+                }
+            }
+            final TableToken token = engine.verifyTableName("t");
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+            }
+            assertEmptyPostingColumnRestored(partDir);
+        });
+    }
+
+    // The first restore fails to remove a file whose name ends in failingSuffix; the repeated restore removes it
+    private void testCheckpointRestoreRemovesPostingIndexOfColumnWithNoRowsFailure(
+            String failingSuffix,
+            String expectedError
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            final File partDir = createTableWithEmptyPostingColumn(true);
+            final String[] keyAndMarkerFiles = listFiles(partDir, "q.pk");
+            final AtomicInteger failures = new AtomicInteger();
+            final FilesFacade failingFacade = new TestFilesFacadeImpl() {
+                @Override
+                public boolean removeQuiet(LPSZ name) {
+                    if (Utf8s.containsAscii(name, Files.SEPARATOR + "q" + failingSuffix)) {
+                        failures.incrementAndGet();
+                        return false;
+                    }
+                    return super.removeQuiet(name);
+                }
+            };
+            final CairoConfiguration failingConfig = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return failingFacade;
+                }
+            };
+            final TableToken token = engine.verifyTableName("t");
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(failingConfig)
+            ) {
+                try {
+                    restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+                    Assert.fail("expected the restore to fail");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+                    TestUtils.assertContains(e.getFlyweightMessage(), "2024-01-02");
+                }
+            }
+            Assert.assertEquals(1, failures.get());
+            // The .pk and the marker go last, so the repeated restore finds the column again
+            Assert.assertArrayEquals(keyAndMarkerFiles, listFiles(partDir, "q.pk"));
+
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+            }
+            assertEmptyPostingColumnRestored(partDir);
+        });
+    }
+
+    // Column q of the COMPOSITE day starts at the day's file extent E: ADD COLUMN sets that top, as does the first
+    // O3 write of q into the day when the day is not the last partition. The rows of q then sit at file rows past
+    // the live row count, and the copy lost the .pk of q. The last of them holds NULL, so the rebuild must index
+    // key 0 past the top too.
+    private void testCheckpointRestoreRebuildsPostingIndexMissingKeyFileOfColumnPastLiveRows(String indexType, boolean hasLaterDay) throws Exception {
+        assertMemoryLeak(() -> {
+            createCompositeIndexedDay("t", "", hasLaterDay);
+            execute("ALTER TABLE t ADD COLUMN q SYMBOL INDEX TYPE " + indexType);
+            drainWalQueue();
+            execute("""
+                    INSERT INTO t (v, s, ts, q) VALUES
+                    (900_001, 'k1', '2024-01-01T05:00:30', 'k'),
+                    (900_002, 'k2', '2024-01-01T05:01:30', 'k'),
+                    (900_003, 'k1', '2024-01-01T05:02:30', 'j'),
+                    (900_004, 'k2', '2024-01-01T05:03:30', NULL)
+                    """);
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("t");
+            final CompositeDayLayout day = readCompositeDayLayout(token);
+            assertColumnPastLiveRows(day);
+            engine.clear();
+            final String[] keyFiles = listFiles(day.dir(), "q.pk");
+            Assert.assertEquals(1, keyFiles.length);
+            Assert.assertTrue(new File(day.dir(), keyFiles[0]).delete());
+            restoreTableFiles(configuration, token);
+            Assert.assertArrayEquals(keyFiles, listFiles(day.dir(), "q.pk"));
+            assertQuery("SELECT v, ts FROM t WHERE q = 'k'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Index forward scan on: q")
+                    .returns(ROWS_OF_K);
+            assertQuery("SELECT v, ts FROM t WHERE q = 'j'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Index forward scan on: q")
+                    .returns("""
+                            v\tts
+                            900003\t2024-01-01T05:02:30.000000Z
+                            """);
+            // v 1..240, 800001..800010 and 810001..810010 below the top, 900004 past it, and 90000 on the later day
+            assertQuery("SELECT count(), sum(v) FROM t WHERE q IS NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Index forward scan on: q")
+                    .returns(hasLaterDay ? "count\tsum\n262\t17119034\n" : "count\tsum\n261\t17029034\n");
+            execute("INSERT INTO t (v, s, ts, q) VALUES (900_010, 'k1', '2024-01-01T06:00:30', 'k')");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("SELECT v, ts FROM t WHERE q = 'k'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns(ROWS_OF_K + "900010\t2024-01-01T06:00:30.000000Z\n");
+        });
+    }
+
+    // Column q, added to the COMPOSITE last day, starts at the day's file extent E and has no rows there, yet ADD
+    // COLUMN created its index files. The copy caught its .pk before the header was written. With hasLaterDay, a
+    // row of 2024-01-03 makes the write after the restore O3 into the day.
+    private void testCheckpointRestoreRemovesPostingIndexOfCompositeColumnWithNoRows(String indexType, boolean hasLaterDay) throws Exception {
+        assertMemoryLeak(() -> {
+            createCompositeIndexedDay("t", "", false);
+            execute("ALTER TABLE t ADD COLUMN q SYMBOL INDEX TYPE " + indexType);
+            drainWalQueue();
+            if (hasLaterDay) {
+                execute("INSERT INTO t (v, s, ts, q) VALUES (90_000, 'k1', '2024-01-03T00:00:00.000000Z', 'x')");
+                drainWalQueue();
+            }
+            final TableToken token = engine.verifyTableName("t");
+            final CompositeDayLayout day = readCompositeDayLayout(token);
+            Assert.assertTrue(day.toString(), day.isComposite());
+            Assert.assertTrue("setup: q must start past the live rows, " + day, day.columnTopOfQ() > day.liveRows());
+            Assert.assertEquals("setup: q must have no file rows in the day, " + day, day.e(), day.columnTopOfQ());
+            engine.clear();
+            final String[] keyFiles = listFiles(day.dir(), "q.pk");
+            Assert.assertEquals(1, keyFiles.length);
+            Assert.assertTrue("setup: q must have a value file", listFiles(day.dir(), "q.pv").length > 0);
+            try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(new File(day.dir(), keyFiles[0]), "rw")) {
+                file.setLength(0);
+            }
+            restoreTableFiles(configuration, token);
+            Assert.assertArrayEquals(new String[0], listFiles(day.dir(), "q.p"));
+            // v 1..240, 800001..800010 and 810001..810010
+            final String nullCountAndSum = "count\tsum\n260\t16129030\n";
+            assertQuery("SELECT count(), sum(v) FROM t WHERE q IS NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(nullCountAndSum);
+            insertRowsOfQ();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("SELECT v, ts FROM t WHERE q = 'k'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Index forward scan on: q")
+                    .returns(ROWS_OF_K);
+            assertQuery("SELECT count(), sum(v) FROM t WHERE q IS NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(nullCountAndSum);
+        });
+    }
+
+    // The first restore fails on failingFile while it rebuilds the index of a partition that lost its value
+    // file, as a crash or an I/O error would stop it. The failure can leave an index that opens without
+    // error and misses rows; the repeated restore must rebuild it again.
+    private void testCheckpointRestoreRepeatsInterruptedPostingIndexRebuild(
+            boolean isParquet,
+            String failingFile,
+            String expectedError
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL INDEX TYPE POSTING INCLUDE(v), v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('a', 1, '2024-01-01'), (null, 2, '2024-01-01T01:00:00'), ('b', 3, '2024-01-02')");
+            if (isParquet) {
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            }
+            final TableToken token = engine.verifyTableName("t");
+            final File partDir;
+            try (TableReader reader = engine.getReader(token); Path partitionPath = new Path().of(configuration.getDbRoot()).concat(token)) {
+                TableUtils.setPathForNativePartition(partitionPath, reader.getMetadata().getTimestampType(), PartitionBy.DAY,
+                        reader.getTxFile().getPartitionTimestampByIndex(0), reader.getTxFile().getPartitionNameTxn(0));
+                partDir = new File(partitionPath.toString());
+            }
+            engine.clear();
+            Assert.assertTrue(new File(partDir, "s.pv.0").delete());
+            final File markerFile = new File(partDir, "s.pk.rebuild");
+
+            // The marker is created before the rebuild starts; every other failure waits for the rebuild
+            // to remove the old .pk
+            final boolean isMarkerFailure = failingFile.endsWith(".rebuild");
+            // The restore checks the other partition on a parallel worker, which opens its own .pk while
+            // this one rebuilds; only the files of the partition under rebuild arm and fail
+            final String keyFileSuffix = Files.SEPARATOR + partDir.getName() + Files.SEPARATOR + "s.pk";
+            final String failingFileSuffix = Files.SEPARATOR + partDir.getName() + Files.SEPARATOR + failingFile;
+            final AtomicBoolean isArmed = new AtomicBoolean(isMarkerFailure);
+            final AtomicInteger failures = new AtomicInteger();
+            final FilesFacade failingFacade = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    return fails(name) ? -1 : super.openRO(name);
+                }
+
+                @Override
+                public long openRW(LPSZ name, int opts) {
+                    return fails(name) ? -1 : super.openRW(name, opts);
+                }
+
+                @Override
+                public boolean removeQuiet(LPSZ name) {
+                    if (Utf8s.endsWithAscii(name, keyFileSuffix)) {
+                        isArmed.set(true);
+                    }
+                    return super.removeQuiet(name);
+                }
+
+                @Override
+                public boolean touch(LPSZ name) {
+                    return !fails(name) && super.touch(name);
+                }
+
+                private boolean fails(LPSZ name) {
+                    if (isArmed.get() && Utf8s.endsWithAscii(name, failingFileSuffix)) {
+                        failures.incrementAndGet();
+                        return true;
+                    }
+                    return false;
+                }
+            };
+            final CairoConfiguration failingConfig = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return failingFacade;
+                }
+            };
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(failingConfig)
+            ) {
+                try {
+                    restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+                    Assert.fail("expected the rebuild to fail");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+                    TestUtils.assertContains(e.getFlyweightMessage(), failingFile);
+                }
+            }
+            Assert.assertEquals(1, failures.get());
+            // A failed marker leaves the old index files alone; a failed rebuild leaves its marker
+            Assert.assertEquals(!isMarkerFailure, markerFile.exists());
+            Assert.assertEquals(!"s.pk".equals(failingFile), new File(partDir, "s.pk").exists());
+
+            // The repeated restore
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+            }
+            Assert.assertFalse(markerFile.exists());
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
+                    .noRandomAccess().expectSize().withPlanContaining("CoveringIndex on: s")
+                    .returns("count\tsum\n1\t1\n");
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s IS NULL")
+                    .noRandomAccess().expectSize().returns("count\tsum\n1\t2\n");
+            execute("INSERT INTO t VALUES ('a', 4, '2024-01-02T01:00:00')");
+            assertQuery("SELECT v FROM t WHERE s = 'a' ORDER BY v").expectSize().returns("v\n1\n4\n");
+        });
+    }
+
+    private void testCheckpointRestoreRebuildsPostingIndexNonPartitioned(boolean isKeyFileMissing) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT)");
+            execute("INSERT INTO t VALUES (1), (2)");
+            execute("ALTER TABLE t ADD COLUMN s SYMBOL INDEX TYPE POSTING");
+            execute("INSERT INTO t VALUES (3, 'a'), (4, null)");
+            final TableToken token = engine.verifyTableName("t");
+            engine.clear();
+            final File partDir = new File(new File(configuration.getDbRoot(), token.getDirName()), "default");
+            removePostingValueFiles(partDir);
+            if (isKeyFileMissing) {
+                Assert.assertEquals(1, removeFiles(partDir, "s.pk"));
+            }
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+            }
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s IS NULL")
+                    .noRandomAccess().expectSize().returns("count\tsum\n3\t7\n");
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
+                    .noRandomAccess().expectSize().returns("count\tsum\n1\t3\n");
+            execute("INSERT INTO t VALUES (5, 'a')");
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
+                    .noRandomAccess().expectSize().returns("count\tsum\n2\t8\n");
+        });
+    }
+
+    private void testCheckpointRestoreRebuildsPostingIndexValueFile(boolean isParquet, boolean isValueFileShort) throws Exception {
+        testCheckpointRestoreRebuildsPostingIndexValueFile(isParquet, isValueFileShort, false);
+    }
+
+    private void testCheckpointRestoreRebuildsPostingIndexValueFile(boolean isParquet, boolean isValueFileShort, boolean isKeyFileMissing) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL INDEX TYPE POSTING INCLUDE(v), v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('a', 1, '2024-01-01'), (null, 2, '2024-01-01T01:00:00'), ('b', 3, '2024-01-02')");
+            if (isParquet) {
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            }
+            final TableToken token = engine.verifyTableName("t");
+            final File partDir;
+            try (TableReader reader = engine.getReader(token); Path partitionPath = new Path().of(configuration.getDbRoot()).concat(token)) {
+                TableUtils.setPathForNativePartition(partitionPath, reader.getMetadata().getTimestampType(), PartitionBy.DAY,
+                        reader.getTxFile().getPartitionTimestampByIndex(0), reader.getTxFile().getPartitionNameTxn(0));
+                partDir = new File(partitionPath.toString());
+            }
+            engine.clear();
+            final File valueFile = new File(partDir, "s.pv.0");
+            Assert.assertTrue(valueFile.exists());
+            if (isValueFileShort) {
+                try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(valueFile, "rw")) {
+                    file.setLength(1);
+                }
+            } else {
+                Assert.assertTrue(valueFile.delete());
+            }
+            final File keyFile = new File(partDir, "s.pk");
+            if (isKeyFileMissing) {
+                Assert.assertTrue(keyFile.delete());
+            }
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
+            }
+            Assert.assertTrue(keyFile.exists());
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s = 'a'")
+                    .noRandomAccess().expectSize().withPlanContaining("CoveringIndex on: s").returns("count\tsum\n1\t1\n");
+            assertQuery("SELECT count(), sum(v) FROM t WHERE s IS NULL")
+                    .noRandomAccess().expectSize().returns("count\tsum\n1\t2\n");
+            execute("INSERT INTO t VALUES ('a', 4, '2024-01-02T01:00:00')");
+            assertQuery("SELECT v FROM t WHERE s = 'a' ORDER BY v").expectSize().returns("v\n1\n4\n");
+        });
     }
 
     private void testCheckpointRecoveryTornKeyEntry(boolean rebuildColumnIndexes) throws Exception {
@@ -6204,6 +9139,12 @@ public class CheckpointTest extends AbstractCairoTest {
     private record CheckpointReleaseEvent(long timestampMicros, CharSequenceLongHashMap tableDirNamesToSeqTxn) {
     }
 
+    // A partition: its live row count, the furthest file row a live piece reaches (liveFileExtent), the furthest file
+    // row it ever held (e), the file row where its column q starts, and its directory
+    private record CompositeDayLayout(boolean isComposite, long liveRows, long liveFileExtent, long e,
+                                      long columnTopOfQ, File dir) {
+    }
+
     /**
      * Snapshot of a bitmap index file contents for testing purposes.
      * Reads the .k and .v files and extracts all key entries with their row IDs.
@@ -6429,6 +9370,39 @@ public class CheckpointTest extends AbstractCairoTest {
         }
     }
 
+    // While armed, fails the open of one file, or its creation with touch().
+    private static class IndexFileFailingFacade extends TestFilesFacadeImpl {
+        private volatile Utf8String failingFile;
+        private volatile boolean isTouchFailing;
+
+        @Override
+        public long openRW(LPSZ name, int opts) {
+            final Utf8String file = failingFile;
+            if (file != null && !isTouchFailing && Utf8s.endsWith(name, file)) {
+                return -1;
+            }
+            return super.openRW(name, opts);
+        }
+
+        @Override
+        public boolean touch(LPSZ path) {
+            final Utf8String file = failingFile;
+            if (file != null && isTouchFailing && Utf8s.endsWith(path, file)) {
+                return false;
+            }
+            return super.touch(path);
+        }
+
+        private void arm(String file, boolean isTouchFailing) {
+            this.isTouchFailing = isTouchFailing;
+            failingFile = new Utf8String(file);
+        }
+
+        private void disarm() {
+            failingFile = null;
+        }
+    }
+
     private static class TestFilesFacade extends TestFilesFacadeImpl {
 
         // Names the dir each fd was opened for, while isSyncfsForced records syncfs targets.
@@ -6439,6 +9413,8 @@ public class CheckpointTest extends AbstractCairoTest {
         boolean errorOnSync = false;
         boolean errorOnSyncfs = false;
         boolean errorOnTriggerFileRemoval = false;
+        // Fails the opening for writing of this file, while set.
+        volatile Utf8String failingOpenRwFile;
         // Reports every entry the volume flush lists as of unknown type, as a file system without entry types does.
         boolean isEntryTypeUnknown = false;
         // Takes the syncfs(2) path on any OS, and records the dir behind every syncfs call.
@@ -6503,6 +9479,15 @@ public class CheckpointTest extends AbstractCairoTest {
         }
 
         @Override
+        public long openRW(LPSZ name, int opts) {
+            final Utf8String file = failingOpenRwFile;
+            if (file != null && Utf8s.equals(file, name)) {
+                return -1;
+            }
+            return super.openRW(name, opts);
+        }
+
+        @Override
         public int sync() {
             if (!errorOnSync && !isWindowsSyncSimulated) {
                 return super.sync();
@@ -6527,6 +9512,7 @@ public class CheckpointTest extends AbstractCairoTest {
             errorOnTriggerFileRemoval = false;
             errorOnRegistryFileRemoval = false;
             errorOnRegistryFileCopy = false;
+            failingOpenRwFile = null;
             isEntryTypeUnknown = false;
             isSyncfsForced = false;
             isWindowsSyncSimulated = false;

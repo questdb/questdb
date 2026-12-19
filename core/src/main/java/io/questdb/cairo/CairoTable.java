@@ -36,6 +36,9 @@ public class CairoTable implements Sinkable {
     public final IntList columnOrderList;
     public final ObjList<CairoColumn> columns;
     private boolean dedup;
+    private int dedupMode = TableUtils.DEDUP_MODE_UPSERT;
+    private long expiryCleanupIntervalMicros;
+    private String expiryPredicate;
     private boolean hasParquetPartitions;
     private int matViewRefreshLimitHoursOrMonths;
     private int matViewTimerInterval;
@@ -74,9 +77,13 @@ public class CairoTable implements Sinkable {
         o3MaxLag = fromTab.getO3MaxLag();
         timestampIndex = fromTab.getTimestampIndex();
         ttlHoursOrMonths = fromTab.getTtlHoursOrMonths();
+        expiryPredicate = fromTab.getExpiryPredicate();
+        expiryCleanupIntervalMicros = fromTab.getExpiryCleanupIntervalMicros();
+        // A rename changes neither the predicate nor the columns, so the memoized derivations stay valid.
         tableFormat = fromTab.getTableFormat();
         softLink = fromTab.isSoftLink();
         dedup = fromTab.hasDedup();
+        dedupMode = fromTab.getDedupMode();
         hasParquetPartitions = fromTab.hasParquetPartitions();
         matViewRefreshLimitHoursOrMonths = fromTab.getMatViewRefreshLimitHoursOrMonths();
         matViewTimerStart = fromTab.getMatViewTimerStart();
@@ -105,8 +112,24 @@ public class CairoTable implements Sinkable {
         return columns.getQuiet(position);
     }
 
+    /**
+     * Returns the dedup mode, {@link TableUtils#DEDUP_MODE_UPSERT} or {@link TableUtils#DEDUP_MODE_SKIP}.
+     * It applies only when {@link #hasDedup()} is true.
+     */
+    public int getDedupMode() {
+        return dedupMode;
+    }
+
     public String getDirectoryName() {
         return token.getDirName();
+    }
+
+    public long getExpiryCleanupIntervalMicros() {
+        return expiryCleanupIntervalMicros;
+    }
+
+    public String getExpiryPredicate() {
+        return expiryPredicate;
     }
 
     public int getId() {
@@ -205,6 +228,15 @@ public class CairoTable implements Sinkable {
 
     public void setDedupFlag(boolean dedup) {
         this.dedup = dedup;
+    }
+
+    public void setDedupMode(int dedupMode) {
+        this.dedupMode = dedupMode;
+    }
+
+    public void setExpiry(String expiryPredicate, long expiryCleanupIntervalMicros) {
+        this.expiryPredicate = expiryPredicate;
+        this.expiryCleanupIntervalMicros = expiryCleanupIntervalMicros;
     }
 
     public void setHasParquetPartitions(boolean hasParquetPartitions) {

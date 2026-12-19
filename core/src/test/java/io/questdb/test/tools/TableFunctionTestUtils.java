@@ -50,7 +50,7 @@ import org.junit.Assert;
  * <p>
  * This is the fixture for the cursor-factory OWNERSHIP tests: the optimiser instantiates a table
  * function while parsing the FROM clause and holds it in flight until code generation takes it over
- * ({@code SqlCodeGenerator#generateFunctionQuery}), so every compile path that throws in between has to
+ * ({@code TableFunctionSources#takeFactory}), so every compile path that throws in between has to
  * close it exactly once -- a miss leaks, a double close is a use-after-free. The counter deliberately
  * counts every {@code close()} call rather than every effective release, because the guard in
  * {@code AbstractRecordCursorFactory} swallows repeated closes and would hide the double close these
@@ -59,6 +59,9 @@ import org.junit.Assert;
  * A function registered with a close failure hands out factories that throw it from every
  * {@code close()}, after they counted the call and closed what they wrap. That is the fixture for the
  * cleanup paths that have to carry on, and report, when a close fails.
+ * <p>
+ * The factories also count their {@code getCursor()} calls, for tests that check whether a factory a
+ * compile created ran.
  */
 public final class TableFunctionTestUtils {
 
@@ -118,6 +121,38 @@ public final class TableFunctionTestUtils {
         engine.getFunctionFactoryCache().getFactories().put(functionName, descriptors);
     }
 
+    /**
+     * Registers {@code pass_cursor(C)}, a table function that returns the rows of its cursor argument, a sub-query
+     * binding compiles.
+     */
+    public static void registerPassCursor(CairoEngine engine) throws SqlException {
+        final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
+        descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+            @Override
+            public String getSignature() {
+                return "pass_cursor(C)";
+            }
+
+            @Override
+            public boolean isCursor() {
+                return true;
+            }
+
+            @Override
+            public Function newInstance(
+                    int position,
+                    ObjList<Function> args,
+                    IntList argPositions,
+                    CairoConfiguration configuration,
+                    SqlExecutionContext executionContext
+            ) {
+                return args.getQuick(0);
+            }
+        }));
+        Assert.assertNull(engine.getFunctionFactoryCache().getFactories().get("pass_cursor"));
+        engine.getFunctionFactoryCache().getFactories().put("pass_cursor", descriptors);
+    }
+
     public static void unregister(CairoEngine engine, String functionName) {
         engine.getFunctionFactoryCache().getFactories().remove(functionName);
     }
@@ -126,6 +161,7 @@ public final class TableFunctionTestUtils {
         private final @Nullable RuntimeException closeFailure;
         private final RecordCursorFactory delegate;
         private int closeCount;
+        private int cursorCount;
 
         private CloseCountingRecordCursorFactory(RecordCursorFactory delegate, @Nullable RuntimeException closeFailure) {
             this.delegate = delegate;
@@ -147,7 +183,12 @@ public final class TableFunctionTestUtils {
 
         @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+            cursorCount++;
             return delegate.getCursor(executionContext);
+        }
+
+        public int getCursorCount() {
+            return cursorCount;
         }
 
         @Override

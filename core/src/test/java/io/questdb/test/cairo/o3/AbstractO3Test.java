@@ -55,6 +55,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.TestTimestampType;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.griffin.CustomisableRunnable;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -79,6 +80,7 @@ public class AbstractO3Test extends AbstractTest {
     protected static long cairoCommitLatency = 30_000_000;
     protected static int commitMode = CommitMode.NOSYNC;
     protected static int dataAppendPageSize = -1;
+    protected static boolean isO3PartitionMergeAppendEnabled = true;
     protected static boolean mixedIOEnabled;
     protected static boolean mixedIOEnabledFFDefault;
     protected static int o3ColumnMemorySize = -1;
@@ -116,9 +118,15 @@ public class AbstractO3Test extends AbstractTest {
         super.setUp();
         mixedIOEnabledFFDefault = TestFilesFacadeImpl.INSTANCE.allowMixedIO(root);
         mixedIOEnabled = mixedIOEnabledFFDefault;
+        isO3PartitionMergeAppendEnabled = true;
         copier = null;
         Metrics.ENABLED.clear();
         defaultSymbolIndexType = rnd.nextBoolean() ? IndexType.BITMAP : IndexType.POSTING;
+        // These tests pin NOSYNC rather than the suite's mode, but a fuzz test class runs under its own draw.
+        final String fuzzCommitMode = Overrides.getFuzzCommitMode();
+        if (fuzzCommitMode != null) {
+            commitMode = CommitMode.fromString(fuzzCommitMode);
+        }
     }
 
     @After
@@ -401,6 +409,11 @@ public class AbstractO3Test extends AbstractTest {
                     }
 
                     @Override
+                    public boolean isO3PartitionMergeAppendEnabled() {
+                        return isO3PartitionMergeAppendEnabled;
+                    }
+
+                    @Override
                     public boolean isPartitionEncoderParquetStatisticsEnabled() {
                         return isParquetStatisticsEnabled();
                     }
@@ -497,6 +510,11 @@ public class AbstractO3Test extends AbstractTest {
                     @Override
                     public CharSequence getSqlCopyInputRoot() {
                         return root;
+                    }
+
+                    @Override
+                    public boolean isO3PartitionMergeAppendEnabled() {
+                        return isO3PartitionMergeAppendEnabled;
                     }
 
                     @Override

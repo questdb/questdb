@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -136,6 +137,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         }
     }
 
+    @Override
     public void await() {
         // Nothing to do if no frames were queued.
         if (queuedCount == 0) {
@@ -143,19 +145,19 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         }
         // Wait for all queued frames to complete.
         final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
-        final boolean canPark = dispatcher != null && isFiberSuspendable();
+        final boolean isFiberSuspendable = isFiberSuspendable();
+        final boolean canPark = dispatcher != null && isFiberSuspendable;
         while (true) {
             final long observedProgress = canPark ? getProgressVersion() : 0;
-            final long observedGlobalProgress = canPark ? dispatcher.getProgressVersion() : 0;
             if (doneLatch.done(queuedCount)) {
                 break;
             }
             if (stealWork()) {
                 workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
             } else if (canPark) {
-                awaitProgress(dispatcher, observedProgress, observedGlobalProgress, true);
+                awaitProgress(dispatcher, observedProgress, true);
             } else {
-                Os.pause();
+                yieldOrPause(isFiberSuspendable);
             }
         }
     }
@@ -253,7 +255,8 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         // Phase 1: Dispatch all frames.
         // The try/finally ensures queuedCount is set even if reduceLocally() throws,
         // so that await() in close() properly drains in-flight tasks.
-        final boolean canPark = dispatcher != null && isFiberSuspendable();
+        final boolean isFiberSuspendable = isFiberSuspendable();
+        final boolean canPark = dispatcher != null && isFiberSuspendable;
         boolean hasPublication = dispatcher == null || dispatcher.tryAcquirePublication();
         try {
             if (!hasPublication) {
@@ -285,7 +288,9 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                             }
                         }
                         final long observedProgress = canPark ? getProgressVersion() : 0;
-                        final long observedGlobalProgress = canPark ? dispatcher.getProgressVersion() : 0;
+                        final long observedSlotProgress = canPark
+                                ? dispatcher.getRingProgressVersion(dispatcher.getUnorderedRing())
+                                : 0;
                         final long cursor;
                         cursor = reducePubSeq.next();
                         if (cursor > -1) {
@@ -312,8 +317,9 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                                         awaitProgress(
                                                 dispatcher,
                                                 observedProgress,
-                                                observedGlobalProgress,
-                                                false
+                                                observedSlotProgress,
+                                                false,
+                                                dispatcher.getUnorderedRing()
                                         );
                                         continue;
                                     }
@@ -327,6 +333,8 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                             if (workStealingStrategy.shouldSteal(localCount)) {
                                 if (stealWork()) {
                                     workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
+                                } else if (isFiberSuspendable) {
+                                    yieldOrPause(true);
                                 }
                                 continue;
                             }
@@ -351,7 +359,6 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         final SqlExecutionCircuitBreaker circuitBreaker = sqlExecutionContext.getCircuitBreaker();
         while (true) {
             final long observedProgress = canPark ? getProgressVersion() : 0;
-            final long observedGlobalProgress = canPark ? dispatcher.getProgressVersion() : 0;
             if (doneLatch.done(queued)) {
                 break;
             }
@@ -366,9 +373,9 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             if (stealWork()) {
                 workStealCircuitBreaker.init(circuitBreaker);
             } else if (canPark) {
-                awaitProgress(dispatcher, observedProgress, observedGlobalProgress, false);
+                awaitProgress(dispatcher, observedProgress, false);
             } else {
-                Os.pause();
+                yieldOrPause(isFiberSuspendable);
             }
         }
 
@@ -376,16 +383,15 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         // to complete to avoid data races with setError().
         while (true) {
             final long observedProgress = canPark ? getProgressVersion() : 0;
-            final long observedGlobalProgress = canPark ? dispatcher.getProgressVersion() : 0;
             if (doneLatch.done(queued)) {
                 break;
             }
             if (stealWork()) {
                 workStealCircuitBreaker.init(circuitBreaker);
             } else if (canPark) {
-                awaitProgress(dispatcher, observedProgress, observedGlobalProgress, true);
+                awaitProgress(dispatcher, observedProgress, true);
             } else {
-                Os.pause();
+                yieldOrPause(isFiberSuspendable);
             }
         }
 
@@ -417,11 +423,21 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     }
 
     /**
-     * Rows of the frame, or, while a round runs, of the round's task with this index.
+     * Rows of the frame, or, while a round runs, of the round's task with this index. A frame's
+     * value is its declared row span: an upper bound on the rows it yields once decoded, and
+     * the exact count when {@link #isFrameRowCountExact(int)}. Scheduling and buffer sizing
+     * may use it as is; loops over decoded columns must use {@link PageFrameMemory#getRowCount()}.
      */
     public long getFrameRowCount(int frameIndex) {
         final LongList roundTaskRowCounts = this.roundTaskRowCounts;
         return roundTaskRowCounts != null ? roundTaskRowCounts.getQuick(frameIndex) : frameRowCounts.getQuick(frameIndex);
+    }
+
+    /**
+     * Lower bound on the rows the frame yields once decoded; see {@link PageFrame#getRowCountLo()}.
+     */
+    public long getFrameRowCountLo(int frameIndex) {
+        return frameAddressCache.getFrameRowCountLo(frameIndex);
     }
 
     public long getId() {
@@ -468,6 +484,14 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         return workStealingStrategy;
     }
 
+    /**
+     * Whether {@link #getFrameRowCount(int)} is the frame's exact decoded row count; see
+     * {@link PageFrame#isExactRowCount()}.
+     */
+    public boolean isFrameRowCountExact(int frameIndex) {
+        return frameAddressCache.isFrameRowCountExact(frameIndex);
+    }
+
     @Override
     public boolean isUninterruptible() {
         return isUninterruptible;
@@ -490,7 +514,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         try {
             assert frameCursor == null;
             frameCursor = base.getPageFrameCursor(executionContext, order);
-            frameAddressCache.of(base.getMetadata(), frameCursor.getColumnMapping(), frameCursor.isExternal());
+            frameAddressCache.of(base.getMetadata(), frameCursor);
 
             id = ID_SEQ.incrementAndGet();
             resetCancellation();
@@ -500,11 +524,14 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             errorState.clear();
 
             atom.init(frameCursor, executionContext);
+            registerExecutionResources(executionContext);
         } catch (TableReferenceOutOfDateException e) {
+            unregisterExecutionResources();
             frameCursor = Misc.freeIfCloseable(frameCursor);
             throw e;
         } catch (Throwable th) {
             LOG.error().$("could not initialize unordered page frame sequence [error=").$(th).I$();
+            unregisterExecutionResources();
             frameCursor = Misc.free(frameCursor);
             throw th;
         }
@@ -521,6 +548,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     public void reset() {
         // reset() must be called only if there are no tasks in progress for this page frame sequence
         assert queuedCount == 0 || doneLatch.done(queuedCount);
+        unregisterExecutionResources();
 
         frameCount = 0;
         queuedCount = 0;
@@ -570,12 +598,22 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     }
 
     /**
-     * Stores the first error from a worker thread. Thread-safe (synchronized).
+     * Records a reducer failure and cancels the sequence if the failure is reportable.
+     * Reducers holding a per-worker slot call this before releasing the slot so that no
+     * subsequent frame can acquire the slot while the sequence still appears active.
+     */
+    public void onReducerError(Throwable th) {
+        if (isReducerFailureReportable(th)) {
+            setError(th);
+        }
+    }
+
+    /**
+     * Stores the first error from a worker thread and cancels the sequence. Thread-safe.
      */
     public void setError(Throwable th) {
-        if (errorState.setError(th)) {
-            cancelOnReducerError(th);
-        }
+        errorState.setError(th);
+        cancelOnReducerError(th);
     }
 
     boolean isDoneAfterTailSpin() {
@@ -654,8 +692,11 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         final long previousSupplementalCancellationSignalGeneration = isFiberSuspendable
                 ? SuspensionScope.getSupplementalCancellationSignalGeneration()
                 : CancellationBinding.NO_GENERATION;
+        final CancellationBinding.Source previousCancellationSource = isFiberSuspendable
+                ? SuspensionScope.getCancellationSource()
+                : null;
         if (isFiberSuspendable) {
-            enterReducerCancellationScope();
+            enterReducerCancellationScope(true);
         }
         try {
             if (isActive()) {
@@ -670,14 +711,14 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             }
         } catch (Throwable th) {
             if (isReducerFailureReportable(th)) {
+                // Record the error and cancel before logging so other workers stop immediately.
+                setError(th);
                 LOG.error()
                         .$("local reduce error [error=").$(th)
                         .$(", id=").$(id)
                         .$(", frameIndex=").$(frameIndex)
                         .$(", frameCount=").$(frameCount)
                         .I$();
-                // Record the error so dispatchAndAwait applies the same normalization as queued reducers.
-                setError(th);
             }
         } finally {
             if (isFiberSuspendable) {
@@ -689,6 +730,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                         previousSupplementalCancellationSignal,
                         previousSupplementalCancellationSignalGeneration
                 );
+                SuspensionScope.enterCancellationSource(previousCancellationSource);
             } else {
                 SuspensionScope.restoreMode(suspensionScope, previousMode);
             }

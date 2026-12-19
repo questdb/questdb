@@ -27,6 +27,8 @@ package io.questdb.test.griffin;
 import io.questdb.griffin.ExpressionParser;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.std.Chars;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.StringSink;
@@ -170,6 +172,45 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBetweenFollowedBySubquery() throws Exception {
+        final String where = "SELECT x FROM long_sequence(5) WHERE ";
+        final String one = "(SELECT count() FROM long_sequence(1))";
+        final String[][] cases = {
+                {"(x BETWEEN 1 AND 3 OR x < 0) AND x > " + one, "x\n2\n3\n"},
+                {"x > " + one + " AND (x BETWEEN 1 AND 3 OR x < 0)", "x\n2\n3\n"},
+                {"((x BETWEEN 1 AND 4) OR x < 0) AND (x > " + one + ")", "x\n2\n3\n4\n"},
+                {"length(concat(x BETWEEN 2 AND 4)) = 4 AND x > " + one, "x\n2\n3\n4\n"},
+                {"CAST(x BETWEEN 2 AND 4 AS INT) = 1 AND x > " + one, "x\n2\n3\n4\n"},
+                {"CASE WHEN x BETWEEN 2 AND 4 THEN 1 ELSE 0 END = 1 AND x > " + one, "x\n2\n3\n4\n"},
+                {"x BETWEEN 1 AND 4 AND (x BETWEEN 2 AND 5 OR x < 0) AND x > " + one, "x\n2\n3\n4\n"},
+                {"(x BETWEEN 1 AND 4) AND (x BETWEEN 2 AND 5) AND x < (SELECT count() + 3 FROM long_sequence(1))", "x\n2\n3\n"},
+                {"x::TIMESTAMP BETWEEN (SELECT 1::TIMESTAMP) AND (SELECT 3::TIMESTAMP)", "x\n1\n2\n3\n"},
+                {"(x BETWEEN 1 AND 3 OR x < 0) AND x > (DECLARE @a := 1 SELECT @a)", "x\n2\n3\n"},
+                {"x > (DECLARE @a := 1 SELECT @a) AND x BETWEEN 1 AND 4", "x\n2\n3\n4\n"},
+        };
+        for (String[] c : cases) {
+            assertQuery(where + c[0]).returns(c[1]);
+        }
+    }
+
+    @Test
+    public void testBetweenOperandSelectOrDeclare() {
+        assertFail("x between 1 and select 10", 16, "constant expected");
+        assertFail("x between declare @a := 1 and 10", 10, "constant expected");
+        assertFail("x between 1 and 3 and y between select and 10", 32, "constant expected");
+        assertFail("(x between 1 and 3) and y between 1 and select 10", 40, "constant expected");
+        assertFail("x between (y between 1 and 2) and select 10", 13, "between statements cannot be nested");
+    }
+
+    @Test
+    public void testBetweenInArrayIndexFollowedBySubquery() throws SqlException {
+        // the BETWEEN ends with the brackets of the index, so the subquery after them is no operand of it
+        x("a b 1 2 between []  (select-choose c from (t)) =", "a[b between 1 and 2] = (select c from t)");
+        x("b 1 2 between ARRAY  (select-choose c from (t)) =", "ARRAY[b between 1 and 2] = (select c from t)");
+        assertFail("a[b between 1 and select c from t]", 18, "constant expected");
+    }
+
+    @Test
     public void testBinaryMinus() throws Exception {
         x("4 c -", "4-c");
     }
@@ -217,9 +258,9 @@ public class ExpressionParserTest extends AbstractCairoTest {
 
         // Unicode brackets (if parser somehow accepts them)
         assertQuery("select null::double【】")
-                .fails(13, "invalid constant: double【】");
+                .fails(13, "unsupported cast");
         assertQuery("select null::int〔〕")
-                .fails(13, "invalid constant: int〔〕");
+                .fails(13, "unsupported cast");
 
         // Extreme whitespace variations
         assertQuery("select null::double\t\t\t[]")
@@ -227,7 +268,7 @@ public class ExpressionParserTest extends AbstractCairoTest {
 
         // NBSP is NOT picked up by Character.isWhitespace()
         assertQuery("select null::int\u00A0[]")
-                .fails(13, "invalid constant: int []"); // Non-breaking space
+                .fails(13, "unsupported cast"); // Non-breaking space
         assertQuery("select null::varchar\u2003[]")
                 .fails(21, "array type requires no whitespace: expected 'varchar[]' but found 'varchar  []'"); // Em space
 
@@ -454,8 +495,42 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCaseKeywordAfterElse() {
+        // only END follows the ELSE value; THEN there used to turn the ELSE into a WHEN
+        assertFail("case when x then 1 else y then 2 end", 26, "'end' expected");
+        assertFail("case when x then 1 else 2 when y then 3 end", 26, "'end' expected");
+        assertFail("case when x then 1 else 2 else 3 end", 26, "'end' expected");
+        assertFail("case x when 1 then 'a' else 2 then 'b' end", 30, "'end' expected");
+        // a nested CASE has its own ELSE, and the outer one is still past its ELSE after it
+        assertFail("case when x then case when y then 1 else 2 then 3 end end", 43, "'end' expected");
+        assertFail("case when x then 1 else case when y then 2 end when z then 3 end", 47, "'end' expected");
+    }
+
+    @Test
     public void testCaseLikeSwitch() throws SqlException {
         x("x 1 'a' 2 'b' case", "case x when 1 then 'a' when 2 then 'b' end");
+    }
+
+    @Test
+    public void testCaseLikeSwitchFunctionOperand() throws SqlException {
+        // an operand that leaves nothing on the operator stack is still an operand
+        x("x abs 1 'a' 'b' case", "case abs(x) when 1 then 'a' else 'b' end");
+        x("x abs 1 'a' 'b' case", "case (abs(x)) when 1 then 'a' else 'b' end");
+        x("x 1 'a' case", "case (x) when 1 then 'a' end");
+        x("x int cast 1 'a' case", "case cast(x as int) when 1 then 'a' end");
+        x("x y f 1 'a' case", "case f(x, y) when 1 then 'a' end");
+        // a function call right after WHEN is still the searched form
+        x(" x abs 1 = 'a' case", "case when abs(x) = 1 then 'a' end");
+    }
+
+    @Test
+    public void testCaseLikeSwitchUnaryOperand() throws SqlException {
+        // '-' and '~' right after CASE are unary, as they are after WHEN, THEN and ELSE
+        x("x - 1 'a' case", "case -x when 1 then 'a' end");
+        x("5 - 1 'a' case", "case -5 when 1 then 'a' end");
+        x("x ~ 1 'a' case", "case ~x when 1 then 'a' end");
+        x("x - 1 + 1 'a' case", "case -x + 1 when 1 then 'a' end");
+        x("1 x - 2 'a' case -", "1 - case -x when 2 then 'a' end");
     }
 
     @Test
@@ -489,8 +564,11 @@ public class ExpressionParserTest extends AbstractCairoTest {
                 .fails(20, "missing arguments");
         assertQuery("select (x) + case when x > 1 then () else 2 end from long_sequence(1)")
                 .fails(37, "missing arguments");
+        assertQuery("select case when x > 1 then case when (x = 1) then 'a' else () end when x > 2 then 'b' end from long_sequence(1)")
+                .fails(63, "missing arguments");
+        // the stray 'x' is the first error
         assertQuery("select case when 1 x > 1 then case when (x = 1) then 'a' else () end when x > 2 then 'b' end from long_sequence(1)")
-                .fails(65, "missing arguments");
+                .fails(19, "'then' expected");
     }
 
     @Test
@@ -557,6 +635,13 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCaseMissingThenBeforeEnd() {
+        // END after a WHEN condition used to make the condition the ELSE value
+        assertFail("case when x then 1 when y end", 26, "'then' expected");
+        assertFail("case x when 1 then 'a' when 2 end", 30, "'then' expected");
+    }
+
+    @Test
     public void testCaseMissingWhen() {
         assertFail(
                 "case then x end",
@@ -606,6 +691,108 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCaseOperandEndsInBracketOrEnd() throws SqlException {
+        x("b true 'x' 'y' case", "case (b) when true then 'x' else 'y' end");
+        x("i 1 > false 'big' 'small' case", "case (i > 1) when false then 'big' else 'small' end");
+        x("i abs 1 'one' 'other' case", "case abs(i) when 1 then 'one' else 'other' end");
+        x("n 0 coalesce 0 'null' 'set' case", "case coalesce(n, 0) when 0 then 'null' else 'set' end");
+        x(" b true false case true 'x' 'y' case", "case case when b then true else false end when true then 'x' else 'y' end");
+        x("i 1 + 2 'two' case", "case (i) + 1 when 2 then 'two' end");
+    }
+
+    @Test
+    public void testCaseOperandInEmptyBrace() {
+        assertFail("case () when 1 then 2 end", 8, "missing arguments");
+        assertFail("1 + case (()) when 1 then 2 end", 14, "missing arguments");
+    }
+
+    @Test
+    public void testCaseOperandIsSubQuery() throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final ExpressionNode node = compiler.testParseExpression("case (select 1) when 1 then 'one' else 'other' end", QueryModel.FACTORY.newInstance());
+            sink.clear();
+            node.toSink(sink);
+            TestUtils.assertEquals("switch((select-virtual 1 1 from (long_sequence(1))), 1, 'one', 'other')", sink);
+        }
+    }
+
+    @Test
+    public void testCastToGeoHashRendersParsableText() throws SqlException {
+        final String[][] cases = {
+                {"x::geohash(5c)", "x::geohash(5c)"},
+                {"x::GEOHASH(30b)", "x::GEOHASH(30b)"},
+                {"cast('u33d8' as geohash(1c))", "'u33d8'::geohash(1c)"},
+                {"(x + 1)::geohash(60b)", "(x + 1)::geohash(60b)"},
+                {"x::geohash(5c)::string", "x::geohash(5c)::string"}
+        };
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            for (String[] c : cases) {
+                sink.clear();
+                compiler.parseExpression(c[0]).toSink(sink);
+                TestUtils.assertEquals(c[0], c[1], sink);
+                final String rendered = sink.toString();
+                sink.clear();
+                compiler.parseExpression(rendered).toSink(sink);
+                TestUtils.assertEquals(c[0], c[1], sink);
+            }
+        }
+    }
+
+    @Test
+    public void testSqlRenderingKeepsTheQuotesOfNames() throws SqlException {
+        // the expression, its SQL rendering, and its display rendering, which stays unquoted
+        final String[][] cases = {
+                {"x", "x", "x"},
+                {"\"x\"", "\"x\"", "x"},
+                {"\"l l\" + 1", "\"l l\" + 1", "l l + 1"},
+                {"ts::long + \"l[\"", "ts::long + \"l[\"", "ts::long + l["},
+                {"\"select\" = \"null\"", "\"select\" = \"null\"", "select = null"},
+                {"\"#u33d\" + \"@c\" + \"$1\" + \"1x\"", "\"#u33d\" + \"@c\" + \"$1\" + \"1x\"", "#u33d + @c + $1 + 1x"},
+                {"\"a.b\"", "\"a.b\"", "a.b"},
+                {"t.\"l l\"", "\"t\".\"l l\"", "t.l l"},
+                {"t.x", "\"t\".\"x\"", "t.x"},
+                {"\"my t\".x", "\"my t\".\"x\"", "my t.x"},
+                {"\"select\".\"null\"", "\"select\".\"null\"", "select.null"},
+                {"\"a.b\".x", "\"a.b\".\"x\"", "\"a.b\".x"},
+                {"a.b.x", "a.b.\"x\"", "a.b.x"},
+                {"f(\"a b\", x)", "f(\"a b\", x)", "f(a b, x)"},
+                {"\"a b\" in ('x', 'y')", "\"a b\" in ('x', 'y')", "a b in ('x', 'y')"},
+                {"\"a b\"::geohash(5c)", "\"a b\"::geohash(5c)", "a b::geohash(5c)"},
+                {"t.\"x.y\"", "t.\"x.y\"", "t.\"x.y\""},
+                {"(\"a b\" + 1) * 2", "(\"a b\" + 1) * 2", "(a b + 1) * 2"},
+                {"2 * (\"a b\" + 1)", "2 * (\"a b\" + 1)", "2 * (a b + 1)"},
+                {"(\"a b\" + 1)::long", "(\"a b\" + 1)::long", "(a b + 1)::long"},
+                {"\"a b\"[1]", "\"a b\"[1]", "a b[1]"},
+                {"ARRAY[\"a b\", 1]", "ARRAY[\"a b\", 1]", "ARRAY[a b, 1]"},
+                {"case when \"a b\" > 0 then \"c d\" end", "case when \"a b\" > 0 then \"c d\" end", "case when a b > 0 then c d end"},
+                {"case when \"a b\" > 0 then \"c d\" else \"e f\" end", "case when \"a b\" > 0 then \"c d\" else \"e f\" end", "case when a b > 0 then c d else e f end"},
+                {"case when \"a\" > 0 then 1 when \"b c\" > 0 then 2 end", "case when \"a\" > 0 then 1 when \"b c\" > 0 then 2 end", "case when a > 0 then 1 when b c > 0 then 2 end"},
+                {"(case when \"a b\" > 0 then 1 end)::long", "(case when \"a b\" > 0 then 1 end)::long", "(case when a b > 0 then 1 end)::long"},
+                {"(\"a b\" between 1 and 2)::string", "(\"a b\" between (1, 2))::string", "(a b between (1, 2))::string"},
+                {"ab(\"a b\", 1)", "ab(\"a b\", 1)", "ab(a b, 1)"}
+        };
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            for (String[] c : cases) {
+                final ExpressionNode node = compiler.parseExpression(c[0]);
+                sink.clear();
+                node.toSink(sink);
+                TestUtils.assertEquals(c[0], c[2], sink);
+                sink.clear();
+                node.toSqlSink(sink);
+                TestUtils.assertEquals(c[0], c[1], sink);
+                // the parse reuses the compiler's nodes and tokens, so the reparsed tree is compared by its renderings
+                final ExpressionNode reparsed = compiler.parseExpression(c[1]);
+                sink.clear();
+                reparsed.toSqlSink(sink);
+                TestUtils.assertEquals(c[0], c[1], sink);
+                sink.clear();
+                reparsed.toSink(sink);
+                TestUtils.assertEquals(c[0], c[2], sink);
+            }
+        }
+    }
+
+    @Test
     public void testCaseUnbalanced() {
         assertFail(
                 "case when x then y",
@@ -647,7 +834,7 @@ public class ExpressionParserTest extends AbstractCairoTest {
 
     @Test
     public void testCaseWithCast() throws SqlException {
-        x("1 int cast  1 'th1' 2 'th2' 0 case 5 * 1 +",
+        x("1 int cast 1 'th1' 2 'th2' 0 case 5 * 1 +",
                 "case (cast(1 as int))" +
                         " when 1" +
                         " then 'th1'" +
@@ -673,6 +860,37 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCaseWithDoublePrecisionCast() throws SqlException {
+        x(" x 0 > x double cast case", "case when x > 0 then cast(x as double precision) end");
+        x(" x double cast 0 > 1 case", "case when cast(x as double precision) > 0 then 1 end");
+    }
+
+    @Test
+    public void testCaseWithExtract() throws SqlException {
+        // WHEN condition
+        x(" day ts extract 5 > 'a' 'b' case", "case when extract(day from ts) > 5 then 'a' else 'b' end");
+        x(" day ts extract 1 - 7 % 5 6 in 'a' 'b' case",
+                "case when (extract(day from ts) - 1) % 7 in (5, 6) then 'a' else 'b' end");
+        // THEN and ELSE values
+        x(" x 0 > day ts extract year ts extract case", "case when x > 0 then extract(day from ts) else extract(year from ts) end");
+        // operand of the simple CASE
+        x("day ts extract 5 'a' case", "case extract(day from ts) when 5 then 'a' end");
+        // nested CASE
+        x(" x 0 >  hour ts extract 1 = 'a' case case",
+                "case when x > 0 then case when extract(hour from ts) = 1 then 'a' end end");
+        // quoted part
+        x(" 'day' ts extract 5 > 1 case", "case when extract('day' from ts) > 5 then 1 end");
+    }
+
+    @Test
+    public void testCaseWithExtractErrors() {
+        assertFail("case when extract(foo from ts) > 1 then 1 end", 18, "unsupported timestamp part: foo");
+        assertFail("case when extract(day from from ts) > 1 then 1 end", 27, "Unnecessary `from`. Typo?");
+        assertFail("case when extract(from ts) > 1 then 1 end", 18, "Huh? What would you like to extract?");
+        assertFail("case when extract(1+1 from ts) > 1 then 1 end", 20, "we expect timestamp part here");
+    }
+
+    @Test
     public void testCaseWithOuterBraces() throws SqlException {
         x("10  w1 1 + 10 = 'th1' w2 3 * 1 > 'th2' 0 case 1 + *",
                 "10*(case" +
@@ -682,6 +900,29 @@ public class ExpressionParserTest extends AbstractCairoTest {
                         " then 'th2'" +
                         " else 0" +
                         " end + 1)");
+    }
+
+    @Test
+    public void testCaseWithStrayWord() {
+        // a word after a completed operand inside CASE is not taken for a column; the error
+        // names the keywords the CASE takes at that point
+        assertFail("case x y when 1 then 2 end", 7, "'when' expected");
+        assertFail("case when x y then 1 end", 12, "'then' expected");
+        assertFail("case when x from y then 1 end", 12, "'then' expected");
+        assertFail("case when x then 1 y end", 19, "'when', 'else' or 'end' expected");
+        assertFail("case when x then 1 else 2 y", 26, "'end' expected");
+        assertFail("case when x then case when y then 1 z end end", 36, "'when', 'else' or 'end' expected");
+        // a stray word after an ELSE value asks for END, after a nested CASE and inside one
+        assertFail("case when x then 1 else case when y then 2 end z end", 47, "'end' expected");
+        assertFail("case when x then case when y then 1 else 2 z end end", 43, "'end' expected");
+        // inside a bracket the bracket's own rule applies
+        assertFail("case when f(x y) then 1 end", 14, "dangling literal");
+    }
+
+    @Test
+    public void testCaseWithTimestampWithTimeZoneCast() throws SqlException {
+        x(" x 0 > '2021-12-31 15:15:51.663+00:00' timestamp cast case",
+                "case when x > 0 then cast('2021-12-31 15:15:51.663+00:00' as timestamp with time zone) end");
     }
 
     @Test
@@ -810,13 +1051,13 @@ public class ExpressionParserTest extends AbstractCairoTest {
     public void testCastMissingType2() {
         assertFail("cast(1 as 1)",
                 10,
-                "unsupported cast"
+                "type definition is expected"
         );
     }
 
     @Test
     public void testCastMissingType3() {
-        assertFail("cast(1 as binary)",
+        assertFail("cast(1 as cursor)",
                 10,
                 "unsupported cast"
         );
@@ -858,6 +1099,64 @@ public class ExpressionParserTest extends AbstractCairoTest {
     @Test
     public void testCastSimple() throws SqlException {
         x("10 short cast", "cast(10 as short)");
+    }
+
+    @Test
+    public void testCastTargetMustBeTypeName() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("SELECT 1 :: abs(1)").fails(12, "type definition is expected");
+            assertQuery("SELECT 1 :: (1 + 2)").fails(12, "type definition is expected");
+            assertQuery("SELECT 1 :: (1, 2)").fails(12, "type definition is expected");
+            assertQuery("SELECT 1 :: (SELECT 1)").fails(12, "type definition is expected");
+            assertQuery("SELECT 1 :: now()").fails(12, "type definition is expected");
+            assertQuery("SELECT 1 :: 'int'").fails(12, "type definition is expected");
+            assertQuery("SELECT 1 :: 1").fails(12, "type definition is expected");
+            assertQuery("SELECT 1 :: true").fails(12, "type definition is expected");
+            assertQuery("SELECT 1 :: [1]").fails(12, "type definition is expected");
+            assertQuery("SELECT 1 :: x").fails(12, "unsupported cast");
+            assertQuery("SELECT 1 :: $1").fails(12, "unsupported cast");
+        });
+    }
+
+    @Test
+    public void testCastAsAcceptsPgTypeAliases() throws Exception {
+        assertQuery("""
+                SELECT CAST(1 AS float8) a, CAST(1 AS int4) b, CAST(1 AS int8) c, CAST(1 AS int2) d, CAST(1 AS float4) e,
+                CAST(1 AS float8[]) f, CAST(1 AS "int") g, CAST(1 / 3.0 AS float) h, (1 / 3.0)::float i, CAST('pg_class' AS regclass) j
+                """)
+                .expectSize()
+                .returns("""
+                        a\tb\tc\td\te\tf\tg\th\ti\tj
+                        1.0\t1\t1\t1\t1.0\t[1.0]\t1\t0.33333334\t0.3333333333333333\t1259
+                        """);
+    }
+
+    @Test
+    public void testCastTargetTypeNames() throws Exception {
+        assertQuery("""
+                SELECT 1::geohash(4c) g, 1::decimal(5, 2) d, 1::double precision p, 1::"int" i, 1::float8 f, '1'::numeric::decimal(5, 2) n
+                """)
+                .expectSize()
+                .returns("""
+                        g\td\tp\ti\tf\tn
+                        0001\t1.00\t1.0\t1\t1.0\t1.00
+                        """);
+    }
+
+    @Test
+    public void testCastToArrayType() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("SELECT 1::double[] a, 1::double[][] b, CAST(2 AS double[]) c")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc
+                            [1.0]\t[[1.0]]\t[2.0]
+                            """);
+            assertQuery("SELECT 1::int[]").fails(10, "unsupported array element type [type=INT]");
+            assertQuery("SELECT CAST(1 AS int[])").fails(17, "unsupported array element type [type=INT]");
+            assertQuery("SELECT null::long[][]").fails(13, "unsupported array element type [type=LONG]");
+        });
     }
 
     @Test
@@ -1533,6 +1832,34 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIsNullAfterTypedCastOrSubscript() throws Exception {
+        // IS follows any completed operand, including a cast to a parameterised or array type
+        // and a subscript
+        x("x decimal_18_3 :: NULL =", "x::decimal(18,3) IS NULL");
+        x("x decimal_18_3 :: NULL !=", "x::decimal(18,3) IS NOT NULL");
+        x("x geohash6c :: NULL =", "x::geohash(6c) IS NULL");
+        x("x 1 [] NULL !=", "x[1] IS NOT NULL");
+        x("x double[] :: NULL !=", "x::double[] IS NOT NULL");
+        assertFail("x::decimal(18,3) IS 1", 17, "IS must be followed by NULL, TRUE or FALSE");
+        assertFail("x[1] IS NOT 1", 5, "IS NOT must be followed by NULL, TRUE or FALSE");
+        assertQuery("""
+                SELECT
+                    x,
+                    (CASE WHEN x > 1 THEN x END)::DECIMAL(18, 3) IS NULL a,
+                    (CASE WHEN x > 1 THEN x END)::DECIMAL(18, 3) IS NOT NULL b,
+                    (CASE WHEN x > 1 THEN 'sp052w92' END)::GEOHASH(6c) IS NULL c,
+                    ARRAY[(CASE WHEN x > 1 THEN x END)::DOUBLE, 2.0][1] IS NULL d
+                FROM long_sequence(2)
+                """)
+                .expectSize()
+                .returns("""
+                        x\ta\tb\tc\td
+                        1\ttrue\tfalse\ttrue\ttrue
+                        2\tfalse\ttrue\tfalse\tfalse
+                        """);
+    }
+
+    @Test
     public void testIsTrue() throws SqlException {
         x("a True =", "a IS True");
         x("tab.a True =", "tab.a IS True");
@@ -1910,6 +2237,47 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testValueListAcceptedInListPositions() throws SqlException {
+        x("a b c in", "a in (b, c)");
+        x("1 2 f", "f(1, 2)");
+        x("a b c in not", "a not in (b, c)");
+    }
+
+    @Test
+    public void testValueListRejectedInScalarPositions() {
+        assertFail("1 + (2, 3)", 4, "value list is not allowed here");
+        assertFail("1 = (2, 3)", 4, "value list is not allowed here");
+        assertFail("case when (true, false) then 1 end", 10, "value list is not allowed here");
+        assertFail("1 + case when true then 1 else (2, 3) end", 31, "value list is not allowed here");
+        assertFail("v in (1, case when true then 1 else (2, 3) end)", 36, "value list is not allowed here");
+        assertFail("(2, 3) + 1", 0, "value list is not allowed here");
+        assertFail("a[(1, 2)]", 2, "value list is not allowed here");
+        assertFail("(2, 3)", 0, "value list is not allowed here");
+    }
+
+    @Test
+    public void testValueListRejectedInScalarStatements() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE k (v LONG)");
+            execute("INSERT INTO k VALUES (1), (2), (3)");
+            assertQuery("SELECT 1 + (2, 3)").noLeakCheck().fails(11, "value list is not allowed here");
+            assertQuery("SELECT 1 = (2, 3)").noLeakCheck().fails(11, "value list is not allowed here");
+            assertQuery("SELECT CASE WHEN (true, false) THEN 1 END").noLeakCheck().fails(17, "value list is not allowed here");
+            assertQuery("SELECT CASE WHEN (true, false) THEN 1 ELSE 0 END").noLeakCheck().fails(17, "value list is not allowed here");
+            assertQuery("SELECT 1 + CASE WHEN true THEN 1 ELSE (2, 3) END").noLeakCheck().fails(38, "value list is not allowed here");
+            assertQuery("SELECT v FROM k WHERE v IN (1, CASE WHEN true THEN 1 ELSE (2, 3) END)").noLeakCheck().fails(58, "value list is not allowed here");
+            assertQuery("SELECT 5 - (SELECT 1 = (2, 3))").noLeakCheck().fails(23, "value list is not allowed here");
+            assertQuery("SELECT (2, 3)").noLeakCheck().fails(7, "value list is not allowed here");
+            assertQuery("SELECT v, (v, 3) FROM k").noLeakCheck().fails(10, "value list is not allowed here");
+            assertQuery("SELECT v FROM k WHERE (v, 3)").noLeakCheck().fails(22, "value list is not allowed here");
+            assertQuery("SELECT v FROM k WHERE v IN (1, 3)").noLeakCheck().returns("v\n1\n3\n");
+            execute("CREATE TABLE j (v LONG, w LONG)");
+            execute("INSERT INTO j VALUES (1, 10), (2, 20)");
+            assertQuery("SELECT j.v, j2.w FROM j JOIN j j2 ON (v, w)").noLeakCheck().noRandomAccess().returns("v\tw\n1\t10\n2\t20\n");
+        });
+    }
+
+    @Test
     public void testWhacky() {
         assertFail("a-^b", 1, "too few arguments for '-' [found=1,expected=2]");
     }
@@ -2235,6 +2603,71 @@ public class ExpressionParserTest extends AbstractCairoTest {
         // Simple CASE expression with window function
         x("x 1 row_number over (partition by y) 0 case",
                 "case x when 1 then row_number() over (partition by y) else 0 end");
+    }
+
+    @Test
+    public void testWindowFunctionInWindowFrameBound() throws SqlException {
+        x(
+                "x sum over (order by ts rows between "
+                        + "y row_number over (partition by z order by ts) + preceding and current row)",
+                "sum(x) over (order by ts rows between "
+                        + "y + row_number() over (partition by z order by ts) preceding and current row)"
+        );
+    }
+
+    @Test
+    public void testWindowFunctionInWindowOrderBy() throws SqlException {
+        x(
+                "x sum over (order by y z row_number over (partition by a order by b) * + desc)",
+                "sum(x) over (order by y + z * row_number() over (partition by a order by b) desc)"
+        );
+    }
+
+    @Test
+    public void testWindowFunctionInWindowPartitionBy() throws SqlException {
+        x(
+                "x sum over (partition by a, b row_number over (partition by c order by d) +, e order by f)",
+                "sum(x) over (partition by a, b + row_number() over (partition by c order by d), e order by f)"
+        );
+    }
+
+    @Test
+    public void testWindowFunctionInWindowPartitionByManyLevels() throws SqlException {
+        final int levels = 16;
+        x(
+                "x sum over (partition by ".repeat(levels) + 'a' + ")".repeat(levels),
+                "sum(x) over (partition by ".repeat(levels) + 'a' + ")".repeat(levels)
+        );
+    }
+
+    @Test
+    public void testWindowFunctionInWindowPartitionByThreeLevels() throws SqlException {
+        x(
+                "x sum over (partition by a "
+                        + "y sum over (partition by b row_number over (partition by c order by d) +) +)",
+                "sum(x) over (partition by a "
+                        + "+ sum(y) over (partition by b + row_number() over (partition by c order by d)))"
+        );
+    }
+
+    @Test
+    public void testWindowFunctionInWindowSpecErrorsLeaveParserReusable() throws SqlException {
+        final String[][] failures = {
+                {"sum(x) over (partition by a + row_number() over (order by ), b)", "58", "Expression expected"},
+                {
+                        "sum(x) over (partition by a + row_number() over (partition by b",
+                        "62",
+                        "'order', ',' or ')' expected"
+                },
+                {"sum(x) over (partition by a + (row_number() over (partition by b order by c)", "30", "unbalanced ("}
+        };
+        for (String[] failure : failures) {
+            assertFail(failure[0], Integer.parseInt(failure[1]), failure[2]);
+            x(
+                    "x sum over (partition by a row_number over (partition by b order by c) +, d)",
+                    "sum(x) over (partition by a + row_number() over (partition by b order by c), d)"
+            );
+        }
     }
 
     @Test

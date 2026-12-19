@@ -33,6 +33,7 @@ import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.OrderedMap;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -45,6 +46,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 
@@ -84,7 +86,7 @@ public class DistinctTimeSeriesRecordCursorFactory extends AbstractRecordCursorF
                     recordSink
             );
         } catch (Throwable t) {
-            close();
+            Misc.free(this, t);
             throw t;
         }
     }
@@ -109,6 +111,11 @@ public class DistinctTimeSeriesRecordCursorFactory extends AbstractRecordCursorF
     @Override
     public int getScanDirection() {
         return base.getScanDirection();
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
     }
 
     @Override
@@ -146,6 +153,7 @@ public class DistinctTimeSeriesRecordCursorFactory extends AbstractRecordCursorF
         private long prevTimestamp;
         private Record record;
         private Record recordB;
+        private long recordBRowId;
 
         public DistinctTimeSeriesRecordCursor(int timestampIndex, Map dataMap, RecordSink recordSink) {
             this.timestampIndex = timestampIndex;
@@ -161,6 +169,13 @@ public class DistinctTimeSeriesRecordCursorFactory extends AbstractRecordCursorF
                 isOpen = false;
                 baseCursor = Misc.free(baseCursor);
                 Misc.free(dataMap);
+            }
+        }
+
+        @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            if (baseCursor != null) {
+                baseCursor.collectFrameMemoryPools(out);
             }
         }
 
@@ -216,6 +231,7 @@ public class DistinctTimeSeriesRecordCursorFactory extends AbstractRecordCursorF
             this.baseCursor = baseCursor;
             record = baseCursor.getRecord();
             recordB = baseCursor.getRecordB();
+            recordBRowId = -1;
             if (!isOpen) {
                 isOpen = true;
                 dataMap.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
@@ -235,6 +251,14 @@ public class DistinctTimeSeriesRecordCursorFactory extends AbstractRecordCursorF
         @Override
         public void recordAt(Record record, long atRowId) {
             baseCursor.recordAt(record, atRowId);
+            if (record == recordB) {
+                recordBRowId = atRowId;
+            }
+        }
+
+        @Override
+        public long resolveBaseRowId(long rowId) {
+            return baseCursor != null ? baseCursor.resolveBaseRowId(rowId) : rowId;
         }
 
         @Override
@@ -267,6 +291,9 @@ public class DistinctTimeSeriesRecordCursorFactory extends AbstractRecordCursorF
                 // and map should be empty
                 key.create();
                 prevRowId = -1;
+                if (recordBRowId != -1) {
+                    baseCursor.recordAt(recordB, recordBRowId);
+                }
             }
 
             key = dataMap.withKey();

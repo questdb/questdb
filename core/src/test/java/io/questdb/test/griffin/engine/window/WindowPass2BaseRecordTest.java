@@ -198,16 +198,16 @@ public class WindowPass2BaseRecordTest extends AbstractCairoTest {
                     (5::TIMESTAMP, 'a', NULL),
                     (6::TIMESTAMP, 'b', 6.0)
                     """);
-            // DOUBLE NULLs sort first in descending order. Pin that traversal independently
+            // DOUBLE NULLs sort last in descending order. Pin that traversal independently
             // of the window functions: uniform keeps ordinals 0, 3, 5; cadence keeps 0, 2, 4, 5.
             assertQuery("SELECT ts::LONG AS t, v FROM t ORDER BY v DESC, ts DESC").expectSize().returns("""
                     t\tv
-                    5\tnull
-                    2\tnull
                     6\t6.0
                     4\t4.0
                     3\t3.0
                     1\t1.0
+                    5\tnull
+                    2\tnull
                     """);
             assertPositioning(
                     """
@@ -218,12 +218,12 @@ public class WindowPass2BaseRecordTest extends AbstractCairoTest {
                     "uniform", false, false, 0,
                     """
                             ts\tv\tu\tc
-                            1970-01-01T00:00:00.000001Z\t1.0\ttrue\ttrue
-                            1970-01-01T00:00:00.000002Z\tnull\tfalse\tfalse
+                            1970-01-01T00:00:00.000001Z\t1.0\ttrue\tfalse
+                            1970-01-01T00:00:00.000002Z\tnull\ttrue\ttrue
                             1970-01-01T00:00:00.000003Z\t3.0\tfalse\ttrue
-                            1970-01-01T00:00:00.000004Z\t4.0\ttrue\tfalse
-                            1970-01-01T00:00:00.000005Z\tnull\ttrue\ttrue
-                            1970-01-01T00:00:00.000006Z\t6.0\tfalse\ttrue
+                            1970-01-01T00:00:00.000004Z\t4.0\tfalse\tfalse
+                            1970-01-01T00:00:00.000005Z\tnull\tfalse\ttrue
+                            1970-01-01T00:00:00.000006Z\t6.0\ttrue\ttrue
                             """
             );
         });

@@ -73,6 +73,7 @@ public class TableSequencerAPI implements QuietCloseable {
     private final int recreateDistressedSequencerAttempts;
     private final ConcurrentHashMap<SeqTxnTracker> seqTxnTrackers = new ConcurrentHashMap<>(false);
     private final BiFunction<CharSequence, Object, TableSequencerImpl> openSequencerInstanceLambda = this::openSequencerInstance;
+    private Runnable testNextTxnIfLastTxnBarrier;
     volatile boolean closed;
 
     public TableSequencerAPI(CairoEngine engine, CairoConfiguration configuration) {
@@ -341,10 +342,16 @@ public class TableSequencerAPI implements QuietCloseable {
         return seqTxnTrackers.get(tableDirName);
     }
 
+    /**
+     * Initialises the table's txn tracker from disk. Rows already in the WAL at startup were never
+     * added to the pending row count. A rescan after a failed apply must still count newer writes.
+     *
+     * @return true when the table has pending WAL transactions
+     */
     public boolean initTxnTracker(TableToken tableToken, long writerTxn, long seqTxn) {
-        SeqTxnTracker seqTxnTracker = getSeqTxnTracker(tableToken);
-        final boolean isSuspended = isSuspended(tableToken);
-        return seqTxnTracker.initTxns(writerTxn, seqTxn, isSuspended);
+        final SeqTxnTracker seqTxnTracker = getSeqTxnTracker(tableToken);
+        seqTxnTracker.initWalRowCountFloor(engine.getRecentWriteTracker(), tableToken, writerTxn, seqTxn);
+        return seqTxnTracker.initTxns(writerTxn, seqTxn, isSuspended(tableToken));
     }
 
     public boolean isSuspended(final TableToken tableToken) {
@@ -387,6 +394,28 @@ public class TableSequencerAPI implements QuietCloseable {
                     throw TableReferenceOutOfDateException.of(tableToken);
                 }
                 txn = tableSequencer.nextTxn(expectedSchemaVersion, walId, segmentId, segmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
+            } finally {
+                tableSequencer.unlockWrite();
+            }
+            return txn;
+        }
+    }
+
+    public long nextTxnIfLastTxn(final TableToken tableToken, long expectedLastTxn, int walId, long expectedSchemaVersion, int segmentId, int segmentTxn, long txnMinTimestamp, long txnMaxTimestamp, long txnRowCount) {
+        if (testNextTxnIfLastTxnBarrier != null) {
+            // WalWriter calls this only after it appended and synced the conditional event. Fire outside the
+            // sequencer lock so a test can deterministically sequence a competing producer in that interval.
+            final Runnable barrier = testNextTxnIfLastTxnBarrier;
+            testNextTxnIfLastTxnBarrier = null;
+            barrier.run();
+        }
+        try (TableSequencerImpl tableSequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
+            long txn;
+            try {
+                if (!tableSequencer.getTableToken().equals(tableToken)) {
+                    throw TableReferenceOutOfDateException.of(tableToken);
+                }
+                txn = tableSequencer.nextTxnIfLastTxn(expectedLastTxn, expectedSchemaVersion, walId, segmentId, segmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
             } finally {
                 tableSequencer.unlockWrite();
             }
@@ -588,8 +617,9 @@ public class TableSequencerAPI implements QuietCloseable {
                         if (writer.isEnrolledAdaptive() && engine.getResolvedCommitMode() == CommitMode.ADAPTIVE) {
                             tracker.setDurableEpochCompletionRequired(true);
                         }
+                        tracker.recordWalSkip(resumeFromTxn - 1);
                         // This _txn-only commit is serialized with other RESUMEs; it does not publish an epoch.
-                        writer.commitSeqTxn(resumeFromTxn - 1);
+                        writer.skipWalTransactions(resumeFromTxn - 1);
                     }
                 } finally {
                     sequencer.unlockWrite();
@@ -631,6 +661,19 @@ public class TableSequencerAPI implements QuietCloseable {
         }
     }
 
+    /**
+     * Discards cached WAL id batches on every currently cached sequencer without opening new
+     * sequencers from disk, so subsequent {@code getCurrentWalId()} and {@code getNextWalId()}
+     * calls observe the latest persisted watermark.
+     */
+    public void resyncWalIdGenerators() {
+        for (TableSequencerImpl sequencer : seqRegistry.values()) {
+            if (!sequencer.isClosed()) {
+                sequencer.resyncWalIdGenerator();
+            }
+        }
+    }
+
     @TestOnly
     public void setDistressed(TableToken tableToken) {
         try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
@@ -644,6 +687,11 @@ public class TableSequencerAPI implements QuietCloseable {
 
     public void setHardSuspended(final TableToken tableToken, boolean hardSuspended) {
         getSeqTxnTracker(tableToken).setHardSuspended(hardSuspended);
+    }
+
+    @TestOnly
+    public void setTestNextTxnIfLastTxnBarrier(Runnable barrier) {
+        this.testNextTxnIfLastTxnBarrier = barrier;
     }
 
     public void suspendTable(final TableToken tableToken, ErrorTag errorTag, String errorMessage) {

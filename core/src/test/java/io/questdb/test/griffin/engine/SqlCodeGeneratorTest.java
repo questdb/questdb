@@ -24,21 +24,24 @@
 
 package io.questdb.test.griffin.engine;
 
+
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -47,26 +50,29 @@ import io.questdb.griffin.engine.functions.test.TestMatchFunctionFactory;
 import io.questdb.griffin.engine.groupby.vect.GroupByVectorAggregateJob;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.union.UnionSymbolCastRecordCursorFactory;
-import io.questdb.griffin.model.ExecutionModel;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.plan.logical.SetOperationCasts;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.BindVarTuple;
+import io.questdb.test.tools.BindVariableTestSetter;
 import io.questdb.test.tools.TestUtils;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntFunction;
+
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
-
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.IntFunction;
 
 public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
@@ -100,7 +106,6 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         "    timestamp_sequence(0, 10000) k" +
                         "  from long_sequence(3)" +
                         ") timestamp(k)")
-                .timestamp("k")
                 .noRandomAccess()
                 .returns("""
                         col_k\ta\tk\tcol_k1
@@ -120,7 +125,6 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         "    timestamp_sequence(0, 10000) k" +
                         "  from long_sequence(3)" +
                         ") timestamp(k)")
-                .timestamp("k")
                 .noRandomAccess()
                 .returns("""
                         col_k\ta\tk\ta1\tk1
@@ -218,8 +222,255 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBindVariableInListCharBind() throws Exception {
+        // pgwire binds a bpchar parameter as CHAR; a CHAR key selects the symbol spelled by that char
+        for (boolean isIndexed : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE t (s SYMBOL" + (isIndexed ? " INDEX" : "") + ", v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('A', 1, '2026-01-01T00:00:00.000000Z'),
+                            ('B', 2, '2026-01-01T00:00:01.000000Z'),
+                            ('C', 3, '2026-01-01T00:00:02.000000Z'),
+                            ('D', 4, '2026-01-01T00:00:03.000000Z'),
+                            ('A', 5, '2026-01-01T00:00:04.000000Z')
+                        """);
+                final String rowsABC = """
+                        s\tv
+                        A\t1
+                        B\t2
+                        C\t3
+                        A\t5
+                        """;
+                final ObjList<BindVarTuple> inCases = new ObjList<>();
+                inCases.add(BindVarTuple.ok("B,C,'A'", rowsABC, binds -> {
+                    binds.setStr(0, "B");
+                    binds.setStr(1, "C");
+                    binds.setChar(2, 'A');
+                }));
+                inCases.add(BindVarTuple.ok("B,C,'C'", """
+                        s\tv
+                        B\t2
+                        C\t3
+                        """, binds -> {
+                    binds.setStr(0, "B");
+                    binds.setStr(1, "C");
+                    binds.setChar(2, 'C');
+                }));
+                inCases.add(BindVarTuple.ok("B,C,'X'", """
+                        s\tv
+                        B\t2
+                        C\t3
+                        """, binds -> {
+                    binds.setStr(0, "B");
+                    binds.setStr(1, "C");
+                    binds.setChar(2, 'X');
+                }));
+                assertQuery("SELECT s, v FROM t WHERE s IN ($1, $2, $3)").noLeakCheck().assertBinds(inCases);
+                assertQuery("SELECT s, v FROM t WHERE s IN ($1, $2, $3) AND v > 0").noLeakCheck().assertBinds(inCases);
+
+                final ObjList<BindVarTuple> notInCases = new ObjList<>();
+                notInCases.add(BindVarTuple.ok("B,C,'A'", """
+                        s\tv
+                        D\t4
+                        """, binds -> {
+                    binds.setStr(0, "B");
+                    binds.setStr(1, "C");
+                    binds.setChar(2, 'A');
+                }));
+                assertQuery("SELECT s, v FROM t WHERE s NOT IN ($1, $2, $3)").noLeakCheck().assertBinds(notInCases);
+
+                final ObjList<BindVarTuple> eqCases = new ObjList<>();
+                eqCases.add(BindVarTuple.ok("'A'", """
+                        s\tv
+                        A\t1
+                        A\t5
+                        """, binds -> binds.setChar(0, 'A')));
+                assertQuery("SELECT s, v FROM t WHERE s = $1").noLeakCheck().assertBinds(eqCases);
+                assertQuery("SELECT s, v FROM t WHERE s = $1 AND v > 0").noLeakCheck().assertBinds(eqCases);
+
+                final ObjList<BindVarTuple> latestCases = new ObjList<>();
+                latestCases.add(BindVarTuple.ok("B,'A'", """
+                        s\tv
+                        B\t2
+                        A\t5
+                        """, binds -> {
+                    binds.setStr(0, "B");
+                    binds.setChar(1, 'A');
+                }));
+                assertQuery("SELECT s, v FROM (t WHERE s IN ($1, $2) LATEST ON ts PARTITION BY s) ORDER BY v")
+                        .expectSize()
+                        .noLeakCheck()
+                        .assertBinds(latestCases);
+                execute("DROP TABLE t");
+            });
+        }
+    }
+
+    @Test
     public void testBindVariableInListIndexedLookup() throws Exception {
         testBindVariableInLookupList(true);
+    }
+
+    @Test
+    public void testBindVariableInListIndexedLookupRepeatedValues() throws Exception {
+        // IN tests membership, so a key bound more than once still selects its rows once
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('A', '2026-01-01T00:00:00.000000Z'),
+                        ('B', '2026-01-01T00:00:01.000000Z'),
+                        ('C', '2026-01-01T00:00:02.000000Z'),
+                        ('D', '2026-01-01T00:00:03.000000Z'),
+                        ('E', '2026-01-01T00:00:04.000000Z')
+                    """);
+            final String allRows = """
+                    s
+                    A
+                    B
+                    C
+                    D
+                    E
+                    """;
+            final String rowsABCD = """
+                    s
+                    A
+                    B
+                    C
+                    D
+                    """;
+            final String rowsABC = """
+                    s
+                    A
+                    B
+                    C
+                    """;
+            final String rowsAC = """
+                    s
+                    A
+                    C
+                    """;
+            final String rowsE = """
+                    s
+                    E
+                    """;
+            final ObjList<BindVarTuple> cases = new ObjList<>();
+            cases.add(BindVarTuple.ok("A,B,C,D,E,E,E,E", allRows, binds -> setStrBinds(binds, "A", "B", "C", "D", "E", "E", "E", "E")));
+            cases.add(BindVarTuple.ok("A,B,C,D,E,X,X,X", allRows, binds -> setStrBinds(binds, "A", "B", "C", "D", "E", "X", "X", "X")));
+            cases.add(BindVarTuple.ok("A,B,C,D,E,E,E,E again", allRows, binds -> setStrBinds(binds, "A", "B", "C", "D", "E", "E", "E", "E")));
+            cases.add(BindVarTuple.ok("E,E,E,E,E,E,E,E", rowsE, binds -> setStrBinds(binds, "E", "E", "E", "E", "E", "E", "E", "E")));
+            cases.add(BindVarTuple.ok("A,A,A,B,B,B,C,C", rowsABC, binds -> setStrBinds(binds, "A", "A", "A", "B", "B", "B", "C", "C")));
+            cases.add(BindVarTuple.ok("C,A,C,A,C,A,C,A", rowsAC, binds -> setStrBinds(binds, "C", "A", "C", "A", "C", "A", "C", "A")));
+            // keys sort descending, so the pair A,A ends the sorted list
+            cases.add(BindVarTuple.ok("A,A,B,B,C,C,D,D", rowsABCD, binds -> setStrBinds(binds, "A", "A", "B", "B", "C", "C", "D", "D")));
+            assertQuery("SELECT s FROM t WHERE s IN ($1,$2,$3,$4,$5,$6,$7,$8)")
+                    .noLeakCheck()
+                    .assertBinds(cases);
+        });
+    }
+
+    @Test
+    public void testBindVariableInListLiteralSpelledAsBindVariable() throws Exception {
+        // the literal '$1' and the bind variable $1 are different keys, even when one IN list holds both
+        for (boolean isIndexed : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE t (s SYMBOL" + (isIndexed ? " INDEX" : "") + ", v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('$1', 1, '2026-01-01T00:00:00.000000Z'),
+                            ('B', 2, '2026-01-01T00:00:01.000000Z'),
+                            ('C', 3, '2026-01-01T00:00:02.000000Z'),
+                            (':b', 4, '2026-01-01T00:00:03.000000Z'),
+                            ('$1', 5, '2026-01-01T00:00:04.000000Z'),
+                            ('B', 6, '2026-01-01T00:00:05.000000Z'),
+                            (NULL, 7, '2026-01-01T00:00:06.000000Z')
+                        """);
+                final String literalAndBind = """
+                        s\tv
+                        $1\t1
+                        B\t2
+                        $1\t5
+                        B\t6
+                        """;
+                final String literalOnly = """
+                        s\tv
+                        $1\t1
+                        $1\t5
+                        """;
+                final ObjList<BindVarTuple> cases = new ObjList<>();
+                cases.add(BindVarTuple.ok("B", literalAndBind, binds -> binds.setStr(0, "B")));
+                cases.add(BindVarTuple.ok("$1", literalOnly, binds -> binds.setStr(0, "$1")));
+                assertQuery("SELECT s, v FROM t WHERE s IN ('$1', $1)").noLeakCheck().assertBinds(cases);
+                assertQuery("SELECT s, v FROM t WHERE s IN ($1, '$1')").noLeakCheck().assertBinds(cases);
+                assertQuery("SELECT s, v FROM t WHERE s IN ('$' || '1', $1)").noLeakCheck().assertBinds(cases);
+                // the repeated $1 merges before '$1' clashes with it
+                assertQuery("SELECT s, v FROM t WHERE s IN ($1, $1, '$1')").noLeakCheck().assertBinds(cases);
+                final ObjList<BindVarTuple> nullCases = new ObjList<>();
+                nullCases.add(BindVarTuple.ok("B", """
+                        s\tv
+                        $1\t1
+                        B\t2
+                        $1\t5
+                        B\t6
+                        \t7
+                        """, binds -> binds.setStr(0, "B")));
+                nullCases.add(BindVarTuple.ok("$1", """
+                        s\tv
+                        $1\t1
+                        $1\t5
+                        \t7
+                        """, binds -> binds.setStr(0, "$1")));
+                assertQuery("SELECT s, v FROM t WHERE s IN (NULL, nullif('a', 'a'), '$1', $1)")
+                        .noLeakCheck()
+                        .assertBinds(nullCases);
+
+                final ObjList<BindVarTuple> notInCases = new ObjList<>();
+                notInCases.add(BindVarTuple.ok("B", """
+                        s\tv
+                        C\t3
+                        :b\t4
+                        """, binds -> binds.setStr(0, "B")));
+                notInCases.add(BindVarTuple.ok("$1", """
+                        s\tv
+                        B\t2
+                        C\t3
+                        :b\t4
+                        B\t6
+                        """, binds -> binds.setStr(0, "$1")));
+                assertQuery("SELECT s, v FROM t WHERE s NOT IN ('$1', $1, NULL)").noLeakCheck().assertBinds(notInCases);
+                assertQuery("SELECT s, v FROM t WHERE s NOT IN ($1, '$1', NULL)").noLeakCheck().assertBinds(notInCases);
+
+                final ObjList<BindVarTuple> latestCases = new ObjList<>();
+                latestCases.add(BindVarTuple.ok("B", """
+                        s\tv
+                        $1\t5
+                        B\t6
+                        """, binds -> binds.setStr(0, "B")));
+                latestCases.add(BindVarTuple.ok("$1", """
+                        s\tv
+                        $1\t5
+                        """, binds -> binds.setStr(0, "$1")));
+                assertQuery("SELECT s, v FROM (t WHERE s IN ('$1', $1) LATEST ON ts PARTITION BY s) ORDER BY v")
+                        .expectSize()
+                        .noLeakCheck()
+                        .assertBinds(latestCases);
+                assertQuery("SELECT s, v FROM (t WHERE s IN ($1, '$1') LATEST ON ts PARTITION BY s) ORDER BY v")
+                        .expectSize()
+                        .noLeakCheck()
+                        .assertBinds(latestCases);
+
+                final ObjList<BindVarTuple> namedCases = new ObjList<>();
+                namedCases.add(BindVarTuple.ok(":b = C", """
+                        s\tv
+                        C\t3
+                        :b\t4
+                        """, binds -> binds.setStr("b", "C")));
+                assertQuery("SELECT s, v FROM t WHERE s IN (':b', :b)").noLeakCheck().assertBinds(namedCases);
+                assertQuery("SELECT s, v FROM t WHERE s IN (:b, ':b')").noLeakCheck().assertBinds(namedCases);
+                execute("DROP TABLE t");
+            });
+        }
     }
 
     @Test
@@ -295,6 +546,130 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             x
                             10
                             """);
+        });
+    }
+
+    @Test
+    public void testBindVariableTypesOnIndexedSymbol() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tn (s SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO tn VALUES
+                        ('1', 1, '2026-01-01T00:00:00.000000Z'),
+                        ('2', 2, '2026-01-01T00:00:01.000000Z'),
+                        ('3', 3, '2026-01-01T00:00:02.000000Z'),
+                        (NULL, 4, '2026-01-01T00:00:03.000000Z'),
+                        ('1', 5, '2026-01-01T00:00:04.000000Z')
+                    """);
+            execute("CREATE TABLE ti AS (SELECT * FROM tn), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+
+            // the unindexed table filters every row, so it gives the reference result or error
+            final ObjList<BindVariableTestSetter> binds = new ObjList<>();
+            binds.add(b -> b.setStr(0, "1"));
+            binds.add(b -> b.setStr(0, null));
+            binds.add(b -> b.setVarchar(0, new Utf8String("1")));
+            binds.add(b -> b.setChar(0, '1'));
+            binds.add(b -> b.setBoolean(0, true));
+            binds.add(b -> b.setByte(0, (byte) 1));
+            binds.add(b -> b.setShort(0, (short) 1));
+            binds.add(b -> b.setInt(0, 1));
+            binds.add(b -> b.setInt(0, Numbers.INT_NULL));
+            binds.add(b -> b.setLong(0, 1));
+            binds.add(b -> b.setFloat(0, 1));
+            binds.add(b -> b.setDouble(0, 1));
+            binds.add(b -> b.setDate(0, 1));
+            binds.add(b -> b.setTimestamp(0, 1));
+            binds.add(b -> b.setIPv4(0, 1));
+            binds.add(b -> b.setUuid(0, 1, 0));
+            binds.add(b -> b.setLong256(0, 1, 0, 0, 0));
+            final ObjList<String> predicates = new ObjList<>(
+                    "s = $1",
+                    "$1 = s",
+                    "s != $1",
+                    "s IN ($1)",
+                    "s IN ($1, '2')",
+                    "s NOT IN ($1)",
+                    "s NOT IN ($1, '2')",
+                    "s NOT IN ($1, concat('2', ''))",
+                    "s NOT IN ('2') AND s = $1",
+                    "s = $1 AND s NOT IN ('2')",
+                    "s IN ('1', '2') AND s != $1",
+                    "s != $1 AND s IN ('1', '2')",
+                    "s NOT IN ('2') AND s != $1",
+                    "s != $1 AND s NOT IN ('2')",
+                    "s NOT IN ('2') AND s IN ($1)",
+                    "s IN ($1) AND s NOT IN ('2')",
+                    "s NOT IN ('2') AND s IN ($1, '1')",
+                    "s IN ($1, '1') AND s NOT IN ('2')",
+                    "s IN ('1', '2') AND s IN ($1)",
+                    "s IN ($1) AND s IN ('1', '2')",
+                    "s IN ('1', '2') AND s IN ($1, '3')",
+                    "s IN ($1, '3') AND s IN ('1', '2')",
+                    "s IN ('1', '2') AND s NOT IN ($1)",
+                    "s NOT IN ($1) AND s IN ('1', '2')"
+            );
+            for (int i = 0, n = binds.size(); i < n; i++) {
+                for (int j = 0, m = predicates.size(); j < m; j++) {
+                    final String predicate = predicates.getQuick(j);
+                    bindVariableService.clear();
+                    binds.getQuick(i).assignBindVariables(bindVariableService);
+                    final String expected = printSqlOrError("SELECT s, v FROM tn WHERE " + predicate);
+                    bindVariableService.clear();
+                    binds.getQuick(i).assignBindVariables(bindVariableService);
+                    final String message = "bind #" + i + " " + ColumnType.nameOf(bindVariableService.getFunction(0).getType()) + ", " + predicate;
+                    TestUtils.assertEquals(message, expected, printSqlOrError("SELECT s, v FROM ti WHERE " + predicate));
+                }
+            }
+
+            // a bind without a type, as pgwire sends it, or a text bind keeps the index; other types filter
+            final ObjList<String> keyPredicates = new ObjList<>("s = $1", "s IN ($1, $2)", "s != $1");
+            for (int i = 0, n = keyPredicates.size(); i < n; i++) {
+                final String sql = "SELECT s, v FROM ti WHERE " + keyPredicates.getQuick(i);
+                bindVariableService.clear();
+                assertQuery(sql).noLeakCheck().assertsPlanContaining("Index forward scan on: s");
+                bindVariableService.setStr(0, "1");
+                bindVariableService.setStr(1, "2");
+                assertQuery(sql).noLeakCheck().assertsPlanContaining("Index forward scan on: s");
+            }
+            // an integer bind keys the index by its decimal text, the text = compares the symbol with
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery("SELECT s, v FROM ti WHERE s = $1").noLeakCheck().assertsPlanContaining("filter: s=$0::int::string");
+            assertQuery("SELECT s, v FROM ti WHERE s != $1").noLeakCheck().assertsPlanContaining("symbolFilter: s not in [$0::int::string]");
+            for (String table : new String[]{"tn", "ti"}) {
+                assertExceptionNoLeakCheck("SELECT s, v FROM " + table + " WHERE s = $0", 30, "invalid bind variable index [value=0]");
+                assertExceptionNoLeakCheck("SELECT s, v FROM " + table + " WHERE s = $99999999999", 30, "invalid bind variable index [value=$99999999999]");
+            }
+
+            final String rowsOf1 = """
+                    s\tv
+                    1\t1
+                    1\t5
+                    """;
+            final ObjList<BindVarTuple> intCases = new ObjList<>();
+            intCases.add(BindVarTuple.ok("1", rowsOf1, b -> b.setInt(0, 1)));
+            assertQuery("SELECT s, v FROM ti WHERE s = $1").noLeakCheck().assertBinds(intCases);
+            final ObjList<BindVarTuple> namedCases = new ObjList<>();
+            namedCases.add(BindVarTuple.ok(":b = 1", rowsOf1, b -> b.setInt("b", 1)));
+            assertQuery("SELECT s, v FROM ti WHERE s = :b").noLeakCheck().assertBinds(namedCases);
+
+            final ObjList<BindVarTuple> latestCases = new ObjList<>();
+            latestCases.add(BindVarTuple.ok("1", """
+                    s\tv
+                    1\t5
+                    """, b -> b.setInt(0, 1)));
+            for (String table : new String[]{"tn", "ti"}) {
+                // the integer bind keys the LATEST ON read as a text bind does, whose cursor reports no size
+                assertQuery("SELECT s, v FROM (" + table + " WHERE s = $1 LATEST ON ts PARTITION BY s) ORDER BY v")
+                        .noLeakCheck()
+                        .assertBinds(latestCases);
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 1);
+                assertExceptionNoLeakCheck("SELECT s, v FROM " + table + " WHERE s IN ($1, '2') LATEST ON ts PARTITION BY s", 32, "STRING constant expected");
+                bindVariableService.clear();
+                bindVariableService.setDouble(0, 1);
+                assertExceptionNoLeakCheck("SELECT s, v FROM " + table + " WHERE s = $1 LATEST ON ts PARTITION BY s", 28, "no matching operator `=` with the argument types: SYMBOL = DOUBLE");
+            }
         });
     }
 
@@ -388,7 +763,6 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         "    timestamp_sequence(0, 10000) k" +
                         "  from long_sequence(3)" +
                         ") timestamp(k)")
-                .timestamp("k")
                 .noRandomAccess()
                 .returns("""
                         klong1\tklong2\ta\tk\ta1\tk1
@@ -738,19 +1112,19 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
     @Test
     public void testCursorForLatestByOnSubQueryOutputNotOrderedByTimestamp() throws Exception {
-        // Companion to testCursorForLatestByOnSubQueryWithRandomAccessSupport. That test's random
-        // dataset happens to land in ascending timestamp order, which hides the fact that
-        // LatestByLightRecordCursorFactory does NOT emit rows in designated-timestamp order. The
-        // cursor iterates its latest-by map in partition-key INSERTION order -- the order each key
-        // first appears in the ascending base scan -- while the row it emits for a key carries that
-        // key's MAX timestamp. Those two orderings are unrelated.
+        // LatestByLightRecordCursorFactory does NOT emit rows in designated-timestamp order. The cursor
+        // iterates its latest-by map in partition-key INSERTION order -- the order each key first
+        // appears in the ascending base scan -- while the row it emits for a key carries that key's MAX
+        // timestamp. Those two orderings are unrelated, so the factory advertises no designated
+        // timestamp.
         //
-        // The dataset below makes the gap visible. Scanning x ascending by k, the keys first appear
-        // in the order CC (day 1), BB (day 2), so the map emits CC then BB. But CC's latest k is
-        // day 4 and BB's latest k is day 3, so the emitted timestamps come out DESCENDING. The
-        // factory therefore advertises no designated timestamp. Adding ORDER BY k re-sorts the very
-        // same two rows into ascending order, proving the raw output was not timestamp-sorted to
-        // begin with.
+        // Reaching that factory takes a sub-query SqlOptimiser.pushLatestByToTableModel refuses to
+        // hoist. The sub-query below projects a subset of the table's columns, which fails the
+        // full-identity-projection test, so LATEST ON really does read a derived cursor. Scanning x
+        // ascending by k, the keys first appear in the order CC (day 1), BB (day 2), so the map emits
+        // CC then BB. But CC's latest k is day 4 and BB's latest k is day 3, so the emitted timestamps
+        // come out DESCENDING. Adding ORDER BY k re-sorts the very same two rows into ascending order,
+        // proving the raw output was not timestamp-sorted to begin with.
         assertMemoryLeak(() -> {
             execute("create table x (a double, b symbol, k timestamp) timestamp(k) partition by DAY");
             execute(
@@ -765,17 +1139,41 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             // Raw latest-by output, no ORDER BY: map order is CC, BB and their latest k descends.
             // The unordered output advertises no designated timestamp -- returns() without timestamp()
             // asserts exactly that (timestampIndex == -1).
+            assertQuery("(select b, k from x where b in ('BB','CC') and a > 0) latest on k partition by b")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            b\tk
+                            CC\t1970-01-04T00:00:00.000000Z
+                            BB\t1970-01-03T00:00:00.000000Z
+                            """);
+
+            // The same two rows, this time actually sorted: ORDER BY k yields ascending timestamps.
+            assertQuery("(select b, k from x where b in ('BB','CC') and a > 0) latest on k partition by b order by k")
+                    .noLeakCheck()
+                    .timestamp("k")
+                    .expectSize()
+                    .returns("""
+                            b\tk
+                            BB\t1970-01-03T00:00:00.000000Z
+                            CC\t1970-01-04T00:00:00.000000Z
+                            """);
+
+            // An identity projection also keeps map order: an ordinary sub-query must not use the
+            // scalar-expiry-only hoist, even when the filters span both query levels.
             assertQuery("(x where b in ('BB','CC')) where a > 0 latest on k partition by b")
                     .noLeakCheck()
                     .expectSize()
+                    .withPlanContaining("LatestBy light")
                     .returns("""
                             a\tb\tk
                             40.0\tCC\t1970-01-04T00:00:00.000000Z
                             30.0\tBB\t1970-01-03T00:00:00.000000Z
                             """);
 
-            // The same two rows, this time actually sorted: ORDER BY k yields ascending timestamps.
-            assertQuery("(x where b in ('BB','CC')) where a > 0 latest on k partition by b order by k")
+            // The direct-table path keeps its designated timestamp and emits the same winners in
+            // timestamp order. Ordinary sub-queries no longer use the scalar-expiry-only hoist.
+            assertQuery("x where b in ('BB','CC') and a > 0 latest on k partition by b")
                     .noLeakCheck()
                     .timestamp("k")
                     .expectSize()
@@ -789,10 +1187,8 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
     @Test
     public void testCursorForLatestByOnSubQueryWithRandomAccessSupport() throws Exception {
-        // LATEST ON over a random-access sub-query compiles to LatestByLightRecordCursorFactory, which
-        // emits rows in partition-key (map) order rather than designated-timestamp order. It therefore
-        // advertises no designated timestamp (expectedTimestamp == null). This data happens to come out
-        // ascending by k, but that is not guaranteed -- see testCursorForLatestByOnSubQueryOutputNotOrderedByTimestamp.
+        // Ordinary sub-queries keep LatestBy light, which emits in partition-key (map) order and
+        // advertises no designated timestamp, even when these particular winners happen to ascend.
         assertQuery("(x where b in ('BB','CC')) where a > 0 latest on k partition by b")
                 .ddl("create table x as " +
                         "(" +
@@ -803,6 +1199,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         " from long_sequence(20)" +
                         ") timestamp(k) partition by DAY")
                 .expectSize()
+                .withPlanContaining("LatestBy light")
                 .returns("""
                         a\tb\tk
                         81.0161274171258\tCC\t1970-01-21T20:00:00.000000Z
@@ -1322,6 +1719,62 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilterOnSubQueryAfterEquality() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE k (s SYMBOL)");
+            execute("INSERT INTO k VALUES ('A'), ('B')");
+            for (String index : new String[]{"", " INDEX"}) {
+                execute("CREATE TABLE t (s SYMBOL" + index + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t VALUES
+                        ('A', '2026-01-01T00:00:00.000000Z'),
+                        ('B', '2026-01-01T00:00:01.000000Z'),
+                        ('C', '2026-01-01T00:00:02.000000Z'),
+                        ('A', '2026-01-01T00:00:03.000000Z'),
+                        ('B', '2026-01-01T00:00:04.000000Z'),
+                        ('C', '2026-01-01T00:00:05.000000Z')""");
+                final String rowsA = """
+                        s\tts
+                        A\t2026-01-01T00:00:00.000000Z
+                        A\t2026-01-01T00:00:03.000000Z
+                        """;
+                assertQuery("SELECT * FROM t WHERE s = 'A' AND s IN (SELECT s FROM k)")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns(rowsA);
+                assertQuery("SELECT * FROM t WHERE s IN (SELECT s FROM k) AND s = 'A'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns(rowsA);
+                assertQuery("SELECT * FROM t WHERE s = 'C' AND s IN (SELECT s FROM k)")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("s\tts\n");
+                assertQuery("SELECT * FROM t WHERE s = 'A' AND s IN (SELECT s FROM k WHERE s = 'B')")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("s\tts\n");
+                assertQuery("SELECT * FROM t WHERE s = 'A' AND s IN (SELECT s FROM k) AND ts > '2026-01-01T00:00:01'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                s\tts
+                                A\t2026-01-01T00:00:03.000000Z
+                                """);
+                assertQuery("SELECT * FROM t WHERE s = 'A' AND s IN (SELECT s FROM k) LATEST ON ts PARTITION BY s")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                s\tts
+                                A\t2026-01-01T00:00:03.000000Z
+                                """);
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    @Test
     public void testFilterOnSubQueryIndexed() throws Exception {
         TestMatchFunctionFactory.clear();
         final String expected = """
@@ -1492,9 +1945,9 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .returns(expected);
-            // these value are also ok because ddl2 is present, there is another round of check for that
-            // this ensures that "init" on filter is invoked
-            Assert.assertTrue(TestMatchFunctionFactory.isClosed());
+            // 1 = 2 folds the conjunction at bind time without instantiating test_match()
+            Assert.assertEquals(0, TestMatchFunctionFactory.getOpenCounter());
+            Assert.assertEquals(0, TestMatchFunctionFactory.getCloseCount());
         });
     }
 
@@ -1522,6 +1975,61 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         a\tb\tk
                         56.594291398612405\tABC\t1971-01-01T00:00:00.000000Z
                         """);
+    }
+
+    @Test
+    public void testFilterOnSubQueryIndexedUnderTimestampRequirement() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE xi (ts TIMESTAMP, k SYMBOL INDEX, a LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO xi VALUES
+                        ('2024-01-01T00:00:00', 'k1', 1),
+                        ('2024-01-01T00:30:00', 'k2', 2),
+                        ('2024-01-01T00:45:00', 'k1', 5),
+                        ('2024-01-01T01:00:00', 'k3', 3),
+                        ('2024-01-01T02:00:00', 'k1', 4)
+                    """);
+            // a table with no designated timestamp, which a plan of it cannot give
+            execute("CREATE TABLE keys (k SYMBOL, v LONG)");
+            execute("INSERT INTO keys VALUES ('k1', 1), ('k2', 0), ('k3', 5)");
+            // The sub-query of an IN whose values a scan looks up in the index of k requires no timestamp of its
+            // source, as the ASOF JOIN and the SAMPLE BY require the timestamp of the scan, not of the sub-query.
+            assertQuery("SELECT l.ts, l.k, l.a, r.a ra FROM xi l ASOF JOIN xi r ON (k) WHERE l.k IN (SELECT k FROM keys WHERE v > 0)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("FilterOnSubQuery")
+                    .returns("""
+                            ts\tk\ta\tra
+                            2024-01-01T00:00:00.000000Z\tk1\t1\t1
+                            2024-01-01T00:45:00.000000Z\tk1\t5\t5
+                            2024-01-01T01:00:00.000000Z\tk3\t3\t3
+                            2024-01-01T02:00:00.000000Z\tk1\t4\t4
+                            """);
+            assertQuery("SELECT ts, count() FROM xi WHERE k IN (SELECT k FROM keys WHERE v > 0) SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("FilterOnSubQuery")
+                    .returns("""
+                            ts\tcount
+                            2024-01-01T00:00:00.000000Z\t2
+                            2024-01-01T01:00:00.000000Z\t1
+                            2024-01-01T02:00:00.000000Z\t1
+                            """);
+            // and so does the one of a LATEST ON
+            assertQuery("SELECT l.ts, l.k, l.a, r.a ra FROM (SELECT * FROM xi WHERE k IN (SELECT k FROM keys WHERE v > 0) LATEST ON ts PARTITION BY k) l ASOF JOIN xi r ON (k)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("LatestBySubQuery")
+                    .returns("""
+                            ts\tk\ta\tra
+                            2024-01-01T01:00:00.000000Z\tk3\t3\t3
+                            2024-01-01T02:00:00.000000Z\tk1\t4\t4
+                            """);
+        });
     }
 
     @Test
@@ -2123,10 +2631,10 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             """);
 
             assertQuery("SELECT 'm' -1")
-                    .fails(0, "inconvertible value: m [CHAR -> INT]");
+                    .fails(11, "inconvertible value: m [CHAR -> INT]");
 
             assertQuery("select ~'m'")
-                    .fails(0, "inconvertible value: m [CHAR -> INT]");
+                    .fails(7, "inconvertible value: m [CHAR -> INT]");
         });
 
         assertMemoryLeak(() -> {
@@ -4286,8 +4794,9 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .returns("a\tb\tk\n");
-            // this is good
-            Assert.assertTrue(TestMatchFunctionFactory.isClosed());
+            // 1 = 2 folds the conjunction at bind time without instantiating test_match()
+            Assert.assertEquals(0, TestMatchFunctionFactory.getOpenCounter());
+            Assert.assertEquals(0, TestMatchFunctionFactory.getCloseCount());
         });
     }
 
@@ -4990,17 +5499,19 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             execute("insert into tab values ('d2', 'c2', 221, 5, 4)");
             execute("insert into tab values ('d2', 'c2', 222, 6, 5)");
 
-            // latest by designated timestamp, no order by, select all columns
+            // LatestBy light emits ordinary sub-query winners in map order without a designated
+            // timestamp. Only scalar-expiry expansion can opt into the direct-table hoist.
             assertQuery("(tab where name in ('c1')) latest on ts partition by id")
                     .noLeakCheck()
                     .expectSize()
+                    .withPlanContaining("LatestBy light")
                     .returns("""
                             id\tname\tvalue\tts\tother_ts
                             d1\tc1\t113\t1970-01-01T00:00:00.000003Z\t1970-01-01T00:00:00.000001Z
                             d2\tc1\t212\t1970-01-01T00:00:00.000004Z\t1970-01-01T00:00:00.000003Z
                             """);
 
-            // latest by designated timestamp, ordered by another timestamp, select all columns
+            // Ordering the input by another timestamp still leaves the latest-by output in map order.
             assertQuery("(tab where name in ('c1') order by other_ts) latest on ts partition by id")
                     .noLeakCheck()
                     .expectSize()
@@ -5010,10 +5521,11 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             d2\tc1\t212\t1970-01-01T00:00:00.000004Z\t1970-01-01T00:00:00.000003Z
                             """);
 
-            // latest by designated timestamp, select subset of columns
+            // Projecting a subset of the winners does not restore timestamp ordering.
             assertQuery("select value, ts from (tab where name in ('c1')) latest on ts partition by id")
                     .noLeakCheck()
                     .expectSize()
+                    .withPlanContaining("LatestBy light")
                     .returns("""
                             value\tts
                             113\t1970-01-01T00:00:00.000003Z
@@ -5024,6 +5536,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             assertQuery("(tab where name in ('c1','c2')) latest on ts partition by id, name")
                     .noLeakCheck()
                     .expectSize()
+                    .withPlanContaining("LatestBy light")
                     .returns("""
                             id\tname\tvalue\tts\tother_ts
                             d1\tc1\t113\t1970-01-01T00:00:00.000003Z\t1970-01-01T00:00:00.000001Z
@@ -5032,7 +5545,8 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             d2\tc2\t222\t1970-01-01T00:00:00.000006Z\t1970-01-01T00:00:00.000005Z
                             """);
 
-            // latest by non-designated timestamp, ordered
+            // Choosing winners by a non-designated timestamp also keeps LatestBy light without
+            // advertising timestamp ordering.
             assertQuery("(tab where name in ('c1') order by other_ts) latest on other_ts partition by id")
                     .noLeakCheck()
                     .expectSize()
@@ -5058,6 +5572,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             assertQuery("(tab where name in ('c3')) latest on ts partition by id")
                     .noLeakCheck()
                     .expectSize()
+                    .withPlanContaining("LatestBy light")
                     .returns("id\tname\tvalue\tts\tother_ts\n");
         });
     }
@@ -5489,7 +6004,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(20)" +
                         "), index(b) timestamp(k) partition by DAY")
-                .fails(35, "unsupported column type");
+                .fails(35, "supported column types are VARCHAR, SYMBOL and STRING, found: INT");
     }
 
     @Test
@@ -5935,7 +6450,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             """);
 
             assertQuery("select day(ts), isin, last(start_price) from xetra where isin='cc' sample by 1d align to calendar")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             day\tisin\tlast
                             1\tcc\t0.7544827361952741
@@ -5962,11 +6477,42 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             """);
 
             assertQuery("select day(ts), isin, last from (select ts, isin, last(start_price) from xetra where isin='cc' sample by 1d align to calendar)")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             day\tisin\tlast
                             1\tcc\t0.7544827361952741
                             """);
+        });
+    }
+
+    @Test
+    public void testNotBetweenOnSymbolFails() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tn (s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO tn VALUES
+                        ('A', '2026-01-01T00:00:00.000000Z'),
+                        ('B', '2026-01-01T00:00:01.000000Z'),
+                        ('C', '2026-01-01T00:00:02.000000Z'),
+                        ('D', '2026-01-01T00:00:03.000000Z')
+                    """);
+            execute("CREATE TABLE ti AS (SELECT * FROM tn), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final String message = "there is no matching operator `between` with the argument type: SYMBOL";
+            for (String table : new String[]{"tn", "ti"}) {
+                assertExceptionNoLeakCheck("SELECT s FROM " + table + " WHERE s NOT BETWEEN 'A' AND 'C'", 29, message);
+                assertExceptionNoLeakCheck("SELECT s FROM " + table + " WHERE s NOT BETWEEN 'A' AND 'C' AND s = 'B'", 29, message);
+                assertExceptionNoLeakCheck("SELECT s FROM " + table + " WHERE s NOT BETWEEN 'A' AND 'C' LATEST ON ts PARTITION BY s", 29, message);
+            }
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "A");
+            bindVariableService.setStr(1, "C");
+            TestUtils.assertEquals(
+                    printSqlOrError("SELECT s FROM tn WHERE s NOT BETWEEN $1 AND $2"),
+                    printSqlOrError("SELECT s FROM ti WHERE s NOT BETWEEN $1 AND $2")
+            );
+            // more distinct values than cairo.sql.max.symbol.not.equals.count
+            execute("INSERT INTO ti SELECT 'k' || x, '2026-01-02'::TIMESTAMP FROM long_sequence(100)");
+            assertExceptionNoLeakCheck("SELECT s FROM ti WHERE s NOT BETWEEN 'A' AND 'C'", 29, message);
         });
     }
 
@@ -7151,12 +7697,13 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
         assertQuery(query)
                 .ddl(ddl)
                 .timestamp("")
-                .expectSize()
+                .noRandomAccess()
                 .returns("b\tc\td\te\tf\tg\th\ta\tj\n");
         assertQuery(query)
                 .noLeakCheck()
                 .assertsPlan("""
-                        Async Group By workers: 1
+                        Async Stream Group By workers: 1
+                          segmentKey: a
                           keys: [b,c,d,e,f,g,h,a]
                           values: [max(i)]
                           filter: b!=''
@@ -7204,12 +7751,13 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
         assertQuery(query)
                 .ddl(ddl)
                 .timestamp("")
-                .expectSize()
+                .noRandomAccess()
                 .returns("b\tc\td\te\tf\tg\th\ta\tj\n");
         assertQuery(query)
                 .noLeakCheck()
                 .assertsPlan("""
-                        Async Group By workers: 1
+                        Async Stream Group By workers: 1
+                          segmentKey: a
                           keys: [b,c,d,e,f,g,h,a]
                           values: [max(i)]
                           filter: b!=''
@@ -7257,7 +7805,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
         assertQuery(query)
                 .ddl(ddl)
                 .timestamp("")
-                .expectSize()
+                .noRandomAccess()
                 .returns("b\tc\td\te\tf\tg\th\ta\tj\n");
     }
 
@@ -7290,7 +7838,6 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                 "UNION select min(value) as val, timestamp from t2 sample by 1m ) " +
                 "select (base.val - sub.val) as delta, base.timestamp from base join sub on timestamp;")
                 .noRandomAccess()
-                .expectSize()
                 .noLeakCheck()
                 .returns("""
                         delta\ttimestamp
@@ -7437,7 +7984,6 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             """);
 
             assertQuery("select min(x), sym timestamp from test1 sample by 15s align to calendar order by min")
-                    .expectSize()
                     .noLeakCheck()
                     .returns("""
                             min\ttimestamp
@@ -7452,10 +7998,10 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     .assertsPlan("""
                             Encode sort
                               keys: [min]
-                                Sample By
-                                  keys: [timestamp]
-                                  values: [min(x)]
-                                    SelectedRecord
+                                SelectedRecord
+                                    Sample By
+                                      keys: [timestamp]
+                                      values: [min(x)]
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: test1
@@ -7464,18 +8010,17 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             assertQuery("select min(x), sym timestamp from test1 sample by 15s align to calendar order by min")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Encode sort light
-                                  keys: [min]
-                                    Async Group By workers: 1
+                            Encode sort
+                              keys: [min]
+                                SelectedRecord
+                                    Async Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('15s',timestamp)
                                       keys: [timestamp,timestamp1]
-                                      keyFunctions: [timestamp_floor_utc('15s',timestamp1)]
+                                      keyFunctions: [timestamp_floor_utc('15s',timestamp)]
                                       values: [min(x)]
-                                      filter: null
-                                        SelectedRecord
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: test1
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: test1
                             """);
 
             assertQuery("select min(x), sym1 timestamp, sym2 timestamp0 from test2 sample by 15s align to first observation order by min")
@@ -7496,7 +8041,6 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             """);
 
             assertQuery("select min(x), sym1 timestamp, sym2 timestamp0 from test2 sample by 15s align to calendar order by min")
-                    .expectSize()
                     .noLeakCheck()
                     .returns("""
                             min\ttimestamp\ttimestamp0
@@ -7747,7 +8291,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             assertQuery("select distinct x as foo from long_sequence(1)")
                     .noLeakCheck()
                     .columnType(0, ColumnType.LONG)
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             foo
                             1
@@ -8276,7 +8820,6 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         SELECT timestamp, high FROM trades_agg
                     )""")
                     .noRandomAccess()
-                    .expectSize()
                     .noLeakCheck()
                     .returns("""
                             high
@@ -8309,7 +8852,6 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         SELECT timestamp, max(price) AS high FROM trades SAMPLE BY 1m
                     )""")
                     .noRandomAccess()
-                    .expectSize()
                     .noLeakCheck()
                     .returns("""
                             high
@@ -8357,12 +8899,12 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
 
     @Test
     public void testUnionCastMatrix() {
-        final int[][] expected = SqlCodeGenerator.expectedUnionCastMatrix();
+        final int[][] expected = SetOperationCasts.expectedUnionCastMatrix();
         printExpectedUnionCastMatrix(expected);
 
         Assert.assertTrue(expectedUnionCastMatrixIsSymmetrical(expected));
 
-        final int[][] actual = SqlCodeGenerator.actualUnionCastMatrix();
+        final int[][] actual = SetOperationCasts.actualUnionCastMatrix();
         Assert.assertEquals(expected.length, actual.length);
 
         for (int typeA = 0; typeA <= ColumnType.NULL; typeA++) {
@@ -8381,8 +8923,8 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(
                         "typeA: " + typeA + ", typeB: " + typeB,
-                        SqlCodeGenerator.getUnionCastType(typeA, typeB),
-                        SqlCodeGenerator.getUnionCastType(typeB, typeA)
+                        SetOperationCasts.getUnionCastType(typeA, typeB),
+                        SetOperationCasts.getUnionCastType(typeB, typeA)
                 );
             }
         }
@@ -9174,7 +9716,6 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                 // The projection must stay off every parallel path: a worker that cloned or
                 // snapshotted it would read a half-built, non-thread-safe dictionary.
                 Assert.assertFalse(projection.supportsPageFrameCursor());
-                Assert.assertFalse(projection.supportsFilterStealing());
                 Assert.assertFalse(projection.supportsTimeFrameCursor());
 
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -9347,46 +9888,13 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testVirtualColumnIgnoresModelTimestampIndexNotOverBaseTimestamp() throws Exception {
-        // The optimizer tags a dateadd() over the base timestamp as the projection's designated
-        // timestamp. Code generation keeps the tag only on such a dateadd(), so a tag on any other
-        // column, set by hand here, is dropped, and a projected base timestamp takes its place.
+    public void testVirtualColumnOrderedByCastTimestampKeepsNoTimestamp() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE trades (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
-            execute("INSERT INTO trades VALUES (1.5, '2024-01-01T00:00:00.000000Z')");
-            final String[] queries = {
-                    "SELECT x + 1 AS ts FROM long_sequence(1)",
-                    "SELECT price + 1 AS p, ts FROM trades",
-            };
-            // an empty name makes the assertion check that the factory has no designated timestamp
-            final String[] expectedTimestamps = {"", "ts"};
-            final String[] expectedRows = {
-                    """
-                    ts
-                    2
-                    """,
-                    """
-                    p\tts
-                    2.5\t2024-01-01T00:00:00.000000Z
-                    """,
-            };
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                for (int i = 0; i < queries.length; i++) {
-                    final ExecutionModel executionModel = compiler.generateExecutionModel(queries[i], sqlExecutionContext);
-                    Assert.assertEquals(ExecutionModel.QUERY, executionModel.getModelType());
-                    final IQueryModel model = (IQueryModel) executionModel;
-                    Assert.assertEquals(IQueryModel.SELECT_MODEL_VIRTUAL, model.getSelectModelType());
-                    model.setTimestampColumnIndex(0);
-                    // assertFactory() leaves the factory to its caller, so try-with-resources frees it
-                    try (RecordCursorFactory factory = compiler.generateSelectWithRetries(model, null, sqlExecutionContext, false)) {
-                        assertFactory(factory)
-                                .withContext(sqlExecutionContext)
-                                .timestamp(expectedTimestamps[i])
-                                .expectSize()
-                                .returns(expectedRows[i]);
-                    }
-                }
-            }
+            execute("CREATE TABLE vc_ts (ts TIMESTAMP, v LONG) TIMESTAMP(ts)");
+            execute("INSERT INTO vc_ts VALUES (1, 10), (2, 20)");
+            assertQuery("SELECT ts::LONG AS t, v FROM vc_ts ORDER BY t")
+                    .expectSize()
+                    .returns("t\tv\n1\t10\n2\t20\n");
         });
     }
 
@@ -9559,10 +10067,10 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
      * Should not fail any more.
      */
     @Test
-    public void testWithinClauseWithFilterFails() throws Exception {
+    public void testWithinClauseWithFilterAppliesBeforeLatest() throws Exception {
         configOverrideUseWithinLatestByOptimisation();
 
-        assertQuery("select * from tab where geo within(#zz) and x > 0 latest on ts partition by sym")
+        assertQuery("select * from tab where geo within(#z) and x > 0 latest on ts partition by sym")
                 .ddl("create table tab as " +
                         "(" +
                         " select  x, rnd_symbol('a', 'b') sym, rnd_geohash(10) geo, x::timestamp ts " +
@@ -9572,8 +10080,8 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("""
                         x\tsym\tgeo\tts
+                        10\ta\tzb\t1970-01-01T00:00:00.000010Z
                         19\tb\tz2\t1970-01-01T00:00:00.000019Z
-                        20\ta\trk\t1970-01-01T00:00:00.000020Z
                         """);
     }
 
@@ -9757,6 +10265,21 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             System.err.printf("// %2d = %s\n", i, ColumnType.nameOf(i));
         }
         System.err.println("    };");
+    }
+
+    private static String printSqlOrError(CharSequence sql) {
+        try {
+            printSql(sql);
+            return sink.toString();
+        } catch (SqlException | CairoException | ImplicitCastException e) {
+            return "[" + e.getPosition() + "] " + e.getFlyweightMessage();
+        }
+    }
+
+    private static void setStrBinds(BindVariableService binds, String... values) throws SqlException {
+        for (int i = 0; i < values.length; i++) {
+            binds.setStr(i, values[i]);
+        }
     }
 
     private void createGeoHashTable(int chars) throws SqlException {
@@ -10224,7 +10747,6 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
             final RecordCursorFactory base = projection.getBaseFactory();
             Assert.assertNotNull(sql + " projection must expose its base", base);
             Assert.assertFalse(sql + " base claims page frames", base.supportsPageFrameCursor());
-            Assert.assertFalse(sql + " base claims filter stealing", base.supportsFilterStealing());
             Assert.assertFalse(sql + " base claims time frames", base.supportsTimeFrameCursor());
         }
     }

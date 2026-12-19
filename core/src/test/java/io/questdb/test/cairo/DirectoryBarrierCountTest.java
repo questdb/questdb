@@ -65,9 +65,11 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.stream.Stream;
@@ -92,8 +94,12 @@ import java.util.stream.Stream;
  *   metadata and partition directory fsyncs. SYNC also fsyncs the directories that name the new
  *   files: each partition directory ALTER COLUMN TYPE writes into, and the partition directory CONVERT
  *   PARTITION creates, then the table directory.</li>
- *   <li>The switch of a native partition to its parquet file links the files into a new partition directory and
- *   fsyncs it, then the table directory, under SYNC only.</li>
+ *   <li>A change that adds names to an existing partition directory (RENAME COLUMN and DROP INDEX link the
+ *   column's files and the covering values of the indexes that INCLUDE it under a new name txn, UPDATE writes
+ *   new column versions, links the columns of the indexes it rebuilds and rebuilds them) fsyncs that directory
+ *   under SYNC only; UPDATE also fdatasyncs the column files it writes.</li>
+ *   <li>REINDEX of a posting index, which rebuilds it in place, fsyncs in each partition the generation it
+ *   reserves and the rebuilt key, each followed by the partition directory, under SYNC and ADAPTIVE only.</li>
  * </ul>
  * The crash tests that prove these are enough are in {@code DirectoryBarrierCrashTest}.
  */
@@ -293,6 +299,73 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * REINDEX rebuilds a posting index in place, under the column name txn a queued seal purge may still name. In
+     * each partition, under SYNC and ADAPTIVE, it fsyncs the value file of the generation it reserves and then the
+     * partition directory before it unlinks the old key, and the rebuilt key and then the partition directory before
+     * it removes the generations that key superseded.
+     */
+    @Test
+    public void testReindexPostingBarriers() throws Exception {
+        assertMemoryLeak(ff, () -> {
+            final boolean durable = isSyncOrAdaptive();
+            execute("CREATE TABLE x (ts TIMESTAMP, s SYMBOL INDEX TYPE POSTING, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:00.000000Z', 'a', 1), ('2024-01-02T00:00:00.000000Z', 'b', 2)");
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            final String tableDir = tableDir("x");
+
+            ff.clear();
+            execute("REINDEX TABLE x COLUMN s LOCK EXCLUSIVE");
+            Assert.assertEquals(ff.dump(), durable ? 4 : 0, ff.countOther());
+            Assert.assertEquals(ff.dump(), durable ? 4 : 0, ff.countChildren(tableDir));
+            Assert.assertEquals(ff.dump(), durable ? 4 : 0, ff.total());
+
+            assertQuery("SELECT count() FROM x WHERE s = 'a'").noLeakCheck().expectSize().noRandomAccess().returns("count()\n1\n");
+            assertQuery("SELECT count() FROM x WHERE s = 'b'").noLeakCheck().expectSize().noRandomAccess().returns("count()\n1\n");
+        });
+    }
+
+    /**
+     * REINDEX of a POSTING column fsyncs, under SYNC and ADAPTIVE, the value file it reserves and then the partition
+     * directory before it unlinks the old key, and the rebuilt key and then the directory before it removes the
+     * generations the rebuilt key no longer names. The column holds rows in 2024-01-01, and none in 2024-01-02, whose
+     * only row predates the column.
+     */
+    @Test
+    public void testReindexPostingBarriersPrecedeRemovals() throws Exception {
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO x VALUES ('2024-01-02T00:00:00.000000Z', 1)");
+            execute("ALTER TABLE x ADD COLUMN s SYMBOL INDEX TYPE POSTING");
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:00.000000Z', 2, 'a'), ('2024-01-01T01:00:00.000000Z', 3, 'b')");
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            // The first REINDEX leaves a key that counted a sealTxn in 2024-01-02 too, so the second reserves past it
+            execute("REINDEX TABLE x COLUMN s LOCK EXCLUSIVE");
+            final String tableDir = tableDir("x");
+
+            ff.clear();
+            execute("REINDEX TABLE x COLUMN s LOCK EXCLUSIVE");
+            if (isSyncOrAdaptive()) {
+                Assert.assertEquals(
+                        List.of("fsync value", "fsync dir", "remove key", "fsync key", "fsync dir", "remove value", "remove value"),
+                        ff.partitionEvents(tableDir, "2024-01-01")
+                );
+                Assert.assertEquals(
+                        List.of("fsync value", "fsync dir", "remove key", "fsync key", "fsync dir", "remove value"),
+                        ff.partitionEvents(tableDir, "2024-01-02")
+                );
+            } else {
+                Assert.assertEquals(List.of("remove key", "remove value", "remove value"), ff.partitionEvents(tableDir, "2024-01-01"));
+                Assert.assertEquals(List.of("remove key", "remove value"), ff.partitionEvents(tableDir, "2024-01-02"));
+            }
+
+            assertQuery("SELECT count() FROM x WHERE s = 'a'").noLeakCheck().expectSize().noRandomAccess().returns("count()\n1\n");
+            assertQuery("SELECT count() FROM x WHERE s = 'b'").noLeakCheck().expectSize().noRandomAccess().returns("count()\n1\n");
+        });
+    }
+
     @Test
     public void testReplicaParquetDetachAttach() throws Exception {
         assertMemoryLeak(ff, () -> {
@@ -360,8 +433,59 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testReplicaSwitchToParquet() throws Exception {
-        assertSwitchToParquet(true);
+    public void testSchemaChangeLinkedNames() throws Exception {
+        assertMemoryLeak(ff, () -> {
+            final boolean isSync = "sync".equals(commitMode);
+            for (String table : new String[]{"x", "w"}) {
+                execute("CREATE TABLE " + table + " (ts TIMESTAMP, s SYMBOL INDEX TYPE POSTING INCLUDE (k, v), k SYMBOL INDEX, v LONG) "
+                        + "TIMESTAMP(ts) PARTITION BY DAY " + ("x".equals(table) ? "BYPASS WAL" : "WAL"));
+                execute("INSERT INTO " + table + " VALUES ('2024-01-01T00:00:00.000000Z', 'a', 'p', 1), "
+                        + "('2024-01-02T00:00:00.000000Z', 'b', 'q', 2), ('2024-01-03T00:00:00.000000Z', 'c', 'r', 3)");
+                drainWalQueue();
+                // The apply job takes a save point for an adaptive WAL table, which fsyncs more files.
+                final boolean exact = "x".equals(table) || !"adaptive".equals(commitMode);
+                final String tableDir = tableDir(table);
+
+                // RENAME COLUMN links the column's files, and the covering values of the index that INCLUDEs it,
+                // under a new name txn in each of the three partitions: under SYNC each partition directory is
+                // fsynced after its links. The table directory twice is the _meta swap.
+                ff.clear();
+                execute("ALTER TABLE " + table + " RENAME COLUMN v TO w");
+                drainWalQueue();
+                if (exact) {
+                    Assert.assertEquals("rename column" + ff.dump(), isSync ? 3 : 0, ff.countChildren(tableDir));
+                }
+
+                // DROP INDEX links the column's data file, and the covering values of the index that INCLUDEs it,
+                // under a new name txn in each of the three partitions, the same way.
+                ff.clear();
+                execute("ALTER TABLE " + table + " ALTER COLUMN k DROP INDEX");
+                drainWalQueue();
+                if (exact) {
+                    Assert.assertEquals("drop index" + ff.dump(), isSync ? 3 : 0, ff.countChildren(tableDir));
+                }
+
+                // UPDATE writes the column under a new name txn in each of the two partitions it touches, links the
+                // column of the index that INCLUDEs it under a new name txn and rebuilds the index there, the same way.
+                // Under SYNC it also fdatasyncs the rewritten column file of each of the two partitions.
+                ff.clear();
+                execute("UPDATE " + table + " SET w = w + 1 WHERE ts < '2024-01-03'");
+                drainWalQueue();
+                if (exact) {
+                    Assert.assertEquals("update" + ff.dump(), 0, ff.countOther());
+                    Assert.assertEquals("update" + ff.dump(), isSync ? 2 : 0, ff.countPartitionDataSyncs(tableDir));
+                    Assert.assertEquals("update" + ff.dump(), isSync ? 2 : 0, ff.countChildren(tableDir));
+                }
+
+                assertQuery("SELECT s, k, w, ts FROM " + table + " WHERE s = 'b'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .timestamp("ts")
+                        .withPlanContaining("CoveringIndex on: s with: k, w, ts")
+                        .returns("s\tk\tw\tts\nb\tq\t3\t2024-01-02T00:00:00.000000Z\n");
+            }
+        });
     }
 
     @Test
@@ -424,6 +548,39 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * The writer's parquet rebuild: {@code data.parquet} under SYNC and ADAPTIVE; {@code _pm} and the new partition
+     * directory in every mode but NOSYNC; under SYNC that directory again, then the table directory.
+     */
+    @Test
+    public void testParquetRebuildBarriers() throws Exception {
+        assertMemoryLeak(ff, () -> {
+            final boolean durable = isSyncOrAdaptive();
+            final boolean isNoSync = "nosync".equals(commitMode);
+            final boolean isSync = "sync".equals(commitMode);
+            execute("CREATE TABLE w (ts TIMESTAMP, s SYMBOL INDEX, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO w VALUES ('2024-01-01T00:00:00.000000Z', 'a', 1), "
+                    + "('2024-01-01T02:00:00.000000Z', 'b', 2), ('2024-01-02T00:00:00.000000Z', 'c', 3)");
+            drainWalQueue();
+            execute("ALTER TABLE w CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+            // The file keeps LONG, which makes the partition not compact.
+            execute("ALTER TABLE w ALTER COLUMN v TYPE INT");
+            drainWalQueue();
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+
+            final String tableDir = tableDir("w");
+            try (TableWriter writer = engine.getWriter(engine.verifyTableName("w"), "test")) {
+                ff.clear();
+                Assert.assertTrue(writer.compactParquetPartition(0));
+                Assert.assertEquals(ff.dump(), isSync ? 1 : 0, ff.count(tableDir));
+                Assert.assertEquals(ff.dump(), (isNoSync ? 0 : 1) + (isSync ? 1 : 0), ff.countChildren(tableDir));
+                Assert.assertEquals(ff.dump(), (durable ? 1 : 0) + (isNoSync ? 0 : 1), ff.countOther());
+            }
+        });
+    }
+
     @Test
     public void testSchemaChangeDataFileFsyncs() throws Exception {
         assertMemoryLeak(ff, () -> {
@@ -479,11 +636,6 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
             }
             assertQuery("SELECT sum(v) FROM w").noLeakCheck().noRandomAccess().expectSize().returns("sum(v)\n6.0\n");
         });
-    }
-
-    @Test
-    public void testSwitchToParquet() throws Exception {
-        assertSwitchToParquet(false);
     }
 
     @Test
@@ -585,49 +737,6 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
         row.append();
     }
 
-    private void assertSwitchToParquet(boolean replica) throws Exception {
-        assertMemoryLeak(ff, () -> {
-            if (replica) {
-                engine.setLocalDurabilityPolicy(LocalDurabilityPolicy.REPLICA_SKIP);
-            }
-            final boolean isSync = "sync".equals(commitMode);
-            for (String table : new String[]{"x", "w"}) {
-                execute("CREATE TABLE " + table + " (ts TIMESTAMP, s SYMBOL INDEX, v LONG) TIMESTAMP(ts) PARTITION BY DAY "
-                        + ("x".equals(table) ? "BYPASS WAL" : "WAL"));
-                execute("INSERT INTO " + table + " VALUES ('2024-01-01T00:00:00.000000Z', 'a', 1), "
-                        + "('2024-01-02T00:00:00.000000Z', 'b', 2)");
-                drainWalQueue();
-                // The durable epoch an adaptive WAL table takes after the switch fsyncs more.
-                final boolean exact = replica || "x".equals(table) || !"adaptive".equals(commitMode);
-
-                final String tableDir = tableDir(table);
-                // The cold storage job leaves data.parquet and _pm in the native partition; the switch links them.
-                final Path partitionDir;
-                try (Stream<Path> dirs = Files.list(Paths.get(tableDir))) {
-                    partitionDir = dirs.filter(p -> p.getFileName().toString().startsWith("2024-01-01")).findFirst().orElseThrow();
-                }
-                Files.createFile(partitionDir.resolve(TableUtils.PARQUET_PARTITION_NAME));
-                Files.createFile(partitionDir.resolve(TableUtils.PARQUET_METADATA_FILE_NAME));
-
-                // Under SYNC only, the new partition directory, once the parquet and index files are linked into
-                // it, then the table directory.
-                ff.clear();
-                try (TableWriter writer = getWriter(table)) {
-                    final long partitionTimestamp = writer.getTxWriter().getPartitionTimestampByIndex(0);
-                    Assert.assertTrue(writer.markPartitionParquetReady(partitionTimestamp));
-                    Assert.assertEquals(TableWriter.SWITCH_OK, writer.switchNativePartitionWithParquet(partitionTimestamp, 0));
-                }
-                if (exact) {
-                    Assert.assertEquals("switch to parquet" + ff.dump(), 0, ff.countOther());
-                    Assert.assertEquals("switch to parquet" + ff.dump(), isSync ? 1 : 0, ff.countChildren(tableDir));
-                    Assert.assertEquals("switch to parquet" + ff.dump(), isSync ? 1 : 0, ff.count(tableDir));
-                    Assert.assertEquals("switch to parquet" + ff.dump(), isSync ? 2 : 0, ff.total());
-                    Assert.assertEquals("switch to parquet" + ff.dump(), 0, ff.countEmpty());
-                }
-            }
-        });
-    }
-
     private void assertNoTableSideFsyncs(String tableDir) {
         Assert.assertEquals("partition directory fsyncs" + ff.dump(), 0, ff.countChildren(tableDir));
         Assert.assertEquals("table directory fsyncs" + ff.dump(), 0, ff.count(tableDir));
@@ -669,13 +778,19 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
      * Counts fsyncs of directories by path. A directory fsync opens the directory with
      * {@code openRONoCache}, so that is where the facade learns which descriptors are directories. Also counts
      * fsyncs of the {@code _meta.swp} and {@code _todo_} files of a metadata swap, which it opens with
-     * {@code openRWNoCache}, the fsyncs of every other file, and renames by target path.
+     * {@code openRWNoCache}, the fsyncs of every other file, the fdatasyncs of the files opened with
+     * {@code openRW} by path, and renames by target path.
      */
     private static class DirFsyncCountingFacade extends TestFilesFacadeImpl {
         private final Map<String, Integer> counts = new HashMap<>();
+        private final Map<String, Integer> dataSyncCounts = new HashMap<>();
         private final Map<Long, String> dirFds = new HashMap<>();
+        // the fsyncs of directories and of files opened read-write existing, and the files removed, in order
+        private final List<String> events = new ArrayList<>();
+        private final Map<Long, String> existingFds = new HashMap<>();
         private final Map<Long, String> fileFds = new HashMap<>();
         private final Map<String, Integer> renameCounts = new HashMap<>();
+        private final Map<Long, String> rwFds = new HashMap<>();
         private int emptyCount;
         private volatile String failRenameTo;
         private int otherCount;
@@ -683,8 +798,21 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
         @Override
         public synchronized boolean close(long fd) {
             dirFds.remove(fd);
+            existingFds.remove(fd);
             fileFds.remove(fd);
+            rwFds.remove(fd);
             return super.close(fd);
+        }
+
+        @Override
+        public void fdatasync(long fd) {
+            synchronized (this) {
+                final String path = rwFds.get(fd);
+                if (path != null) {
+                    dataSyncCounts.merge(path, 1, Integer::sum);
+                }
+            }
+            super.fdatasync(fd);
         }
 
         @Override
@@ -714,12 +842,25 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
         }
 
         @Override
+        public long openRW(LPSZ name, int opts) {
+            final long fd = super.openRW(name, opts);
+            if (fd > -1) {
+                final String path = toPathString(name);
+                synchronized (this) {
+                    rwFds.put(fd, path);
+                }
+            }
+            return fd;
+        }
+
+        @Override
         public long openRWExisting(LPSZ name) {
             final long fd = super.openRWExisting(name);
             if (fd > -1) {
                 final String path = toPathString(name);
-                if (path.endsWith("/_meta.swp") || path.endsWith("/_todo_")) {
-                    synchronized (this) {
+                synchronized (this) {
+                    existingFds.put(fd, path);
+                    if (path.endsWith("/_meta.swp") || path.endsWith("/_todo_")) {
                         fileFds.put(fd, path);
                     }
                 }
@@ -739,6 +880,20 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
                 }
             }
             return fd;
+        }
+
+        @Override
+        public boolean removeQuiet(LPSZ name) {
+            final String path = toPathString(name);
+            // removeQuiet() also succeeds on a missing file, which removes nothing
+            final boolean isExisting = Files.exists(Paths.get(path));
+            final boolean isRemoved = super.removeQuiet(name);
+            if (isRemoved && isExisting) {
+                synchronized (this) {
+                    events.add("remove " + path);
+                }
+            }
+            return isRemoved;
         }
 
         @Override
@@ -773,6 +928,8 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
             Assert.assertEquals(COUNT_PROPERTIES.getProperty(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath()), CommitMode.toString(cfg.getCommitMode()));
             Assert.assertEquals(3_600_000, cfg.getAdaptiveEpochIntervalMs());
             counts.clear();
+            dataSyncCounts.clear();
+            events.clear();
             renameCounts.clear();
             emptyCount = 0;
             otherCount = 0;
@@ -812,12 +969,59 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
             return otherCount;
         }
 
+        /**
+         * fdatasyncs of the files directly inside the partitions of the table directory {@code dir}.
+         */
+        synchronized int countPartitionDataSyncs(String dir) {
+            int total = 0;
+            for (Map.Entry<String, Integer> e : dataSyncCounts.entrySet()) {
+                final String path = e.getKey();
+                if (path.startsWith(dir + "/")) {
+                    final String name = path.substring(dir.length() + 1);
+                    final int slash = name.indexOf('/');
+                    if (slash > 0 && name.indexOf('/', slash + 1) < 0 && Character.isDigit(name.charAt(0))) {
+                        total += e.getValue();
+                    }
+                }
+            }
+            return total;
+        }
+
         synchronized int countRenamesTo(String path) {
             return renameCounts.getOrDefault(path, 0);
         }
 
         synchronized String dump() {
-            return " fsyncs=" + counts + ", renames=" + renameCounts;
+            return " fsyncs=" + counts + ", dataSyncs=" + dataSyncCounts + ", renames=" + renameCounts;
+        }
+
+        /**
+         * The events in the partition directory of table directory {@code tableDir} whose name starts with
+         * {@code day}: the fsyncs of that directory ("fsync dir") and the fsyncs and removals of the POSTING files of
+         * column {@code s} in it, by kind ("key", "value").
+         */
+        synchronized List<String> partitionEvents(String tableDir, String day) {
+            final List<String> partitionEvents = new ArrayList<>();
+            for (int i = 0, n = events.size(); i < n; i++) {
+                final String event = events.get(i);
+                final int space = event.indexOf(' ');
+                final Path path = Paths.get(event.substring(space + 1));
+                final Path parent = path.getParent();
+                if (parent == null || parent.getParent() == null) {
+                    continue;
+                }
+                if (parent.toString().equals(tableDir) && path.getFileName().toString().startsWith(day)) {
+                    partitionEvents.add(event.substring(0, space) + " dir");
+                } else if (parent.getParent().toString().equals(tableDir) && parent.getFileName().toString().startsWith(day)) {
+                    final String name = path.getFileName().toString();
+                    if (name.startsWith("s.pk")) {
+                        partitionEvents.add(event.substring(0, space) + " key");
+                    } else if (name.startsWith("s.pv.")) {
+                        partitionEvents.add(event.substring(0, space) + " value");
+                    }
+                }
+            }
+            return partitionEvents;
         }
 
         synchronized int total() {
@@ -829,6 +1033,11 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
         }
 
         private synchronized void record(long fd, boolean isClosing) {
+            final String existing = isClosing ? existingFds.remove(fd) : existingFds.get(fd);
+            final String dirPath = dirFds.get(fd);
+            if (existing != null || dirPath != null) {
+                events.add("fsync " + (existing != null ? existing : dirPath));
+            }
             final String file = isClosing ? fileFds.remove(fd) : fileFds.get(fd);
             if (file != null) {
                 counts.merge(file, 1, Integer::sum);

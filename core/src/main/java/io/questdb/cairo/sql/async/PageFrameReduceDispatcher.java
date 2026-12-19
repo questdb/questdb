@@ -52,6 +52,7 @@ import org.jetbrains.annotations.TestOnly;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 
 public final class PageFrameReduceDispatcher implements FiberRuntimeConfigurationListener, FiberRuntimeQuiesceListener, QuietCloseable {
     static final long DEFAULT_BATCH_CHECK_ROWS = 262_144L;
@@ -64,13 +65,18 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
     private static final int QUIESCE_OPEN = 0;
     private static final int QUIESCE_REQUESTED = 1;
     private static final int REASON_TAIL_PROGRESS_POLL = -1;
+    private static final int RING_VERSION_STRIDE_SHIFT = 3;
     private final BatchPolicy batchPolicy;
+    // The lane tasks that reducer fibers launched, see tryLaunchLaneTask().
+    private final AtomicLong laneLaunchCount = new AtomicLong();
     private final MessageBus messageBus;
     private final AtomicLong progressVersion = new AtomicLong();
     private final FiberEventWaitQueue progressWaitQueue =
             new FiberEventWaitQueue(FiberWaitCoordinator.REASON_PROGRESS);
     private final AtomicLong publicationAdmission = new AtomicLong(PUBLICATION_OPEN);
     private final AtomicInteger quiesceState = new AtomicInteger(QUIESCE_OPEN);
+    private final AtomicLongArray ringProgressVersions;
+    private final FiberEventWaitQueue[] ringProgressWaitQueues;
     private final FiberRuntime runtime;
     private final FiberTaskPool<PageFrameFiberTask> taskPool;
     private final MillisecondClock timerClock;
@@ -81,6 +87,12 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
     public PageFrameReduceDispatcher(CairoEngine engine, MessageBus messageBus, FiberRuntime runtime) {
         this.batchPolicy = new BatchPolicy(engine.getConfiguration().getSqlPageFrameMaxRows());
         this.messageBus = messageBus;
+        final int ringCount = messageBus.getPageFrameReduceShardCount() + 1;
+        this.ringProgressVersions = new AtomicLongArray(ringCount << RING_VERSION_STRIDE_SHIFT);
+        this.ringProgressWaitQueues = new FiberEventWaitQueue[ringCount];
+        for (int i = 0; i < ringCount; i++) {
+            ringProgressWaitQueues[i] = new FiberEventWaitQueue(FiberWaitCoordinator.REASON_PROGRESS);
+        }
         this.runtime = runtime;
         this.taskPool = new FiberTaskPool<>(
                 runtime.getMaxLiveFiberCount(),
@@ -158,11 +170,13 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
                 frameSequence,
                 observedSequenceVersion,
                 observedGlobalVersion,
+                0,
                 cancellationSignal,
                 cancellationSignal != null ? cancellationSignal.getGeneration() : CancellationBinding.NO_GENERATION,
                 null,
                 CancellationBinding.NO_GENERATION,
-                false
+                false,
+                -1
         );
     }
 
@@ -178,13 +192,15 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
                 frameSequence,
                 observedSequenceVersion,
                 observedGlobalVersion,
+                0,
                 cancellationSignal,
                 cancellationSignal != null ? cancellationSignal.getGeneration() : CancellationBinding.NO_GENERATION,
                 supplementalCancellationSignal,
                 supplementalCancellationSignal != null
                         ? supplementalCancellationSignal.getGeneration()
                         : CancellationBinding.NO_GENERATION,
-                false
+                false,
+                -1
         );
     }
 
@@ -201,11 +217,33 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
         );
     }
 
+    @TestOnly
+    public int awaitShardProgress(
+            PageFrameSequence<?> frameSequence,
+            long observedSequenceVersion,
+            long observedShardVersion,
+            @Nullable FiberCancellationSignal cancellationSignal
+    ) {
+        return awaitProgress(
+                frameSequence,
+                observedSequenceVersion,
+                progressVersion.get(),
+                observedShardVersion,
+                cancellationSignal,
+                cancellationSignal != null ? cancellationSignal.getGeneration() : CancellationBinding.NO_GENERATION,
+                null,
+                CancellationBinding.NO_GENERATION,
+                false,
+                frameSequence.getShard()
+        );
+    }
+
     @Override
     public void beginQuiesce() {
         if (!quiesceState.compareAndSet(QUIESCE_OPEN, QUIESCE_REQUESTED)) {
             return;
         }
+        progressVersion.incrementAndGet();
         progressWaitQueue.fireAll();
         while (true) {
             final long current = publicationAdmission.get();
@@ -233,6 +271,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
         runtime.unregisterConfigurationListener(this);
         runtime.unregisterQuiesceListener(this);
         try {
+            progressVersion.incrementAndGet();
             progressWaitQueue.shutdown();
         } finally {
             taskPool.close();
@@ -339,7 +378,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
                     final long frameSequenceId = reduceTask.getFrameSequenceId();
                     reduceTask.clear();
                     subSeq.done(cursor);
-                    signalProgress(frameSequence);
+                    signalRingProgress(getUnorderedRing());
                     if (frameSequenceId != frameSequence.getId()) {
                         LOG.error()
                                 .$("skipping stale task [expected=").$(frameSequence.getId())
@@ -395,8 +434,17 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
         return taskPool.getCreatedCount();
     }
 
+    @TestOnly
+    public long getLaneLaunchCount() {
+        return laneLaunchCount.get();
+    }
+
     public long getProgressVersion() {
         return progressVersion.get();
+    }
+
+    public long getRingProgressVersion(int ring) {
+        return ringProgressVersions.get(ring << RING_VERSION_STRIDE_SHIFT);
     }
 
     @TestOnly
@@ -467,6 +515,12 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
         batchPolicy.setRowBudget(batchRowBudget);
     }
 
+    // Runs once before the task pool makes its next task; a hook that throws fails that task.
+    @TestOnly
+    public void setBeforeNewTaskForTesting(@Nullable Runnable hook) {
+        taskPool.setBeforeNewTaskForTesting(hook);
+    }
+
     @TestOnly
     public void setFreeTaskScheduleStateForTesting(int expectedState, int targetState) {
         taskPool.setFreeTaskScheduleStateForTesting(expectedState, targetState);
@@ -474,7 +528,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
 
     @TestOnly
     public void signalProgressForTesting(PageFrameSequence<?> frameSequence) {
-        signalProgress(frameSequence);
+        signalProgress(frameSequence, frameSequence.getShard());
     }
 
     public boolean tryAcquirePublication() {
@@ -562,11 +616,13 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
             AbstractPageFrameSequence frameSequence,
             long observedSequenceVersion,
             long observedGlobalVersion,
+            long observedRingVersion,
             @Nullable FiberCancellationSignal cancellationSignal,
             long cancellationSignalGeneration,
             @Nullable FiberCancellationSignal supplementalCancellationSignal,
             long supplementalCancellationSignalGeneration,
-            boolean isQuiescingAllowed
+            boolean isQuiescingAllowed,
+            int ring
     ) {
         if (isClosed || (!isQuiescingAllowed && quiesceState.get() != QUIESCE_OPEN)) {
             return FiberWaitCoordinator.REASON_SHUTDOWN;
@@ -580,6 +636,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
         }
         final long token = fiber.tryBeginWaitBuild(
                 3
+                        + (ring > -1 ? 1 : 0)
                         + (cancellationSignal != null ? 1 : 0)
                         + (supplementalCancellationSignal != null ? 1 : 0)
         );
@@ -614,7 +671,8 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
                 return reason;
             }
             if (!coordinator.armEvent(token, frameSequence.getProgressWaitQueue())
-                    || !coordinator.armEvent(token, progressWaitQueue)) {
+                    || !coordinator.armEvent(token, progressWaitQueue)
+                    || ring > -1 && !coordinator.armEvent(token, ringProgressWaitQueues[ring])) {
                 throw new IllegalStateException("page frame progress wait registration failed");
             }
             if (!coordinator.armTimer(token, timerShards, timerClock, timerIntervalMillis)) {
@@ -624,7 +682,8 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
                 return FiberWaitCoordinator.REASON_SHUTDOWN;
             }
             if (frameSequence.getProgressVersion() != observedSequenceVersion
-                    || progressVersion.get() != observedGlobalVersion) {
+                    || progressVersion.get() != observedGlobalVersion
+                    || ring > -1 && getRingProgressVersion(ring) != observedRingVersion) {
                 return coordinator.preferPendingCancel(token, FiberWaitCoordinator.REASON_PROGRESS);
             }
             return fiber.suspendWait(token, FiberWaitCoordinator.REASON_PROGRESS);
@@ -640,11 +699,16 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
             PageFrameSequence<?> frameSequence,
             Throwable failure
     ) {
+        final int shard = frameSequence.getShard();
         try {
             if (frameSequence.isReducerFailureReportable(failure)) {
-                reduceTask.setErrorMsg(failure);
-                frameSequence.cancelOnReducerError(failure);
+                frameSequence.onReducerError(reduceTask, failure);
             }
+        } catch (Throwable cleanupFailure) {
+            suppressCleanupFailure(failure, cleanupFailure);
+        }
+        try {
+            frameSequence.onTaskReduced(reduceTask);
         } catch (Throwable cleanupFailure) {
             suppressCleanupFailure(failure, cleanupFailure);
         }
@@ -659,7 +723,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
             suppressCleanupFailure(failure, cleanupFailure);
         }
         try {
-            signalProgress(frameSequence);
+            signalProgress(frameSequence, shard);
         } catch (Throwable cleanupFailure) {
             suppressCleanupFailure(failure, cleanupFailure);
         }
@@ -694,16 +758,21 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
             if (cursor > -1) {
                 final PageFrameReduceTask task = queue.get(cursor);
                 final PageFrameSequence<?> frameSequence = task.getFrameSequence();
+                final int shard = frameSequence.getShard();
                 if (frameSequence.isActive()
                         && frameSequence.cancelIfChanged(SqlExecutionCircuitBreaker.STATE_CANCELLED)) {
                     LOG.info().$("cancelling in-flight query, dispatcher is quiescing [frameSequenceId=")
                             .$(frameSequence.getId()).I$();
                 }
                 try {
-                    subSeq.done(cursor);
+                    try {
+                        frameSequence.onTaskReduced(task);
+                    } finally {
+                        subSeq.done(cursor);
+                    }
                 } finally {
                     frameSequence.getReduceFinishedCounter().incrementAndGet();
-                    signalProgress(frameSequence);
+                    signalProgress(frameSequence, shard);
                 }
             } else {
                 return cursor == -1;
@@ -735,7 +804,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
                 final long frameSequenceId = task.getFrameSequenceId();
                 task.clear();
                 subSeq.done(cursor);
-                signalProgress(frameSequence);
+                signalRingProgress(getUnorderedRing());
                 if (frameSequenceId == frameSequence.getId()) {
                     if (frameSequence.isActive()
                             && frameSequence.cancelIfChanged(SqlExecutionCircuitBreaker.STATE_CANCELLED)) {
@@ -743,6 +812,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
                                 .$(frameSequenceId).I$();
                     }
                     frameSequence.getDoneLatch().countDown();
+                    signalProgress(frameSequence);
                 }
             } else {
                 return cursor == -1;
@@ -810,6 +880,41 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
         }
     }
 
+    // Launches a fiber for a lane task that a reducer fiber took after its batch was spent, see
+    // PageFrameSequence.stagedTasks: the runtime schedules the fiber with the rest of the work, and the lane goes on
+    // without the owner. Returns false when the dispatcher quiesces, no fiber or task is free or the task cannot be
+    // made, and the caller then reduces the lane task itself. Once launch() has the task, the fiber task ends it,
+    // whether the launch succeeds or not.
+    boolean tryLaunchLaneTask(int workerId, PageFrameSequence<?> frameSequence, PageFrameReduceTask laneTask) {
+        if (isQuiescing()) {
+            return false;
+        }
+        final Fiber fiber = runtime.tryReserveFiber();
+        if (fiber == null) {
+            return false;
+        }
+        final long reservationEpoch = fiber.getReservationEpoch();
+        try {
+            if (!taskPool.tryLease()) {
+                return false;
+            }
+            final PageFrameFiberTask fiberTask;
+            try {
+                fiberTask = taskPool.acquireLeased();
+            } catch (Throwable th) {
+                taskPool.releaseLease();
+                LOG.error().$("could not launch lane task [error=").$(th).$(", id=").$(frameSequence.getId()).I$();
+                return false;
+            }
+            fiberTask.ofLane(workerId, frameSequence, laneTask);
+            launch(fiber, reservationEpoch, fiberTask, false);
+            laneLaunchCount.incrementAndGet();
+            return true;
+        } finally {
+            runtime.releaseReservedFiber(fiber, reservationEpoch);
+        }
+    }
+
     private boolean tryLeaseTask(Fiber fiber, long reservationEpoch) {
         final boolean isLeased = taskPool.tryLease();
         if (!isLeased) {
@@ -825,64 +930,81 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
     boolean isProgressWaitTerminated(
             AbstractPageFrameSequence frameSequence,
             long observedSequenceVersion,
-            long observedGlobalVersion,
+            long observedRingVersion,
             @Nullable FiberCancellationSignal cancellationSignal,
             long cancellationSignalGeneration,
             @Nullable FiberCancellationSignal supplementalCancellationSignal,
             long supplementalCancellationSignalGeneration,
             @Nullable SqlExecutionCircuitBreaker circuitBreaker,
-            boolean isDraining
+            boolean isDraining,
+            int ring
     ) {
-        final int reason = awaitProgress(
-                frameSequence,
-                observedSequenceVersion,
-                observedGlobalVersion,
-                cancellationSignal,
-                cancellationSignalGeneration,
-                supplementalCancellationSignal,
-                supplementalCancellationSignalGeneration,
-                isDraining
-        );
-        return switch (reason) {
-            case FiberWaitCoordinator.REASON_CANCEL -> {
-                if (circuitBreaker != null) {
-                    circuitBreaker.statefulThrowExceptionIfTrippedNoThrottleOrYield();
-                }
-                yield true;
-            }
-            case FiberWaitCoordinator.REASON_NONE, FiberWaitCoordinator.REASON_SHUTDOWN -> true;
-            case FiberWaitCoordinator.REASON_PROGRESS -> false;
-            case REASON_TAIL_PROGRESS_POLL -> {
-                // awaitProgress() tears down the BUILDING wait before returning this private
-                // reason. Poll the current owner ticket only after that teardown, so an expired
-                // grant can yield without nesting two suspension protocols.
-                Fiber.pollMountedDispatchTicket();
-                yield false;
-            }
-            case FiberWaitCoordinator.REASON_TIMER -> {
-                if (circuitBreaker != null) {
-                    circuitBreaker.statefulThrowExceptionIfTrippedNoThrottleOrYield();
-                }
-                yield false;
-            }
-            default -> throw new IllegalStateException(
-                    "unexpected page frame progress wait reason [reason=" + reason + ']'
+        final long observedGlobalVersion = progressVersion.get();
+        while (true) {
+            final int reason = awaitProgress(
+                    frameSequence,
+                    observedSequenceVersion,
+                    observedGlobalVersion,
+                    observedRingVersion,
+                    cancellationSignal,
+                    cancellationSignalGeneration,
+                    supplementalCancellationSignal,
+                    supplementalCancellationSignalGeneration,
+                    isDraining,
+                    ring
             );
-        };
+            switch (reason) {
+                case FiberWaitCoordinator.REASON_TIMER -> {
+                    if (circuitBreaker != null) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedNoThrottleOrYield();
+                    }
+                }
+                case FiberWaitCoordinator.REASON_CANCEL -> {
+                    if (circuitBreaker != null) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedNoThrottleOrYield();
+                    }
+                    return true;
+                }
+                case FiberWaitCoordinator.REASON_NONE, FiberWaitCoordinator.REASON_SHUTDOWN -> {
+                    return true;
+                }
+                case FiberWaitCoordinator.REASON_PROGRESS -> {
+                    return false;
+                }
+                case REASON_TAIL_PROGRESS_POLL -> {
+                    // awaitProgress() tears down the BUILDING wait before returning this private
+                    // reason. Poll the current owner ticket only after that teardown, so an expired
+                    // grant can yield without nesting two suspension protocols.
+                    Fiber.pollMountedDispatchTicket();
+                    return false;
+                }
+                default -> throw new IllegalStateException(
+                        "unexpected page frame progress wait reason [reason=" + reason + ']'
+                );
+            }
+        }
+    }
+
+    int getUnorderedRing() {
+        return ringProgressWaitQueues.length - 1;
     }
 
     boolean isQuiescing() {
         return quiesceState.get() != QUIESCE_OPEN;
     }
 
-    void signalProgress() {
-        progressVersion.incrementAndGet();
-        progressWaitQueue.fire();
+    void signalProgress(AbstractPageFrameSequence frameSequence) {
+        frameSequence.signalProgress();
     }
 
-    void signalProgress(AbstractPageFrameSequence frameSequence) {
-        signalProgress();
+    void signalProgress(AbstractPageFrameSequence frameSequence, int ring) {
         frameSequence.signalProgress();
+        signalRingProgress(ring);
+    }
+
+    void signalRingProgress(int ring) {
+        ringProgressVersions.incrementAndGet(ring << RING_VERSION_STRIDE_SHIFT);
+        ringProgressWaitQueues[ring].fireAll();
     }
 
     @TestOnly

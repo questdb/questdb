@@ -27,6 +27,7 @@ package io.questdb.cairo.mig;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
@@ -45,7 +46,7 @@ import static io.questdb.cairo.TableUtils.openFileRWOrFail;
 
 public class EngineMigration {
 
-    private static final Log LOG = LogFactory.getLog(EngineMigration.class);
+    private static Log LOG = LogFactory.getLog(EngineMigration.class);
     private static final IntObjHashMap<MigrationAction> MIGRATIONS = new IntObjHashMap<>();
 
     /**
@@ -180,17 +181,30 @@ public class EngineMigration {
                     if (ff.exists(path.concat(TableUtils.META_FILE_NAME).$())) {
                         final long fdMeta = openFileRWOrFail(ff, path.$(), context.getConfiguration().getWriterFileOpenOpts());
                         try {
-                            int currentTableVersion = TableUtils.readIntOrFail(ff, fdMeta, META_OFFSET_VERSION, mem, path);
+                            final long metaSize = ff.length(fdMeta);
+                            if (metaSize < TableUtils.META_OFFSET_COLUMN_TYPES) {
+                                LOG.error().$("skipping table, _meta is shorter than its header [path=").$(path)
+                                        .$(", size=").$(metaSize)
+                                        .I$();
+                                return;
+                            }
+                            final int storedTableVersion = TableUtils.readIntOrFail(ff, fdMeta, META_OFFSET_VERSION, mem, path);
+                            if (storedTableVersion <= 0) {
+                                LOG.error().$("meta file holds no table version, skipping table [path=").$(path)
+                                        .$(", version=").$(storedTableVersion)
+                                        .I$();
+                                return;
+                            }
+                            final boolean hasCompositeOrDeltaPartitions = ColumnType.isCompositeStorageVersion(storedTableVersion)
+                                    || ColumnType.isDeltaStorageVersion(storedTableVersion);
+                            // Known storage markers keep their _meta version and receive migrations recorded in _upgrade.d.
+                            // Leave unknown versions above latestTableVersion alone.
+                            final boolean isMarked = hasCompositeOrDeltaPartitions || ColumnType.isDowngradeLockedStorageVersion(storedTableVersion);
+                            final int currentTableVersion = isMarked ? latestTableVersion : storedTableVersion;
                             // _upgrade.d records the compatible migrations every table at the table version has received
                             final int firstVersion = currentTableVersion < latestTableVersion
                                     ? currentTableVersion + 1
                                     : Math.max(currentTableVersion, recordedMigrationVersion) + 1;
-                            // A version above latestTableVersion is an elevated storage version (a table
-                            // that currently holds composite partitions carries ColumnType.MAX_STORAGE_VERSION).
-                            // It is not a migration-version number, so migration must leave it alone: the table
-                            // is already current, and re-running backward-compatible migrations against it is
-                            // neither needed nor guaranteed safe. The writer folds such a table back to plain
-                            // and restores latestTableVersion on its own when composite partitions go away.
                             if (currentTableVersion <= latestTableVersion && firstVersion <= latestMigrationVersion) {
                                 LOG.info()
                                         .$("upgrading [path=").$(copyPath.$())
@@ -213,7 +227,11 @@ public class EngineMigration {
 
                                 for (int ver = firstVersion; ver <= latestMigrationVersion; ver++) {
                                     final MigrationAction migration = getMigrationToVersion(ver);
-                                    if (migration != null) {
+                                    if (migration != null && hasCompositeOrDeltaPartitions && !(migration instanceof MigrationAction.StorageVersionAgnostic)) {
+                                        LOG.info().$("skipping storage version dependent migration on table with composite or Delta partitions [path=").$(path)
+                                                .$(", toVersion=").$(ver)
+                                                .I$();
+                                    } else if (migration != null) {
                                         try {
                                             LOG.info().$("upgrading table [path=").$(path)
                                                     .$(", toVersion=").$(ver)
@@ -285,6 +303,7 @@ public class EngineMigration {
         MIGRATIONS.put(425, Mig614::migrate);
         MIGRATIONS.put(426, Mig620::migrate);
         MIGRATIONS.put(429, Mig941::migrate);
-        MIGRATIONS.put(430, Mig1002::migrate);
+        MIGRATIONS.put(430, (MigrationAction.StorageVersionAgnostic) Mig1002::migrate);
+        MIGRATIONS.put(431, (MigrationAction.StorageVersionAgnostic) Mig1011::migrate);
     }
 }

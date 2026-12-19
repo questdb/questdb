@@ -644,6 +644,33 @@ public final class Numbers {
         return Boolean.compare(isNull(a), isNull(b));
     }
 
+    /**
+     * Compares two doubles for sorting, with NULL (NaN, Infinity and -Infinity)
+     * ordered lowest. NULL values compare equal to each other.
+     * <p>
+     * {@link #compare(double, double)} cannot do this: {@code DoubleList}
+     * searches lists sorted by {@code Arrays.sort()}, which puts NaN last.
+     */
+    public static int compareNullLowest(double a, double b) {
+        if (isNull(a) || isNull(b)) {
+            return Boolean.compare(isNull(b), isNull(a));
+        }
+        return compare(a, b);
+    }
+
+    /**
+     * Compares two floats for sorting, with NULL (NaN, Infinity and -Infinity)
+     * ordered lowest. NULL values compare equal to each other.
+     * <p>
+     * The FLOAT counterpart of {@link #compareNullLowest(double, double)}.
+     */
+    public static int compareNullLowest(float a, float b) {
+        if (isNull(a) || isNull(b)) {
+            return Boolean.compare(isNull(b), isNull(a));
+        }
+        return compare(a, b);
+    }
+
     public static int compareUnsigned(byte a, byte b) {
         return Byte.toUnsignedInt(a) - Byte.toUnsignedInt(b);
     }
@@ -1940,6 +1967,16 @@ public final class Numbers {
                         throw NumericException.instance().put("invalid duration format: ").put(sequence);
                     }
                     break OUT;
+                case 'd':
+                    if (digitCount > 0 && i + 1 == lim) {
+                        if (val < Long.MIN_VALUE / Dates.DAY_MILLIS) {
+                            throw NumericException.instance().put("duration overflow: ").put(sequence);
+                        }
+                        val *= Dates.DAY_MILLIS;
+                    } else {
+                        throw NumericException.instance().put("invalid duration format: ").put(sequence);
+                    }
+                    break OUT;
                 case 127:
                     if (digitCount == 0) {
                         throw NumericException.instance().put("invalid duration format: ").put(sequence);
@@ -2358,6 +2395,35 @@ public final class Numbers {
         // The operands are ordered, so the subtraction can only wrap upwards: a negative result
         // means the true distance is at least 2^63.
         return diff < 0 ? Long.MAX_VALUE : diff;
+    }
+
+    /**
+     * Returns {@code a + b} for a non-negative {@code a}, saturated at {@link Long#MAX_VALUE}
+     * instead of wrapping. A negative {@code a} is outside the contract; {@code b} may be any
+     * long, and a negative {@code b} never saturates.
+     *
+     * @param a non-negative term
+     * @param b any term
+     * @return {@code a + b}, or {@code Long.MAX_VALUE} when that does not fit in a long
+     */
+    public static long saturatedAddNonNegative(long a, long b) {
+        return Long.MAX_VALUE - a < b ? Long.MAX_VALUE : a + b;
+    }
+
+    /**
+     * Returns {@code a * b} saturated at {@link Long#MAX_VALUE} instead of wrapping, or 0 when
+     * either operand is zero or negative.
+     *
+     * @param a first factor
+     * @param b second factor
+     * @return {@code a * b} for two positive factors, capped at {@code Long.MAX_VALUE}; 0
+     * otherwise
+     */
+    public static long saturatedMultiplyNonNegative(long a, long b) {
+        if (a <= 0 || b <= 0) {
+            return 0;
+        }
+        return a > Long.MAX_VALUE / b ? Long.MAX_VALUE : a * b;
     }
 
     public static int sinkSizeIPv4(int value) {

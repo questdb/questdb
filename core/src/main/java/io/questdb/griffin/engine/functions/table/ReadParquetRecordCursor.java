@@ -42,7 +42,7 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.log.Log;
@@ -92,7 +92,7 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
     private final MemoryCARWImpl filterValues;
     // doesn't include unsupported columns
     private final RecordMetadata metadata;
-    private final @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions;
+    private final @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
     private final ParquetRecord record;
     private final RowGroupBuffers rowGroupBuffers;
     private long addr = 0;
@@ -112,7 +112,7 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
     private long rowGroupRowCount;
     private long rowsProducedSinceSkip;
 
-    public ReadParquetRecordCursor(FilesFacade ff, RecordMetadata metadata, @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions) {
+    public ReadParquetRecordCursor(FilesFacade ff, RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions) {
         try {
             this.ff = ff;
             this.metadata = metadata;
@@ -148,7 +148,8 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
      * Validates that metadata columns can be projected from parquet and optionally populates column mappings.
      *
      * @param columns       if not null, will be populated with (parquetIndex, parquetType) pairs
-     * @param columnMapping if not null, will be populated with (parquetIndex, writerIndex, originalWriterIndex) triples
+     * @param columnMapping if not null, will be populated with the file position of each column as its column,
+     *                      writer and original writer index
      * @return true if projection is possible, false otherwise
      */
     public static boolean canProjectMetadata(
@@ -198,9 +199,9 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
                 }
             }
             if (columnMapping != null) {
-                final int columnId = parquetMetadata.getColumnId(parquetIndex);
-                final int effectiveId = columnId < 0 ? parquetIndex : columnId;
-                columnMapping.addColumn(parquetIndex, effectiveId, effectiveId);
+                // read_parquet() finds a column by its name. The field ids of an external file may be set
+                // on some columns only, or repeat, so they do not identify its columns; the position does.
+                columnMapping.addColumn(parquetIndex, parquetIndex, parquetIndex);
             }
         }
 
@@ -418,6 +419,9 @@ public class ReadParquetRecordCursor implements NoRandomAccessRecordCursor {
             }
 
             final int rowGroupSize = decoder.metadata().getRowGroupSize(rowGroupIndex);
+            if (rowGroupSize == 0) {
+                continue;
+            }
             final int decodeHi;
             if (isInSkipRows) {
                 decodeHi = rowGroupSize;

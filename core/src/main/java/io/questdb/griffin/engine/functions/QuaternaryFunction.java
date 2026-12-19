@@ -24,36 +24,45 @@
 
 package io.questdb.griffin.engine.functions;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.Misc;
 
 public interface QuaternaryFunction extends Function {
 
-    @Override
-    default void close() {
-        getFunc0().close();
-        getFunc1().close();
-        getFunc2().close();
-        getFunc3().close();
-    }
-
-    @Override
-    default void cursorClosed() {
-        getFunc0().cursorClosed();
-        getFunc1().cursorClosed();
-        getFunc2().cursorClosed();
-        getFunc3().cursorClosed();
-    }
-
-    @Override
-    default int getComplexity() {
+    default int childrenComplexity() {
         return Function.addComplexity(
                 Function.addComplexity(getFunc0().getComplexity(), getFunc1().getComplexity()),
                 Function.addComplexity(getFunc2().getComplexity(), getFunc3().getComplexity())
         );
+    }
+
+    @Override
+    default void close() {
+        Throwable failure = Misc.freeBestEffort(Misc.freeBestEffort(null, getFunc0()), getFunc1());
+        failure = Misc.freeBestEffort(failure, getFunc2());
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, getFunc3()));
+    }
+
+    @Override
+    default void cursorClosed() {
+        Throwable failure = Function.cursorClosed(Function.cursorClosed(null, getFunc0()), getFunc1());
+        failure = Function.cursorClosed(failure, getFunc2());
+        CairoException.rethrowCleanupFailure(Function.cursorClosed(failure, getFunc3()));
+    }
+
+    @Override
+    default int getComplexity() {
+        return Function.addComplexity(getOwnComplexity(), childrenComplexity());
+    }
+
+    @Override
+    default int getOwnComplexity() {
+        return UnaryFunction.defaultCompositeOwnComplexity(this);
     }
 
     Function getFunc0();
@@ -106,17 +115,27 @@ public interface QuaternaryFunction extends Function {
 
     @Override
     default boolean isRuntimeConstant() {
-        final boolean arc = getFunc0().isRuntimeConstant();
-        final boolean brc = getFunc1().isRuntimeConstant();
-        final boolean crc = getFunc2().isRuntimeConstant();
-        final boolean drc = getFunc3().isRuntimeConstant();
-
-        final boolean ac = getFunc0().isConstant();
-        final boolean bc = getFunc1().isConstant();
-        final boolean cc = getFunc2().isConstant();
-        final boolean dc = getFunc3().isConstant();
-
-        return (ac || arc) && (bc || brc) && (cc || crc) && (dc || drc) && (arc || brc || crc || drc);
+        final Function f3 = getFunc3();
+        final boolean drc = f3.isRuntimeConstant();
+        if (!drc && !f3.isConstant()) {
+            return false;
+        }
+        final Function f2 = getFunc2();
+        final boolean crc = f2.isRuntimeConstant();
+        if (!crc && !f2.isConstant()) {
+            return false;
+        }
+        final Function f1 = getFunc1();
+        final boolean brc = f1.isRuntimeConstant();
+        if (!brc && !f1.isConstant()) {
+            return false;
+        }
+        final Function f0 = getFunc0();
+        final boolean arc = f0.isRuntimeConstant();
+        if (arc) {
+            return true;
+        }
+        return (brc || crc || drc) && f0.isConstant();
     }
 
     @Override
@@ -135,6 +154,14 @@ public interface QuaternaryFunction extends Function {
             getFunc2().offerStateTo(other.getFunc2());
             getFunc3().offerStateTo(other.getFunc3());
         }
+    }
+
+    @Override
+    default void releaseOversizedBuffers(long maxBytes) {
+        getFunc0().releaseOversizedBuffers(maxBytes);
+        getFunc1().releaseOversizedBuffers(maxBytes);
+        getFunc2().releaseOversizedBuffers(maxBytes);
+        getFunc3().releaseOversizedBuffers(maxBytes);
     }
 
     @Override

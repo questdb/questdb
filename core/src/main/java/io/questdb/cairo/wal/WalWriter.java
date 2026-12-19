@@ -53,6 +53,7 @@ import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.idx.IndexFactory;
+import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.pool.RecentWriteTracker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableRecordMetadata;
@@ -107,9 +108,12 @@ import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.TableUtils.*;
 import static io.questdb.cairo.wal.WalUtils.*;
+import static io.questdb.cairo.wal.seq.TableSequencer.FENCE_REJECTED;
 import static io.questdb.cairo.wal.seq.TableSequencer.NO_TXN;
 
 public class WalWriter extends WalWriterBase implements TableWriterAPI {
+    // A transaction that depends on no particular table structure, see getSequencerTxn()
+    private static final long ANY_STRUCTURE_VERSION = -1L;
     private static final long COLUMN_DELETED_NULL_FLAG = Long.MAX_VALUE;
     private static final Log LOG = LogFactory.getLog(WalWriter.class);
     private static final int MEM_TAG = MemoryTag.MMAP_TABLE_WAL_WRITER;
@@ -166,7 +170,14 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private long pendingDurableSeqTxn = -1L;
     // Wall-clock micros of the oldest pending commit. The flush fires once now - pendingSinceMicros >= W.
     private long pendingSinceMicros = -1L;
+    // The uncommitted row count the prepared record covers, see prepareCommit().
+    private long preparedRowCount;
+    // prepareCommit() appended a DATA record for the uncommitted rows and flushed this writer's private files,
+    // and nothing has sequenced the record yet. commit() sequences it; rollback() and close abandon it.
+    private boolean isCommitPrepared;
     private boolean isCommittingData;
+    // A group flush fell due while a prepared commit sequenced; flushDueGroupCommit() runs it.
+    private boolean isGroupFlushDue;
     private byte lastDedupMode = WAL_DEDUP_MODE_DEFAULT;
     private long lastMatViewPeriodHi = WAL_DEFAULT_LAST_PERIOD_HI;
     private long lastMatViewRefreshBaseTxn = WAL_DEFAULT_BASE_TABLE_TXN;
@@ -175,6 +186,18 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private long lastReplaceRangeLowTs = 0;
     private long lastTxnMaxTimestamp = -1;
     private byte lastTxnType = WalTxnType.DATA;
+    // The backlog-lost marker that the next view state event carries, see resetMatViewState().
+    private CharSequence matViewBacklogLostReason;
+    // The base table id that the next view state event carries, see resetMatViewState().
+    private int matViewBaseTableId = MatViewState.BASE_TABLE_ID_UNKNOWN;
+    private @Nullable WalPreCommitValidator preCommitValidator;
+    // What rollbackToSavepoint() restores: the transaction's bounds and its row count
+    // at markSavepoint(). The row count is relative to currentTxnStartRowNum, which a
+    // segment roll moves.
+    private long savepointMaxTimestamp = -1;
+    private long savepointMinTimestamp = Long.MAX_VALUE;
+    private boolean savepointOutOfOrder = false;
+    private long savepointRows;
     private long segmentRowCount = -1;
     private long totalSegmentsRowCount;
     private long totalSegmentsSize;
@@ -267,6 +290,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             boolean isDedupKey,
             SecurityContext securityContext
     ) {
+        throwIfCommitPrepared("add a column");
         alterOp.clear();
         alterOp.ofAddColumn(
                 getMetadata().getTableId(),
@@ -286,6 +310,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     public long appendCustomEvent(byte txnType, WalEventPayloadWriter payload) {
+        throwIfCommitPrepared("append a custom event");
         if (!WalTxnType.isDownstreamType(txnType)) {
             throw new IllegalArgumentException(
                     "custom event types must be in reserved range 64..127, got: " + txnType
@@ -323,7 +348,14 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
     @Override
     public long apply(AlterOperation alterOp, boolean contextAllowsAnyStructureChanges) throws AlterTableContextException {
+        throwIfCommitPrepared("apply ALTER");
         alterOp.authorize();
+        // A compiled operation that runs again, such as a pg-wire prepared statement, asks for a fresh compile
+        // when the view state its compile-time checks read has changed since.
+        alterOp.verifyCompiledState(getColumnStructureVersion());
+        if (alterOp.getCommand() == AlterOperation.ADD_INDEX || alterOp.isIndexedColumnAdded()) {
+            validateIndexCreation(alterOp);
+        }
         // Flush the pending batch first. A structural change's endMetadataChangeEntry() syncs the sequencer log
         // with MS_SYNC, which would put this record on the device ahead of earlier data commits whose files are
         // still only in the page cache.
@@ -332,12 +364,27 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         if (alterOp.isStructural()) {
             return applyStructural(alterOp);
         }
-        return applyNonStructural(alterOp, false);
+        final MatViewState refreshLimitViewState = alterOp.getRefreshLimitViewState();
+        if (refreshLimitViewState == null) {
+            return applyNonStructural(alterOp, false);
+        }
+        // The limit takes effect only when the view's WAL applies the ALTER, and until then a refusal of backfill for
+        // want of a limit can pass a later write. The view's state counts the statement before the ALTER can be
+        // sequenced and records its seqTxn before the statement returns, see MatViewState.isBackfillOpening().
+        refreshLimitViewState.beginRefreshLimitSequencing();
+        long seqTxn = -1;
+        try {
+            seqTxn = applyNonStructural(alterOp, false);
+            return seqTxn;
+        } finally {
+            refreshLimitViewState.endRefreshLimitSequencing(seqTxn);
+        }
     }
 
     // Returns table transaction number
     @Override
     public long apply(UpdateOperation operation) {
+        throwIfCommitPrepared("apply UPDATE");
         operation.authorize();
         if (inTransaction()) {
             throw CairoException.critical(0).put("cannot update table with uncommitted inserts [table=")
@@ -378,6 +425,10 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
     @Override
     public void commit() {
+        if (isCommitPrepared) {
+            commitPrepared();
+            return;
+        }
         // plain old commit
         commit0(
                 WalTxnType.DATA,
@@ -401,6 +452,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      * @param lastReplaceRangeHiTs  the high timestamp of the range to be replaced, exclusive
      */
     public void commitMatView(long lastRefreshBaseTxn, long lastRefreshTimestamp, long lastPeriodHi, long lastReplaceRangeLowTs, long lastReplaceRangeHiTs) {
+        throwIfCommitPrepared("commit a materialized view");
         assert lastReplaceRangeLowTs < lastReplaceRangeHiTs;
         assert txnMinTimestamp >= lastReplaceRangeLowTs;
         assert txnMaxTimestamp <= lastReplaceRangeHiTs;
@@ -421,8 +473,12 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      * {@code lvConsumedSeqTxn} only when the block has been applied to the live view's
      * own table, satisfying the "applied to the LV's own on-disk tier" rule for
      * base-WAL retention.
+     * <p>
+     * For a view whose table carries dedup keys the caller commits
+     * {@link #commitLiveViewWithoutDedup(long)} instead.
      */
     public void commitLiveView(long maxBaseSeqTxnInBlock) {
+        throwIfCommitPrepared("commit a live view");
         commit0(
                 WalTxnType.LIVE_VIEW_DATA,
                 maxBaseSeqTxnInBlock,
@@ -431,6 +487,49 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 0,
                 0,
                 WAL_DEDUP_MODE_DEFAULT
+        );
+    }
+
+    /**
+     * {@link #commitLiveView(long)} for a view whose own table carries dedup keys. It stamps
+     * {@code WAL_DEDUP_MODE_NO_DEDUP} so the apply keeps rows sharing a {@code (timestamp, key)}
+     * pair, which a view may legitimately emit. The caller knows which tables carry the keys: they
+     * live in the table's {@code _meta}, which the sequencer metadata this writer reads does not
+     * carry.
+     */
+    public void commitLiveViewWithoutDedup(long maxBaseSeqTxnInBlock) {
+        commit0(
+                WalTxnType.LIVE_VIEW_DATA,
+                maxBaseSeqTxnInBlock,
+                WAL_DEFAULT_LAST_REFRESH_TIMESTAMP,
+                WAL_DEFAULT_LAST_PERIOD_HI,
+                0,
+                0,
+                WAL_DEDUP_MODE_NO_DEDUP
+        );
+    }
+
+    /**
+     * Commits a live view's WAL block that upserts its rows onto the view's applied output on
+     * the view table's dedup keys - the designated timestamp and the projected partition key.
+     * It is a repair's sparse alternative to
+     * {@link #commitLiveViewWithReplaceRange(long, long, long)} and cannot remove a stored row.
+     * The caller must ensure that the view's output is insert-only over the range, that no two
+     * rows of the block share a dedup-key pair ({@code LiveViewCheckpointOutputUniqueness}), and
+     * that the view's table carries the dedup keys, which this writer cannot check.
+     *
+     * @param maxBaseSeqTxnInBlock highest base sequencer txn whose rows this block
+     *                             reflects; same rule as {@link #commitLiveView(long)}
+     */
+    public void commitLiveViewWithUpsert(long maxBaseSeqTxnInBlock) {
+        commit0(
+                WalTxnType.LIVE_VIEW_DATA,
+                maxBaseSeqTxnInBlock,
+                WAL_DEFAULT_LAST_REFRESH_TIMESTAMP,
+                WAL_DEFAULT_LAST_PERIOD_HI,
+                0,
+                0,
+                WAL_DEDUP_MODE_UPSERT_NEW
         );
     }
 
@@ -454,6 +553,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      *                             the current transaction.
      */
     public void commitLiveViewWithReplaceRange(long maxBaseSeqTxnInBlock, long lowTs, long hiTs) {
+        throwIfCommitPrepared("commit a live view");
         assert lowTs < hiTs;
         assert txnMinTimestamp >= lowTs;
         assert txnMaxTimestamp <= hiTs;
@@ -469,6 +569,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     public void commitWithParams(long replaceRangeLowTs, long replaceRangeHiTs, byte dedupMode) {
+        throwIfCommitPrepared("commit with parameters");
         commit0(
                 WalTxnType.DATA,
                 WAL_DEFAULT_BASE_TABLE_TXN,
@@ -478,6 +579,50 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 replaceRangeHiTs,
                 dedupMode
         );
+    }
+
+    /**
+     * Commits a cleanup range replacement only when {@code expectedSeqTxn} is still the table's latest
+     * sequencer transaction. The WAL event and row data are prepared and synced before the sequencer makes
+     * the atomic check-and-allocation decision, so the sequencer lock never covers filesystem I/O. A rejected
+     * event remains unsequenced and this writer discards it before moving to a fresh WAL segment.
+     *
+     * @return true when the sequencer accepted the transaction, false when the fence rejected it
+     */
+    public boolean commitWithParamsIfSeqTxn(long expectedSeqTxn, long replaceRangeLowTs, long replaceRangeHiTs, byte dedupMode) {
+        throwIfCommitPrepared("commit with parameters");
+        return commit0(
+                WalTxnType.DATA,
+                WAL_DEFAULT_BASE_TABLE_TXN,
+                WAL_DEFAULT_LAST_REFRESH_TIMESTAMP,
+                WAL_DEFAULT_LAST_PERIOD_HI,
+                replaceRangeLowTs,
+                replaceRangeHiTs,
+                dedupMode,
+                expectedSeqTxn
+        );
+    }
+
+    /**
+     * Runs the group flush that fell due while {@link #commit()} sequenced a prepared commit, see
+     * {@link #prepareCommit()}. Does nothing when no flush is due, and skips a writer distressed since: its
+     * close flushes the sequenced batch. A failed flush distresses the writer and is rethrown.
+     */
+    public void flushDueGroupCommit() {
+        // Only inside the check: flushPendingDurable() has no window check of its own, so an unconditional call
+        // would fdatasync the sequencer log on every commit and defeat the group commit.
+        if (isGroupFlushDue) {
+            isGroupFlushDue = false;
+            if (distressed) {
+                return;
+            }
+            try {
+                flushPendingDurable();
+            } catch (Throwable th) {
+                distressed = true;
+                throw th;
+            }
+        }
     }
 
     /**
@@ -545,6 +690,10 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     public void goActive(long maxStructureVersion) {
+        // An unguarded goActive() could roll the prepared record to a new segment and report the old
+        // segment's closure with the record still counted. A prepared commit's own NO_TXN replay does not
+        // come through here: getSequencerTxn() calls applyMetadataChangeLog() directly.
+        throwIfCommitPrepared("apply structure changes");
         try {
             applyMetadataChangeLog(maxStructureVersion);
         } catch (CairoException e) {
@@ -573,11 +722,47 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     /**
+     * True between a successful {@link #prepareCommit()} and the {@link #commit()}, {@link #rollback()} or close
+     * that ends it.
+     */
+    public boolean isCommitPrepared() {
+        return isCommitPrepared;
+    }
+
+    /**
+     * Whether a commit of this writer waits for its WAL file syncs, under the SYNC and ADAPTIVE commit modes: the
+     * commit that {@link #prepareCommit()} splits, so that sequencing does none of this writer's file IO. Every WAL
+     * writer answers the same, see {@link #walCommitMode()}.
+     */
+    public boolean isCommitSyncing() {
+        final int commitMode = walCommitMode();
+        return commitMode == CommitMode.SYNC || commitMode == CommitMode.ADAPTIVE;
+    }
+
+    /**
      * True between {@code beginColumnarWrite} and its {@code endColumnarWrite} or
      * {@code cancelColumnarWrite}; also true after a cancel that failed to rewind.
      */
     public boolean isInColumnarWrite() {
         return columnarAppender != null && columnarAppender.isInColumnarWrite();
+    }
+
+    /**
+     * Marks the point of the uncommitted transaction that {@link #rollbackToSavepoint()}
+     * goes back to: its row count and its timestamp bounds. A later mark replaces this
+     * one. The savepoint belongs to the transaction it is marked in, and a commit or a
+     * rollback ends it. A structure change between the mark and the rollback keeps the
+     * row count right but leaves its metadata in place, so callers must not make one.
+     * Performs no I/O, and does not refuse a distressed writer: the next append and the
+     * rollback do.
+     */
+    public void markSavepoint() {
+        assert !isInColumnarWrite() : "markSavepoint called during columnar write";
+        throwIfCommitPrepared("mark a savepoint");
+        savepointRows = segmentRowCount - currentTxnStartRowNum;
+        savepointMinTimestamp = txnMinTimestamp;
+        savepointMaxTimestamp = txnMaxTimestamp;
+        savepointOutOfOrder = txnOutOfOrder;
     }
 
     @Override
@@ -607,6 +792,63 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
     }
 
+    /**
+     * The part of {@link #commit()} that precedes sequencing, for a plain commit of the uncommitted rows:
+     * appends the transaction's DATA event record and flushes this writer's private files, the column, event
+     * and segment metadata files, at the commit mode's grade, including what sequencing would flush first. The
+     * {@link #commit()} that follows only sequences the record. A QWP commit batch prepares its tables before
+     * it takes the role-switch read lock, and sequences them under it.
+     * <p>
+     * After a successful prepare the only exits are {@link #commit()}, then {@link #flushDueGroupCommit()}, or
+     * discarding the writer through {@link #rollback()} or a close. The caller appends no row in between; a
+     * commit that finds the row count changed fails and distresses the writer. Discarding never withdraws the
+     * record: it distresses the writer and stops counting the record, so the segment's closure reports only
+     * what was sequenced. The record stays in the closed segment, as after a commit that fails before it
+     * sequences, and apply never reads it. Every other operation that writes an event or changes the segment
+     * refuses a prepared writer, which stays prepared.
+     * <p>
+     * Refuses a writer that is distressed, mid columnar write, already prepared or holds no uncommitted row. A
+     * failure once the record is being appended distresses the writer, which a close then discards.
+     */
+    public void prepareCommit() {
+        throwIfCommitPrepared("prepare a commit");
+        checkDistressed();
+        throwIfInColumnarWrite("prepare a commit");
+        if (!inTransaction()) {
+            throw CairoException.critical(0).put("cannot prepare a WAL commit without rows [table=").put(tableToken.getTableName())
+                    .put(", wal=").put(walId)
+                    .put(']');
+        }
+        // The prepared record is sequenced as is: a mat view's validator must see it here, as commit0() does.
+        validatePreCommit(WalTxnType.DATA, WAL_DEDUP_MODE_DEFAULT);
+        // A record that the failure below leaves in the event file is never sequenced: stop counting it.
+        final int lastSegmentTxnBeforeAppend = lastSegmentTxn;
+        try {
+            final int commitMode = walCommitMode();
+            final long txnRowCount = appendAndFlushCommit(
+                    WalTxnType.DATA,
+                    WAL_DEFAULT_BASE_TABLE_TXN,
+                    WAL_DEFAULT_LAST_REFRESH_TIMESTAMP,
+                    WAL_DEFAULT_LAST_PERIOD_HI,
+                    0,
+                    0,
+                    WAL_DEDUP_MODE_DEFAULT,
+                    commitMode
+            );
+            syncBeforeSequencingPreparedCommit(commitMode);
+            preparedRowCount = txnRowCount;
+            // isCommittingData stays set: the NO_TXN replay of a concurrent structure change while the prepared
+            // record sequences rolls or rewrites the record on it.
+            isCommitPrepared = true;
+        } catch (Throwable th) {
+            // The record may be half-written: never rewind it with rollback0().
+            distressed = true;
+            isCommittingData = false;
+            lastSegmentTxn = lastSegmentTxnBeforeAppend;
+            throw th;
+        }
+    }
+
     public long renameTable(@NotNull CharSequence oldName, String newTableName, SecurityContext securityContext) {
         if (!Chars.equalsIgnoreCaseNc(oldName, tableToken.getTableName())) {
             throw CairoException.tableDoesNotExist(oldName);
@@ -619,8 +861,110 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         return txn;
     }
 
+    /**
+     * Writes the event of {@code ALTER MATERIALIZED VIEW ... AS}, which replaces the view's base table name and SQL
+     * text when it applies, see {@link WalTxnType#MAT_VIEW_DEFINITION}. The caller takes the role-switch commit fence,
+     * see {@code MatViewCommitFence}.
+     *
+     * @param baseTableId          the id of the base table that the statement validated the SQL against
+     * @param baseStructureVersion the column structure version of that base table that the statement read before it
+     *                             validated the SQL
+     * @return the sequencer txn of the event
+     */
+    public long appendMatViewDefinition(
+            @NotNull CharSequence baseTableName,
+            @NotNull CharSequence matViewSql,
+            boolean isBaseTableChange,
+            int baseTableId,
+            long baseStructureVersion
+    ) {
+        throwIfCommitPrepared("append a materialized view definition");
+        try {
+            lastSegmentTxn = events.appendMatViewDefinition(baseTableName, matViewSql, isBaseTableChange, baseTableId, baseStructureVersion);
+            final int syncedMode = syncAdaptiveEventsBeforeSequencing();
+            final long seqTxn = getSequencerTxn();
+            // W>0: the private events are already durable. Record the deferred sequencer flush as pending, so
+            // the next commit or the background flusher runs it within W even if commits stop.
+            if (syncedMode == CommitMode.ADAPTIVE && isDeviceFlushDeferred()) {
+                recordPendingDurable(seqTxn);
+            }
+            return seqTxn;
+        } catch (Throwable th) {
+            if (sequencer.isDataSyncFailureFatal(th)) {
+                distressed = true;
+                dropPendingDurable();
+                sequencer.handleDataSyncFailure(th);
+            }
+            rollback0();
+            throw th;
+        }
+    }
+
     // Marks the materialized view as invalid or resets its invalidation status,
-    // depending on the input values.
+    // depending on the input values. baseTableId is the id of the base table that the refresh position
+    // and the cached intervals belong to, MatViewState.BASE_TABLE_ID_UNKNOWN when unknown. The event
+    // carries no backlog-lost marker.
+    public void resetMatViewState(
+            long lastRefreshBaseTxn,
+            long lastRefreshTimestamp,
+            boolean invalid,
+            @Nullable CharSequence invalidationReason,
+            long lastPeriodHi,
+            @Nullable LongList refreshIntervals,
+            long refreshIntervalsBaseTxn,
+            int baseTableId
+    ) {
+        resetMatViewState(
+                lastRefreshBaseTxn,
+                lastRefreshTimestamp,
+                invalid,
+                invalidationReason,
+                lastPeriodHi,
+                refreshIntervals,
+                refreshIntervalsBaseTxn,
+                baseTableId,
+                null
+        );
+    }
+
+    // Marks the materialized view as invalid or resets its invalidation status,
+    // depending on the input values. baseTableId is the id of the base table that the refresh position
+    // and the cached intervals belong to, MatViewState.BASE_TABLE_ID_UNKNOWN when unknown, and
+    // backlogLostReason the cause of a lost backlog of an invalid view, null while its backlog is
+    // tracked. The event goes through the overridable form below, which a subclass that intercepts
+    // view state events overrides, so that every form reaches it.
+    public void resetMatViewState(
+            long lastRefreshBaseTxn,
+            long lastRefreshTimestamp,
+            boolean invalid,
+            @Nullable CharSequence invalidationReason,
+            long lastPeriodHi,
+            @Nullable LongList refreshIntervals,
+            long refreshIntervalsBaseTxn,
+            int baseTableId,
+            @Nullable CharSequence backlogLostReason
+    ) {
+        matViewBaseTableId = baseTableId;
+        matViewBacklogLostReason = backlogLostReason;
+        try {
+            resetMatViewState(
+                    lastRefreshBaseTxn,
+                    lastRefreshTimestamp,
+                    invalid,
+                    invalidationReason,
+                    lastPeriodHi,
+                    refreshIntervals,
+                    refreshIntervalsBaseTxn
+            );
+        } finally {
+            matViewBaseTableId = MatViewState.BASE_TABLE_ID_UNKNOWN;
+            matViewBacklogLostReason = null;
+        }
+    }
+
+    // Marks the materialized view as invalid or resets its invalidation status,
+    // depending on the input values. Called directly, the event carries no base table id and no
+    // backlog-lost marker.
     public void resetMatViewState(
             long lastRefreshBaseTxn,
             long lastRefreshTimestamp,
@@ -630,6 +974,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             @Nullable LongList refreshIntervals,
             long refreshIntervalsBaseTxn
     ) {
+        throwIfCommitPrepared("reset the materialized view state");
         try {
             lastSegmentTxn = events.appendMatViewInvalidate(
                     lastRefreshBaseTxn,
@@ -638,7 +983,9 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     invalidationReason,
                     lastPeriodHi,
                     refreshIntervals,
-                    refreshIntervalsBaseTxn
+                    refreshIntervalsBaseTxn,
+                    matViewBaseTableId,
+                    matViewBacklogLostReason
             );
             final int syncedMode = syncAdaptiveEventsBeforeSequencing();
             final long seqTxn = getSequencerTxn();
@@ -659,6 +1006,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     public void rollSegment() {
+        throwIfCommitPrepared("roll the segment");
         try {
             openNewSegment();
         } catch (Throwable e) {
@@ -671,13 +1019,97 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
     }
 
+    /**
+     * Rolls back the uncommitted rows. On a writer with a prepared commit, abandons the commit instead, see
+     * {@link #prepareCommit()}: the writer ends distressed, and its close discards it.
+     */
     @Override
     public void rollback() {
+        if (isCommitPrepared) {
+            abandonPreparedCommit();
+            return;
+        }
         throwIfInColumnarWrite("rollback");
         rollback0();
     }
 
+    /**
+     * Drops the rows appended since {@link #markSavepoint()} and restores the transaction's
+     * timestamp bounds as they were at the mark; the rows before the mark stay uncommitted.
+     * Also drops the values of a row that was started and neither appended nor cancelled,
+     * as {@link #rollback()} does. Symbol keys that the dropped rows added stay in the
+     * transaction's symbol maps, as they do after a cancelled row. Refuses a writer mid
+     * columnar write and a distressed one; a failure distresses the writer.
+     */
+    public void rollbackToSavepoint() {
+        throwIfCommitPrepared("roll back to a savepoint");
+        throwIfInColumnarWrite("rollback to savepoint");
+        checkDistressed();
+        try {
+            final long savepointRowNum = currentTxnStartRowNum + savepointRows;
+            assert segmentRowCount >= savepointRowNum : "rows before the savepoint were committed or rolled back";
+            if (segmentRowCount > savepointRowNum || hasDirtyColumns(savepointRowNum)) {
+                setAppendPosition(savepointRowNum);
+                segmentRowCount = savepointRowNum;
+                txnMinTimestamp = savepointMinTimestamp;
+                txnMaxTimestamp = savepointMaxTimestamp;
+                txnOutOfOrder = savepointOutOfOrder;
+            }
+        } catch (Throwable th) {
+            // The columns may be at inconsistent positions: the pool must not reuse this writer.
+            distressed = true;
+            throw th;
+        }
+    }
+
+    /**
+     * Install an optional pre-commit validator that is consulted before every
+     * commit on this writer. A {@code null} value clears the validator. Setting
+     * a validator a second time replaces the previous one. The validator runs
+     * before the txn is sealed, so a rejection (CairoException) leaves the
+     * writer in a clean post-rollback state.
+     * <p>
+     * The WAL pool wires this up once per tenant when the table is a mat view.
+     */
+    public void setPreCommitValidator(@Nullable WalPreCommitValidator validator) {
+        this.preCommitValidator = validator;
+    }
+
+    /**
+     * {@link #validateUserRows(long, long)} on the designated timestamp bounds of the uncommitted rows.
+     */
+    public void validateUncommittedUserRows() {
+        validateUserRows(txnMinTimestamp, txnMaxTimestamp);
+    }
+
+    /**
+     * Runs the pre-commit validator's pre-check ({@link WalPreCommitValidator#precheck}) on user rows with the
+     * given designated timestamp bounds, which checks them as a commit of them would, without committing or
+     * recording them. An ingestion protocol calls it to refuse rows before any table of their request commits.
+     * The rows stay where they are: a refusal, a {@link CairoException}, changes nothing on the writer, and any
+     * other Throwable is a validator fault, which distresses the writer as it does at commit. Does nothing on a
+     * writer without a validator, which is every writer but a materialized view's.
+     */
+    public void validateUserRows(long minTimestamp, long maxTimestamp) {
+        if (preCommitValidator != null) {
+            try {
+                preCommitValidator.precheck(WalTxnType.DATA, WAL_DEDUP_MODE_DEFAULT, minTimestamp, maxTimestamp);
+            } catch (Throwable th) {
+                if (!(th instanceof CairoException)) {
+                    distressed = true;
+                }
+                throw th;
+            }
+        }
+    }
+
     protected final void cleanupBeforeClose() {
+        // On every path: a healthy writer must not reach the pool with a due group flush left over by a batch that
+        // threw before it ran it. The healthy branch's flushPendingDurable() runs that flush.
+        isGroupFlushDue = false;
+        if (isCommitPrepared) {
+            abandonPreparedCommit();
+        }
         // If distressed, no need to rollback, WalWriter will not be used any more.
         if (isDistressed()) {
             // A distressed writer is discarded, but the batch it already sequenced still needs its flush, or
@@ -710,6 +1142,19 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             dropPendingDurable();
             throw th;
         }
+    }
+
+    // Abandons the prepared commit: the record can never be sequenced now, so the segment's closure must not
+    // count it. Decrements lastSegmentTxn exactly once, on the transition of isCommitPrepared: rollback() and
+    // then a close, and a pool tenant's close, which runs cleanupBeforeClose() twice, all come through here, and
+    // only the first finds the flag set. Does no file work; the distressed writer's close discards it.
+    private void abandonPreparedCommit() {
+        assert isCommitPrepared;
+        isCommitPrepared = false;
+        isGroupFlushDue = false;
+        isCommittingData = false;
+        lastSegmentTxn--;
+        distressed = true;
     }
 
     private void rollback0() {
@@ -824,6 +1269,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      * rebased table parks instead of spinning.
      */
     public void commitRebaseSeed() {
+        throwIfCommitPrepared("commit the rebase seed");
         try {
             // Each appendData + getSequencerTxn pair is one sequencer transaction (segment_txn 0 and 1 ->
             // seqTxn 1 and 2). Both seeds are identical 0-row commits, so no per-txn state needs resetting
@@ -872,6 +1318,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
     @Override
     public void truncateSoft() {
+        throwIfCommitPrepared("truncate");
         try {
             lastSegmentTxn = events.truncate();
             final int syncedMode = syncAdaptiveEventsBeforeSequencing();
@@ -1000,6 +1447,20 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         return columnIndex * 2;
     }
 
+    /**
+     * Paces a wait for {@code _txn} to name the {@code _cv} version, which a commit in flight publishes first, and
+     * tells when the wait is over: at the deadline {@code TableReader} keeps for the same wait. Past it, the commit
+     * stopped between the two and nothing rolled {@code _cv} back, as when the process died there. {@code _cv} then
+     * stays ahead until a table writer opens the table and rolls it back, which the caller does not wait for.
+     */
+    private static boolean isColumnVersionWaitOver(MillisecondClock clock, long deadline) {
+        if (clock.getTicks() > deadline) {
+            return true;
+        }
+        Os.pause();
+        return false;
+    }
+
     private void applyMetadataChangeLog(long structureVersionHi) {
         try (TableMetadataChangeLog log = sequencer.getMetadataChangeLog(tableToken, getColumnStructureVersion())) {
             long structVer = getColumnStructureVersion();
@@ -1054,14 +1515,26 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             // window: another writer may fdatasync the sequencer while this writer's batch is pending, and the
             // sequencer must not name an _event.i entry that a crash can lose.
             final int syncedMode = syncAdaptiveEventsBeforeSequencing();
-            final long seqTxn = getSequencerTxn();
-            // W>0: start a pending batch for this txn, as commit0 does. The callers, apply(AlterOperation) and
-            // apply(UpdateOperation), have already flushed earlier pending data commits. Without the batch, the
-            // frontier of a table that goes idle after a SQL txn would never pass it.
-            if (syncedMode == CommitMode.ADAPTIVE && isDeviceFlushDeferred()) {
-                recordPendingDurable(seqTxn);
+            // The check above passes against this writer's own structure version. Another WAL writer can commit a
+            // structural change after it, which this writer takes while sequencing, so an operation compiled
+            // against the structure has to be checked again there.
+            final long seqTxn = getSequencerTxn(Long.MAX_VALUE, verifyStructureVersion ? op.getTableVersion() : ANY_STRUCTURE_VERSION);
+            if (seqTxn != NO_TXN) {
+                // W>0: start a pending batch for this txn, as commit0 does. The callers, apply(AlterOperation) and
+                // apply(UpdateOperation), have already flushed earlier pending data commits. Without the batch, the
+                // frontier of a table that goes idle after a SQL txn would never pass it.
+                if (syncedMode == CommitMode.ADAPTIVE && isDeviceFlushDeferred()) {
+                    recordPendingDurable(seqTxn);
+                }
+                return seqTxn;
             }
-            return seqTxn;
+            // The structure changed under the operation. Sequenced after the change, the record would name
+            // columns the table no longer has, and its apply would fail and suspend the table. Drop the record
+            // unsequenced. The event file takes no record after a rollback, so the writer moves to a new segment,
+            // as after a rejected conditional commit.
+            events.rollback();
+            lastSegmentTxn--;
+            openNewSegment();
         } catch (Throwable th) {
             // perhaps half record was written to WAL-e, better to not use this WAL writer instance
             distressed = true;
@@ -1071,6 +1544,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             }
             throw th;
         }
+        // The caller compiles the statement again against the structure this writer now has.
+        throw TableReferenceOutOfDateException.of(tableToken, metadata.getTableId(), op.getTableId(), getColumnStructureVersion(), op.getTableVersion());
     }
 
     private long applyStructural(AlterOperation alterOp) {
@@ -1117,6 +1592,9 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
         // Apply to itself.
         try {
+            // The sequencer has taken the change, which applies to the table even when this writer fails to apply it to
+            // itself below, and the writer's metadata is still the one the change applies to.
+            alterOp.publishMatViewColumnMapping(metadata);
             alterOp.apply(metaWriterSvc, true);
             LOG.info().$("committed structural metadata change [wal=").$(path).$(Files.SEPARATOR).$(segmentId)
                     .$(", segmentTxn=").$(lastSegmentTxn)
@@ -1195,12 +1673,23 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     /**
-     * Test hook, called inside {@link #commit0} under a group window after the txn is sequenced but before the
-     * writer records it as pending, so a test can interpose a peer writer's flush to drive that race.
+     * Test hook, called inside {@link #commit0} and the sequencing of a prepared commit after the txn is
+     * sequenced, so a test can interpose between the assignment and what the commit does next.
      */
     @TestOnly
     public interface DeferredCommitInterceptor {
+        /**
+         * Under a group window, before the writer records the txn as pending, so a test can interpose a peer
+         * writer's flush to drive that race.
+         */
         void onSequencedBeforePin(int walId, long seqTxn);
+
+        /**
+         * Under ADAPTIVE with no group window, before the writer re-checks the process fence and publishes the
+         * txn as locally durable, so a test can poison the engine there.
+         */
+        default void onSequencedBeforeDurablePublish(int walId, long seqTxn) {
+        }
     }
 
     @TestOnly
@@ -1215,113 +1704,56 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             long replaceRangeHiTs,
             byte dedupMode
     ) {
+        commit0(
+                txnType,
+                lastRefreshBaseTxn,
+                lastRefreshTimestamp,
+                lastPeriodHi,
+                replaceRangeLowTs,
+                replaceRangeHiTs,
+                dedupMode,
+                Long.MAX_VALUE
+        );
+    }
+
+    private boolean commit0(
+            byte txnType,
+            long lastRefreshBaseTxn,
+            long lastRefreshTimestamp,
+            long lastPeriodHi,
+            long replaceRangeLowTs,
+            long replaceRangeHiTs,
+            byte dedupMode,
+            long expectedSeqTxn
+    ) {
+        assert !isCommitPrepared : "a prepared commit reached commit0";
         checkDistressed();
         throwIfInColumnarWrite("commit");
+        validatePreCommit(txnType, dedupMode);
         try {
             if (inTransaction() || dedupMode == WAL_DEDUP_MODE_REPLACE_RANGE) {
-                final long txnRowCount = getUncommittedRowCount();
-
-                this.isCommittingData = true;
-                this.lastTxnType = txnType;
-                this.lastReplaceRangeLowTs = replaceRangeLowTs;
-                this.lastReplaceRangeHiTs = replaceRangeHiTs;
-                this.lastDedupMode = dedupMode;
-                this.lastMatViewRefreshBaseTxn = lastRefreshBaseTxn;
-                this.lastMatViewRefreshTimestamp = lastRefreshTimestamp;
-                this.lastMatViewPeriodHi = lastPeriodHi;
-                if (txnRowCount == 0) {
-                    // Sometimes symbols are added but rows are cancelled.
-                    // This can only theoretically happen for replace range commits
-                    // but at the moment it can only happen in fuzz tests because
-                    // in regular usage nothing uses row.cancel() when writing to WAL.
-                    // In this exotic case we do not need to write symbol maps for empty txns.
-                    resetSymbolMaps();
-                }
-
-                lastSegmentTxn = events.appendData(
+                // Flush before asking the sequencer. A conditional cleanup commit does not hold the sequencer lock
+                // across append and fsync, so a fence rejection rolls back this unsequenced event. Under ADAPTIVE,
+                // syncIfRequired puts the column and event files on the medium ahead of the sequencer record, and
+                // getSequencerTxn does the same for a changed segment _meta before it asks. With no window,
+                // getSequencerTxn also fdatasyncs the sequencer log; with a window, flushPendingDurable does the
+                // batch's device flush.
+                final int commitMode = walCommitMode();
+                // Read the test hook once per commit: it is a static volatile on the hot path.
+                final DeferredCommitInterceptor commitInterceptor = deferredCommitInterceptor;
+                final long txnRowCount = appendAndFlushCommit(
                         txnType,
-                        currentTxnStartRowNum,
-                        segmentRowCount,
-                        txnMinTimestamp,
-                        txnMaxTimestamp,
-                        txnOutOfOrder,
                         lastRefreshBaseTxn,
                         lastRefreshTimestamp,
                         lastPeriodHi,
                         replaceRangeLowTs,
                         replaceRangeHiTs,
-                        dedupMode
+                        dedupMode,
+                        commitMode
                 );
-                // Flush before getting the next txn. Under ADAPTIVE with no window, syncIfRequired and getSequencerTxn
-                // fdatasync data, events and sequencer in order; with a window they msync, and flushPendingDurable
-                // does the batch's device flush.
-                final int commitMode = walCommitMode();
-                // Read the test hook once per commit: it is a static volatile on the hot path.
-                final DeferredCommitInterceptor commitInterceptor = deferredCommitInterceptor;
-                syncIfRequired(commitMode);
-                final long seqTxn = getSequencerTxn();
-                if (commitMode == CommitMode.ADAPTIVE) {
-                    if (isDeviceFlushDeferred()) {
-                        // Test hook: the txn is sequenced and the sequencer pinned it with the assignment, so a peer's
-                        // markWriterDurable here cannot advance the frontier over it.
-                        if (commitInterceptor != null) {
-                            commitInterceptor.onSequencedBeforePin(walId, seqTxn);
-                        }
-                        // The commit is sequenced and in the page cache, but not on the device. Record it as pending and leave
-                        // localDurableSeqTxn alone until the batch flush lands. recordPendingDurable flushes the backlog at once
-                        // if its oldest commit is W old; the background flusher covers commits that stop before then.
-                        recordPendingDurable(seqTxn);
-                    } else {
-                        // W=0: data, events and sequencer are already on the device. Re-check the process fence before
-                        // publishing.
-                        checkDistressed();
-                        seqTxnTracker.setLocalDurableSeqTxn(seqTxn);
-                    }
-                }
-                if (walTelemetryEnabled) {
-                    final long minTs = txnRowCount > 0 ? txnMinTimestamp : Numbers.LONG_NULL;
-                    final long maxTs = txnRowCount > 0 ? txnMaxTimestamp : Numbers.LONG_NULL;
-                    TelemetryWalTask.store(
-                            telemetryWal,
-                            TelemetryEvent.WAL_TXN_COMMITTED,
-                            tableToken.getTableId(),
-                            walId,
-                            seqTxn,
-                            txnRowCount,
-                            txnRowCount,
-                            0L,
-                            minTs,
-                            maxTs
-                    );
-                }
-                final boolean hasReplaceRange = replaceRangeHiTs > replaceRangeLowTs;
-                // Reduce logging when telemetry is enabled; all the information is saved in sys.telemetry_wal
-                LogRecord logLine = hasReplaceRange || !walTelemetryEnabled ? LOG.info() : LOG.debug();
-                try {
-                    logLine.$("commit [wal=").$substr(pathRootSize, path).$(Files.SEPARATOR).$(segmentId)
-                            .$(", segTxn=").$(lastSegmentTxn)
-                            .$(", seqTxn=").$(seqTxn)
-                            .$(", rowLo=").$(currentTxnStartRowNum).$(", rowHi=").$(segmentRowCount)
-                            .$(", minTs=").$ts(timestampDriver, txnMinTimestamp).$(", maxTs=").$ts(timestampDriver, txnMaxTimestamp);
-                    if (hasReplaceRange) {
-                        logLine.$(", replaceRangeLo=").$ts(timestampDriver, replaceRangeLowTs).$(", replaceRangeHi=").$ts(timestampDriver, replaceRangeHiTs);
-                    }
-                } finally {
-                    logLine.I$();
-                }
-                resetDataTxnProperties();
-                mayRollSegmentOnNextRow();
-                metrics.walMetrics().addRowsWritten(txnRowCount);
-                // Track WAL commit for tables() function
-                if (recentWriteTracker != null) {
-                    recentWriteTracker.recordWalWrite(
-                            tableToken,
-                            seqTxn,
-                            lastTxnMaxTimestamp == -1 ? Numbers.LONG_NULL : lastTxnMaxTimestamp,
-                            txnRowCount
-                    );
-                }
+                return sequenceCommit(txnRowCount, expectedSeqTxn, commitMode, commitInterceptor, false);
             }
+            return true;
         } catch (CairoException | TableReferenceOutOfDateException ex) {
             distressed = true;
             if (sequencer.isDataSyncFailureFatal(ex)) {
@@ -1337,6 +1769,200 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             throw th;
         } finally {
             isCommittingData = false;
+        }
+    }
+
+    // The part of a commit that precedes sequencing: appends the transaction's event record and flushes the
+    // writer's column and event files at the commit mode's grade. Returns the transaction's row count.
+    private long appendAndFlushCommit(
+            byte txnType,
+            long lastRefreshBaseTxn,
+            long lastRefreshTimestamp,
+            long lastPeriodHi,
+            long replaceRangeLowTs,
+            long replaceRangeHiTs,
+            byte dedupMode,
+            int commitMode
+    ) {
+        final long txnRowCount = getUncommittedRowCount();
+
+        this.isCommittingData = true;
+        this.lastTxnType = txnType;
+        this.lastReplaceRangeLowTs = replaceRangeLowTs;
+        this.lastReplaceRangeHiTs = replaceRangeHiTs;
+        this.lastDedupMode = dedupMode;
+        this.lastMatViewRefreshBaseTxn = lastRefreshBaseTxn;
+        this.lastMatViewRefreshTimestamp = lastRefreshTimestamp;
+        this.lastMatViewPeriodHi = lastPeriodHi;
+        if (txnRowCount == 0) {
+            // Sometimes symbols are added but rows are cancelled.
+            // This can only theoretically happen for replace range commits
+            // but at the moment it can only happen in fuzz tests because
+            // in regular usage nothing uses row.cancel() when writing to WAL.
+            // In this exotic case we do not need to write symbol maps for empty txns.
+            resetSymbolMaps();
+        }
+
+        lastSegmentTxn = events.appendData(
+                txnType,
+                currentTxnStartRowNum,
+                segmentRowCount,
+                txnMinTimestamp,
+                txnMaxTimestamp,
+                txnOutOfOrder,
+                lastRefreshBaseTxn,
+                lastRefreshTimestamp,
+                lastPeriodHi,
+                replaceRangeLowTs,
+                replaceRangeHiTs,
+                dedupMode
+        );
+        syncIfRequired(commitMode);
+        return txnRowCount;
+    }
+
+    /**
+     * Sequences the prepared record, see {@link #prepareCommit()}. The sequencer does no file IO of this
+     * writer's own: the prepare flushed everything {@code nextSeqTxn} would. A concurrent structure change
+     * still replays through {@link #applyMetadataChangeLog} on a NO_TXN answer, which can roll or rewrite the
+     * prepared record. Any failure once the sequencer is asked distresses the writer: the caller cannot tell
+     * whether the sequencer assigned the txn.
+     */
+    private void commitPrepared() {
+        checkDistressed();
+        final long txnRowCount = getUncommittedRowCount();
+        if (txnRowCount != preparedRowCount) {
+            // The prepared record covers preparedRowCount rows: sequencing it would drop the rows appended since,
+            // or name rows that are gone. isCommitPrepared stays set, so the rollback or close that discards this
+            // writer stops counting the record.
+            distressed = true;
+            throw CairoException.critical(0).put("rows changed under a prepared WAL commit [table=").put(tableToken.getTableName())
+                    .put(", wal=").put(walId)
+                    .put(", preparedRows=").put(preparedRowCount)
+                    .put(", rows=").put(txnRowCount)
+                    .put(']');
+        }
+        assert isCommittingData : "a prepared commit is not committing data";
+        final int commitMode = walCommitMode();
+        // Read the test hook once per commit: it is a static volatile on the hot path.
+        final DeferredCommitInterceptor commitInterceptor = deferredCommitInterceptor;
+        // From here on nothing abandons the record: the sequencer may assign it a txn.
+        isCommitPrepared = false;
+        try {
+            sequenceCommit(txnRowCount, Long.MAX_VALUE, commitMode, commitInterceptor, true);
+        } catch (Throwable th) {
+            distressed = true;
+            if (sequencer.isDataSyncFailureFatal(th)) {
+                dropPendingDurable();
+                sequencer.handleDataSyncFailure(th);
+            }
+            throw th;
+        } finally {
+            isCommittingData = false;
+        }
+    }
+
+    // Sequences the transaction whose event record appendAndFlushCommit() appended, and finishes the commit.
+    // Returns false when the sequencer fence rejected it. isGroupFlushDeferred leaves a due group flush to
+    // flushDueGroupCommit() instead of running it here.
+    private boolean sequenceCommit(
+            long txnRowCount,
+            long expectedSeqTxn,
+            int commitMode,
+            DeferredCommitInterceptor commitInterceptor,
+            boolean isGroupFlushDeferred
+    ) {
+        final long seqTxn = getSequencerTxn(expectedSeqTxn);
+        // A rejected txn leaves before the ADAPTIVE block, so it is never recorded as pending or durable.
+        if (seqTxn == FENCE_REJECTED) {
+            assert expectedSeqTxn != Long.MAX_VALUE : "an unconditional commit was fence-rejected";
+            events.rollback();
+            lastSegmentTxn--;
+            rollback0();
+            openNewSegment();
+            return false;
+        }
+        if (commitMode == CommitMode.ADAPTIVE) {
+            if (isDeviceFlushDeferred()) {
+                // Test hook: the txn is sequenced and the sequencer pinned it with the assignment, so a peer's
+                // markWriterDurable here cannot advance the frontier over it.
+                if (commitInterceptor != null) {
+                    commitInterceptor.onSequencedBeforePin(walId, seqTxn);
+                }
+                // The commit is sequenced and in the page cache, but not on the device. Record it as pending and leave
+                // localDurableSeqTxn alone until the batch flush lands. recordPendingDurable flushes the backlog at once
+                // if its oldest commit is W old; the background flusher covers commits that stop before then.
+                recordPendingDurable(seqTxn, isGroupFlushDeferred);
+            } else {
+                if (commitInterceptor != null) {
+                    commitInterceptor.onSequencedBeforeDurablePublish(walId, seqTxn);
+                }
+                // W=0: data, events and sequencer are already on the device. Re-check the process fence before
+                // publishing.
+                checkDistressed();
+                seqTxnTracker.setLocalDurableSeqTxn(seqTxn);
+            }
+        }
+        if (walTelemetryEnabled) {
+            final long minTs = txnRowCount > 0 ? txnMinTimestamp : Numbers.LONG_NULL;
+            final long maxTs = txnRowCount > 0 ? txnMaxTimestamp : Numbers.LONG_NULL;
+            TelemetryWalTask.store(
+                    telemetryWal,
+                    TelemetryEvent.WAL_TXN_COMMITTED,
+                    tableToken.getTableId(),
+                    walId,
+                    seqTxn,
+                    txnRowCount,
+                    txnRowCount,
+                    0L,
+                    minTs,
+                    maxTs
+            );
+        }
+        final boolean hasReplaceRange = lastReplaceRangeHiTs > lastReplaceRangeLowTs;
+        // Reduce logging when telemetry is enabled; all the information is saved in sys.telemetry_wal
+        LogRecord logLine = hasReplaceRange || !walTelemetryEnabled ? LOG.info() : LOG.debug();
+        try {
+            logLine.$("commit [wal=").$substr(pathRootSize, path).$(Files.SEPARATOR).$(segmentId)
+                    .$(", segTxn=").$(lastSegmentTxn)
+                    .$(", seqTxn=").$(seqTxn)
+                    .$(", rowLo=").$(currentTxnStartRowNum).$(", rowHi=").$(segmentRowCount)
+                    .$(", minTs=").$ts(timestampDriver, txnMinTimestamp).$(", maxTs=").$ts(timestampDriver, txnMaxTimestamp);
+            if (hasReplaceRange) {
+                logLine.$(", replaceRangeLo=").$ts(timestampDriver, lastReplaceRangeLowTs).$(", replaceRangeHi=").$ts(timestampDriver, lastReplaceRangeHiTs);
+            }
+        } finally {
+            logLine.I$();
+        }
+        resetDataTxnProperties();
+        mayRollSegmentOnNextRow();
+        metrics.walMetrics().addRowsWritten(txnRowCount);
+        // Track WAL commit for tables() function
+        if (recentWriteTracker != null) {
+            recentWriteTracker.recordWalWrite(
+                    tableToken,
+                    seqTxn,
+                    lastTxnMaxTimestamp == -1 ? Numbers.LONG_NULL : lastTxnMaxTimestamp,
+                    txnRowCount
+            );
+        }
+        return true;
+    }
+
+    // What nextSeqTxn() flushes before it asks the sequencer, run by prepareCommit() so that sequencing the
+    // prepared record does no file IO of this writer's own. Both calls do nothing for a file that has not
+    // changed since its last flush, so nextSeqTxn() finds nothing left to flush.
+    private void syncBeforeSequencingPreparedCommit(int commitMode) {
+        try {
+            events.syncBeforeSequencing(commitMode);
+            syncSegmentFilesBeforeSequencing(commitMode);
+        } catch (Throwable failure) {
+            if (sequencer.isDataSyncFailureFatal(failure)) {
+                distressed = true;
+                dropPendingDurable();
+                sequencer.handleDataSyncFailure(failure);
+            }
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 
@@ -1504,9 +2130,10 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
                     initialized = true;
                     long structureVersion = getMetadataVersion();
+                    final long deadline = milliClock.getTicks() + spinLockTimeout;
 
                     try {
-                        do {
+                        while (true) {
                             TableUtils.safeReadTxn(txReader, milliClock, spinLockTimeout);
                             if (txReader.getColumnStructureVersion() != structureVersion) {
                                 initialized = false;
@@ -1515,7 +2142,20 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                             // Names a _cv stuck behind _txn instead of looping on it; see ColumnVersionReader.readSafe.
                             columnVersionReader.readSafe(milliClock, spinLockTimeout, txReader.getColumnVersion());
                             throwIfTxnLiveAreaTorn();
-                        } while (txReader.getColumnVersion() != columnVersionReader.getVersion());
+                            if (txReader.getColumnVersion() == columnVersionReader.getVersion()) {
+                                break;
+                            }
+                            if (isColumnVersionWaitOver(milliClock, deadline)) {
+                                // As for unreadable symbol tables below.
+                                LOG.error().$("_cv stays ahead of _txn, writing symbols in full [table=").$(tableToken)
+                                        .$(", txnColumnVersion=").$(txReader.getColumnVersion())
+                                        .$(", timeout=").$(spinLockTimeout).$("ms")
+                                        .I$();
+                                initialized = false;
+                                isTableSymbolTableUnreadable = true;
+                                break;
+                            }
+                        }
                     } catch (CairoException e) {
                         if (!e.isCvTorn() && !e.isTxnLiveAreaTorn()) {
                             throw e;
@@ -1611,7 +2251,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             }
 
             if (minSegmentLocked > -1) {
-                notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
+                try {
+                    notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
+                } catch (Throwable th) {
+                    closeError = closeError != null ? closeError : th;
+                }
                 minSegmentLocked = -1;
             }
 
@@ -1622,7 +2266,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 LOG.info().$("closed [table=").$(tableToken).I$();
             }
             // must happen after the WAL lock is released
-            notifyWalClosure();
+            try {
+                notifyWalClosure();
+            } catch (Throwable th) {
+                closeError = closeError != null ? closeError : th;
+            }
             columnVersionReader = Misc.free(columnVersionReader);
             txReader = Misc.free(txReader);
 
@@ -1729,15 +2377,43 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     private long getSequencerTxn() {
+        return getSequencerTxn(Long.MAX_VALUE, ANY_STRUCTURE_VERSION);
+    }
+
+    private long getSequencerTxn(long expectedSeqTxn) {
+        return getSequencerTxn(expectedSeqTxn, ANY_STRUCTURE_VERSION);
+    }
+
+    /**
+     * Sequences the pending transaction. {@code Long.MAX_VALUE} sequences it unconditionally; any other
+     * {@code expectedSeqTxn} sequences it only while that is still the table's latest txn, and returns
+     * {@code FENCE_REJECTED} otherwise.
+     * <p>
+     * When the table's structure is ahead of this writer's, the writer applies the structural changes and tries
+     * again. A {@code requiredStructureVersion} other than {@link #ANY_STRUCTURE_VERSION} names the structure the
+     * transaction depends on: once the writer has moved past it, the transaction stays unsequenced and the method
+     * returns {@code NO_TXN}.
+     */
+    private long getSequencerTxn(long expectedSeqTxn, long requiredStructureVersion) {
         try {
             long seqTxn;
             do {
-                seqTxn = nextSeqTxn(getColumnStructureVersion(), txnMinTimestamp, txnMaxTimestamp, segmentRowCount - currentTxnStartRowNum);
+                final long txnRowCount = segmentRowCount - currentTxnStartRowNum;
+                seqTxn = expectedSeqTxn == Long.MAX_VALUE
+                        ? nextSeqTxn(getColumnStructureVersion(), txnMinTimestamp, txnMaxTimestamp, txnRowCount)
+                        : nextSeqTxnIfLastTxn(expectedSeqTxn, getColumnStructureVersion(), txnMinTimestamp, txnMaxTimestamp, txnRowCount);
                 if (seqTxn == NO_TXN) {
                     applyMetadataChangeLog(Long.MAX_VALUE);
+                    if (requiredStructureVersion != ANY_STRUCTURE_VERSION) {
+                        // The sequencer refuses a txn only for a structure version behind its own. The caller
+                        // checked the required version against this writer's before the record, so the
+                        // writer has moved past it now.
+                        assert getColumnStructureVersion() != requiredStructureVersion;
+                        return NO_TXN;
+                    }
                 }
             } while (seqTxn == NO_TXN);
-            return lastSeqTxn = seqTxn;
+            return seqTxn == FENCE_REJECTED ? seqTxn : (lastSeqTxn = seqTxn);
         } catch (Throwable failure) {
             if (sequencer.isDataSyncFailureFatal(failure)) {
                 distressed = true;
@@ -1949,8 +2625,9 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         columnVersionReader.ofRO(ff, txPath.$());
 
         long structureVersion = getMetadataVersion();
+        final long deadline = milliClock.getTicks() + spinLockTimeout;
         try {
-            do {
+            while (true) {
                 TableUtils.safeReadTxn(txReader, milliClock, spinLockTimeout);
                 if (txReader.getColumnStructureVersion() != structureVersion) {
                     return false; // Version mismatch - caller should use fallback
@@ -1958,7 +2635,18 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 // Names a _cv stuck behind _txn instead of looping on it; see ColumnVersionReader.readSafe.
                 columnVersionReader.readSafe(milliClock, spinLockTimeout, txReader.getColumnVersion());
                 throwIfTxnLiveAreaTorn();
-            } while (txReader.getColumnVersion() != columnVersionReader.getVersion());
+                if (txReader.getColumnVersion() == columnVersionReader.getVersion()) {
+                    break;
+                }
+                if (isColumnVersionWaitOver(milliClock, deadline)) {
+                    // Keep the counts this writer already has, as on a version mismatch.
+                    LOG.error().$("_cv stays ahead of _txn, keeping symbol watermarks [table=").$(tableToken)
+                            .$(", txnColumnVersion=").$(txReader.getColumnVersion())
+                            .$(", timeout=").$(spinLockTimeout).$("ms")
+                            .I$();
+                    return false;
+                }
+            }
         } catch (CairoException e) {
             if (!e.isCvTorn() && !e.isTxnLiveAreaTorn()) {
                 throw e;
@@ -2090,6 +2778,15 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         txnMaxTimestamp = -1;
         txnOutOfOrder = false;
         resetSymbolMaps();
+    }
+
+    void throwIfCommitPrepared(CharSequence operation) {
+        if (isCommitPrepared) {
+            throw CairoException.critical(0).put("cannot ").put(operation).put(" while a WAL commit is prepared [table=")
+                    .put(tableToken.getTableName())
+                    .put(", wal=").put(walId)
+                    .put(']');
+        }
     }
 
     private void throwIfInColumnarWrite(CharSequence operation) {
@@ -2575,6 +3272,75 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
     }
 
+    private void validateIndexCreation(AlterOperation alterOp) {
+        // This soft check reads only this instance's applied state. It cannot guarantee
+        // successful apply after a switch or on replicas. TableWriter.addColumn and
+        // checkIndexCreation record the accepted trade-offs. A new column needs no index
+        // build, so remotely served partitions block only ADD INDEX.
+        final boolean isAddIndex = alterOp.getCommand() == AlterOperation.ADD_INDEX;
+        final MillisecondClock milliClock = configuration.getMillisecondClock();
+        final long spinLockTimeout = configuration.getSpinLockTimeout();
+        final Path txPath = Path.PATH2.get();
+        txPath.of(configuration.getDbRoot()).concat(tableToken).concat(TXN_FILE_NAME);
+        try (TxReader tableTxReader = new TxReader(ff)) {
+            // The partition unit does not affect a full attached-partition scan.
+            tableTxReader.ofRO(txPath.$(), metadata.getTimestampType(), PartitionBy.DAY);
+            TableUtils.safeReadTxn(tableTxReader, milliClock, spinLockTimeout);
+            for (int i = 0, n = tableTxReader.getPartitionCount(); i < n; i++) {
+                if (tableTxReader.isPartitionDeltaActive(i) || (isAddIndex && tableTxReader.isPartitionRemotelyServed(i))) {
+                    throw CairoException.critical(CairoException.METADATA_VALIDATION_RECOVERABLE)
+                            .position(alterOp.getTableNamePosition())
+                            .put(isAddIndex
+                                    ? "cannot create index, table has a delta-active or remotely served partition [table="
+                                    : "cannot create index, table has a delta-active partition [table=")
+                            .put(tableToken.getTableName())
+                            .put(']');
+                }
+            }
+        }
+    }
+
+    // Runs the pre-commit validator before the txn is sealed, so a CairoException rejection lands the writer in the
+    // same state it would be in after a user-initiated rollback. Mat-view writers carry one to enforce the
+    // bucket-whole rule on user backfill; everyone else has preCommitValidator == null and pays no cost.
+    //
+    // A CairoException is the sanctioned reject channel: we log the rows it discards, roll the txn back and rethrow,
+    // leaving the writer healthy and reusable. Any other Throwable is treated as an internal validator fault -- the writer is marked
+    // distressed first, so the pool expels this tenant and the next acquisition starts clean; rollback0() then
+    // short-circuits (it no-ops once distressed) since a distressed writer's segment is truncated on close anyway.
+    // When the rollback itself throws, the writer logs the fault at CRITICAL with its stack trace, because some callers
+    // log only the refusal's message, and keeps the fault as suppressed on the refusal it rethrows.
+    private void validatePreCommit(byte txnType, byte dedupMode) {
+        if (preCommitValidator != null) {
+            try {
+                preCommitValidator.validate(txnType, dedupMode, txnMinTimestamp, txnMaxTimestamp);
+            } catch (Throwable ex) {
+                if (ex instanceof CairoException e) {
+                    // The rollback below discards every row of the transaction, the valid ones included. An
+                    // ILP/TCP sender hears nothing of it, so this line tells its user which rows to send again.
+                    LOG.error().$("pre-commit check refused the transaction, discarding its rows [table=").$(tableToken)
+                            .$(", rows=").$(getUncommittedRowCount())
+                            .$(", minTs=").$ts(timestampDriver, txnMinTimestamp)
+                            .$(", maxTs=").$ts(timestampDriver, txnMaxTimestamp)
+                            .$(", reason=").$safe(e.getFlyweightMessage())
+                            .I$();
+                } else {
+                    distressed = true;
+                }
+                try {
+                    rollback0();
+                } catch (Throwable rollbackEx) {
+                    LOG.critical().$("could not roll back the refused transaction, WAL writer will be closed [table=").$(tableToken)
+                            .$(", walId=").$(walId)
+                            .$(", ex=").$(rollbackEx)
+                            .I$();
+                    ex.addSuppressed(rollbackEx);
+                }
+                throw ex;
+            }
+        }
+    }
+
     /**
      * True when a group window above zero is configured. Private columns and events are still fdatasync'd
      * before sequencing; only the shared sequencer flush is deferred to {@link #flushPendingDurable()}.
@@ -2593,7 +3359,15 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      * Synchronized on the writer monitor, so the pending fields and the flush decision agree with
      * {@link #forceDurableIfPending(long)} and {@link #flushPendingDurable()}.
      */
-    private synchronized void recordPendingDurable(long seqTxn) {
+    private void recordPendingDurable(long seqTxn) {
+        recordPendingDurable(seqTxn, false);
+    }
+
+    /**
+     * {@link #recordPendingDurable(long)}, except that with {@code isFlushDeferred} a flush that falls due is left
+     * to {@link #flushDueGroupCommit()}, which the caller runs once it holds no lock.
+     */
+    private synchronized void recordPendingDurable(long seqTxn, boolean isFlushDeferred) {
         if (pendingDurableSeqTxn < 0) {
             // First commit of a new batch: start the batch's age clock.
             pendingSinceMicros = configuration.getMicrosecondClock().getTicks();
@@ -2613,7 +3387,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         // MicrosecondClock is wall time. If NTP/admin adjustment moves it backwards, flush immediately:
         // waiting for wall time to catch up would violate the configured RPO bound.
         if (elapsedMicros < 0 || elapsedMicros >= windowUs) {
-            flushPendingDurable();
+            if (isFlushDeferred) {
+                isGroupFlushDue = true;
+            } else {
+                flushPendingDurable();
+            }
         }
     }
 
@@ -2762,7 +3540,14 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      * Cancels a columnar write operation. Package-private for columnar appender.
      */
     void cancelColumnarWrite(long startRowId) {
-        setAppendPosition(startRowId);
+        try {
+            setAppendPosition(startRowId);
+        } catch (Throwable th) {
+            // The columns are at unknown positions, as after a failed rollbackToSavepoint():
+            // mark the writer distressed so that it is never reused.
+            distressed = true;
+            throw th;
+        }
     }
 
     /**
@@ -2970,7 +3755,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             // Validation only checks the indexed column exists. INCLUDE
             // column validity (existence, no self-reference, no duplicates)
             // is enforced at SQL compile time in
-            // SqlCompilerImpl.validateAndAddCoveringColumns.
+            // SqlCompilerImpl.alterTableColumnAddIndex.
             addIndex(columnName, indexValueBlockSize, indexType);
         }
 
@@ -3009,7 +3794,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
 
         @Override
-        public boolean enableDeduplicationWithUpsertKeys(LongList columnsIndexes) {
+        public boolean enableDeduplication(LongList columnsIndexes, int dedupMode) {
             boolean isSubsetOfOldKeys = true;
             for (int i = 0, n = columnsIndexes.size(); i < n; i++) {
                 int columnIndex = (int) columnsIndexes.get(i);
@@ -3327,8 +4112,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
 
         @Override
-        public boolean enableDeduplicationWithUpsertKeys(LongList columnsIndexes) {
-            return metadata.enableDeduplicationWithUpsertKeys();
+        public boolean enableDeduplication(LongList columnsIndexes, int dedupMode) {
+            return metadata.enableDeduplication();
         }
 
         @Override

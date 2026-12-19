@@ -31,6 +31,7 @@ import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.griffin.SqlExecutionContext;
@@ -106,6 +107,20 @@ class WalEventWriter implements Closeable {
      */
     public long size() {
         return eventMem.getAppendOffset();
+    }
+
+    private static void validateReplaceRange(long minTimestamp, long maxTimestamp, long replaceRangeLowTs, long replaceRangeHiTs, byte dedupMode) {
+        if (dedupMode == WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE) {
+            if (replaceRangeLowTs >= replaceRangeHiTs) {
+                throw CairoException.nonCritical().put("Replace range low timestamp must be less than replace range high timestamp.");
+            }
+            if (replaceRangeLowTs > minTimestamp) {
+                throw CairoException.nonCritical().put("Replace range low timestamp must be less than or equal to the minimum timestamp.");
+            }
+            if (replaceRangeHiTs <= maxTimestamp) {
+                throw CairoException.nonCritical().put("Replace range high timestamp must be greater than the maximum timestamp.");
+            }
+        }
     }
 
     private void appendBindVariableValuesByIndex(BindVariableService bindVariableService) {
@@ -316,6 +331,7 @@ class WalEventWriter implements Closeable {
             long replaceRangeHiTs,
             byte dedupMode
     ) {
+        validateReplaceRange(minTimestamp, maxTimestamp, replaceRangeLowTs, replaceRangeHiTs, dedupMode);
         assert txnType == WalTxnType.MAT_VIEW_DATA || txnType == WalTxnType.DATA || txnType == WalTxnType.LIVE_VIEW_DATA
                 : "unexpected txn type: " + txnType;
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
@@ -335,18 +351,6 @@ class WalEventWriter implements Closeable {
             // maxBaseSeqTxnInBlock (highest base sequencer txn this commit reflects).
             assert lastRefreshBaseTxn != Numbers.LONG_NULL;
             eventMem.putLong(lastRefreshBaseTxn);
-        }
-
-        if (dedupMode == WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE) {
-            if (replaceRangeLowTs >= replaceRangeHiTs) {
-                throw CairoException.nonCritical().put("Replace range low timestamp must be less than replace range high timestamp.");
-            }
-            if (replaceRangeLowTs > minTimestamp) {
-                throw CairoException.nonCritical().put("Replace range low timestamp must be less than or equal to the minimum timestamp.");
-            }
-            if (replaceRangeHiTs <= maxTimestamp) {
-                throw CairoException.nonCritical().put("Replace range high timestamp must be greater than the maximum timestamp.");
-            }
         }
 
         writeSymbolMapDiffs();
@@ -379,6 +383,33 @@ class WalEventWriter implements Closeable {
         return txn++;
     }
 
+    // The event of ALTER MATERIALIZED VIEW ... AS: the base table name the statement validated against, the SQL text,
+    // whether the statement changed the base table, and the id and column structure version of the base table that
+    // the statement validated against.
+    int appendMatViewDefinition(
+            @NotNull CharSequence baseTableName,
+            @NotNull CharSequence matViewSql,
+            boolean isBaseTableChange,
+            int baseTableId,
+            long baseStructureVersion
+    ) {
+        startOffset = eventMem.getAppendOffset() - Integer.BYTES;
+        eventMem.putLong(txn);
+        eventMem.putByte(WalTxnType.MAT_VIEW_DEFINITION);
+        eventMem.putStr(baseTableName);
+        eventMem.putStr(matViewSql);
+        eventMem.putBool(isBaseTableChange);
+        eventMem.putInt(baseTableId);
+        eventMem.putLong(baseStructureVersion);
+        eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));
+        eventMem.putInt(-1);
+
+        appendIndex(eventMem.getAppendOffset() - Integer.BYTES);
+        eventMem.putInt(WALE_MAX_TXN_OFFSET_32, txn);
+        eventMem.putInt(WAL_FORMAT_OFFSET_32, WALE_MAT_VIEW_FORMAT_VERSION);
+        return txn++;
+    }
+
     int appendMatViewInvalidate(
             long lastRefreshBaseTxn,
             long lastRefreshTimestamp,
@@ -386,7 +417,9 @@ class WalEventWriter implements Closeable {
             @Nullable CharSequence invalidationReason,
             long lastPeriodHi,
             @Nullable LongList refreshIntervals,
-            long refreshIntervalsBaseTxn
+            long refreshIntervalsBaseTxn,
+            int baseTableId,
+            @Nullable CharSequence backlogLostReason
     ) {
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
         eventMem.putLong(txn);
@@ -406,6 +439,9 @@ class WalEventWriter implements Closeable {
             } else {
                 eventMem.putInt(-1);
             }
+            // Trailing fields: older readers stop at the record's length, which the size prefix gives.
+            eventMem.putInt(baseTableId);
+            eventMem.putStr(backlogLostReason);
         }
         eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));
         eventMem.putInt(-1);
@@ -438,7 +474,8 @@ class WalEventWriter implements Closeable {
 
     int appendViewDefinition(
             @NotNull String viewSql,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
+            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+            int formatVersion
     ) {
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
         eventMem.putLong(txn);
@@ -462,6 +499,13 @@ class WalEventWriter implements Closeable {
                     eventMem.putStr(key);
                 }
             }
+        }
+
+        // The format version trails the event, which a reader that predates it does not read. A definition of the
+        // initial version leaves it out, so its event is the one an earlier release writes, see
+        // ViewDefinition.append().
+        if (formatVersion > ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL) {
+            eventMem.putInt(formatVersion);
         }
 
         eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));
@@ -628,6 +672,9 @@ class WalEventWriter implements Closeable {
             long replaceRangeHiTs,
             byte dedupMode
     ) {
+        assert dedupMode != WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE
+                || (replaceRangeLowTs < replaceRangeHiTs && replaceRangeLowTs <= minTimestamp && replaceRangeHiTs > maxTimestamp)
+                : "the commit validated this replace range when it appended the record";
         // Jump back to the start of the last event and write the -1 sentinel
         // so that appendData finds it at the expected position.
         // NB: if appendData() throws, the event file is left in a partially

@@ -284,6 +284,28 @@ public class CastStrToDecimalFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCastExponentAtIntLimits() throws Exception {
+        // an exponent near the int limits puts the value out of range of every width, as a constant and at
+        // runtime, a zero with more decimal places than the scale included; a zero with a huge positive
+        // exponent is zero
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s STRING)");
+            execute("INSERT INTO t VALUES ('1e2147483647'), ('-1e2147483647'), ('1e-2147483648'), ('1.5e-2147483647'), ('0e-2147483648')");
+            for (String value : new String[]{"1e2147483647", "-1e2147483647", "1e-2147483648", "1.5e-2147483647", "0e-2147483648"}) {
+                for (String type : ALL_WIDTHS) {
+                    final String error = "inconvertible value: `" + value + "` [STRING -> " + type + "]";
+                    assertQuery("select cast('" + value + "' as " + type + ")").fails(12, error);
+                    assertQuery("SELECT cast(s AS " + type + ") FROM t WHERE s = '" + value + "'").fails(12, error);
+                }
+            }
+            assertQuery("select cast('0e2147483647' as DECIMAL(10,2)) v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\n0.00\n");
+        });
+    }
+
+    @Test
     public void testCastHighScaleLowPrecision() throws Exception {
         assertMemoryLeak(
                 () -> {
@@ -366,6 +388,21 @@ public class CastStrToDecimalFunctionFactoryTest extends AbstractCairoTest {
                             .fails(12, "inconvertible value: `not_a_number` [STRING -> DECIMAL(70,0)]");
                 }
         );
+    }
+
+    @Test
+    public void testImplicitCastOfColumnFailsOnTextThatSpellsNoDecimal() throws Exception {
+        // an UPDATE converts the text of a column it assigns to a DECIMAL column, and fails on text that spells none
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s STRING, d DECIMAL(10,2), d128 DECIMAL(30,2), d256 DECIMAL(60,2))");
+            execute("INSERT INTO t VALUES ('1.5', NULL, NULL, NULL)");
+            execute("UPDATE t SET d = s, d128 = s, d256 = s");
+            assertQuery("SELECT d, d128, d256 FROM t").noLeakCheck().expectSize().returns("d\td128\td256\n1.50\t1.50\t1.50\n");
+            execute("INSERT INTO t VALUES ('abc', NULL, NULL, NULL)");
+            for (String column : new String[]{"d", "d128", "d256"}) {
+                assertExceptionNoLeakCheck("UPDATE t SET " + column + " = s", -1, "inconvertible value: `abc` [STRING -> DECIMAL(");
+            }
+        });
     }
 
     @Test

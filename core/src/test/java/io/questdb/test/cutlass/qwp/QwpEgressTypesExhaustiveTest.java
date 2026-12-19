@@ -660,6 +660,185 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
     }
 
     @Test
+    public void testDecimalSmallWidths() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startEgressServer()) {
+                // DECIMAL8/16/32 (precision <= 2, 4, 9) have no wire type of their own: egress
+                // widens them to DECIMAL64, keeping the column's scale and NULL. The d18 column
+                // makes it a mixed-width result next to a native DECIMAL64.
+                serverMain.execute("""
+                        CREATE TABLE t(
+                            d2 DECIMAL(2, 1),
+                            d4 DECIMAL(4, 2),
+                            d8 DECIMAL(8, 2),
+                            d9 DECIMAL(9, 3),
+                            d18 DECIMAL(18, 2),
+                            part_ts TIMESTAMP
+                        ) TIMESTAMP(part_ts) PARTITION BY DAY WAL
+                        """);
+                serverMain.execute("""
+                        INSERT INTO t VALUES
+                            (9.9m, 99.99m, 999999.99m, 999999.999m, 12.34m, 1::TIMESTAMP),
+                            (-9.9m, -99.99m, -999999.99m, -999999.999m, -12.34m, 2::TIMESTAMP),
+                            (-1.5m, -12.34m, -123.45m, -1.234m, -0.01m, 3::TIMESTAMP),
+                            (0m, 0m, 0m, 0m, 0m, 4::TIMESTAMP),
+                            (NULL, NULL, NULL, NULL, NULL, 5::TIMESTAMP)
+                        """);
+                serverMain.awaitTable("t");
+
+                final long[][] expected = {
+                        {99, 9_999, 99_999_999, 999_999_999, 1_234},
+                        {-99, -9_999, -99_999_999, -999_999_999, -1_234},
+                        {-15, -1_234, -12_345, -1_234, -1},
+                        {0, 0, 0, 0, 0},
+                        null
+                };
+                final int[] expectedScales = {1, 2, 2, 3, 2};
+                // Table scan takes the page-frame path, the casts the per-row record path.
+                assertSmallDecimals("SELECT d2, d4, d8, d9, d18 FROM t", expected, expectedScales);
+                assertSmallDecimals(
+                        """
+                                SELECT 9.9::DECIMAL(2,1) d2, -99.99::DECIMAL(4,2) d4, 12.34::DECIMAL(8,2) d8,
+                                    -999999.999::DECIMAL(9,3) d9, 12.34::DECIMAL(18,2) d18
+                                """,
+                        new long[][]{{99, -9_999, 1_234, -999_999_999, 1_234}},
+                        expectedScales
+                );
+                assertSmallDecimals(
+                        """
+                                SELECT NULL::DECIMAL(2,1) d2, NULL::DECIMAL(4,2) d4, NULL::DECIMAL(8,2) d8,
+                                    NULL::DECIMAL(9,3) d9, NULL::DECIMAL(18,2) d18
+                                """,
+                        new long[][]{null},
+                        expectedScales
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalSmallWidthsColumnTopAndParquet() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startEgressServer()) {
+                // Rows written before ADD COLUMN read through the column top, and the first
+                // two partitions are then read back from parquet rather than native storage.
+                serverMain.execute("CREATE TABLE t(x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("""
+                        INSERT INTO t VALUES
+                            (1, '1970-01-01T00:00:00Z'),
+                            (2, '1970-01-01T01:00:00Z')
+                        """);
+                serverMain.execute("ALTER TABLE t ADD COLUMN d2 DECIMAL(2, 1)");
+                serverMain.execute("ALTER TABLE t ADD COLUMN d4 DECIMAL(4, 2)");
+                serverMain.execute("ALTER TABLE t ADD COLUMN d9 DECIMAL(9, 3)");
+                serverMain.execute("""
+                        INSERT INTO t(x, ts, d2, d4, d9) VALUES
+                            (3, '1970-01-02T00:00:00Z', -1.5m, 12.34m, -123456.789m),
+                            (4, '1970-01-02T01:00:00Z', NULL, NULL, NULL),
+                            (5, '1970-01-03T00:00:00Z', 9.9m, -99.99m, 999999.999m)
+                        """);
+                serverMain.awaitTable("t");
+                serverMain.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-03'");
+                serverMain.awaitTable("t");
+                serverMain.assertSql("SELECT count() FROM table_partitions('t') WHERE isParquet", "count\n2\n");
+
+                final int[] expectedScales = {1, 2, 3};
+                final long[][] expected = {
+                        null,
+                        null,
+                        {-15, 1_234, -123_456_789},
+                        null,
+                        {99, -9_999, 999_999_999}
+                };
+                assertSmallDecimals("SELECT d2, d4, d9 FROM t", expected, expectedScales);
+                // Filtered scan over the same mix of parquet and native partitions.
+                assertSmallDecimals(
+                        "SELECT d2, d4, d9 FROM t WHERE x >= 3",
+                        new long[][]{expected[2], expected[3], expected[4]},
+                        expectedScales
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalSmallWidthsColumnTopNative() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startEgressServer()) {
+                // Rows written before and after ADD COLUMN share one native partition, so the
+                // page-frame path reads the column top and the column data side by side.
+                serverMain.execute("CREATE TABLE t(x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("""
+                        INSERT INTO t VALUES
+                            (1, '1970-01-01T00:00:00Z'),
+                            (2, '1970-01-01T01:00:00Z')
+                        """);
+                serverMain.execute("ALTER TABLE t ADD COLUMN d2 DECIMAL(2, 1)");
+                serverMain.execute("ALTER TABLE t ADD COLUMN d4 DECIMAL(4, 2)");
+                serverMain.execute("ALTER TABLE t ADD COLUMN d9 DECIMAL(9, 3)");
+                serverMain.execute("""
+                        INSERT INTO t(x, ts, d2, d4, d9) VALUES
+                            (3, '1970-01-01T02:00:00Z', -1.5m, 12.34m, -123456.789m),
+                            (4, '1970-01-01T03:00:00Z', NULL, NULL, NULL),
+                            (5, '1970-01-01T04:00:00Z', 9.9m, -99.99m, 999999.999m)
+                        """);
+                serverMain.awaitTable("t");
+                serverMain.assertSql(
+                        "SELECT count() partitions, sum(isParquet::INT) parquet FROM table_partitions('t')",
+                        "partitions\tparquet\n1\t0\n"
+                );
+
+                final int[] expectedScales = {1, 2, 3};
+                final long[][] expected = {
+                        null,
+                        null,
+                        {-15, 1_234, -123_456_789},
+                        null,
+                        {99, -9_999, 999_999_999}
+                };
+                assertSmallDecimals("SELECT d2, d4, d9 FROM t", expected, expectedScales);
+                assertSmallDecimals(
+                        "SELECT d2, d4, d9 FROM t WHERE x >= 2",
+                        new long[][]{expected[1], expected[2], expected[3], expected[4]},
+                        expectedScales
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalSmallWidthsLargeFrame() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startEgressServer()) {
+                // 5,000 rows in one native partition are appended in 1,024-row page-frame
+                // slices, so the narrow decimals are read from slices that start past row 0.
+                final int rowCount = 5_000;
+                serverMain.execute("""
+                        CREATE TABLE t AS (
+                            SELECT
+                                CASE WHEN x % 7 = 0 THEN NULL ELSE ((x % 19) - 9)::DECIMAL(2,0) END d2,
+                                CASE WHEN x % 7 = 0 THEN NULL ELSE ((x % 9_999) - 4_999)::DECIMAL(4,0) END d4,
+                                CASE WHEN x % 7 = 0 THEN NULL ELSE ((x % 199) - 99)::DECIMAL(4,2) END d4s,
+                                CASE WHEN x % 7 = 0 THEN NULL ELSE (x * 1_000 - 7)::DECIMAL(9,0) END d9,
+                                x::TIMESTAMP ts
+                            FROM long_sequence(5_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY
+                        """);
+                serverMain.assertSql("SELECT count() FROM table_partitions('t')", "count\n1\n");
+
+                final long[][] expected = new long[rowCount][];
+                for (int r = 0; r < rowCount; r++) {
+                    final long x = r + 1;
+                    if (x % 7 != 0) {
+                        expected[r] = new long[]{(x % 19) - 9, (x % 9_999) - 4_999, ((x % 199) - 99) * 100, x * 1_000 - 7};
+                    }
+                }
+                assertSmallDecimals("SELECT d2, d4, d4s, d9 FROM t", expected, new int[]{0, 0, 2, 0});
+            }
+        });
+    }
+
+    @Test
     public void testDouble() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain serverMain = startEgressServer()) {
@@ -1689,6 +1868,124 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
                 Assert.assertNull(values.get(3));
             }
         });
+    }
+
+    @Test
+    public void testVarcharGroupByFunctions() throws Exception {
+        // GROUP BY functions return VARCHAR values from buffers of their own, which egress copies through
+        // ptr(). Each group repeats one value, so every function returns that value. first(), last(),
+        // first_not_null(), last_not_null() and arg_max() keep a pointer to a column value and copy a cast.
+        final String[] values = {"", "c", "abcdefghi", "abcdefghij", "żółw", "ab😀", "q".repeat(1_000), null};
+        final String[] functions = {
+                "max(v)", "min(v)", "mode(v)",
+                "first(v)", "last(v)", "first_not_null(v)", "last_not_null(v)", "arg_max(v, n)",
+                "first(v::string::varchar)", "last(v::string::varchar)", "first_not_null(v::string::varchar)",
+                "last_not_null(v::string::varchar)", "arg_max(v::string::varchar, n)"
+        };
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startEgressServer()) {
+                serverMain.execute("CREATE TABLE t(k INT, v VARCHAR, n LONG, part_ts TIMESTAMP) TIMESTAMP(part_ts) PARTITION BY DAY WAL");
+                final StringBuilder insert = new StringBuilder("INSERT INTO t VALUES ");
+                final StringBuilder query = new StringBuilder("SELECT k");
+                final List<String> expected = new ArrayList<>();
+                for (int k = 0; k < values.length; k++) {
+                    final String literal = values[k] == null ? "NULL" : "'" + values[k] + "'";
+                    for (int row = 0; row < 2; row++) {
+                        final int n = 2 * k + row + 1;
+                        insert.append(n == 1 ? "" : ", ").append('(').append(k).append(", ").append(literal)
+                                .append(", ").append(n).append(", ").append(n).append("::TIMESTAMP)");
+                    }
+                    for (String function : functions) {
+                        expected.add(k + " " + function + ": " + values[k]);
+                    }
+                }
+                for (int f = 0; f < functions.length; f++) {
+                    query.append(", ").append(functions[f]).append(" f").append(f);
+                }
+                query.append(" FROM t ORDER BY k");
+                serverMain.execute(insert.toString());
+                serverMain.awaitTable("t");
+
+                final List<String> actual = new ArrayList<>();
+                try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                    client.connect();
+                    client.execute(query.toString(), new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                            for (int r = 0; r < batch.getRowCount(); r++) {
+                                final int k = batch.getIntValue(0, r);
+                                for (int f = 0; f < functions.length; f++) {
+                                    Assert.assertEquals(QwpConstants.TYPE_VARCHAR, batch.getColumnWireType(f + 1));
+                                    actual.add(k + " " + functions[f] + ": " + batch.getString(f + 1, r));
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            Assert.fail(message);
+                        }
+                    });
+                }
+                Assert.assertEquals(expected, actual);
+            }
+        });
+    }
+
+    /**
+     * Runs {@code sql} and asserts every column arrives as DECIMAL64 with the given scales,
+     * and each row's unscaled values match {@code expected} (a {@code null} row means
+     * every cell in it is NULL).
+     */
+    private static void assertSmallDecimals(String sql, long[][] expected, int[] expectedScales) {
+        final int columnCount = expectedScales.length;
+        final List<long[]> rows = new ArrayList<>();
+        final byte[] wireTypes = new byte[columnCount];
+        final int[] scales = new int[columnCount];
+        try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+            client.connect();
+            client.execute(sql, new QwpColumnBatchHandler() {
+                @Override
+                public void onBatch(QwpColumnBatch batch) {
+                    for (int c = 0; c < columnCount; c++) {
+                        wireTypes[c] = batch.getColumnWireType(c);
+                        scales[c] = batch.getDecimalScale(c);
+                    }
+                    for (int r = 0; r < batch.getRowCount(); r++) {
+                        boolean isNullRow = batch.isNull(0, r);
+                        long[] row = isNullRow ? null : new long[columnCount];
+                        for (int c = 0; c < columnCount; c++) {
+                            Assert.assertEquals("row " + rows.size() + " col " + c, isNullRow, batch.isNull(c, r));
+                            if (!isNullRow) {
+                                row[c] = batch.getLongValue(c, r);
+                            }
+                        }
+                        rows.add(row);
+                    }
+                }
+
+                @Override
+                public void onEnd(long totalRows) {
+                }
+
+                @Override
+                public void onError(byte status, String message) {
+                    Assert.fail(message);
+                }
+            });
+        }
+        for (int c = 0; c < columnCount; c++) {
+            Assert.assertEquals("wire type col " + c, QwpConstants.TYPE_DECIMAL64, wireTypes[c]);
+        }
+        Assert.assertArrayEquals(expectedScales, scales);
+        Assert.assertEquals(expected.length, rows.size());
+        for (int r = 0; r < expected.length; r++) {
+            Assert.assertArrayEquals("row " + r, expected[r], rows.get(r));
+        }
     }
 
     /**

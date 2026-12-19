@@ -31,11 +31,13 @@ import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.IndexFrameCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursor;
+import io.questdb.std.DirectBitSet;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
 
 public class IndexFwdNullReader implements IndexReader {
+    private final AllMatchFrameCursor allMatchFrameCursor = new AllMatchFrameCursor();
     private final ObjList<NullCursor> freeCursors = new ObjList<>();
     private long columnTxn;
     private long operatingThreadId = -1L;
@@ -49,6 +51,18 @@ public class IndexFwdNullReader implements IndexReader {
     @Override
     public void close() {
         Misc.clear(freeCursors);
+    }
+
+    // The reader stands in for a partition that does not hold the column: every row of it reads as NULL, key 0. Callers
+    // ask only about partitions that hold rows.
+    @Override
+    public int collectDistinctKeys(DirectBitSet foundKeys) {
+        return foundKeys.getAndSet(0) ? 0 : 1;
+    }
+
+    @Override
+    public int collectDistinctKeysInRange(DirectBitSet foundKeys, long rowLo, long rowHi) {
+        return rowLo > rowHi || foundKeys.getAndSet(0) ? 0 : 1;
     }
 
     @Override
@@ -82,6 +96,9 @@ public class IndexFwdNullReader implements IndexReader {
 
     @Override
     public IndexFrameCursor getFrameCursor(int key, long minValue, long maxValue) {
+        if (key == 0 && minValue <= maxValue) {
+            return allMatchFrameCursor.reset();
+        }
         return NullIndexFrameCursor.INSTANCE;
     }
 
@@ -147,6 +164,24 @@ public class IndexFwdNullReader implements IndexReader {
 
     private void stampOperatingThread() {
         operatingThreadId = Thread.currentThread().threadId();
+    }
+
+    private static final class AllMatchFrameCursor implements IndexFrameCursor {
+        private boolean ready;
+
+        @Override
+        public IndexFrame nextIndexFrame() {
+            if (ready) {
+                ready = false;
+                return IndexFrame.ALL_MATCH;
+            }
+            return IndexFrame.NULL_INSTANCE;
+        }
+
+        private AllMatchFrameCursor reset() {
+            ready = true;
+            return this;
+        }
     }
 
     private class NullCursor implements RowCursor {

@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.groupby;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 
 public class InterpolationUtil {
@@ -43,8 +44,28 @@ public class InterpolationUtil {
     static final StoreYFunction STORE_Y_LONG = InterpolationUtil::storeYLong;
     static final StoreYFunction STORE_Y_SHORT = InterpolationUtil::storeYShort;
 
+    /**
+     * Returns y at x on the line through the points (x1, y1) and (x2, y2).
+     * SampleByInterpolateRecordCursorFactory also passes an x outside [x1, x2], to extrapolate
+     * the leading and trailing gaps of a key.
+     * <p>
+     * x is a timestamp in micros or nanos, so for a large y the product {@code y1 * (x2 - x)}
+     * overflows to infinity before the division can bring it back, and the bucket would read as
+     * NULL. An overflow never yields a wrong finite value, only infinity or NaN, so this method
+     * keeps the direct form for its rounding and recomputes the value from the weights
+     * {@code (x2 - x) / (x2 - x1)} and {@code (x - x1) / (x2 - x1)} only when the direct form
+     * is not finite. For x within [x1, x2] both weights lie in [0, 1], and the recomputed value
+     * overflows only when it lies within rounding error of the double range limit. Outside
+     * [x1, x2] one weight exceeds 1, and a y above Double.MAX_VALUE divided by that weight still
+     * overflows, so the bucket reads as NULL.
+     */
     public static double interpolate(long x, long x1, double y1, long x2, double y2) {
-        return (y1 * (x2 - x) + y2 * (x - x1)) / (x2 - x1);
+        final double y = (y1 * (x2 - x) + y2 * (x - x1)) / (x2 - x1);
+        if (Double.isFinite(y)) {
+            return y;
+        }
+        final double span = x2 - x1;
+        return y1 * ((x2 - x) / span) + y2 * ((x - x1) / span);
     }
 
     public static void interpolateByte(
@@ -68,6 +89,14 @@ public class InterpolationUtil {
         );
     }
 
+    /**
+     * The CHAR at {@code x} on the line through {@code y1} at {@code x1} and {@code y2} at {@code x2}; NULL when
+     * either end is NULL.
+     */
+    public static char interpolateChar(long x, long x1, char y1, long x2, char y2) {
+        return y1 == 0 || y2 == 0 ? 0 : (char) interpolate(x, x1, y1, x2, y2);
+    }
+
     public static void interpolateFloat(
             GroupByFunction function,
             MapValue mapValue,
@@ -89,6 +118,14 @@ public class InterpolationUtil {
         );
     }
 
+    /**
+     * The INT at {@code x} on the line through {@code y1} at {@code x1} and {@code y2} at {@code x2}; NULL when
+     * either end is NULL.
+     */
+    public static int interpolateInt(long x, long x1, int y1, long x2, int y2) {
+        return y1 == Numbers.INT_NULL || y2 == Numbers.INT_NULL ? Numbers.INT_NULL : (int) interpolate(x, x1, y1, x2, y2);
+    }
+
     public static void interpolateInt(
             GroupByFunction function,
             MapValue mapValue,
@@ -100,7 +137,7 @@ public class InterpolationUtil {
     ) {
         function.setInt(
                 mapValue,
-                (int) interpolate(
+                interpolateInt(
                         x,
                         x1,
                         Unsafe.getInt(y1Address),
@@ -108,6 +145,14 @@ public class InterpolationUtil {
                         Unsafe.getInt(y2Address)
                 )
         );
+    }
+
+    /**
+     * The LONG at {@code x} on the line through {@code y1} at {@code x1} and {@code y2} at {@code x2}; NULL when
+     * either end is NULL.
+     */
+    public static long interpolateLong(long x, long x1, long y1, long x2, long y2) {
+        return y1 == Numbers.LONG_NULL || y2 == Numbers.LONG_NULL ? Numbers.LONG_NULL : (long) interpolate(x, x1, y1, x2, y2);
     }
 
     public static void interpolateLong(
@@ -121,7 +166,7 @@ public class InterpolationUtil {
     ) {
         function.setLong(
                 mapValue,
-                (long) interpolate(
+                interpolateLong(
                         x,
                         x1,
                         Unsafe.getLong(y1Address),

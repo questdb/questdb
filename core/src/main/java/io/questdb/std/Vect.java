@@ -42,6 +42,8 @@ public final class Vect {
     // Part 2:
     // (1-8) bytes of reverse index, e.g. what is the index of the row with current index in the sorted result set
     public static final byte SHUFFLE_INDEX_FORMAT = 2;
+    // Same layout as SHUFFLE_INDEX_FORMAT, except reverse index entries are 1-based and 0 marks a dropped duplicate.
+    public static final byte DEDUP_SHUFFLE_INDEX_FORMAT = 3;
 
     // Note: high is inclusive!
     public static native long binarySearch64Bit(long pData, long value, long low, long high, int scanDirection);
@@ -79,19 +81,55 @@ public final class Vect {
 
     public static native long countLong(long pLong, long count);
 
+    /**
+     * Finds the first partition row in {@code (rowLo, rowHi]} that has the timestamp of the row before it and a
+     * smaller dedup key, or returns -1 when the rows of every timestamp in {@code [rowLo, rowHi]} are in key order.
+     * The key columns are described by {@code dedupColBuffs}, as for
+     * {@link #mergeDedupTimestampWithLongIndexIntKeys}; only their partition side is read.
+     */
+    public static native long dedupColumnFindKeyDisorder(
+            long srcTimestampAddr,
+            long rowLo,
+            long rowHi,
+            int dedupKeyCount,
+            long dedupColBuffs
+    );
+
     public static native long dedupMergeArrayColumnSize(long mergeIndexAddr, long mergeIndexCount, long srcDataFixAddr, long srcOooFixAddr);
+
+    /**
+     * Checks the merge index {@link #mergeDedupTimestampWithLongIndexIntKeys} built against the dedup key order:
+     * returns the number of timestamps whose rows are not in key order and, when {@code isSort} is set, puts the
+     * rows of each such timestamp in key order. Rows with equal keys keep the order the merge gave them.
+     * {@code dedupColBuffs} must still describe the columns the merge read.
+     */
+    public static native long dedupMergeIndexSortKeys(
+            long mergeIndexAddr,
+            long mergeIndexCount,
+            int dedupKeyCount,
+            long dedupColBuffs,
+            boolean isSort
+    );
 
     public static native long dedupMergeStrBinColumnSize(long mergeIndexAddr, long mergeIndexCount, long srcDataFixAddr, long srcOooFixAddr);
 
     public static native long dedupMergeVarcharColumnSize(long mergeIndexAddr, long mergeIndexCount, long srcDataFixAddr, long srcOooFixAddr);
 
+    /**
+     * Deduplicates a timestamp-sorted index. Rows that are equal on the timestamp and all dedup key
+     * columns form a group, kept in commit order.
+     *
+     * @param isSkipMode when false (DEDUP UPSERT), the last row of each group wins; when true
+     *                   (DEDUP SKIP), the first row of each group wins and the later rows are dropped
+     */
     public static native long dedupSortedTimestampIndex(
             long inIndexAddr,
             long count,
             long outIndexAddr,
             long indexAddrTemp,
             int dedupColumnCount,
-            long dedupColumnData
+            long dedupColumnData,
+            boolean isSkipMode
     );
 
     public static long dedupSortedTimestampIndexIntKeysChecked(
@@ -100,7 +138,8 @@ public final class Vect {
             long outIndexAddr,
             long indexAddrTemp,
             int dedupColumnCount,
-            long dedupColumnData
+            long dedupColumnData,
+            boolean isSkipMode
     ) {
         long dedupRowCount = dedupSortedTimestampIndex(
                 inIndexAddr,
@@ -108,18 +147,24 @@ public final class Vect {
                 outIndexAddr,
                 indexAddrTemp,
                 dedupColumnCount,
-                dedupColumnData
+                dedupColumnData,
+                isSkipMode
         );
         assert dedupRowCount != -1 : "unsorted data passed to deduplication";
         return dedupRowCount;
     }
 
+    /**
+     * Multi-segment variant of {@link #dedupSortedTimestampIndex}, see it for the meaning of
+     * {@code isSkipMode}.
+     */
     public static native long dedupSortedTimestampIndexManyAddresses(
             long indexFormat,
             long inIndexAddr,
             long outIndexAddr,
             int dedupColumnCount,
-            long dedupColumnData
+            long dedupColumnData,
+            boolean isSkipMode
     );
 
     public static native void flattenIndex(long pIndex, long count);
@@ -203,6 +248,12 @@ public final class Vect {
     // note: memset only uses single byte of the given int
     public static native void memset(long dst, long len, int value);
 
+    /**
+     * Merges existing partition timestamps with a sorted O3 index, deduplicating on the timestamp only.
+     *
+     * @param isSkipMode when false (DEDUP UPSERT), the new row replaces the existing rows with the
+     *                   same timestamp; when true (DEDUP SKIP), the existing rows stay and the new row is dropped
+     */
     public static native long mergeDedupTimestampWithLongIndexAsc(
             long pSrc,
             long srcLo,
@@ -210,9 +261,20 @@ public final class Vect {
             long pIndex,
             long indexLo,
             long indexHiInclusive,
-            long pDestIndex
+            long pDestIndex,
+            boolean isSkipMode
     );
 
+    /**
+     * Merges existing partition timestamps with a sorted O3 index, deduplicating on the timestamp and
+     * the dedup key columns described by {@code dedupColBuffs}.
+     *
+     * @param isSkipMode    when false (DEDUP UPSERT), the new row replaces the matching existing row;
+     *                      when true (DEDUP SKIP), the existing row stays and the new row is dropped
+     * @param srcKeyOrdered when true, existing partition rows within each timestamp are already in
+     *                      dedup key order, so tied groups are merged with a two-pointer scan and the
+     *                      output is in key order by construction
+     */
     public static native long mergeDedupTimestampWithLongIndexIntKeys(
             long srcTimestampAddr,
             long mergeDataLo,
@@ -222,7 +284,9 @@ public final class Vect {
             long mergeOOOHi,
             long tempIndexAddr,
             int dedupKeyCount,
-            long dedupColBuffs
+            long dedupColBuffs,
+            boolean isSkipMode,
+            boolean srcKeyOrdered
     );
 
     public static void mergeLongIndexesAsc(long pIndexStructArray, int count, long mergedIndexAddr) {
@@ -541,9 +605,9 @@ public final class Vect {
             long tgtAuxAdd
     );
 
-    public static native void sortEncodedEntries(long addr, long count, int keyLongs, long parallelThreshold);
+    public static native void sortEncodedEntries(long addr, long count, int keyLongs, long parallelThreshold, long scratchAddr, long scratchSize);
 
-    public static native void sortEncodedVarEntries(long addr, long count, long heapAddr, long parallelThreshold);
+    public static native void sortEncodedVarEntries(long addr, long count, long heapAddr, long parallelThreshold, long scratchAddr, long scratchSize);
 
     public static native void sortLongIndexAscInPlace(long pLongData, long count);
 
@@ -575,7 +639,7 @@ public final class Vect {
 
     public static native double sumDoubleKahan(long pDouble, long count);
 
-    public static native double sumDoubleNeumaier(long pDouble, long count);
+    public static native double sumDoubleNeumaier(long pDouble, long count, long pC);
 
     public static native long sumInt(long pInt, long count);
 

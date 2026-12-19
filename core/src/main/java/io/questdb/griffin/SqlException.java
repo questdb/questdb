@@ -25,6 +25,7 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableToken;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.str.CharSink;
@@ -33,6 +34,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 public class SqlException extends Exception implements Sinkable, FlyweightMessageContainer {
     public static final int EXCEPTION_TABLE_DOES_NOT_EXIST = -105;
@@ -41,11 +43,15 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
     private static final int EXCEPTION_MAT_VIEW_DOES_NOT_EXIST = EXCEPTION_VIEW_DOES_NOT_EXIST - 1;
     private static final int EXCEPTION_WAL_RECOVERABLE = EXCEPTION_MAT_VIEW_DOES_NOT_EXIST - 1;
     private static final int EXCEPTION_FUNCTION_NOT_ALLOWED = EXCEPTION_WAL_RECOVERABLE - 1;
+    private static final int EXCEPTION_MATERIALIZATION_EXPIRY_CONFLICT = EXCEPTION_FUNCTION_NOT_ALLOWED - 1;
     private static final FiberLocal<SqlException> tlException = new FiberLocal<>(SqlException::new);
+    private static boolean isFlyweightReusedForTesting;
     private final StringSink message = new StringSink();
     private final StringSink tableName = new StringSink();
     private int error;
+    private Throwable factoryFailure;
     private boolean isTableBusy;
+    private boolean isTableLocked;
     private int position;
 
     public static SqlException $(int position, CharSequence message) {
@@ -58,6 +64,13 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
 
     public static SqlException ambiguousColumn(int position, CharSequence columnName) {
         return position(position).put("Ambiguous column [name=").put(columnName).put(']');
+    }
+
+    /**
+     * The error of a statement that writes to a view of any kind, which only reads its tables.
+     */
+    public static SqlException cannotModify(int position, TableToken view) {
+        return position(position).put("cannot modify ").put(view.getType().keyword()).put(" [view=").put(view.getTableName()).put(']');
     }
 
     public static SqlException duplicateColumn(int position, CharSequence colName) {
@@ -74,6 +87,16 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
 
     public static SqlException emptyWindowContext(int position) {
         return SqlException.$(position, "window function called in non-window context, make sure to add OVER clause");
+    }
+
+    /**
+     * The error of a function factory that threw something other than a SqlException or an
+     * ImplicitCastException. The throwable becomes the exception's {@link #getCause() cause}.
+     */
+    public static SqlException factoryFailure(int position, Throwable failure) {
+        final SqlException ex = position(position).put("exception in function factory: ").put(failure.getMessage());
+        ex.factoryFailure = failure;
+        return ex;
     }
 
     /**
@@ -118,16 +141,24 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
         return position(position).put("Invalid date [str=").put(str).put(']');
     }
 
-    public static SqlException invalidDate(Utf8Sequence str, int position) {
-        return position(position).put("Invalid date [str=").put(str).put(']');
-    }
-
     public static SqlException invalidDate(int position) {
         return position(position).put("Invalid date");
     }
 
     public static SqlException matViewDoesNotExist(int position, CharSequence tableName) {
         return position(position).errorCode(EXCEPTION_MAT_VIEW_DOES_NOT_EXIST).put("materialized view does not exist [view=").put(tableName).put(']');
+    }
+
+    public static SqlException materializationExpiryConflict(
+            int position,
+            CharSequence dependentName,
+            CharSequence sourceName
+    ) {
+        return position(position)
+                .errorCode(EXCEPTION_MATERIALIZATION_EXPIRY_CONFLICT)
+                .put("cannot materialize view '").put(dependentName)
+                .put("': source materialized view '").put(sourceName)
+                .put("' has an active EXPIRE ROWS policy");
     }
 
     public static SqlException nonDeterministicColumn(int position, CharSequence column, CharSequence objectKind) {
@@ -149,12 +180,17 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
     public static SqlException position(int position) {
         SqlException ex = tlException.get();
         // This is to have correct stack trace in local debugging with -ea option
-        assert (ex = new SqlException()) != null;
-        ex.message.clear();
-        ex.position = position;
-        ex.error = 0;
-        ex.isTableBusy = false;
-        return ex;
+        assert isFlyweightReusedForTesting || (ex = new SqlException()) != null;
+        return ex.reset(position);
+    }
+
+    /**
+     * With assertions enabled, {@link #position(int)} allocates a fresh instance per throw; this lets
+     * a test observe the per-carrier flyweight reuse that a production server performs.
+     */
+    @TestOnly
+    public static void setFlyweightReusedForTesting(boolean isReused) {
+        isFlyweightReusedForTesting = isReused;
     }
 
     public static SqlException tableDoesNotExist(int position, CharSequence tableName) {
@@ -189,6 +225,14 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
 
     public static SqlException walRecoverable(int position) {
         return position(position).errorCode(EXCEPTION_WAL_RECOVERABLE);
+    }
+
+    /**
+     * The throwable of a {@link #factoryFailure(int, Throwable) function factory failure}, otherwise null.
+     */
+    @Override
+    public Throwable getCause() {
+        return factoryFailure;
     }
 
     public int getErrorCode() {
@@ -247,6 +291,18 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
 
     public boolean isTableDoesNotExist() {
         return error == EXCEPTION_TABLE_DOES_NOT_EXIST;
+    }
+
+    /**
+     * Identifies a wrapped failure on the lock of a table that another thread holds, or is taking,
+     * without changing the SQL error code.
+     */
+    public boolean isTableLocked() {
+        return isTableLocked;
+    }
+
+    public boolean isMaterializationExpiryConflict() {
+        return error == EXCEPTION_MATERIALIZATION_EXPIRY_CONFLICT;
     }
 
     public boolean isWalRecoverable() {
@@ -313,9 +369,24 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
         return this;
     }
 
+    public SqlException setTableLocked(boolean isTableLocked) {
+        this.isTableLocked = isTableLocked;
+        return this;
+    }
+
     @Override
     public void toSink(@NotNull CharSink<?> sink) {
         sink.putAscii('[').put(position).putAscii("]: ").put(message);
+    }
+
+    SqlException reset(int position) {
+        message.clear();
+        this.position = position;
+        error = 0;
+        isTableBusy = false;
+        factoryFailure = null;
+        isTableLocked = false;
+        return this;
     }
 
     private SqlException errorCode(int errorCode) {

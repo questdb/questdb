@@ -24,6 +24,7 @@
 
 package io.questdb.test.cutlass.http;
 
+import io.questdb.DefaultHttpClientConfiguration;
 import io.questdb.DefaultServerConfiguration;
 import io.questdb.Metrics;
 import io.questdb.ServerConfiguration;
@@ -63,10 +64,13 @@ import io.questdb.cutlass.http.HttpRequestProcessorSelector;
 import io.questdb.cutlass.http.HttpServer;
 import io.questdb.cutlass.http.RescheduleContext;
 import io.questdb.cutlass.http.client.HttpClient;
+import io.questdb.cutlass.http.client.HttpClientException;
 import io.questdb.cutlass.http.client.HttpClientFactory;
 import io.questdb.cutlass.http.processors.JsonQueryProcessor;
 import io.questdb.cutlass.http.processors.StaticContentProcessorFactory;
 import io.questdb.cutlass.http.processors.TextImportProcessor;
+import io.questdb.cutlass.json.JsonException;
+import io.questdb.cutlass.json.JsonLexer;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlCompiler;
@@ -124,6 +128,7 @@ import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.datetime.nanotime.NanosecondClockImpl;
 import io.questdb.std.datetime.nanotime.StationaryNanosClock;
 import io.questdb.std.str.AbstractCharSequence;
+import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -136,12 +141,16 @@ import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cairo.TableModel;
 import io.questdb.test.cairo.TestRecord;
 import io.questdb.test.cairo.TestTableReaderRecordCursor;
+import io.questdb.test.cairo.view.ReaderHoldingThread;
+import io.questdb.test.cairo.view.ViewCompileParker;
 import io.questdb.test.cutlass.NetUtils;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestMicroClock;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -161,6 +170,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.regex.Pattern;
 
 import static io.questdb.test.cutlass.http.HttpUtils.urlEncodeQuery;
 import static io.questdb.test.tools.TestUtils.assertEventually;
@@ -183,6 +193,7 @@ public class IODispatcherTest extends AbstractTest {
     private static final Log LOG = LogFactory.getLog(IODispatcherTest.class);
     private static final String QUERY_TIMEOUT_SELECT = "select i, avg(l), max(l) from t group by i order by i asc limit 3";
     private static final String QUERY_TIMEOUT_TABLE_DDL = "create table t as (select cast(x%10 as int) as i, x as l from long_sequence(100))";
+    private static final int SMALL_SEND_BUFFER_SIZE = 1024;
     private static final String VALID_IMPORT_RESPONSE = """
             HTTP/1.1 200 OK\r
             Server: questDB/1.0\r
@@ -626,6 +637,146 @@ public class IODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testExecDdlAfterTableChangedDuringViewCompileWait() throws Exception {
+        // A view compile run holds t's reader, so DROP and RENAME of t wait for the run, which then
+        // lets go of t and moves on to another table. During the wait another session replaces t
+        // with a new table, or drops it. The DDL must not act on the new table. /exec runs RENAME
+        // again on a busy table, which then renames the new table; it answers DROP of a busy table
+        // with an error. A table that is gone fails both, except DROP TABLE IF EXISTS.
+        getSimpleTester()
+                .withAlterTableStartWaitTimeout(Long.MAX_VALUE)
+                .run((engine, sqlExecutionContext) -> {
+                    // loads the view state store and its compile queue, as the server does at startup
+                    engine.load();
+                    final LogCapture capture = new LogCapture();
+                    capture.start();
+                    try {
+                        engine.execute("CREATE TABLE t2 (a INT)", sqlExecutionContext);
+                        engine.execute("CREATE VIEW v2 AS (SELECT * FROM t2)", sqlExecutionContext);
+                        drainViewQueue(engine);
+
+                        final String busyError = "\\{\"query\":\"DROP TABLE( IF EXISTS)? t\",\"error\":\"could not lock 't' \\[reason='busyReader'\\]\",\"position\":\\d+\\}";
+                        assertExecDdlAfterTableChangedDuringViewCompileWait(engine, sqlExecutionContext, capture, 0, "DROP TABLE t", true, "400", busyError);
+                        assertTableHolds42(engine, sqlExecutionContext, "t");
+                        engine.execute("DROP TABLE t", sqlExecutionContext);
+                        assertExecDdlAfterTableChangedDuringViewCompileWait(engine, sqlExecutionContext, capture, 1, "DROP TABLE IF EXISTS t", true, "400", busyError);
+                        assertTableHolds42(engine, sqlExecutionContext, "t");
+                        engine.execute("DROP TABLE t", sqlExecutionContext);
+                        assertExecDdlAfterTableChangedDuringViewCompileWait(engine, sqlExecutionContext, capture, 2, "RENAME TABLE t TO u", true, "200", "\\{\"ddl\":\"OK\"\\}");
+                        Assert.assertNull(engine.getTableTokenIfExists("t"));
+                        assertTableHolds42(engine, sqlExecutionContext, "u");
+                        engine.execute("DROP TABLE u", sqlExecutionContext);
+
+                        final String doesNotExistError = "\\{\"query\":\"(DROP|RENAME) TABLE t( TO u)?\",\"error\":\"table does not exist \\[table=t\\]\",\"position\":\\d+\\}";
+                        assertExecDdlAfterTableChangedDuringViewCompileWait(engine, sqlExecutionContext, capture, 3, "DROP TABLE t", false, "400", doesNotExistError);
+                        assertExecDdlAfterTableChangedDuringViewCompileWait(engine, sqlExecutionContext, capture, 4, "DROP TABLE IF EXISTS t", false, "200", "\\{\"ddl\":\"OK\"\\}");
+                        assertExecDdlAfterTableChangedDuringViewCompileWait(engine, sqlExecutionContext, capture, 5, "RENAME TABLE t TO u", false, "400", doesNotExistError);
+                        Assert.assertNull(engine.getTableTokenIfExists("t"));
+                        Assert.assertNull(engine.getTableTokenIfExists("u"));
+                    } finally {
+                        capture.stop();
+                    }
+                });
+    }
+
+    @Test
+    public void testExecDdlRightAfterAlterWaitsForViewCompile() throws Exception {
+        // ALTER of a non-WAL table queues the recompile of the view over it, and DROP, RENAME and
+        // TRUNCATE of the table run while the recompile holds the table's reader. Each waits for
+        // the recompile instead of failing as busy.
+        getSimpleTester()
+                .withAlterTableStartWaitTimeout(Long.MAX_VALUE)
+                .run((engine, sqlExecutionContext) -> {
+                    // loads the view state store and its compile queue, as the server does at startup
+                    engine.load();
+                    final LogCapture capture = new LogCapture();
+                    capture.start();
+                    try {
+                        createTableAndViewThenAddColumn(engine, sqlExecutionContext);
+                        executeWhileViewCompileHolds(engine, capture, "TRUNCATE TABLE t");
+                        testHttpClient.assertGet(
+                                "/exec",
+                                "{\"query\":\"SELECT count() FROM t\",\"columns\":[{\"name\":\"count\",\"type\":\"LONG\"}],\"timestamp\":-1,\"dataset\":[[0]],\"count\":1}",
+                                "SELECT count() FROM t"
+                        );
+
+                        engine.execute("ALTER TABLE t ADD COLUMN c INT", sqlExecutionContext);
+                        executeWhileViewCompileHolds(engine, capture, "DROP TABLE t");
+                        Assert.assertNull(engine.getTableTokenIfExists("t"));
+                        engine.execute("DROP VIEW v", sqlExecutionContext);
+
+                        // /exec runs a busy RENAME again until it succeeds, so it goes last: a
+                        // RENAME that does not wait would keep the run parked
+                        createTableAndViewThenAddColumn(engine, sqlExecutionContext);
+                        executeWhileViewCompileHolds(engine, capture, "RENAME TABLE t TO u");
+                        Assert.assertNull(engine.getTableTokenIfExists("t"));
+                        testHttpClient.assertGet(
+                                "/exec",
+                                "{\"query\":\"SELECT * FROM u\",\"columns\":[{\"name\":\"a\",\"type\":\"INT\"},{\"name\":\"b\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1,null],[2,null]],\"count\":2}",
+                                "SELECT * FROM u"
+                        );
+                    } finally {
+                        capture.stop();
+                    }
+                });
+    }
+
+    @Test
+    public void testExecTruncateFailsAtOnceWhenQueryHoldsTableDuringUnrelatedViewCompile() throws Exception {
+        // A query holds the reader of the non-WAL table t while a view compile run over the table u
+        // runs. The run holds nothing of t, so /exec answers TRUNCATE of t with the busy error at
+        // once, as it does without views, and does not wait for the run while it holds t's
+        // writer: an INSERT into t goes through right after.
+        // The tester's busy wait timeout is the server default, 500 ms.
+        getSimpleTester().run((engine, sqlExecutionContext) -> {
+            // loads the view state store and its compile queue, as the server does at startup
+            engine.load();
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                engine.execute("CREATE TABLE t (a INT)", sqlExecutionContext);
+                engine.execute("INSERT INTO t VALUES (1), (2)", sqlExecutionContext);
+                Assert.assertFalse(engine.verifyTableName("t").isWal());
+                engine.execute("CREATE TABLE u (a INT)", sqlExecutionContext);
+                engine.execute("CREATE VIEW vu AS (SELECT * FROM u)", sqlExecutionContext);
+                drainViewQueue(engine);
+                // queues the compile of the views over u
+                engine.execute("ALTER TABLE u ADD COLUMN b INT", sqlExecutionContext);
+                final ViewCompileParker run = ViewCompileParker.ofQueueDrain(engine, "u", PoolListener.SRC_READER);
+                engine.setPoolListener(run);
+                final ReaderHoldingThread query = ReaderHoldingThread.start(engine, "t");
+                try {
+                    run.start();
+                    testHttpClient.assertGetRegexp(
+                            "/exec",
+                            "\\{\"query\":\"TRUNCATE TABLE t\",\"error\":\"there is an active query against 't'\\. Try again\\.\",\"position\":\\d+\\}",
+                            "TRUNCATE TABLE t",
+                            null,
+                            null,
+                            null,
+                            null,
+                            "400"
+                    );
+                    testHttpClient.assertGet("/exec", "{\"dml\":\"OK\"}", "INSERT INTO t VALUES (3)");
+                } finally {
+                    run.join();
+                    engine.setPoolListener(null);
+                    query.close();
+                }
+                capture.drain();
+                capture.assertNotLogged(ViewCompileParker.DDL_WAIT_LINE_PREFIX);
+                testHttpClient.assertGet(
+                        "/exec",
+                        "{\"query\":\"SELECT * FROM t\",\"columns\":[{\"name\":\"a\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1],[2],[3]],\"count\":3}",
+                        "SELECT * FROM t"
+                );
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
     public void testExecuteAndCancelSqlCommandsOnExpEndpoint() throws Exception {
         testExecuteAndCancelSqlCommands("/exp");
     }
@@ -801,6 +952,8 @@ public class IODispatcherTest extends AbstractTest {
 
     @Test
     public void testExpExplainQueryPlan() throws Exception {
+        // the JIT compiles f<0 and the Java filter re-checks the rows it keeps
+        final boolean isJit = JitUtil.isJitSupported();
         testJsonQuery(1, """
                 GET /exp?query=explain+select+1+from+x+where+f>systimestamp()+and+f<0+limit+1 HTTP/1.1\r
                 Host: localhost:9001\r
@@ -821,11 +974,11 @@ public class IODispatcherTest extends AbstractTest {
                 Content-Disposition: attachment; filename="questdb-query-0.csv"\r
                 Keep-Alive: timeout=5, max=10000\r
                 \r
-                ed\r
+                %s\r
                 "QUERY PLAN"\r
                 "VirtualRecord"\r
                 "  functions: [1]"\r
-                "    Async Filter workers: 2"\r
+                "    %s workers: 2"\r
                 "      limit: 1"\r
                 "      filter: (systimestamp()<f and f<0)"\r
                 "        PageFrame"\r
@@ -834,7 +987,7 @@ public class IODispatcherTest extends AbstractTest {
                 \r
                 00\r
                 \r
-                """, 1);
+                """.formatted(isJit ? "f1" : "ed", isJit ? "Async JIT Filter" : "Async Filter"), 1);
     }
 
     @Test
@@ -910,6 +1063,8 @@ public class IODispatcherTest extends AbstractTest {
 
     @Test
     public void testExplainQueryPlan() throws Exception {
+        // the JIT compiles f<0 and the Java filter re-checks the rows it keeps
+        final boolean isJit = JitUtil.isJitSupported();
         testJsonQuery(1, """
                 GET /query?query=explain+select+1+from+x+where+f>systimestamp()+and+f<0+limit+1 HTTP/1.1\r
                 Accept: */*\r
@@ -935,12 +1090,12 @@ public class IODispatcherTest extends AbstractTest {
                 Content-Type: application/json; charset=utf-8\r
                 Keep-Alive: timeout=5, max=10000\r
                 \r
-                0188\r
+                %s\r
                 {"query":"explain select 1 from x where f>systimestamp() and f<0 limit 1","columns":[{"name":"QUERY PLAN","type":"STRING"}],\
                 "timestamp":-1,"dataset":\
                 [["VirtualRecord"],\
                 ["  functions: [1]"],\
-                ["    Async Filter workers: 2"],\
+                ["    %s workers: 2"],\
                 ["      limit: 1"],\
                 ["      filter: (systimestamp()<f and f<0)"],\
                 ["        PageFrame"],\
@@ -949,7 +1104,7 @@ public class IODispatcherTest extends AbstractTest {
                 "count":8}\r
                 00\r
                 \r
-                """, 1);
+                """.formatted(isJit ? "018c" : "0188", isJit ? "Async JIT Filter" : "Async Filter"), 1);
     }
 
     @Test
@@ -5586,6 +5741,119 @@ public class IODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testQueryImplicitCastExceptionAfterHeaderClosesConnectionOnExport() throws Exception {
+        getSimpleTester().withHttpServerConfigBuilder(new HttpServerConfigurationBuilder().withSendBufferSize(SMALL_SEND_BUFFER_SIZE)).run((engine, _) -> {
+            createCastOverflowTable(engine, 100);
+            final HttpClient client = testHttpClient.getHttpClient();
+            for (String sql : new String[]{
+                    "SELECT t::timestamp_ns v FROM x",
+                    "SELECT d::timestamp_ns v FROM x",
+                    "SELECT t::timestamp_ns v FROM x WHERE t > '2200-01-01'",
+                    "SELECT d::timestamp_ns v FROM x WHERE d > '2200-01-01'"
+            }) {
+                final HttpClient.Request request = client.newRequest("localhost", 9001);
+                request.GET().url("/exp").query("query", sql);
+                try (HttpClient.ResponseHeaders response = request.send()) {
+                    response.await();
+                    response.getResponse().copyTextTo(new StringSink());
+                    Assert.fail("expected the server to close the connection: " + sql);
+                } catch (HttpClientException e) {
+                    TestUtils.assertContains(e.getMessage(), "peer disconnect");
+                } finally {
+                    client.disconnect();
+                }
+            }
+            testHttpClient.assertGet("/exp", "\"count\"\r\n101\r\n", "SELECT count() FROM x");
+        });
+    }
+
+    @Test
+    public void testQueryImplicitCastExceptionAfterHeaderReportsErrorInJson() throws Exception {
+        getSimpleTester().withHttpServerConfigBuilder(new HttpServerConfigurationBuilder().withSendBufferSize(SMALL_SEND_BUFFER_SIZE)).run((engine, _) -> {
+            createCastOverflowTable(engine, 100);
+            final StringSink rows = new StringSink();
+            for (int i = 0; i < 100; i++) {
+                rows.put("[\"2024-01-01T00:00:00.000000000Z\"],");
+            }
+            rows.put("[]");
+            final HttpClient client = testHttpClient.getHttpClient();
+            try {
+                // the cast fails on the last row, after earlier rows went out in full chunks
+                assertExecResponse(
+                        client,
+                        "SELECT t::timestamp_ns v FROM x",
+                        "{\"query\":\"SELECT t::timestamp_ns v FROM x\",\"columns\":[{\"name\":\"v\",\"type\":\"TIMESTAMP_NS\"}],\"timestamp\":-1,\"dataset\":[" + rows
+                                + "],\"count\":101,\"error\":\"inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]\", \"errorPos\":0}"
+                );
+                assertExecResponse(
+                        client,
+                        "SELECT d::timestamp_ns v FROM x",
+                        "{\"query\":\"SELECT d::timestamp_ns v FROM x\",\"columns\":[{\"name\":\"v\",\"type\":\"TIMESTAMP_NS\"}],\"timestamp\":-1,\"dataset\":[" + rows
+                                + "],\"count\":101,\"error\":\"inconvertible value: 10413792000000 [DATE -> TIMESTAMP_NS]\", \"errorPos\":0}"
+                );
+                // the cast fails on the first row, right after the response header went out
+                assertExecResponse(
+                        client,
+                        "SELECT t::timestamp_ns v FROM x WHERE t > '2200-01-01'",
+                        "{\"query\":\"SELECT t::timestamp_ns v FROM x WHERE t > '2200-01-01'\",\"columns\":[{\"name\":\"v\",\"type\":\"TIMESTAMP_NS\"}],\"timestamp\":-1,\"dataset\":[[]],"
+                                + "\"count\":1,\"error\":\"inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]\", \"errorPos\":0}"
+                );
+                assertExecResponse(
+                        client,
+                        "SELECT d::timestamp_ns v FROM x WHERE d > '2200-01-01'",
+                        "{\"query\":\"SELECT d::timestamp_ns v FROM x WHERE d > '2200-01-01'\",\"columns\":[{\"name\":\"v\",\"type\":\"TIMESTAMP_NS\"}],\"timestamp\":-1,\"dataset\":[[]],"
+                                + "\"count\":1,\"error\":\"inconvertible value: 10413792000000 [DATE -> TIMESTAMP_NS]\", \"errorPos\":0}"
+                );
+                assertExecResponse(
+                        client,
+                        "SELECT count() FROM x",
+                        "{\"query\":\"SELECT count() FROM x\",\"columns\":[{\"name\":\"count\",\"type\":\"LONG\"}],\"timestamp\":-1,\"dataset\":[[101]],\"count\":1}"
+                );
+            } finally {
+                client.disconnect();
+            }
+        });
+    }
+
+    @Test
+    public void testQueryImplicitCastExceptionInFilterAfterResumedRecordReportsErrorInJson() throws Exception {
+        getSimpleTester().withHttpServerConfigBuilder(new HttpServerConfigurationBuilder().withSendBufferSize(SMALL_SEND_BUFFER_SIZE)).run((_, _) -> {
+            final StringSink rows = new StringSink();
+            for (int i = 1; i < 129; i++) {
+                rows.put('[').put(i).put("],");
+            }
+            // long_sequence() filters serially, so the cast fails in hasNext() for x = 130
+            assertExecErrorAcrossChunkBoundary(
+                    "SELECT x FROM long_sequence(150) WHERE (CASE WHEN x = 130 THEN '2300-01-01' ELSE '2024-01-01' END)::TIMESTAMP::TIMESTAMP_NS > 0",
+                    "[{\"name\":\"x\",\"type\":\"LONG\"}]",
+                    rows.toString(),
+                    "[129]",
+                    129,
+                    "inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]"
+            );
+        });
+    }
+
+    @Test
+    public void testQueryImplicitCastExceptionInResumedRecordReportsErrorInJson() throws Exception {
+        getSimpleTester().withHttpServerConfigBuilder(new HttpServerConfigurationBuilder().withSendBufferSize(SMALL_SEND_BUFFER_SIZE)).run((engine, _) -> {
+            createCastOverflowTable(engine, 10);
+            final StringSink rows = new StringSink();
+            for (int i = 0; i < 10; i++) {
+                rows.put("[\"2024-01-01T00:00:00.000Z\",\"2024-01-01T00:00:00.000000000Z\"],");
+            }
+            assertExecErrorAcrossChunkBoundary(
+                    "SELECT d, t::timestamp_ns v FROM x",
+                    "[{\"name\":\"d\",\"type\":\"DATE\"},{\"name\":\"v\",\"type\":\"TIMESTAMP_NS\"}]",
+                    rows.toString(),
+                    "[\"2300-01-01T00:00:00.000Z\"]",
+                    11,
+                    "inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]"
+            );
+        });
+    }
+
+    @Test
     public void testQueryImplicitCastExceptionInWindowFunctionFirstRecord() throws Exception {
         getSimpleTester().run((engine, _) -> {
             try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
@@ -5603,6 +5871,49 @@ public class IODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testQueryImplicitCastExceptionWithErrorLargerThanSendBufferReportsErrorInJson() throws Exception {
+        getSimpleTester().withHttpServerConfigBuilder(new HttpServerConfigurationBuilder().withSendBufferSize(SMALL_SEND_BUFFER_SIZE)).run((_, _) -> {
+            final String sql = "SELECT x, sqrt(CASE WHEN x = 20 THEN rpad('a', 1100, 'b') ELSE '4' END) v FROM long_sequence(30)";
+            final StringSink rows = new StringSink();
+            for (int i = 1; i < 20; i++) {
+                rows.put('[').put(i).put(",2.0],");
+            }
+            try (HttpClient client = newNonReconnectingHttpClient()) {
+                assertExecResponse(
+                        client,
+                        sql,
+                        "{\"query\":\"" + sql + "\",\"columns\":[{\"name\":\"x\",\"type\":\"LONG\"},{\"name\":\"v\",\"type\":\"DOUBLE\"}],\"timestamp\":-1,\"dataset\":[" + rows
+                                + "[20]],\"count\":20,\"error\":\"response buffer is too small for the column value [columnName=v, columnIndex=1]\", \"errorPos\":0}"
+                );
+                assertExecResponse(
+                        client,
+                        "SELECT 1 x",
+                        "{\"query\":\"SELECT 1 x\",\"columns\":[{\"name\":\"x\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1]],\"count\":1}"
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testQueryImplicitCastExceptionWithErrorTrailerOverflowingBufferReportsErrorInJson() throws Exception {
+        getSimpleTester().withHttpServerConfigBuilder(new HttpServerConfigurationBuilder().withSendBufferSize(SMALL_SEND_BUFFER_SIZE)).run((engine, _) -> {
+            createCastOverflowTable(engine, 20);
+            final StringSink rows = new StringSink();
+            for (int i = 0; i < 20; i++) {
+                rows.put("[\"2024-01-01T00:00:00.000000000Z\"],");
+            }
+            assertExecErrorAcrossChunkBoundary(
+                    "SELECT t::timestamp_ns v FROM x",
+                    "[{\"name\":\"v\",\"type\":\"TIMESTAMP_NS\"}]",
+                    rows.toString(),
+                    "[]",
+                    21,
+                    "inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]"
+            );
+        });
+    }
+
+    @Test
     public void testQueryReturnsEncodedNonPrintableCharacters() throws Exception {
         new HttpQueryTestBuilder().withTempFolder(root).withWorkerCount(1).withHttpServerConfigBuilder(new HttpServerConfigurationBuilder()).withTelemetry(false).run((_, _) -> new SendAndReceiveRequestBuilder().executeWithStandardHeaders("GET /query?query=selecT%20%27NH%1C%27%3B%20 HTTP/1.1\r\n", """
                 81\r
@@ -5610,6 +5921,36 @@ public class IODispatcherTest extends AbstractTest {
                 00\r
                 \r
                 """));
+    }
+
+    @Test
+    public void testQueryRuntimeExceptionAfterPartialSendReportsErrorInJson() throws Exception {
+        // partial socket sends park the request, so the failing row resumes in resumeSend()
+        getSimpleTester()
+                .withForceSendFragmentationChunkSize(128)
+                .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder().withSendBufferSize(SMALL_SEND_BUFFER_SIZE))
+                .run((_, _) -> {
+                    final StringSink rows = new StringSink();
+                    for (int i = 1; i < 70; i++) {
+                        rows.put('[').put(i).put(",true],");
+                    }
+                    assertExecErrorAcrossChunkBoundary(
+                            "SELECT x, CASE WHEN x = 70 THEN npe() ELSE true END b FROM long_sequence(80)",
+                            "[{\"name\":\"x\",\"type\":\"LONG\"},{\"name\":\"b\",\"type\":\"BOOLEAN\"}]",
+                            rows.toString(),
+                            "[70]",
+                            70,
+                            "java.lang.NullPointerException"
+                    );
+                    assertExecErrorAcrossChunkBoundary(
+                            "SELECT x, CASE WHEN x = 70 THEN large_error_message(5) ELSE true END b FROM long_sequence(80)",
+                            "[{\"name\":\"x\",\"type\":\"LONG\"},{\"name\":\"b\",\"type\":\"BOOLEAN\"}]",
+                            rows.toString(),
+                            "[70]",
+                            70,
+                            "eeeee"
+                    );
+                });
     }
 
     @Test
@@ -6785,6 +7126,42 @@ public class IODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testStatementTimeoutAppliesAfterRequestWithoutIt() throws Exception {
+        statementTimeoutTestBuilder().run((engine, sqlExecutionContext) -> {
+            engine.execute(QUERY_TIMEOUT_TABLE_DDL, sqlExecutionContext);
+            try (HttpClient client = HttpClientFactory.newPlainTextInstance()) {
+                assertStatementTimeoutQuery(client, null, false);
+                assertStatementTimeoutQuery(client, "1", true);
+            }
+            try (HttpClient client = HttpClientFactory.newPlainTextInstance()) {
+                assertStatementTimeoutQuery(client, "1", true);
+            }
+        });
+    }
+
+    @Test
+    public void testStatementTimeoutDoesNotLeakAcrossRequests() throws Exception {
+        statementTimeoutTestBuilder()
+                .run((engine, sqlExecutionContext) -> {
+                    engine.execute(QUERY_TIMEOUT_TABLE_DDL, sqlExecutionContext);
+                    try (HttpClient client = HttpClientFactory.newPlainTextInstance()) {
+                        assertStatementTimeoutQuery(client, "1", true);
+                        assertStatementTimeoutQuery(client, "1000000000", false);
+                        assertStatementTimeoutQuery(client, null, false);
+                        assertStatementTimeoutQuery(client, "1", true);
+                        assertStatementTimeoutQuery(client, null, false);
+                    }
+                    for (int i = 0; i < 3; i++) {
+                        try (HttpClient client = HttpClientFactory.newPlainTextInstance()) {
+                            assertStatementTimeoutQuery(client, null, false);
+                            assertStatementTimeoutQuery(client, "1", true);
+                            assertStatementTimeoutQuery(client, "1000000000", false);
+                        }
+                    }
+                });
+    }
+
+    @Test
     public void testTextQueryCopyFrom() throws Exception {
         String copyInputRoot = TestUtils.getCsvRoot();
         new HttpQueryTestBuilder().withTempFolder(root).withCopyInputRoot(copyInputRoot).withMicrosecondClock(new TestMicroClock(0, 0)).withWorkerCount(1).withHttpServerConfigBuilder(new HttpServerConfigurationBuilder()).run((_, _) -> {
@@ -7313,7 +7690,19 @@ public class IODispatcherTest extends AbstractTest {
     @Test
     public void testTriggerNPE() throws Exception {
         getSimpleTester().run((engine, _) -> {
-            testHttpClient.assertGet("{" + "\"query\":\"select npe()\"," + "\"columns\":[{\"name\":\"npe\",\"type\":\"BOOLEAN\"}]," + "\"timestamp\":-1," + "\"dataset\":[[]]," + "\"count\":1," + "\"error\":\"Internal server error\", " + "\"errorPos\":0" + "}", "select npe()");
+            testHttpClient.assertGet("{" + "\"query\":\"select npe()\"," + "\"columns\":[{\"name\":\"npe\",\"type\":\"BOOLEAN\"}]," + "\"timestamp\":-1," + "\"dataset\":[[]]," + "\"count\":1," + "\"error\":\"java.lang.NullPointerException\", " + "\"errorPos\":0" + "}", "select npe()");
+            Assert.assertEquals(1, engine.getMetrics().healthMetrics().unhandledErrorsCount());
+        });
+    }
+
+    @Test
+    public void testTriggerNPEBeforeFirstRow() throws Exception {
+        getSimpleTester().run((engine, _) -> {
+            testHttpClient.assertGet(
+                    "/exec",
+                    "{\"query\":\"SELECT * FROM long_sequence(1) WHERE npe()\",\"error\":\"java.lang.NullPointerException\",\"position\":0}",
+                    "SELECT * FROM long_sequence(1) WHERE npe()"
+            );
             Assert.assertEquals(1, engine.getMetrics().healthMetrics().unhandledErrorsCount());
         });
     }
@@ -7818,8 +8207,120 @@ public class IODispatcherTest extends AbstractTest {
         }
     }
 
+    // Pads the query text so that the first response chunk ends on every byte of the last row and of the
+    // error trailer. The client does not reconnect, so every request checks the server kept the connection.
+    private static void assertExecErrorAcrossChunkBoundary(
+            String sql,
+            String columns,
+            String rowsBeforeLast,
+            String lastRow,
+            long count,
+            String error
+    ) throws JsonException {
+        final String head = "\",\"columns\":" + columns + ",\"timestamp\":-1,\"dataset\":[" + rowsBeforeLast;
+        final String tail = lastRow + "],\"count\":" + count + ",\"error\":\"" + error + "\", \"errorPos\":0}";
+        final int maxPad = SMALL_SEND_BUFFER_SIZE - "{\"query\":\"".length() - sql.length() - head.length();
+        Assert.assertTrue(maxPad >= tail.length());
+        try (HttpClient client = newNonReconnectingHttpClient()) {
+            for (int pad = maxPad; pad > -1; pad--) {
+                final String paddedSql = sql + " ".repeat(pad);
+                assertExecResponse(client, paddedSql, "{\"query\":\"" + paddedSql + head + tail);
+            }
+            assertExecResponse(
+                    client,
+                    "SELECT 1 x",
+                    "{\"query\":\"SELECT 1 x\",\"columns\":[{\"name\":\"x\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1]],\"count\":1}"
+            );
+        }
+    }
+
+    private static void assertExecResponse(HttpClient client, String sql, String expectedBody) throws JsonException {
+        final HttpClient.Request request = client.newRequest("localhost", 9001);
+        request.GET().url("/exec").query("query", sql);
+        try (HttpClient.ResponseHeaders response = request.send()) {
+            HttpUtils.awaitStatusCode(response, "200");
+            HttpUtils.assertChunkedBody(response, expectedBody);
+        }
+        try (JsonLexer lexer = new JsonLexer(0, 0); DirectUtf8Sink body = new DirectUtf8Sink(expectedBody.length())) {
+            body.put(expectedBody);
+            lexer.parse(body.ptr(), body.ptr() + body.size(), (_, _, _) -> {
+            });
+            lexer.parseLast();
+        }
+    }
+
+    private static void createCastOverflowTable(CairoEngine engine, int validRowCount) throws SqlException {
+        engine.execute("CREATE TABLE x AS (SELECT '2024-01-01'::TIMESTAMP t, '2024-01-01'::DATE d FROM long_sequence(" + validRowCount + "))");
+        engine.execute("INSERT INTO x VALUES ('2300-01-01', '2300-01-01')");
+    }
+
+    // Creates t with the rows 1 and 2 and runs the DDL of t while a view compile run holds t's
+    // reader, so that the DDL waits for the run. Once the DDL logs that it waits, the run lets go of
+    // t and moves on to t2, another session drops t and, when asked, creates a new t with row 42,
+    // and the run ends.
+    private static void assertExecDdlAfterTableChangedDuringViewCompileWait(
+            CairoEngine engine,
+            SqlExecutionContext sqlExecutionContext,
+            LogCapture capture,
+            int scenario,
+            String ddl,
+            boolean isRecreated,
+            String expectedStatus,
+            String expectedResponseRegex
+    ) throws Exception {
+        ViewCompileParker.executeWhileViewCompileHoldsThenMovesOn(
+                engine,
+                sqlExecutionContext,
+                capture,
+                scenario,
+                () -> testHttpClient.assertGetRegexp("/exec", expectedResponseRegex, ddl, null, null, null, null, expectedStatus),
+                () -> ViewCompileParker.dropTableAsAnotherSession(engine, "t", isRecreated)
+        );
+    }
+
+    private static void assertStatementTimeoutQuery(HttpClient client, @Nullable String statementTimeout, boolean isTimeoutExpected) {
+        HttpClient.Request request = client.newRequest("localhost", 9001);
+        request.GET().url("/exec").query("query", QUERY_TIMEOUT_SELECT);
+        if (statementTimeout != null) {
+            request.header("Statement-Timeout", statementTimeout);
+        }
+        HttpClient.ResponseHeaders headers = request.send();
+        headers.await();
+        final StringSink sink = new StringSink();
+        headers.getResponse().copyTextTo(sink);
+        if (isTimeoutExpected) {
+            TestUtils.assertEquals("400", headers.getStatusCode());
+            Assert.assertTrue(
+                    sink.toString(),
+                    Pattern.matches(
+                            "\\{\"query\":\"select i, avg\\(l\\), max\\(l\\) from t group by i order by i asc limit 3\",\"error\":\"timeout, query aborted \\[fd=\\d+, runtime=\\d+ms, timeout=1ms\\]\",\"position\":0\\}",
+                            sink
+                    )
+            );
+        } else {
+            TestUtils.assertEquals("200", headers.getStatusCode());
+            TestUtils.assertEquals(
+                    "{\"query\":\"select i, avg(l), max(l) from t group by i order by i asc limit 3\","
+                            + "\"columns\":[{\"name\":\"i\",\"type\":\"INT\"},{\"name\":\"avg\",\"type\":\"DOUBLE\"},{\"name\":\"max\",\"type\":\"LONG\"}],"
+                            + "\"timestamp\":-1,\"dataset\":[[0,55.0,100],[1,46.0,91],[2,47.0,92]],\"count\":3}",
+                    sink
+            );
+        }
+    }
+
     private static HttpServer createHttpServer(ServerConfiguration serverConfiguration, CairoEngine cairoEngine, WorkerPool workerPool) {
         return Services.INSTANCE.createHttpServer(serverConfiguration, cairoEngine, workerPool, workerPool.getWorkerCount());
+    }
+
+    // creates the non-WAL table t with rows 1 and 2 and the view v over it, then adds a column to
+    // t, which queues the recompile of v
+    private static void createTableAndViewThenAddColumn(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws SqlException {
+        engine.execute("CREATE TABLE t (a INT)", sqlExecutionContext);
+        engine.execute("INSERT INTO t VALUES (1), (2)", sqlExecutionContext);
+        Assert.assertFalse(engine.verifyTableName("t").isWal());
+        engine.execute("CREATE VIEW v AS (SELECT * FROM t)", sqlExecutionContext);
+        drainViewQueue(engine);
+        engine.execute("ALTER TABLE t ADD COLUMN b INT", sqlExecutionContext);
     }
 
     private static void createTableX(CairoEngine engine, int n) {
@@ -7839,6 +8340,26 @@ public class IODispatcherTest extends AbstractTest {
             }
             writer.commit();
         }
+    }
+
+    private static HttpClient newNonReconnectingHttpClient() {
+        return HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration() {
+            @Override
+            public boolean fixBrokenConnection() {
+                return false;
+            }
+        });
+    }
+
+    // Runs the DDL over /exec while the view compile run that an ALTER of t queued holds t's
+    // reader. The run ends once the DDL logs that it waits for it.
+    private static void executeWhileViewCompileHolds(CairoEngine engine, LogCapture capture, String ddl) throws Exception {
+        ViewCompileParker.ofQueueDrain(engine, "t", PoolListener.SRC_READER).executeWhileHolding(
+                capture,
+                "t",
+                () -> testHttpClient.assertGet("/exec", "{\"ddl\":\"OK\"}", ddl),
+                null
+        );
     }
 
     private static String rangeRequest(String range, String ifRange) {
@@ -8007,6 +8528,15 @@ public class IODispatcherTest extends AbstractTest {
             StringSink sink = new StringSink();
             TestUtils.assertCursor(expectedData, cursor, reader.getMetadata(), false, sink);
         }
+    }
+
+    private void assertTableHolds42(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String tableName) throws Exception {
+        assertQuery(tableName)
+                .withEngine(engine)
+                .withContext(sqlExecutionContext)
+                .noLeakCheck()
+                .expectSize()
+                .returns("a\n42\n");
     }
 
     private void assertTelemetryEventAndOrigin() {
@@ -8207,6 +8737,17 @@ public class IODispatcherTest extends AbstractTest {
             CursorPrinter.printColumn(record, metadata, 2, sink, false);
             sink.put('\n');
         }
+    }
+
+    private HttpQueryTestBuilder statementTimeoutTestBuilder() {
+        final AtomicLong ticks = new AtomicLong();
+        final MillisecondClock clock = () -> ticks.addAndGet(1_000);
+        return new HttpQueryTestBuilder()
+                .withTempFolder(root)
+                .withWorkerCount(1)
+                .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder().withServerKeepAlive(true))
+                .withCircuitBreakerClock(clock)
+                .withQueryTimeout(1_000_000_000L);
     }
 
     private void testExceptionAfterHeader(int numOfRows, String rows) throws Exception {

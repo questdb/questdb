@@ -127,7 +127,7 @@ final class JoinClauseSupport {
      * or duplicated slave match leaves untouched.
      * <p>
      * It is mandatory rather than one of the random picks because the FLOAT / DOUBLE cell
-     * comparison in {@code QueryRunner.rowEqualsWithFpTolerance} tolerates reduction-order drift
+     * comparison in {@code RowSetDigest.isWithinFpTolerance} tolerates reduction-order drift
      * relative to the MAGNITUDE of the result, and a term much smaller than the sum fits inside
      * that envelope: for {@code {1_000_000, 1_000_000, 1_000_000, 9}} the tolerance at 3e6 is
      * roughly 23, so losing the 9 costs nothing. The envelope cannot be tightened away - a

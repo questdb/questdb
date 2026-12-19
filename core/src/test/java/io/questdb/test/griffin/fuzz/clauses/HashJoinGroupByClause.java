@@ -27,9 +27,12 @@ package io.questdb.test.griffin.fuzz.clauses;
 
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.std.ObjList;
+import io.questdb.std.Chars;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.FuzzColumn;
+import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.griffin.fuzz.FuzzNames;
 import io.questdb.test.griffin.fuzz.FuzzTable;
 import io.questdb.test.griffin.fuzz.GeneratedQuery;
@@ -38,12 +41,13 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
+import io.questdb.test.griffin.fuzz.types.SymbolType;
 
 /**
  * Equi-join GROUP BY across two WAL tables: the shape that the fused parallel hash join GROUP BY
  * ({@code Async Hash Join Group By}) replaces. QueryRunner runs every query of this shape with the
  * fused plan on and off and compares the results, so the generator aims most of its queries at
- * what {@code HashJoinGroupByCandidate.analyse()} accepts and sends the rest through the features
+ * what operator planning fuses into a hash join and sends the rest through the features
  * that must keep the ordinary plan.
  * <p>
  * Shape:
@@ -132,7 +136,7 @@ public final class HashJoinGroupByClause {
     private static final String[] FILLS = {"FILL(NULL)", "FILL(PREV)", null, "FILL(NONE)"};
     private static final String[] FLOATING_DDLS = {"FLOAT", "DOUBLE"};
     // Fixed-size column types the build's row heap copies, so either input may carry them:
-    // HashJoinGroupByCandidate.isSupportedValueType(), minus the DECIMAL widths, whose DDL carries a
+    // HashJoinGroupByMetadata.isSupportedValueType(), minus the DECIMAL widths, whose DDL carries a
     // precision and a scale and which isFusable() matches by kind instead. The fuzz tables carry
     // no GEOHASH column, so that part of the payload set has no fuzz coverage.
     private static final String[] FUSABLE_DDLS = {
@@ -160,6 +164,7 @@ public final class HashJoinGroupByClause {
     private static final String RIGHT_ALIAS = "r";
     // The fuzz tables span 30 to 75 hours, so every interval yields several buckets.
     private static final String[] SAMPLE_BY_INTERVALS = {"1h", "6h", "1d"};
+    private static final long[] SAMPLE_BY_INTERVAL_MICROS = {Micros.HOUR_MICROS, 6 * Micros.HOUR_MICROS, Micros.DAY_MICROS};
     private static final String SYMBOL_KEY = "sym";
     private static final String VARCHAR_KEY = "vk";
     private static final String[] VARIANCE_FUNCTIONS = {"stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop"};
@@ -171,7 +176,14 @@ public final class HashJoinGroupByClause {
     private HashJoinGroupByClause() {
     }
 
-    public static GeneratedQuery generate(Rnd rnd, FuzzTable left, FuzzTable right, BindContext ctx, boolean injectFaultFn) {
+    public static GeneratedQuery generate(
+            Rnd rnd,
+            FuzzTable left,
+            FuzzTable right,
+            BindContext ctx,
+            boolean injectFaultFn,
+            FuzzConfig config
+    ) {
         // The draws below depend neither on ctx nor on injectFaultFn, so the bind variant
         // regenerates the same tree.
         final String joinKind = JOIN_KINDS[rnd.nextInt(JOIN_KINDS.length)];
@@ -194,8 +206,12 @@ public final class HashJoinGroupByClause {
         StringSink sql = new StringSink();
         sql.put("SELECT ");
         final int keyCount = rnd.nextBoolean() ? 0 : 1 + rnd.nextInt(2);
+        boolean hasLeftKey = false;
+        boolean hasRightKey = false;
         for (int i = 0; i < keyCount; i++) {
             final boolean isLeft = rnd.nextBoolean();
+            hasLeftKey |= isLeft;
+            hasRightKey |= !isLeft;
             appendGroupingKey(sql, rnd, isLeft ? l : r, isLeft ? LEFT_ALIAS : RIGHT_ALIAS, ctx);
             sql.put(" AS e").put(i).put(", ");
         }
@@ -268,6 +284,17 @@ public final class HashJoinGroupByClause {
         if (rnd.nextBoolean()) {
             conjuncts.add(predicate(rnd, r, RIGHT_ALIAS, ctx));
         }
+        // A RIGHT or FULL join NULL-extends l, so SqlOptimiser copies a WHERE conjunct that drops the
+        // NULL row of l into the scan of l. Over an indexed SYMBOL column, an equality or an IN list
+        // turns that scan into an index scan, which the fused plan's build cannot walk, so it compiles
+        // the build without the copy. The predicate generator rarely draws a bare column against
+        // constants, so this draws one.
+        if (isMasterNullExtended && rnd.nextBoolean()) {
+            final String symbolPredicate = symbolPredicate(rnd, l, LEFT_ALIAS);
+            if (symbolPredicate != null) {
+                conjuncts.add(symbolPredicate);
+            }
+        }
         // An interval on a table's designated timestamp becomes an interval scan, and with one
         // on either input an INNER join without a SYMBOL key compiles both orientations and
         // builds the input with fewer interval rows on each execution.
@@ -308,10 +335,19 @@ public final class HashJoinGroupByClause {
             // unless it fills. A RIGHT or FULL JOIN null-extends l.ts, and a filled SAMPLE BY
             // fails on a NULL designated timestamp ("SAMPLE BY designated timestamp cannot be
             // NULL"), so only INNER and LEFT joins get a FILL.
-            sql.put(" SAMPLE BY ").put(SAMPLE_BY_INTERVALS[rnd.nextInt(SAMPLE_BY_INTERVALS.length)]);
+            int intervalIndex = rnd.nextInt(SAMPLE_BY_INTERVALS.length);
+            final StringSink fill = new StringSink();
             if (!isMasterNullExtended && rnd.nextInt(3) == 0) {
-                appendFill(sql, rnd, aggCount);
+                appendFill(fill, rnd, aggCount);
             }
+            // A fill keyed on both inputs emits a row per pair of joined rows and bucket. Widen
+            // the interval until the result fits; the draws above stay the same.
+            if (hasLeftKey && hasRightKey && fill.length() > 0 && !Chars.equals(fill, " FILL(NONE)")) {
+                while (intervalIndex < SAMPLE_BY_INTERVALS.length - 1 && config.isJoinFillTooLarge(SAMPLE_BY_INTERVAL_MICROS[intervalIndex])) {
+                    intervalIndex++;
+                }
+            }
+            sql.put(" SAMPLE BY ").put(SAMPLE_BY_INTERVALS[intervalIndex]).put(fill);
             // ALIGN TO FIRST OBSERVATION skips the rewrite and needs l.ts in order, which a
             // RIGHT or FULL JOIN does not keep ("TIMESTAMP column is required but not provided").
             final int align = rnd.nextInt(3);
@@ -575,6 +611,38 @@ public final class HashJoinGroupByClause {
 
     private static String predicate(Rnd rnd, Input input, String alias, BindContext ctx) {
         return new PredicateGenerator(rnd, 1).generate(input.columns, alias, ctx);
+    }
+
+    /**
+     * An equality or an IN list of the column against values of {@link SymbolType#DOMAIN}, over a
+     * SYMBOL column that the input exposes, or null when it exposes none. An indexed column takes
+     * two draws in three when the input has one. The values are literals in the bind variant too.
+     */
+    private static String symbolPredicate(Rnd rnd, Input input, String alias) {
+        final ObjList<FuzzColumn> symbols = new ObjList<>();
+        final ObjList<FuzzColumn> indexed = new ObjList<>();
+        for (int i = 0, n = input.columns.size(); i < n; i++) {
+            final FuzzColumn column = input.columns.getQuick(i);
+            if (column.getType() == SymbolType.INSTANCE) {
+                symbols.add(column);
+                if (column.isIndexed()) {
+                    indexed.add(column);
+                }
+            }
+        }
+        if (symbols.size() == 0) {
+            return null;
+        }
+        final ObjList<FuzzColumn> pool = indexed.size() > 0 && rnd.nextInt(3) != 0 ? indexed : symbols;
+        final StringSink sql = new StringSink();
+        sql.put(alias).put('.').put(pool.getQuick(rnd.nextInt(pool.size())).getName());
+        final String[] domain = SymbolType.DOMAIN;
+        if (rnd.nextBoolean()) {
+            sql.put(" = '").put(domain[rnd.nextInt(domain.length)]).put('\'');
+        } else {
+            sql.put(" IN ('").put(domain[rnd.nextInt(domain.length)]).put("', '").put(domain[rnd.nextInt(domain.length)]).put("')");
+        }
+        return sql.toString();
     }
 
     /**

@@ -28,12 +28,16 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.decimal.Decimal64LoaderFunctionFactory;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -42,8 +46,32 @@ import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 public class CastDecimalToStrFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression arg = args.getQuick(0);
+        if (!(arg instanceof ConstantExpression)) {
+            final int tag = ColumnType.tagOf(arg.getDataType());
+            if (!ColumnType.isDecimal(arg.getDataType())) {
+                throw SqlException.$(position, "invalid type for cast to string: " + ColumnType.nameOf(tag));
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.castTarget(argTypes);
+    }
 
     @Override
     public String getSignature() {
@@ -58,20 +86,25 @@ public class CastDecimalToStrFunctionFactory implements FunctionFactory {
             Decimal128 decimal128 = sqlExecutionContext.getDecimal128();
             DecimalUtil.load(d, decimal128, arg, null);
             if (d.isNull()) {
+                Misc.freeObjList(args);
                 return StrConstant.NULL;
             }
             final StringSink sink = Misc.getThreadLocalSink();
             sink.put(d);
-            return new StrConstant(Chars.toString(sink));
+            final Function result = new StrConstant(Chars.toString(sink));
+            Misc.freeObjList(args);
+            return result;
         }
         int tag = ColumnType.tagOf(arg.getType());
-        return switch (tag) {
+        final Function result = switch (tag) {
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 ->
                     new Func64(Decimal64LoaderFunctionFactory.getInstance(arg));
             case ColumnType.DECIMAL128 -> new Func128(arg);
             case ColumnType.DECIMAL256 -> new Func(arg);
             default -> throw SqlException.$(position, "invalid type for cast to string: " + ColumnType.nameOf(tag));
         };
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     public static class Func extends AbstractCastToStrFunction {

@@ -33,6 +33,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.Record;
@@ -40,6 +41,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
+import io.questdb.cairo.view.ViewStateStore;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cutlass.pgwire.DefaultPGCircuitBreakerRegistry;
 import io.questdb.cutlass.pgwire.PGConfiguration;
@@ -47,11 +49,13 @@ import io.questdb.cutlass.pgwire.PGServer;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.QueryRegistry;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.jit.JitUtil;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SOCountDownLatch;
@@ -78,10 +82,14 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf16Sink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.view.ReaderHoldingThread;
+import io.questdb.test.cairo.view.ViewCompileParker;
 import io.questdb.test.cutlass.NetUtils;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -135,6 +143,7 @@ import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
+import static io.questdb.PropertyKey.CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT;
 import static io.questdb.PropertyKey.CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT;
 import static io.questdb.PropertyKey.CAIRO_WRITER_ALTER_MAX_WAIT_TIMEOUT;
 import static io.questdb.cairo.sql.SqlExecutionCircuitBreaker.TIMEOUT_FAIL_ON_FIRST_CHECK;
@@ -189,6 +198,7 @@ public class PGJobContextTest extends BasePGTest {
     private static String stringTypeName;
     private final Rnd bufferSizeRnd = TestUtils.generateRandom(LOG);
     private final boolean walEnabled;
+    private int scenarioCount;
 
     public PGJobContextTest() {
         this.walEnabled = TestUtils.isWal();
@@ -1690,6 +1700,40 @@ if __name__ == "__main__":
                         >7000200000
                         <!!"""
         );
+    }
+
+    @Test
+    public void testBareParameterIsBooleanPredicate() throws Exception {
+        // the simple query protocol sends the value as text, not as a parameter
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
+            execute("CREATE TABLE tab1 AS (SELECT x::INT v FROM long_sequence(2))");
+            final String[][] cases = {
+                    {"SELECT v FROM tab1 WHERE ?", "v[INTEGER]\n1\n2\n", "v[INTEGER]\n"},
+                    {"SELECT a.v, b.v w FROM tab1 a LEFT JOIN tab1 b ON ? ORDER BY 1, 2",
+                            "v[INTEGER],w[INTEGER]\n1,1\n1,2\n2,1\n2,2\n", "v[INTEGER],w[INTEGER]\n1,null\n2,null\n"}
+            };
+            for (String[] testCase : cases) {
+                try (PreparedStatement statement = connection.prepareStatement(testCase[0])) {
+                    for (Boolean value : new Boolean[]{true, false, null, true}) {
+                        statement.setObject(1, value, Types.BOOLEAN);
+                        sink.clear();
+                        try (ResultSet resultSet = statement.executeQuery()) {
+                            assertResultSet(testCase[value != null && value ? 1 : 2], sink, resultSet);
+                        }
+                    }
+                }
+                // a parameter whose type the client leaves to the server
+                try (PreparedStatement statement = connection.prepareStatement(testCase[0])) {
+                    for (String value : new String[]{"true", "false", null, "true"}) {
+                        statement.setObject(1, value, Types.OTHER);
+                        sink.clear();
+                        try (ResultSet resultSet = statement.executeQuery()) {
+                            assertResultSet(testCase["true".equals(value) ? 1 : 2], sink, resultSet);
+                        }
+                    }
+                }
+            }
+        });
     }
 
     @Test
@@ -3787,6 +3831,159 @@ if __name__ == "__main__":
     }
 
     @Test
+    public void testDdlAfterTableChangedDuringViewCompileWait() throws Exception {
+        // A view compile run holds t's reader, so DROP and RENAME of t wait for the run, which then
+        // lets go of t and moves on to another table. During the wait another session replaces t
+        // with a new table, or drops it. The DDL must not act on the new table, and must answer
+        // with an error that both the parse path (RENAME) and the execute path (DROP) report as is.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            node1.setProperty(CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT, Long.MAX_VALUE);
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("CREATE TABLE t2 (a INT)");
+                    statement.execute("CREATE VIEW v2 AS (SELECT * FROM t2)");
+                }
+                drainViewQueue();
+                assertDdlAfterTableChangedDuringViewCompileWait(connection, capture, "DROP TABLE t", true, "could not lock 't~' [reason='busyReader']");
+                assertDdlAfterTableChangedDuringViewCompileWait(connection, capture, "DROP TABLE IF EXISTS t", true, "could not lock 't~' [reason='busyReader']");
+                assertDdlAfterTableChangedDuringViewCompileWait(connection, capture, "RENAME TABLE t TO u", true, "table busy [reason=busyReader]");
+                assertDdlAfterTableChangedDuringViewCompileWait(connection, capture, "DROP TABLE t", false, "table does not exist [table=t]");
+                assertDdlAfterTableChangedDuringViewCompileWait(connection, capture, "DROP TABLE IF EXISTS t", false, null);
+                assertDdlAfterTableChangedDuringViewCompileWait(connection, capture, "RENAME TABLE t TO u", false, "table does not exist [table=t]");
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testDdlRightAfterAlterWaitsForViewCompile() throws Exception {
+        // ALTER of a non-WAL table queues the recompile of the view over it, and DROP, RENAME and
+        // TRUNCATE of the table run while the recompile holds the table's reader. Each waits for
+        // the recompile instead of failing as busy.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            node1.setProperty(CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT, Long.MAX_VALUE);
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try (Statement statement = connection.createStatement()) {
+                createTableAndViewThenAddColumn(connection);
+                try (PreparedStatement rename = connection.prepareStatement("RENAME TABLE t TO u")) {
+                    executeWhileViewCompileHolds(capture, rename, null);
+                }
+                assertSql(connection, "SELECT * FROM u", """
+                        a[INTEGER],b[INTEGER]
+                        1,null
+                        2,null
+                        """);
+                statement.execute("DROP TABLE u");
+                statement.execute("DROP VIEW v");
+
+                createTableAndViewThenAddColumn(connection);
+                try (PreparedStatement truncate = connection.prepareStatement("TRUNCATE TABLE t")) {
+                    executeWhileViewCompileHolds(capture, truncate, null);
+                    // no compile runs now, the statement runs again at once
+                    truncate.execute();
+                }
+                assertSql(connection, "SELECT count() FROM t", """
+                        count[BIGINT]
+                        0
+                        """);
+
+                statement.execute("ALTER TABLE t ADD COLUMN c INT");
+                try (PreparedStatement drop = connection.prepareStatement("DROP TABLE t")) {
+                    executeWhileViewCompileHolds(capture, drop, null);
+                }
+                assertSql(connection, "SELECT table_name FROM tables() WHERE table_name = 't'", "table_name[VARCHAR]\n");
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testDdlWaitingForViewCompileCompletesAfterCancelOrDisconnect() throws Exception {
+        // The wait for a view compile run does not check the circuit breaker, as the busy wait of
+        // ALTER does not. A DROP whose query is cancelled, and a TRUNCATE whose client
+        // disconnects, while they wait still complete once the run ends, and leave nothing busy.
+        // The compile of the view that met the lock of the TRUNCATE retries at the next run (busy
+        // retry timeout 0).
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            node1.setProperty(CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT, Long.MAX_VALUE);
+            node1.setProperty(CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT, 0);
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                createTableAndViewThenAddColumn(connection);
+                try (PreparedStatement drop = connection.prepareStatement("DROP TABLE t")) {
+                    executeWhileViewCompileHolds(capture, drop, () -> cancelQuery("DROP TABLE t"));
+                }
+                assertSql(connection, "SELECT table_name FROM tables() WHERE table_name = 't'", "table_name[VARCHAR]\n");
+
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("DROP VIEW v");
+                }
+                createTableAndViewThenAddColumn(connection);
+                // the server takes the lock of t's readers after the client is gone, and a compile
+                // of the view over t, queued at that moment, meets the lock
+                final ViewCompileInsideLockOfT compileInsideLock = new ViewCompileInsideLockOfT(true);
+                engine.setPoolListener(compileInsideLock);
+                try {
+                    try (
+                            Connection disconnecting = getConnection(mode, port, binary);
+                            PreparedStatement truncate = disconnecting.prepareStatement("TRUNCATE TABLE t")
+                    ) {
+                        try {
+                            executeWhileViewCompileHolds(capture, truncate, () -> disconnecting.abort(Runnable::run));
+                            Assert.fail("expected the disconnect to fail the statement");
+                        } catch (SQLException e) {
+                            TestUtils.assertContains(e.getMessage(), "An I/O error occurred while sending to the backend");
+                        }
+                    }
+                    // the server is done with the statement once it no longer lists it as running
+                    TestUtils.assertEventually(() -> {
+                        try {
+                            assertSql(connection, "SELECT count() FROM query_activity() WHERE query = 'TRUNCATE TABLE t'", """
+                                    count[BIGINT]
+                                    0
+                                    """);
+                        } catch (SQLException e) {
+                            throw new AssertionError(e);
+                        }
+                    });
+                } finally {
+                    engine.setPoolListener(null);
+                }
+                // the server completes the statement after the client is gone
+                TestUtils.assertEventually(() -> {
+                    try {
+                        assertSql(connection, "SELECT count() FROM t", """
+                                count[BIGINT]
+                                0
+                                """);
+                    } catch (SQLException e) {
+                        // the statement still holds the table
+                        throw new AssertionError(e);
+                    }
+                });
+                compileInsideLock.assertDrainedOnce();
+                // the busy retry of the compile that met the lock leaves the view valid with the new column
+                drainViewQueue();
+                assertViewValidWithColumns(connection, """
+                        a,INT
+                        b,INT
+                        """);
+                try (Connection anotherConnection = getConnection(mode, port, binary)) {
+                    assertSql(anotherConnection, "SELECT 1", "1[INTEGER]\n1\n");
+                }
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
     public void testDecimalType_insertIntoDecimalColumns() throws Exception {
         assertWithPgServer(CONN_AWARE_ALL, (connection, binary, _, _) -> {
             if (!binary) {
@@ -4403,16 +4600,14 @@ if __name__ == "__main__":
                                         "        Row forward scan\n" +
                                         "        Frame forward scan on: xx\n");
                             } else {
-                                // extended mode actually uses binding vars
-                                expectedResult.put("""
-                                        QUERY PLAN[VARCHAR]
-                                        Async Filter workers: 2
-                                          limit: 10
-                                          filter: ($0::long<x and x<$1::double)
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: xx
-                                        """);
+                                // extended mode actually uses binding vars; the JIT compiles $0::long<x alone
+                                expectedResult.put("QUERY PLAN[VARCHAR]\n" +
+                                        (JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter") + " workers: 2\n" +
+                                        "  limit: 10\n" +
+                                        "  filter: ($0::long<x and x<$1::double)\n" +
+                                        "    PageFrame\n" +
+                                        "        Row forward scan\n" +
+                                        "        Frame forward scan on: xx\n");
                             }
 
                             assertResultSet(
@@ -5617,6 +5812,43 @@ if __name__ == "__main__":
                             rs
                     );
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testIndexedSymbolIntegerBindVariable() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            connection.prepareStatement("CREATE TABLE x (s SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY").execute();
+            connection.prepareStatement("""
+                    INSERT INTO x VALUES
+                    ('7', 1, '2024-01-01T01'),
+                    ('10', 2, '2024-01-01T02'),
+                    ('07', 3, '2024-01-01T03'),
+                    (NULL, 4, '2024-01-01T04'),
+                    ('7', 5, '2024-01-01T05'),
+                    ('-7', 6, '2024-01-01T06')
+                    """).execute();
+            mayDrainWalQueue();
+            try (PreparedStatement ps = connection.prepareStatement("SELECT v FROM x WHERE s = ? ORDER BY v")) {
+                ps.setLong(1, 7);
+                assertIndexedSymbolBind(ps, "v[BIGINT]\n1\n5\n");
+                ps.setInt(1, 10);
+                assertIndexedSymbolBind(ps, "v[BIGINT]\n2\n");
+                ps.setInt(1, -7);
+                assertIndexedSymbolBind(ps, "v[BIGINT]\n6\n");
+                ps.setNull(1, Types.BIGINT);
+                assertIndexedSymbolBind(ps, "v[BIGINT]\n4\n");
+            }
+            try (PreparedStatement ps = connection.prepareStatement("EXPLAIN SELECT v FROM x WHERE s = ?")) {
+                ps.setLong(1, 7);
+                sink.clear();
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        sink.put(rs.getString(1)).put('\n');
+                    }
+                }
+                TestUtils.assertContains(sink, "Index forward scan on: s");
             }
         });
     }
@@ -7698,6 +7930,69 @@ nodejs code:
     }
 
     @Test
+    public void testLoginWithoutUser() throws Exception {
+        // a startup message without a user, or with an empty one, fails the login like a wrong password
+        assertLoginsRejected(new String[][]{
+                {
+                        // database=qdb
+                        """
+                                >00000016000300006461746162617365007164620000
+                                <520000000800000003
+                                >700000000a717565737400
+                                <450000002e433030303030004d696e76616c696420757365726e616d652f70617373776f726400534552524f520000
+                                <!!""",
+                        "bad password for user [user=null]"
+                },
+                {
+                        // user=, database=qdb
+                        """
+                                >0000001c000300007573657200006461746162617365007164620000
+                                <520000000800000003
+                                >700000000a717565737400
+                                <450000002e433030303030004d696e76616c696420757365726e616d652f70617373776f726400534552524f520000
+                                <!!""",
+                        "bad password for user [user=]"
+                }
+        });
+    }
+
+    @Test
+    public void testLongSequenceBindCount() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            try (PreparedStatement statement = connection.prepareStatement("SELECT x FROM long_sequence(?)")) {
+                statement.setLong(1, 3);
+                try (ResultSet rs = statement.executeQuery()) {
+                    assertResultSet("x[BIGINT]\n1\n2\n3\n", sink, rs);
+                }
+                statement.setLong(1, 1);
+                try (ResultSet rs = statement.executeQuery()) {
+                    assertResultSet("x[BIGINT]\n1\n", sink, rs);
+                }
+            }
+            try (PreparedStatement statement = connection.prepareStatement("SELECT count() FROM long_sequence(?, ?, ?)")) {
+                statement.setInt(1, 4);
+                statement.setLong(2, 1);
+                statement.setLong(3, 2);
+                try (ResultSet rs = statement.executeQuery()) {
+                    assertResultSet("count[BIGINT]\n4\n", sink, rs);
+                }
+            }
+            final Properties properties = new Properties();
+            properties.setProperty("user", "admin");
+            properties.setProperty("password", "quest");
+            properties.setProperty("sslmode", "disable");
+            properties.setProperty("binaryTransfer", Boolean.toString(binary));
+            properties.setProperty("preferQueryMode", mode.value);
+            properties.setProperty("stringtype", "unspecified");
+            try (Connection untyped = DriverManager.getConnection("jdbc:postgresql://127.0.0.1:" + port + "/qdb", properties)) {
+                assertTextBind(untyped, "SELECT x FROM long_sequence(?)", "SELECT x FROM long_sequence(2)", "x[BIGINT]\n1\n2\n", "2");
+                assertTextBind(untyped, "SELECT max(x) FROM long_sequence(?, ?, ?)", "SELECT max(x) FROM long_sequence(3, 1, 2)",
+                        "max[BIGINT]\n3\n", "3", "1", "2");
+            }
+        });
+    }
+
+    @Test
     public void testMalformedInitPropertyName() throws Exception {
         assertHexScript(
                 NetworkFacadeImpl.INSTANCE,
@@ -8264,6 +8559,28 @@ nodejs code:
     }
 
     @Test
+    public void testOrderByNullsPreparedTwice() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            try (Statement stmt = connection.createStatement()) {
+                stmt.execute("create table t (id int, v int)");
+                stmt.execute("insert into t values (1, 20), (2, null), (3, 10), (4, 30), (5, null)");
+            }
+            try (PreparedStatement ps = connection.prepareStatement("select id from t where id > ? order by v nulls last, id limit 3")) {
+                ps.setInt(1, 0);
+                sink.clear();
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertResultSet("id[INTEGER]\n3\n1\n4\n", sink, rs);
+                }
+                ps.setInt(1, 1);
+                sink.clear();
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertResultSet("id[INTEGER]\n3\n4\n2\n", sink, rs);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testOverflowingConstantIntProjectionKeepsInt4Descriptor() throws Exception {
         // INT arithmetic wraps modulo 2^32, so 1_000_000 * 1_000_000 stays an INT and pgwire
         // describes the column as int4 carrying the wrapped value. IntWidthWrapTest pins the
@@ -8402,6 +8719,34 @@ nodejs code:
                 assertResultSet("a[INTEGER],b[INTEGER]\n2,2\n", sink, result);
             }
         });
+    }
+
+    @Test
+    public void testPasswordMessageWrongType() throws Exception {
+        // the server requests a cleartext password; the protocol allows only a PasswordMessage ('p') in reply
+        final String[][] messagesAndTypes = {
+                {"5800000004", "88"}, // Terminate
+                {"5300000004", "83"}, // Sync
+                {"510000000d53454c454354203100", "81"}, // Query "SELECT 1"
+                {"000000000a717565737400", "0"}, // the correct password under type 0x00
+                {"7f00000004", "127"},
+                {"8000000004", "128"},
+                {"ff00000004", "255"},
+        };
+        final String[][] scriptsAndLogs = new String[messagesAndTypes.length][];
+        for (int i = 0; i < messagesAndTypes.length; i++) {
+            scriptsAndLogs[i] = new String[]{
+                    """
+                            >0000000804d2162f
+                            <4e
+                            >0000007500030000757365720061646d696e006461746162617365006e6162755f61707000636c69656e745f656e636f64696e67005554463800446174655374796c650049534f0054696d655a6f6e65004575726f70652f4c6f6e646f6e0065787472615f666c6f61745f64696769747300320000
+                            <520000000800000003
+                            >%s
+                            <!!""".formatted(messagesAndTypes[i][0]),
+                    "unexpected password message type [msgType=" + messagesAndTypes[i][1] + ']'
+            };
+        }
+        assertLoginsRejected(scriptsAndLogs);
     }
 
     @Test
@@ -9005,6 +9350,51 @@ nodejs code:
                     recvBufferSize = 1024;
                 }
         );
+    }
+
+    @Test
+    public void testPreparedStatementTextBoundsTemporalColumns() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
+            connection.prepareStatement("""
+                    CREATE TABLE tt AS (
+                        SELECT timestamp_sequence('2024-01-01', 21_600_000_000) ts, timestamp_sequence('2024-01-01', 21_600_000_000) t2,
+                            timestamp_sequence('2024-01-01', 21_600_000_000)::DATE d, x v
+                        FROM long_sequence(8)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """).execute();
+            mayDrainWalQueue();
+            try (PreparedStatement statement = connection.prepareStatement("SELECT v FROM tt WHERE ts > ? AND t2 <= ? AND d < ?")) {
+                statement.setString(1, "2024-01-01T06");
+                statement.setString(2, "2024-01-02");
+                statement.setString(3, "2024-01-03");
+                sink.clear();
+                try (ResultSet rs = statement.executeQuery()) {
+                    assertResultSet("v[BIGINT]\n3\n4\n5\n", sink, rs);
+                }
+                statement.setString(1, "2024-01-01T12:00:00.0000005");
+                statement.setString(2, "2024-01-02T06");
+                statement.setString(3, "2024-01-02T06:00:00.001");
+                sink.clear();
+                try (ResultSet rs = statement.executeQuery()) {
+                    assertResultSet("v[BIGINT]\n4\n5\n6\n", sink, rs);
+                }
+                statement.setString(1, "2024-01-01T12");
+                statement.setString(2, "abc");
+                statement.setString(3, "2024-01-03");
+                try (ResultSet ignore = statement.executeQuery()) {
+                    Assert.fail("text that spells no timestamp must fail");
+                } catch (PSQLException ex) {
+                    TestUtils.assertContains(ex.getMessage(), "inconvertible value: `abc` [" + stringTypeName + " -> TIMESTAMP]");
+                }
+                statement.setString(1, "2024-01-01T12");
+                statement.setString(2, "2024-01-02T06");
+                statement.setString(3, "2024-01-03");
+                sink.clear();
+                try (ResultSet rs = statement.executeQuery()) {
+                    assertResultSet("v[BIGINT]\n4\n5\n6\n", sink, rs);
+                }
+            }
+        });
     }
 
     @Test
@@ -11772,6 +12162,44 @@ create table tab as (
     }
 
     @Test
+    public void testTimestampTextBindsUseIntervalScan() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
+            for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                final String fraction = "TIMESTAMP".equals(type) ? "000000" : "000000000";
+                final String last = "TIMESTAMP".equals(type) ? "999999" : "999999999";
+                final String next = "TIMESTAMP".equals(type) ? "000001" : "000000001";
+                execute("DROP TABLE IF EXISTS tab");
+                execute("CREATE TABLE tab (x INT, ts " + type + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO tab VALUES
+                        (1, '2024-01-01T12:00:00.000000Z'),
+                        (2, '2024-01-02T00:00:00.000000Z'),
+                        (3, '2024-01-02T12:00:00.000000Z'),
+                        (4, '2024-01-03T00:00:00.000000Z')
+                        """);
+                assertTimestampTextBind(connection, "ts = ?", "(\"2024-01-02T12:00:00." + fraction + "Z\",\"2024-01-02T12:00:00." + fraction + "Z\")",
+                        "3\n", "2024-01-02T12:00:00.000000Z");
+                assertTimestampTextBind(connection, "ts > ?", "(\"2024-01-02T00:00:00." + next + "Z\",\"MAX\")",
+                        "3\n4\n", "2024-01-02T00:00:00.000000Z");
+                assertTimestampTextBind(connection, "ts >= ?", "(\"2024-01-02T00:00:00." + fraction + "Z\",\"MAX\")",
+                        "2\n3\n4\n", "2024-01-02T00:00:00.000000Z");
+                assertTimestampTextBind(connection, "ts < ?", "(\"MIN\",\"2024-01-02T11:59:59." + last + "Z\")",
+                        "1\n2\n", "2024-01-02T12:00:00.000000Z");
+                assertTimestampTextBind(connection, "ts <= ?", "(\"MIN\",\"2024-01-02T12:00:00." + fraction + "Z\")",
+                        "1\n2\n3\n", "2024-01-02T12:00:00.000000Z");
+                assertTimestampTextBind(connection, "? < ts", "(\"2024-01-02T12:00:00." + next + "Z\",\"MAX\")",
+                        "4\n", "2024-01-02T12:00:00.000000Z");
+                assertTimestampTextBind(connection, "ts != ?", "(\"MIN\",\"2024-01-02T11:59:59." + last + "Z\"),(\"2024-01-02T12:00:00." + next + "Z\",\"MAX\")",
+                        "1\n2\n4\n", "2024-01-02T12:00:00.000000Z");
+                assertTimestampTextBind(connection, "ts >= ? AND ts < ?", "(\"2024-01-02T00:00:00." + fraction + "Z\",\"2024-01-02T23:59:59." + last + "Z\")",
+                        "2\n3\n", "2024-01-02T00:00:00.000000Z", "2024-01-03T00:00:00.000000Z");
+                assertTimestampTextBind(connection, "ts < ?", "(\"MIN\",\"2024-01-02T00:00:00." + fraction + "Z\")",
+                        "1\n2\n", "2024-01-02T00:00:00.000000001Z");
+            }
+        });
+    }
+
+    @Test
     public void testTransaction() throws Exception {
         assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
@@ -11846,6 +12274,104 @@ create table tab as (
     }
 
     @Test
+    public void testTruncateFailsAtOnceWhenQueryHoldsTableDuringUnrelatedViewCompile() throws Exception {
+        // A query holds the reader of the non-WAL table t while a view compile run over the table u
+        // runs. The run holds nothing of t, so TRUNCATE of t fails at once, as it does without
+        // views, and does not wait for the run while it holds t's writer: an INSERT into t goes
+        // through right after. The prepared TRUNCATE succeeds once the query ended, while the run
+        // still runs.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            // the server default; a TRUNCATE that waited would log its wait before it fails
+            node1.setProperty(CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT, 500);
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("CREATE TABLE t (a INT)");
+                    statement.execute("INSERT INTO t VALUES (1), (2)");
+                    statement.execute("CREATE TABLE u (a INT)");
+                    statement.execute("CREATE VIEW vu AS (SELECT * FROM u)");
+                    drainViewQueue();
+                    // queues the compile of the views over u
+                    statement.execute("ALTER TABLE u ADD COLUMN b INT");
+                }
+                Assert.assertFalse(engine.verifyTableName("t").isWal());
+                final ViewCompileParker run = ViewCompileParker.ofQueueDrain(engine, "u", PoolListener.SRC_READER);
+                engine.setPoolListener(run);
+                ReaderHoldingThread query = ReaderHoldingThread.start(engine, "t");
+                try (PreparedStatement truncate = connection.prepareStatement("TRUNCATE TABLE t")) {
+                    run.start();
+                    try {
+                        truncate.execute();
+                        Assert.fail("expected to fail: TRUNCATE TABLE t");
+                    } catch (SQLException e) {
+                        TestUtils.assertContains(e.getMessage(), "there is an active query against 't'. Try again.");
+                    }
+                    try (Statement statement = connection.createStatement()) {
+                        statement.execute("INSERT INTO t VALUES (3)");
+                    }
+                    assertSql(connection, "SELECT * FROM t", """
+                            a[INTEGER]
+                            1
+                            2
+                            3
+                            """);
+                    query.close();
+                    query = null;
+                    truncate.execute();
+                    Assert.assertTrue(ViewStateStore.isCompileRunRunning(engine.getViewStateStore().getCompileRunActivity()));
+                } finally {
+                    run.join();
+                    engine.setPoolListener(null);
+                    if (query != null) {
+                        query.close();
+                    }
+                }
+                capture.drain();
+                capture.assertNotLogged(ViewCompileParker.DDL_WAIT_LINE_PREFIX);
+                assertSql(connection, "SELECT count() FROM t", """
+                        count[BIGINT]
+                        0
+                        """);
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testTruncateRetriesViewsWhoseCompileMetTheLock() throws Exception {
+        // ALTER of a non-WAL table queues the recompile of the view over it, which runs while
+        // TRUNCATE holds the lock of the table's readers, and leaves the view as it was. The
+        // compile that met the lock retries at the next run (busy retry timeout 0), which leaves the
+        // view valid with the new column, each time the prepared statement runs.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            node1.setProperty(CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT, 0);
+            createTableAndViewThenAddColumn(connection);
+            try (PreparedStatement truncate = connection.prepareStatement("TRUNCATE TABLE t")) {
+                executeWithViewCompileInsideLockOfT(truncate);
+                drainViewQueue();
+                assertViewValidWithColumns(connection, """
+                        a,INT
+                        b,INT
+                        """);
+
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("ALTER TABLE t ADD COLUMN c INT");
+                }
+                executeWithViewCompileInsideLockOfT(truncate);
+                drainViewQueue();
+                assertViewValidWithColumns(connection, """
+                        a,INT
+                        b,INT
+                        c,INT
+                        """);
+            }
+            assertSql(connection, "SELECT * FROM v", "a[INTEGER],b[INTEGER],c[INTEGER]\n");
+        });
+    }
+
+    @Test
     public void testUndefinedBindVariableInSymbol() throws Exception {
         final String[] values = {"'5'", "null", "'5' || ''", "replace(null, 'A', 'A')", "?5", "?null"};
         final CharSequenceObjHashMap<String> valMap = new CharSequenceObjHashMap<>();
@@ -11875,6 +12401,25 @@ create table tab as (
                 assertQueryAgainstIndexedSymbol(values, "s in (#X1) and s in (#X2)", new String[]{"#X1", "#X2"}, connection, tsOption, sameValIfParamsTheSame);
             });
         }
+    }
+
+    @Test
+    public void testUnexpectedErrorWithoutMessage() throws Exception {
+        final String[] queries = {
+                "SELECT * FROM long_sequence(1) WHERE npe()",
+                "SELECT npe() FROM long_sequence(1)",
+                "CREATE TABLE npe_tab AS (SELECT * FROM long_sequence(1) WHERE npe())"
+        };
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            for (String query : queries) {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute(query);
+                    Assert.fail(query);
+                } catch (PSQLException e) {
+                    TestUtils.assertContains(e.getMessage(), "ERROR: java.lang.NullPointerException");
+                }
+            }
+        });
     }
 
     @Test
@@ -11997,6 +12542,110 @@ create table tab as (
                             rs
                     );
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testUntypedBindProjectedAsValue() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (_, binary, mode, port) -> {
+            execute("CREATE TABLE tab (k SYMBOL, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO tab VALUES
+                    ('a', 1, '2024-01-01T00:00:00.000000Z'),
+                    ('b', 2, '2024-01-01T12:00:00.000000Z'),
+                    ('a', 3, '2024-01-02T00:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE dst (c LONG, k SYMBOL, tag SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final Properties properties = new Properties();
+            properties.setProperty("user", "admin");
+            properties.setProperty("password", "quest");
+            properties.setProperty("sslmode", "disable");
+            properties.setProperty("binaryTransfer", Boolean.toString(binary));
+            properties.setProperty("preferQueryMode", mode.value);
+            properties.setProperty("stringtype", "unspecified");
+            try (Connection connection = DriverManager.getConnection("jdbc:postgresql://127.0.0.1:" + port + "/qdb", properties)) {
+                assertTextBind(connection, "SELECT ? x, count() FROM tab", "SELECT 'abc' x, count() FROM tab",
+                        "x[VARCHAR],count[BIGINT]\nabc,3\n", "abc");
+                assertTextBind(connection, "SELECT ?::varchar(10) x, count() FROM tab", "SELECT 'abc'::varchar(10) x, count() FROM tab",
+                        "x[VARCHAR],count[BIGINT]\nabc,3\n", "abc");
+                assertTextBind(connection, "SELECT count(), ? x FROM tab", "SELECT count(), 'abc' x FROM tab",
+                        "count[BIGINT],x[VARCHAR]\n3,abc\n", "abc");
+                assertTextBind(connection, "SELECT max(l), ? x FROM tab", "SELECT max(l), 'abc' x FROM tab",
+                        "max[BIGINT],x[VARCHAR]\n3,abc\n", "abc");
+                assertTextBind(connection, "SELECT ? x, sum(l) FROM tab WHERE l > ?", "SELECT 'abc' x, sum(l) FROM tab WHERE l > 1",
+                        "x[VARCHAR],sum[BIGINT]\nabc,5\n", "abc", "1");
+                assertTextBind(connection, "SELECT ? x, k, count() FROM tab GROUP BY k ORDER BY k", "SELECT 'abc' x, k, count() FROM tab GROUP BY k ORDER BY k",
+                        "x[VARCHAR],k[VARCHAR],count[BIGINT]\nabc,a,2\nabc,b,1\n", "abc");
+                assertTextBind(connection, "SELECT ? x, k, count() FROM tab ORDER BY k", "SELECT 'abc' x, k, count() FROM tab ORDER BY k",
+                        "x[VARCHAR],k[VARCHAR],count[BIGINT]\nabc,a,2\nabc,b,1\n", "abc");
+                assertTextBind(connection, "SELECT ? x, count() FROM tab SAMPLE BY 1d", "SELECT 'abc' x, count() FROM tab SAMPLE BY 1d",
+                        "x[VARCHAR],count[BIGINT]\nabc,2\nabc,1\n", "abc");
+                assertTextBind(connection, "SELECT DISTINCT ? x FROM tab", "SELECT DISTINCT 'abc' x FROM tab",
+                        "x[VARCHAR]\nabc\n", "abc");
+                assertTextBind(connection, "SELECT DISTINCT ? x, k FROM tab ORDER BY k", "SELECT DISTINCT 'abc' x, k FROM tab ORDER BY k",
+                        "x[VARCHAR],k[VARCHAR]\nabc,a\nabc,b\n", "abc");
+                assertTextBind(connection, "SELECT ? x, sum(l) OVER () s FROM tab ORDER BY l", "SELECT 'abc' x, sum(l) OVER () s FROM tab ORDER BY l",
+                        "x[VARCHAR],s[DOUBLE]\nabc,6.0\nabc,6.0\nabc,6.0\n", "abc");
+                assertTextBind(connection, "SELECT ? x, count() FROM tab UNION ALL SELECT ? x, count() FROM tab",
+                        "SELECT 'abc' x, count() FROM tab UNION ALL SELECT 'def' x, count() FROM tab",
+                        "x[VARCHAR],count[BIGINT]\nabc,3\ndef,3\n", "abc", "def");
+                try (PreparedStatement statement = connection.prepareStatement("INSERT INTO dst SELECT count(), k, ?, max(ts) FROM tab GROUP BY k")) {
+                    statement.setString(1, "t");
+                    Assert.assertEquals(2, statement.executeUpdate());
+                }
+                try (Statement statement = connection.createStatement(); ResultSet rs = statement.executeQuery("SELECT c, k, tag FROM dst ORDER BY k")) {
+                    assertResultSet("c[BIGINT],k[VARCHAR],tag[VARCHAR]\n2,a,t\n1,b,t\n", sink, rs);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testUntypedNanosecondTimestampBindsKeepPrecision() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (_, binary, mode, port) -> {
+            execute("CREATE TABLE tab (x INT, k INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO tab VALUES
+                    (1, 1, '2024-01-01T00:30:00.000000778Z', '2024-01-01T00:30:00.000000778Z'),
+                    (2, 2, '2024-01-01T01:00:00.000001556Z', '2024-01-01T01:00:00.000001556Z'),
+                    (3, 3, '2024-01-01T01:30:00.000002334Z', '2024-01-01T01:30:00.000002334Z')
+                    """);
+            final Properties properties = new Properties();
+            properties.setProperty("user", "admin");
+            properties.setProperty("password", "quest");
+            properties.setProperty("sslmode", "disable");
+            properties.setProperty("binaryTransfer", Boolean.toString(binary));
+            properties.setProperty("preferQueryMode", mode.value);
+            properties.setProperty("stringtype", "unspecified");
+            try (Connection connection = DriverManager.getConnection("jdbc:postgresql://127.0.0.1:" + port + "/qdb", properties)) {
+                final String point = "'2024-01-01T00:30:00.000000778'";
+                assertUntypedTimestampBind(connection, "SELECT x FROM tab WHERE ts = ?", point, "x[INTEGER]\n1\n");
+                assertUntypedTimestampBind(connection, "SELECT x FROM tab WHERE ts > ?", point, "x[INTEGER]\n2\n3\n");
+                assertUntypedTimestampBind(connection, "SELECT x FROM tab WHERE ts < ?", "'2024-01-01T00:30:00.000000779'", "x[INTEGER]\n1\n");
+                assertUntypedTimestampBind(connection, "SELECT x FROM tab WHERE ts BETWEEN ? AND ?", point, "x[INTEGER]\n1\n");
+                assertUntypedTimestampBind(connection, "SELECT x FROM tab WHERE ts != ? AND x < 3", point, "x[INTEGER]\n2\n");
+                assertUntypedTimestampBind(connection, "SELECT x FROM tab WHERE ts = ?", "1704069000000000778", "x[INTEGER]\n1\n");
+                assertUntypedTimestampBind(connection, "SELECT x FROM tab WHERE ts = ? OR k = -1", point, "x[INTEGER]\n1\n");
+                assertUntypedTimestampBind(connection, "SELECT x FROM (SELECT * FROM tab LIMIT 3) WHERE ts = ?", point, "x[INTEGER]\n1\n");
+                assertUntypedTimestampBind(connection, "SELECT x FROM tab WHERE ts2 = ?", point, "x[INTEGER]\n1\n");
+                assertUntypedTimestampBind(connection, "SELECT x, ts = ? eq FROM tab", point, "x[INTEGER],eq[BIT]\n1,true\n2,false\n3,false\n");
+                assertUntypedTimestampBind(connection, "EXPLAIN SELECT x FROM tab WHERE ts = ?", point, """
+                        QUERY PLAN[VARCHAR]
+                        SelectedRecord
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: tab
+                                  intervals: [("2024-01-01T00:30:00.000000778Z","2024-01-01T00:30:00.000000778Z")]
+                        """);
+                assertUntypedTimestampBind(connection, "EXPLAIN SELECT x FROM tab WHERE ts > ?", point, """
+                        QUERY PLAN[VARCHAR]
+                        SelectedRecord
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: tab
+                                  intervals: [("2024-01-01T00:30:00.000000779Z","MAX")]
+                        """);
             }
         });
     }
@@ -12617,7 +13266,7 @@ create table tab as (
     @Test
     @Ignore("""
             Legacy server's error message: 'bind variable at 18 is defined as unknown and cannot accept STRING'
-            Modern server's error message: 'Internal error. Exception type: UnsupportedOperationException'
+            Modern server's error message: 'java.lang.UnsupportedOperationException'
             thrown from ShortFunction.getByte()""")
     public void testVarargBindVariables() throws Exception {
         skipOnWalRun();
@@ -13032,6 +13681,22 @@ create table tab as (
         });
     }
 
+    // cancels the registered query of the statement from another session
+    private static void cancelQuery(String sql) throws SqlException {
+        try (
+                SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine);
+                SqlCompiler compiler = engine.getSqlCompiler();
+                RecordCursorFactory factory = compiler.compile(
+                        "SELECT query_id FROM query_activity() WHERE query = '" + sql + "'",
+                        executionContext
+                ).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(executionContext)
+        ) {
+            Assert.assertTrue("no registered query: " + sql, cursor.hasNext());
+            engine.execute("CANCEL QUERY " + cursor.getRecord().getLong(0), executionContext);
+        }
+    }
+
     private static void consume(ResultSet stmt) throws SQLException {
         int count = 0;
         try (ResultSet ignore = stmt) {
@@ -13080,6 +13745,31 @@ create table tab as (
         return backendPid;
     }
 
+    // Runs the statement while the view compile run that an ALTER of t queued holds t's reader.
+    // Once the statement logs that it waits for the run, the action runs and the run ends. The
+    // listener set before the call gets the pool events too, and stays set when the method returns,
+    // since the server may take the lock of t after the client is gone: the caller removes it.
+    private static void executeWhileViewCompileHolds(
+            LogCapture capture,
+            PreparedStatement ddl,
+            @Nullable TestUtils.CheckedRunnable onWait
+    ) throws Exception {
+        ViewCompileParker.ofQueueDrain(engine, "t", PoolListener.SRC_READER).executeWhileHolding(capture, "t", ddl::execute, onWait);
+    }
+
+    // Executes the statement while a view compile meets the lock of t's readers that the
+    // statement takes.
+    private static void executeWithViewCompileInsideLockOfT(PreparedStatement ddl) throws SQLException {
+        final ViewCompileInsideLockOfT compileInsideLock = new ViewCompileInsideLockOfT(false);
+        engine.setPoolListener(compileInsideLock);
+        try {
+            ddl.execute();
+        } finally {
+            engine.setPoolListener(null);
+        }
+        compileInsideLock.assertDrainedOnce();
+    }
+
     private static int getCountStar(Connection conn) throws Exception {
         int count = -1;
         try (PreparedStatement stmt = conn.prepareStatement("SELECT COUNT(*) FROM \"table\"")) {
@@ -13103,6 +13793,39 @@ create table tab as (
             }
         }
         return count;
+    }
+
+    // Creates t with the rows 1 and 2 and runs the DDL of t while a view compile run holds t's
+    // reader, so that the DDL waits for the run. Once the DDL logs that it waits, the run lets go of
+    // t and moves on to t2, another session drops t and, when asked, creates a new t, and the run
+    // ends.
+    private void assertDdlAfterTableChangedDuringViewCompileWait(
+            Connection connection,
+            LogCapture capture,
+            String ddl,
+            boolean isRecreated,
+            @Nullable String expectedError
+    ) throws Exception {
+        ViewCompileParker.executeWhileViewCompileHoldsThenMovesOn(engine, sqlExecutionContext, capture, scenarioCount++, () -> {
+            try (PreparedStatement statement = connection.prepareStatement(ddl)) {
+                try {
+                    statement.execute();
+                    Assert.assertNull("expected to fail: " + ddl, expectedError);
+                } catch (SQLException e) {
+                    Assert.assertNotNull("unexpected failure of " + ddl + ": " + e.getMessage(), expectedError);
+                    TestUtils.assertContains(e.getMessage(), expectedError);
+                }
+            }
+        }, () -> ViewCompileParker.dropTableAsAnotherSession(engine, "t", isRecreated));
+        assertSql(connection, "SELECT table_name FROM tables() WHERE table_name = 'u'", "table_name[VARCHAR]\n");
+        if (isRecreated) {
+            assertSql(connection, "SELECT * FROM t", "a[INTEGER]\n42\n");
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("DROP TABLE t");
+            }
+        } else {
+            assertSql(connection, "SELECT table_name FROM tables() WHERE table_name = 't'", "table_name[VARCHAR]\n");
+        }
     }
 
     private void assertHexScript(String script) throws Exception {
@@ -13164,6 +13887,58 @@ create table tab as (
 
     private void assertHexScriptAltCreds(String script) throws Exception {
         assertHexScript(NetworkFacadeImpl.INSTANCE, script, getStdPgWireConfigAltCreds());
+    }
+
+    private void assertIndexedSymbolBind(PreparedStatement ps, String expected) throws SQLException {
+        sink.clear();
+        try (ResultSet rs = ps.executeQuery()) {
+            assertResultSet(expected, sink, rs);
+        }
+    }
+
+    private void assertLoginsRejected(String[][] scriptsAndLogs) throws Exception {
+        final LogCapture capture = new LogCapture();
+        capture.start();
+        try {
+            for (boolean isFiberEnabled : new boolean[]{true, false}) {
+                assertMemoryLeak(() -> {
+                    final PGConfiguration configuration = new Port0PGConfiguration() {
+                        @Override
+                        public boolean isFiberEnabled() {
+                            return isFiberEnabled;
+                        }
+                    };
+                    try (
+                            PGServer server = createPGServer(configuration, true);
+                            WorkerPool workerPool = server.getWorkerPool()
+                    ) {
+                        workerPool.start(LOG);
+                        for (int i = 0; i < scriptsAndLogs.length; i++) {
+                            // start() clears what earlier scripts logged
+                            capture.start();
+                            final long unhandledErrors = engine.getMetrics().healthMetrics().unhandledErrorsCount();
+                            NetUtils.playScript(NetworkFacadeImpl.INSTANCE, scriptsAndLogs[i][0], "127.0.0.1", server.getPort());
+                            Assert.assertEquals(
+                                    "fiber=" + isFiberEnabled + ", script=" + i,
+                                    unhandledErrors,
+                                    engine.getMetrics().healthMetrics().unhandledErrorsCount()
+                            );
+                            capture.drain();
+                            capture.assertLogged(scriptsAndLogs[i][1]);
+                        }
+                        try (
+                                Connection connection = getConnection(server.getPort(), true, false);
+                                ResultSet rs = connection.createStatement().executeQuery("SELECT 42 x")
+                        ) {
+                            Assert.assertTrue(rs.next());
+                            Assert.assertEquals(42, rs.getInt(1));
+                        }
+                    }
+                });
+            }
+        } finally {
+            capture.stop();
+        }
     }
 
     private void assertQueryAgainstIndexedSymbol(
@@ -13260,6 +14035,52 @@ create table tab as (
         }
     }
 
+    private void assertTextBind(Connection connection, String sql, String literalSql, String expected, String... values) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            for (int i = 0; i < values.length; i++) {
+                statement.setString(i + 1, values[i]);
+            }
+            try (ResultSet rs = statement.executeQuery()) {
+                assertResultSet(expected, sink, rs);
+            }
+        }
+        try (Statement statement = connection.createStatement(); ResultSet rs = statement.executeQuery(literalSql)) {
+            assertResultSet(expected, sink, rs);
+        }
+    }
+
+    private void assertTimestampTextBind(Connection connection, String predicate, String intervals, String rows, String... values) throws SQLException {
+        final String sql = "SELECT x FROM tab WHERE " + predicate;
+        String literalSql = sql;
+        for (String value : values) {
+            literalSql = literalSql.replaceFirst("\\?", "'" + value + "'");
+        }
+        assertTextBind(connection, "EXPLAIN " + sql, "EXPLAIN " + literalSql, """
+                QUERY PLAN[VARCHAR]
+                SelectedRecord
+                    PageFrame
+                        Row forward scan
+                        Interval forward scan on: tab
+                          intervals: [""" + intervals + "]\n", values);
+        assertTextBind(connection, sql, literalSql, "x[INTEGER]\n" + rows, values);
+    }
+
+    private void assertUntypedTimestampBind(Connection connection, String sql, String literal, String expected) throws SQLException {
+        final String value = literal.charAt(0) == '\'' ? literal.substring(1, literal.length() - 1) : literal;
+        final String[] values = new String[(int) sql.chars().filter(c -> c == '?').count()];
+        Arrays.fill(values, value);
+        assertTextBind(connection, sql, sql.replace("?", literal), expected, values);
+    }
+
+    // asserts that the view v is valid, and that the catalogue lists the expected columns for it
+    private void assertViewValidWithColumns(Connection connection, String expectedColumns) throws SQLException {
+        assertSql(connection, "SELECT view_status, invalidation_reason FROM views() WHERE view_name = 'v'", """
+                view_status[VARCHAR],invalidation_reason[VARCHAR]
+                valid,null
+                """);
+        assertSql(connection, "SELECT \"column\", type FROM table_columns('v')", "column[VARCHAR],type[VARCHAR]\n" + expectedColumns);
+    }
+
     private PGServer createPGServer(SOCountDownLatch queryScheduledCount) {
         int workerCount = 2;
 
@@ -13312,6 +14133,18 @@ create table tab as (
                 };
             }
         };
+    }
+
+    // creates the non-WAL table t with rows 1 and 2 and the view v over it, then adds a column to
+    // t, which queues the recompile of v
+    private void createTableAndViewThenAddColumn(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE t (a INT)");
+            statement.execute("INSERT INTO t VALUES (1), (2)");
+            statement.execute("CREATE VIEW v AS (SELECT * FROM t)");
+            drainViewQueue();
+            statement.execute("ALTER TABLE t ADD COLUMN b INT");
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -14316,6 +15149,46 @@ create table tab as (
         void reset() {
             remainingAllowedSendCalls.set(initialAllowedSendCalls);
             socketClosed = false;
+        }
+    }
+
+    // At the first lock of t's readers, which a statement takes on a server worker, drains the view
+    // compile queue on another thread while the statement holds the lock, so that a compile of the
+    // views over t meets the lock. With isCompileQueued, the listener first queues that compile.
+    private static class ViewCompileInsideLockOfT implements PoolListener {
+        private final AtomicReference<Throwable> drainError = new AtomicReference<>();
+        private final boolean isCompileQueued;
+        private final AtomicInteger lockCount = new AtomicInteger();
+
+        private ViewCompileInsideLockOfT(boolean isCompileQueued) {
+            this.isCompileQueued = isCompileQueued;
+        }
+
+        @Override
+        public void onEvent(byte factoryType, long thread, TableToken tableToken, short event, short segment, short position) {
+            if (factoryType == PoolListener.SRC_READER
+                    && event == PoolListener.EV_LOCK_SUCCESS
+                    && Chars.equals(tableToken.getTableName(), "t")
+                    && lockCount.incrementAndGet() == 1) {
+                try {
+                    if (isCompileQueued) {
+                        engine.enqueueCompileView(tableToken);
+                    }
+                    ViewCompileParker.runQueueDrain(engine);
+                } catch (Throwable th) {
+                    // an error thrown into the pool would leave t locked
+                    drainError.set(th);
+                }
+            }
+        }
+
+        // fails with the error of the drain, or when the drain did not run once
+        void assertDrainedOnce() {
+            final Throwable th = drainError.get();
+            if (th != null) {
+                throw new AssertionError("view compile inside the lock of t failed", th);
+            }
+            Assert.assertEquals("locks of t's readers", 1, lockCount.get());
         }
     }
 }

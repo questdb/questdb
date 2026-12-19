@@ -24,7 +24,9 @@
 
 package io.questdb.cairo.sql;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.std.ByteList;
@@ -82,30 +84,45 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
     private final IntList coveredKeys = new IntList();
     private final LongList coveredRowHis = new LongList();
     private final LongList coveredRowLos = new LongList();
+    // Historical key unions can differ between partitions of the same cursor.
+    private final IntList dedupKeyPageCounts = new IntList();
+    private final IntList dedupKeyPageOffsets = new IntList();
+    private final LongList dedupKeyPages = new LongList();
+    private final LongList designatedTimestampPageAddresses = new LongList();
+    private final LongList designatedTimestampPageSizes = new LongList();
+    private final LongList designatedTimestampPageTops = new LongList();
     private final ByteList frameFormats = new ByteList();
+    // Per-frame lower bound on the decoded row count (PageFrame#getRowCountLo). The upper
+    // bound is the declared span in frameSizes; the two are equal for an exact frame.
+    private final LongList frameRowCountLos = new LongList();
     private final LongList frameSizes = new LongList();
     // The INDEX row each frame's first row sits at - a file row, which on a composite partition differs
     // from the partition row in rowIdOffsets by the piece's shift. See PageFrame#getIndexRowLo().
     private final LongList indexRowLos = new LongList();
     private final DirectLongList pageAddresses;
     private final DirectLongList pageSizes;
+    private final DirectLongList pageTops;
     private final ObjList<ParquetDecoder> parquetDecoders = new ObjList<>();
     private final IntList parquetRowGroupHis = new IntList();
     private final IntList parquetRowGroupLos = new IntList();
     private final IntList parquetRowGroups = new IntList();
+    private final LongList partitionFrameStates = new LongList();
     // Makes it possible to determine real row id, not the one relative to the page.
     private final LongList rowIdOffsets = new LongList();
     private int columnCount;
     // True in case of external parquet files, false in case of table partition files.
     private boolean external;
     private boolean hasCoveredFrames;
-    private boolean hasParquetFrames;
+    private boolean hasCustomFrames;
+    private boolean hasDecodedFrames;
+    private boolean hasInexactFrames;
 
     public PageFrameAddressCache() {
         this.auxPageAddresses = new DirectLongList(ADDRESS_LIST_INITIAL_CAPACITY, MemoryTag.NATIVE_DEFAULT, true);
         this.auxPageSizes = new DirectLongList(ADDRESS_LIST_INITIAL_CAPACITY, MemoryTag.NATIVE_DEFAULT, true);
         this.pageAddresses = new DirectLongList(ADDRESS_LIST_INITIAL_CAPACITY, MemoryTag.NATIVE_DEFAULT, true);
         this.pageSizes = new DirectLongList(ADDRESS_LIST_INITIAL_CAPACITY, MemoryTag.NATIVE_DEFAULT, true);
+        this.pageTops = new DirectLongList(ADDRESS_LIST_INITIAL_CAPACITY, MemoryTag.NATIVE_DEFAULT, true);
     }
 
     public void add(int frameIndex, @Transient PageFrame frame) {
@@ -163,9 +180,27 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
 
     @Override
     public void clear() {
+        clearFrames();
+        external = false;
+    }
+
+    /**
+     * Clears per-frame entries while retaining schema metadata ({@code columnCount},
+     * {@code columnTypes}, {@code columnMapping}, {@code external}, {@code hasCustomFrames})
+     * and native list capacity so a scratch cache can be reused across frames.
+     */
+    public void clearFrames() {
         frameSizes.clear();
+        frameRowCountLos.clear();
         frameFormats.clear();
+        designatedTimestampPageAddresses.clear();
+        designatedTimestampPageSizes.clear();
+        designatedTimestampPageTops.clear();
+        dedupKeyPages.clear();
+        dedupKeyPageCounts.clear();
+        dedupKeyPageOffsets.clear();
         parquetDecoders.clear();
+        partitionFrameStates.clear();
         parquetRowGroups.clear();
         parquetRowGroupLos.clear();
         parquetRowGroupHis.clear();
@@ -179,20 +214,51 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         pageAddresses.clear();
         auxPageAddresses.clear();
         pageSizes.clear();
+        pageTops.clear();
         auxPageSizes.clear();
         rowIdOffsets.clear();
         indexRowLos.clear();
-        external = false;
         hasCoveredFrames = false;
-        hasParquetFrames = false;
+        hasDecodedFrames = false;
+        hasInexactFrames = false;
     }
 
     @Override
     public void close() {
+        clear();
         pageAddresses.close();
         pageSizes.close();
         auxPageAddresses.close();
         auxPageSizes.close();
+        pageTops.close();
+    }
+
+    /**
+     * Tells whether the entry cached at {@code frameIndex} already stands for {@code frame}, i.e. the two
+     * describe the same rows in the same partition, in the same format. Only then do the cached addresses
+     * belong to the frame the caller is adding, and only then may {@link #add(int, PageFrame)} keep them.
+     */
+    public boolean describesCachedFrame(int frameIndex, @Transient PageFrame frame) {
+        if (frameIndex < 0 || frameIndex >= frameSizes.size()) {
+            return false;
+        }
+        final byte format = frame.getFormat();
+        if (frameFormats.getQuick(frameIndex) != format
+                || frameSizes.getQuick(frameIndex) != frame.getPartitionHi() - frame.getPartitionLo()
+                || rowIdOffsets.getQuick(frameIndex) != Rows.toRowID(frame.getPartitionIndex(), frame.getPartitionLo())
+                || indexRowLos.getQuick(frameIndex) != frame.getIndexRowLo()) {
+            return false;
+        }
+        if (hasCustomFrames && partitionFrameStates.getQuick(frameIndex) != frame.getPartitionFrameState()) {
+            return false;
+        }
+        if (format == PartitionFormat.PARQUET || frame.getPartitionFrameState() != 0) {
+            return parquetRowGroups.getQuick(frameIndex) == frame.getParquetRowGroup()
+                    && parquetRowGroupLos.getQuick(frameIndex) == frame.getParquetRowGroupLo()
+                    && parquetRowGroupHis.getQuick(frameIndex) == frame.getParquetRowGroupHi()
+                    && parquetDecoders.getQuick(frameIndex) == frame.getParquetDecoder();
+        }
+        return true;
     }
 
     /**
@@ -225,7 +291,8 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
 
     /**
      * The per-partition posting (index) reader the covered frame's columns
-     * decode from, or {@code null} when the frame has no covered columns.
+     * decode from, or {@code null} when the frame has no covered columns or its
+     * producer already materialized them.
      */
     public IndexReader getCoveredIndexReader(int frameIndex) {
         return coveredIndexReaders.getQuick(frameIndex);
@@ -277,6 +344,29 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         return coveredRowLos.getQuick(frameIndex);
     }
 
+    /**
+     * One {@code PageFrame.DEDUP_KEY_PAGE_*} cell of a dedup key page of a custom-capable frame.
+     */
+    public long getDedupKeyPage(int frameIndex, int key, int cell) {
+        return dedupKeyPages.getQuick(dedupKeyPageOffsets.getQuick(frameIndex) + key * PageFrame.DEDUP_KEY_PAGE_CELLS + cell);
+    }
+
+    public int getDedupKeyPageCount(int frameIndex) {
+        return hasCustomFrames ? dedupKeyPageCounts.getQuick(frameIndex) : 0;
+    }
+
+    public long getDesignatedTimestampPageAddress(int frameIndex) {
+        return hasCustomFrames ? designatedTimestampPageAddresses.getQuick(frameIndex) : 0;
+    }
+
+    public long getDesignatedTimestampPageSize(int frameIndex) {
+        return hasCustomFrames ? designatedTimestampPageSizes.getQuick(frameIndex) : 0;
+    }
+
+    public long getDesignatedTimestampPageTop(int frameIndex) {
+        return hasCustomFrames ? designatedTimestampPageTops.getQuick(frameIndex) : 0;
+    }
+
     public int getFrameCount() {
         return frameSizes.size();
     }
@@ -285,6 +375,27 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         return frameFormats.getQuick(frameIndex);
     }
 
+    /**
+     * Upper bound on the frame's decoded row count: the declared input span. Same as
+     * {@link #getFrameSize(int)}; see {@link PageFrame#getRowCountHi()}.
+     */
+    public long getFrameRowCountHi(int frameIndex) {
+        return frameSizes.getQuick(frameIndex);
+    }
+
+    /**
+     * Lower bound on the frame's decoded row count; see {@link PageFrame#getRowCountLo()}.
+     */
+    public long getFrameRowCountLo(int frameIndex) {
+        return frameRowCountLos.getQuick(frameIndex);
+    }
+
+    /**
+     * Declared input span of the frame, {@code partitionHi - partitionLo}. This is the
+     * exact decoded row count only when {@link #isFrameRowCountExact(int)}; otherwise
+     * it is an upper bound and the decoded count must be read from
+     * {@link PageFrameMemory#getRowCount()}.
+     */
     public long getFrameSize(int frameIndex) {
         return frameSizes.getQuick(frameIndex);
     }
@@ -305,6 +416,10 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         return pageSizes;
     }
 
+    public DirectLongList getPageTops() {
+        return pageTops;
+    }
+
     public ParquetDecoder getParquetDecoder(int frameIndex) {
         return parquetDecoders.getQuick(frameIndex);
     }
@@ -323,6 +438,10 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
 
     public long getIndexRowLo(int frameIndex) {
         return indexRowLos.getQuick(frameIndex);
+    }
+
+    public long getPartitionFrameState(int frameIndex) {
+        return hasCustomFrames ? partitionFrameStates.getQuick(frameIndex) : 0;
     }
 
     public long getRowIdOffset(int frameIndex) {
@@ -354,6 +473,30 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         if (!hasCoveredFrames) {
             return;
         }
+        // Pass 1: ensure every covered reader's genLookup cache, sidecar prefix-sum
+        // memo, and required sidecar mmaps are populated for its frame's key before
+        // freezing. A concurrent write during multi-frame partition listing (e.g.
+        // descending sub-frames or multi-interval scans) can trigger
+        // reloadConditionally() and invalidate the cache built for an earlier frame
+        // of the same partition.
+        IndexReader prevReader = null;
+        int prevKey = SymbolTable.VALUE_NOT_FOUND;
+        int[] prevIncludes = null;
+        for (int i = 0, n = coveredIndexReaders.size(); i < n; i++) {
+            final IndexReader reader = coveredIndexReaders.getQuick(i);
+            if (reader != null) {
+                final int rawKey = coveredKeys.getQuick(i);
+                final int[] includes = coveredIncludeIndices.getQuick(i);
+                if (reader != prevReader || rawKey != prevKey || includes != prevIncludes) {
+                    if (rawKey != SymbolTable.VALUE_NOT_FOUND) {
+                        reader.prepareForFreeze(TableUtils.toIndexKey(rawKey), includes);
+                    }
+                    prevReader = reader;
+                    prevKey = rawKey;
+                    prevIncludes = includes;
+                }
+            }
+        }
         for (int i = 0, n = coveredIndexReaders.size(); i < n; i++) {
             final IndexReader reader = coveredIndexReaders.getQuick(i);
             if (reader != null) {
@@ -384,14 +527,23 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
 
     /**
      * Whether this cache holds at least one covered frame. Mirrors
-     * {@link #hasParquetFrames()}.
+     * {@link #hasDecodedFrames()}.
      */
     public boolean hasCoveredFrames() {
         return hasCoveredFrames;
     }
 
-    public boolean hasParquetFrames() {
-        return hasParquetFrames;
+    public boolean hasDecodedFrames() {
+        return hasDecodedFrames;
+    }
+
+    /**
+     * Whether at least one cached frame reports an inexact row count. False for every
+     * cache over plain native, parquet and covered frames, which lets consumers keep
+     * their declared-count shortcuts without a per-frame check.
+     */
+    public boolean hasInexactFrames() {
+        return hasInexactFrames;
     }
 
     /**
@@ -409,27 +561,24 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         return external;
     }
 
+    /**
+     * Whether the declared span of the frame is its exact decoded row count; see
+     * {@link PageFrame#isExactRowCount()}.
+     */
+    public boolean isFrameRowCountExact(int frameIndex) {
+        return frameRowCountLos.getQuick(frameIndex) == frameSizes.getQuick(frameIndex);
+    }
+
     public boolean isVarSizeColumn(int columnIndex) {
         return ColumnType.isVarSize(columnTypes.getQuick(columnIndex));
     }
 
     public void of(
             @Transient RecordMetadata metadata,
-            @Transient ColumnMapping columnMapping,
-            boolean external
+            @Transient PageFrameCursor frameCursor
     ) {
-        // Reopen off-heap lists atomically: reopen() can trip the memory limit, so if a
-        // later one fails, close the ones already reopened. A caller that propagates the
-        // failure without ever reaching close() then leaks nothing.
-        try {
-            pageAddresses.reopen();
-            pageSizes.reopen();
-            auxPageAddresses.reopen();
-            auxPageSizes.reopen();
-        } catch (Throwable th) {
-            close();
-            throw th;
-        }
+        final boolean hasCustomFrames = frameCursor.hasCustomFrames();
+        reopenLists(hasCustomFrames);
         // Reset frame-derived state and external flag.
         clear();
 
@@ -438,8 +587,46 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
             columnTypes.add(metadata.getColumnType(columnIndex));
         }
-        this.columnMapping.copyFrom(columnMapping);
-        this.external = external;
+        this.columnMapping.copyFrom(frameCursor.getColumnMapping());
+        this.external = frameCursor.isExternal();
+        this.hasCustomFrames = hasCustomFrames;
+    }
+
+    /**
+     * Initializes this cache with the schema and flags of {@code source} without copying any
+     * cached frames. Used by single-frame scratch caches that count frames without growing
+     * the query's main address cache.
+     */
+    public void ofSchema(PageFrameAddressCache source) {
+        reopenLists(source.hasCustomFrames);
+        clear();
+
+        this.columnCount = source.columnCount;
+        this.columnTypes.clear();
+        this.columnTypes.addAll(source.columnTypes);
+        this.columnMapping.copyFrom(source.columnMapping);
+        this.external = source.external;
+        this.hasCustomFrames = source.hasCustomFrames;
+    }
+
+    private void reopenLists(boolean hasCustomFrames) {
+        // Reopen off-heap lists atomically: reopen() can trip the memory limit, so if a
+        // later one fails, close the ones already reopened. A caller that propagates the
+        // failure without ever reaching close() then leaks nothing.
+        try {
+            pageAddresses.reopen();
+            pageSizes.reopen();
+            if (hasCustomFrames) {
+                pageTops.reopen();
+            } else {
+                pageTops.close();
+            }
+            auxPageAddresses.reopen();
+            auxPageSizes.reopen();
+        } catch (Throwable th) {
+            close();
+            throw th;
+        }
     }
 
     /**
@@ -453,10 +640,20 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
     /**
      * Updates column addresses and parquet decoder for an existing frame entry.
      * Called during lazy partition opening to patch zero-address skeleton entries
-     * with real mmap addresses. Does not change frame structure (size, format,
-     * rowIdOffset, parquet row group indices).
+     * with real mmap addresses. The row-group fields are also patched because a
+     * skeleton native frame has no partition-decoder window until its partition is open.
      */
     public void updateAddresses(int frameIndex, @Transient PageFrame frame) {
+        // Validate before patching anything, as in store().
+        final long frameSize = frameSizes.getQuick(frameIndex);
+        final long partitionFrameState = hasCustomFrames ? frame.getPartitionFrameState() : 0;
+        final int parquetRowGroup = frame.getParquetRowGroup();
+        final boolean customDecode = parquetRowGroup >= 0
+                && partitionFrameState != 0
+                && PartitionFrameState.requiresMaterialization(partitionFrameState, parquetRowGroup);
+        final long rowCountLo = rowCountLo(frame, frameSize, customDecode);
+        final int keyPageCount = checkDedupKeyPageCount(frame);
+
         // An uninitialized frame (see TimeFrameCursorImpl) is added before its partition is opened, when
         // the piece shift is not known yet; the real frame carries it.
         indexRowLos.setQuick(frameIndex, frame.getIndexRowLo());
@@ -465,43 +662,112 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
             for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
                 pageAddresses.set(offset + columnIndex, frame.getPageAddress(columnIndex));
                 pageSizes.set(offset + columnIndex, frame.getPageSize(columnIndex));
+                if (hasCustomFrames) {
+                    pageTops.set(offset + columnIndex, frame.getPageTop(columnIndex));
+                }
                 if (ColumnType.isVarSize(columnTypes.getQuick(columnIndex))) {
                     auxPageAddresses.set(offset + columnIndex, frame.getAuxPageAddress(columnIndex));
                     auxPageSizes.set(offset + columnIndex, frame.getAuxPageSize(columnIndex));
                 }
             }
+            if (hasCustomFrames) {
+                designatedTimestampPageAddresses.setQuick(frameIndex, frame.getDesignatedTimestampPageAddress());
+                designatedTimestampPageSizes.setQuick(frameIndex, frame.getDesignatedTimestampPageSize());
+                designatedTimestampPageTops.setQuick(frameIndex, frame.getDesignatedTimestampPageTop());
+            }
         } else {
             parquetDecoders.setQuick(frameIndex, frame.getParquetDecoder());
         }
+        if (hasCustomFrames) {
+            partitionFrameStates.setQuick(frameIndex, partitionFrameState);
+            setDedupKeyPages(frameIndex, frame, keyPageCount);
+        }
+        parquetRowGroups.setQuick(frameIndex, parquetRowGroup);
+        parquetRowGroupLos.setQuick(frameIndex, frame.getParquetRowGroupLo());
+        parquetRowGroupHis.setQuick(frameIndex, frame.getParquetRowGroupHi());
+        if (customDecode) {
+            hasDecodedFrames = true;
+        }
+        frameRowCountLos.setQuick(frameIndex, rowCountLo);
+        if (rowCountLo != frameSize) {
+            hasInexactFrames = true;
+        }
     }
 
-    /**
-     * Tells whether the entry cached at {@code frameIndex} already stands for {@code frame}, i.e. the two
-     * describe the same rows in the same partition, in the same format. Only then do the cached addresses
-     * belong to the frame the caller is adding, and only then may {@link #add(int, PageFrame)} keep them.
-     */
-    private boolean describesCachedFrame(int frameIndex, @Transient PageFrame frame) {
-        final byte format = frame.getFormat();
-        if (frameFormats.getQuick(frameIndex) != format
-                || frameSizes.getQuick(frameIndex) != frame.getPartitionHi() - frame.getPartitionLo()
-                || rowIdOffsets.getQuick(frameIndex) != Rows.toRowID(frame.getPartitionIndex(), frame.getPartitionLo())
-                || indexRowLos.getQuick(frameIndex) != frame.getIndexRowLo()) {
-            return false;
+    private int checkDedupKeyPageCount(@Transient PageFrame frame) {
+        if (!hasCustomFrames) {
+            return 0;
         }
-        if (format == PartitionFormat.PARQUET) {
-            return parquetRowGroups.getQuick(frameIndex) == frame.getParquetRowGroup()
-                    && parquetRowGroupLos.getQuick(frameIndex) == frame.getParquetRowGroupLo()
-                    && parquetRowGroupHis.getQuick(frameIndex) == frame.getParquetRowGroupHi()
-                    && parquetDecoders.getQuick(frameIndex) == frame.getParquetDecoder();
+        final int count = frame.getDedupKeyPageCount();
+        if (count < 0) {
+            throw CairoException.critical(0)
+                    .put("invalid page frame dedup key page count [actual=").put(count).put(']');
         }
-        return true;
+        return count;
     }
 
     /**
      * Writes the frame's addresses and structure into the {@code frameIndex} slot, either appending a new
      * slot ({@code append}) or overwriting the one a previous scan pass left there.
      */
+    // Validates the frame's row-count bounds and returns the lower one: the hi bound must be
+    // the declared span and the lo bound must sit within [0, hi]. Only a frame that goes
+    // through a custom (partition-state) decode can be inexact, because that is the one path
+    // able to report how many rows it actually produced; a native, plain parquet or covered
+    // frame is served as is and must declare its exact span. Anything else is a broken frame
+    // producer, which must fail loud rather than feed consumers an impossible or unverifiable
+    // estimate. Pure validation: the caller records the result once every other check passed.
+    private long rowCountLo(@Transient PageFrame frame, long frameSize, boolean customDecode) {
+        final long hi = frame.getRowCountHi();
+        final long lo = frame.getRowCountLo();
+        if (hi != frameSize || lo < 0 || lo > hi) {
+            throw CairoException.critical(0)
+                    .put("invalid page frame row count bounds [lo=").put(lo)
+                    .put(", hi=").put(hi)
+                    .put(", declared=").put(frameSize)
+                    .put(']');
+        }
+        if (lo != hi && !customDecode) {
+            throw CairoException.critical(0)
+                    .put("page frame without a custom decode cannot report an inexact row count [lo=").put(lo)
+                    .put(", hi=").put(hi)
+                    .put(']');
+        }
+        return lo;
+    }
+
+    // Overwrites the dedup key pages of an existing frame slot, reusing its region when the
+    // page count is unchanged and appending a new one otherwise.
+    private void setDedupKeyPages(int frameIndex, @Transient PageFrame frame, int keyPageCount) {
+        final int keyOffset;
+        if (keyPageCount == dedupKeyPageCounts.getQuick(frameIndex)) {
+            keyOffset = dedupKeyPageOffsets.getQuick(frameIndex);
+        } else {
+            keyOffset = dedupKeyPages.size();
+            dedupKeyPages.setPos(keyOffset + keyPageCount * PageFrame.DEDUP_KEY_PAGE_CELLS);
+            dedupKeyPageOffsets.setQuick(frameIndex, keyOffset);
+            dedupKeyPageCounts.setQuick(frameIndex, keyPageCount);
+        }
+        for (int key = 0; key < keyPageCount; key++) {
+            for (int cell = 0; cell < PageFrame.DEDUP_KEY_PAGE_CELLS; cell++) {
+                dedupKeyPages.setQuick(keyOffset + key * PageFrame.DEDUP_KEY_PAGE_CELLS + cell, frame.getDedupKeyPage(key, cell));
+            }
+        }
+    }
+
     private void store(int frameIndex, @Transient PageFrame frame, boolean append) {
+        // Validate the row-count bounds before touching any list: a rejected frame must leave
+        // the parallel per-frame lists in step, or the next add() for this index would find a
+        // half-filed entry and silently skip the frame.
+        final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
+        final long partitionFrameState = hasCustomFrames ? frame.getPartitionFrameState() : 0;
+        final int parquetRowGroup = frame.getParquetRowGroup();
+        final boolean customDecode = parquetRowGroup >= 0
+                && partitionFrameState != 0
+                && PartitionFrameState.requiresMaterialization(partitionFrameState, parquetRowGroup);
+        final long rowCountLo = rowCountLo(frame, frameSize, customDecode);
+        final int keyPageCount = checkDedupKeyPageCount(frame);
+
         final int offset = frameIndex * columnCount;
         // Covered-frame stash (mirrors the parquet stash below) built in the SAME pass as the
         // native page addresses, so a plain (non-covered) frame pays no second per-column loop.
@@ -523,11 +789,17 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
                 }
                 if (append) {
                     pageAddresses.add(frame.getPageAddress(columnIndex));
+                    if (hasCustomFrames) {
+                        pageTops.add(frame.getPageTop(columnIndex));
+                    }
                     pageSizes.add(frame.getPageSize(columnIndex));
                     auxPageAddresses.add(auxAddress);
                     auxPageSizes.add(auxSize);
                 } else {
                     pageAddresses.set(offset + columnIndex, frame.getPageAddress(columnIndex));
+                    if (hasCustomFrames) {
+                        pageTops.set(offset + columnIndex, frame.getPageTop(columnIndex));
+                    }
                     pageSizes.set(offset + columnIndex, frame.getPageSize(columnIndex));
                     auxPageAddresses.set(offset + columnIndex, auxAddress);
                     auxPageSizes.set(offset + columnIndex, auxSize);
@@ -548,17 +820,23 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
             for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
                 if (append) {
                     pageAddresses.add(0);
+                    if (hasCustomFrames) {
+                        pageTops.add(0);
+                    }
                     pageSizes.add(0);
                     auxPageAddresses.add(0);
                     auxPageSizes.add(0);
                 } else {
                     pageAddresses.set(offset + columnIndex, 0);
+                    if (hasCustomFrames) {
+                        pageTops.set(offset + columnIndex, 0);
+                    }
                     pageSizes.set(offset + columnIndex, 0);
                     auxPageAddresses.set(offset + columnIndex, 0);
                     auxPageSizes.set(offset + columnIndex, 0);
                 }
             }
-            hasParquetFrames = true;
+            hasDecodedFrames = true;
         }
 
         // Defensive consistency check: a covering frame produces its per-column
@@ -570,7 +848,12 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         // all tests + CI, so this turns that silent corruption into a loud failure.
         assert coveredMetadataConsistent(frame, covered, format);
 
-        final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
+        if (customDecode) {
+            hasDecodedFrames = true;
+        }
+        if (rowCountLo != frameSize) {
+            hasInexactFrames = true;
+        }
         final ParquetDecoder decoder = frame.getParquetDecoder();
         assert (decoder != null && decoder.getFileSize() > 0) || format != PartitionFormat.PARQUET;
         final long rowIdOffset = Rows.toRowID(frame.getPartitionIndex(), frame.getPartitionLo());
@@ -591,7 +874,21 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         }
 
         if (append) {
+            if (hasCustomFrames) {
+                designatedTimestampPageAddresses.add(frame.getDesignatedTimestampPageAddress());
+                designatedTimestampPageSizes.add(frame.getDesignatedTimestampPageSize());
+                designatedTimestampPageTops.add(frame.getDesignatedTimestampPageTop());
+                partitionFrameStates.add(partitionFrameState);
+                dedupKeyPageCounts.add(keyPageCount);
+                dedupKeyPageOffsets.add(dedupKeyPages.size());
+                for (int key = 0; key < keyPageCount; key++) {
+                    for (int cell = 0; cell < PageFrame.DEDUP_KEY_PAGE_CELLS; cell++) {
+                        dedupKeyPages.add(frame.getDedupKeyPage(key, cell));
+                    }
+                }
+            }
             frameSizes.add(frameSize);
+            frameRowCountLos.add(rowCountLo);
             frameFormats.add(format);
             parquetDecoders.add(decoder);
             parquetRowGroups.add(frame.getParquetRowGroup());
@@ -607,7 +904,15 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
             coveredIncludeIndices.add(coveredIncludes);
             coveredIndexReaders.add(coveredReader);
         } else {
+            if (hasCustomFrames) {
+                designatedTimestampPageAddresses.setQuick(frameIndex, frame.getDesignatedTimestampPageAddress());
+                designatedTimestampPageSizes.setQuick(frameIndex, frame.getDesignatedTimestampPageSize());
+                designatedTimestampPageTops.setQuick(frameIndex, frame.getDesignatedTimestampPageTop());
+                partitionFrameStates.setQuick(frameIndex, partitionFrameState);
+                setDedupKeyPages(frameIndex, frame, keyPageCount);
+            }
             frameSizes.setQuick(frameIndex, frameSize);
+            frameRowCountLos.setQuick(frameIndex, rowCountLo);
             frameFormats.setQuick(frameIndex, format);
             parquetDecoders.setQuick(frameIndex, decoder);
             parquetRowGroups.setQuick(frameIndex, frame.getParquetRowGroup());

@@ -26,6 +26,7 @@ package io.questdb.griffin;
 
 import io.questdb.MessageBus;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.SecurityContext;
@@ -34,14 +35,17 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.pool.ResourcePoolSupervisor;
 import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.VirtualRecord;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.griffin.engine.window.WindowContext;
-import io.questdb.griffin.model.IntrinsicModel;
+import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.std.Decimal128;
@@ -61,9 +65,21 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public interface SqlExecutionContext extends Sinkable, Closeable {
 
+    // Returns true when a bare name in a top-level select list that matches no column reads as a call to the
+    // zero-argument function of that name, so `SELECT version FROM t` calls version(). CREATE MATERIALIZED VIEW
+    // turns this off, so a view's SQL spells each function call with parentheses, and so does a passthrough
+    // materialized view's refresh: a bare name in its stored query that stops resolving means the base table lost
+    // that column.
+    default boolean allowBareNoArgFunctionCalls() {
+        return true;
+    }
+
     // Returns true when the context doesn't require all SQL functions to be deterministic.
     // Deterministic-only functions are enforced e.g. when compiling a mat view.
     boolean allowNonDeterministicFunctions();
+
+    default void awaitPageFrameSequences() {
+    }
 
     void changePageFrameSizes(int minRows, int maxRows);
 
@@ -83,14 +99,50 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     default void close() {
     }
 
-    void configureWindowContext(
+    /**
+     * Configures the window of a window function that generation builds: partitioned when it has a partition record.
+     */
+    default void configureWindowContext(
             @Nullable VirtualRecord partitionByRecord,
             @Nullable RecordSink partitionBySink,
             @Transient @Nullable ColumnTypes keyTypes,
             boolean isOrdered,
             int scanDirection,
             int orderByDirection,
-            boolean baseSupportsRandomAccess,
+            int framingMode,
+            long rowsLo,
+            char rowsLoUnit,
+            int rowsLoExprPos,
+            int rowsLoKindPos,
+            long rowsHi,
+            char rowsHiUnit,
+            int rowsHiExprPos,
+            int rowsHiKindPos,
+            int exclusionKind,
+            int exclusionKindPos,
+            int timestampIndex,
+            int timestampType,
+            boolean ignoreNulls,
+            int nullsDescPos
+    ) throws SqlException {
+        configureWindowContext(partitionByRecord != null, partitionByRecord, partitionBySink, keyTypes, isOrdered,
+                scanDirection, orderByDirection, framingMode, rowsLo, rowsLoUnit, rowsLoExprPos, rowsLoKindPos, rowsHi,
+                rowsHiUnit, rowsHiExprPos, rowsHiKindPos, exclusionKind, exclusionKindPos, timestampIndex, timestampType,
+                ignoreNulls, nullsDescPos);
+    }
+
+    /**
+     * Configures the window of a window function, see {@link WindowContext#isPartitioned()}: binding passes no
+     * partition record or sink, generation passes both for a partitioned window.
+     */
+    void configureWindowContext(
+            boolean isPartitioned,
+            @Nullable VirtualRecord partitionByRecord,
+            @Nullable RecordSink partitionBySink,
+            @Transient @Nullable ColumnTypes keyTypes,
+            boolean isOrdered,
+            int scanDirection,
+            int orderByDirection,
             int framingMode,
             long rowsLo,
             char rowsLoUnit,
@@ -107,6 +159,16 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
             boolean ignoreNulls,
             int nullsDescPos
     ) throws SqlException;
+
+    /**
+     * Configures the window of every row, which no partition, order or frame narrows: a RANGE frame from the first row
+     * to the last that excludes no row, over rows in no particular order and without a designated timestamp.
+     */
+    default void configureWindowOverEveryRow() throws SqlException {
+        configureWindowContext(null, null, null, false, RecordCursorFactory.SCAN_DIRECTION_OTHER, -1,
+                WindowExpression.FRAMING_RANGE, Long.MIN_VALUE, (char) 0, 0, 0, Long.MAX_VALUE, (char) 0, 0, 0,
+                WindowExpression.EXCLUDE_NO_OTHERS, 0, -1, ColumnType.UNDEFINED, false, 0);
+    }
 
     default void containsSecret(boolean b) {
     }
@@ -140,6 +202,13 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     Decimal64 getDecimal64();
 
+    /**
+     * Returns the resources of the execution that runs on this context, or null when none runs.
+     */
+    default @Nullable SqlExecutionResources getExecutionResources() {
+        return null;
+    }
+
     default @Nullable ExecutionState getExecutionState() {
         return null;
     }
@@ -155,6 +224,16 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     int getJitMode();
+
+    /**
+     * Returns the compile of a live view's SELECT that this context runs, which the code that starts the compile sets
+     * through {@link #setLiveViewCompileMode}, or {@link LiveViewCompileMode#NONE} outside such a compile. It is the kind
+     * of the compile, which the kind of the context bounds, see {@link #isLiveViewRefresh()}: the refresh context runs
+     * only {@link LiveViewCompileMode#REFRESH} compiles, and any other context runs every other kind.
+     */
+    default LiveViewCompileMode getLiveViewCompileMode() {
+        return LiveViewCompileMode.NONE;
+    }
 
     /**
      * Returns the tracker bound to the currently active workload, or
@@ -206,14 +285,44 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         return -1;
     }
 
+    /**
+     * Returns the variables the client declared outside the text of the statement it sent, or
+     * {@code null} for none: the assignments of a DECLARE block, without the DECLARE keyword,
+     * such as {@code @from := '2026-01-01', @to := dateadd('d', 1, @from)}. A text without an
+     * assignment declares none as well: an empty one, which the HTTP endpoints pass for a request
+     * without variables, or one of blanks and comments alone. The parser reads them as a DECLARE
+     * block that opens the text {@link #getQueryVariablesSqlText()} returns, when that text is a
+     * statement that reads them: a query, or an INSERT of a query's rows. It never reads them in
+     * another text it parses with this context.
+     * <p>
+     * The parser reads them at {@link SqlParser#QUERY_VARIABLES_POSITION}, which no other text
+     * reaches, so an error in them, however late the compile or the cursor reports it, has a
+     * position at or past it, and every other error a position before it.
+     */
+    default @Nullable CharSequence getQueryVariables() {
+        return null;
+    }
+
+    /**
+     * Returns the text of the statement the client sent {@link #getQueryVariables()} with, or
+     * {@code null} when that returns {@code null}.
+     */
+    default @Nullable CharSequence getQueryVariablesSqlText() {
+        return null;
+    }
+
     Rnd getRandom();
 
     default TableReader getReader(TableToken tableToken, long version) {
-        return getCairoEngine().getReader(tableToken, version, this.getReaderPoolSupervisor());
+        final TableReader reader = getCairoEngine().getReader(tableToken, version, this.getReaderPoolSupervisor());
+        reader.setMemoryTracker(getMemoryTracker());
+        return reader;
     }
 
     default TableReader getReader(TableToken tableToken) {
-        return getCairoEngine().getReader(tableToken, this.getReaderPoolSupervisor());
+        final TableReader reader = getCairoEngine().getReader(tableToken, this.getReaderPoolSupervisor());
+        reader.setMemoryTracker(getMemoryTracker());
+        return reader;
     }
 
     /**
@@ -227,6 +336,16 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     long getRequestFd();
+
+    /**
+     * Returns the variables the client sent with the request this context runs, or {@code null}
+     * for none, for the log lines that show the statements it runs. Unlike
+     * {@link #getQueryVariables()}, they last for the whole request, and the parser never reads
+     * them.
+     */
+    default @Nullable CharSequence getRequestVariables() {
+        return null;
+    }
 
     @NotNull
     SecurityContext getSecurityContext();
@@ -265,10 +384,6 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         return getCairoEngine().getTableTokenIfExists(tableName);
     }
 
-    default TableToken getTableTokenIfExists(CharSequence tableName, int lo, int hi) {
-        return getCairoEngine().getTableTokenIfExists(tableName, lo, hi);
-    }
-
     /**
      * Returns the token of the table, view, materialized view or live view of the given name, or null
      * when there is no such object or the principal may not see it, see
@@ -285,6 +400,17 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     WindowContext getWindowContext();
 
     int hasInterval();
+
+    /**
+     * In view-SQL compile mode ({@link #isViewSqlCompile()}), returns what the parser found in the materialized
+     * view SQL it parsed last: true when some select model of the SQL's own text relies on a generated column
+     * name, so the SQL does not name its columns, see {@link #setViewSqlGeneratedColumnNames(boolean)}. Refresh
+     * then copies the query's columns into the view's columns by position, as before name mapping existed.
+     * Returns true until the parser reports, which is the positional copy that is safe for every view.
+     */
+    default boolean hasViewSqlGeneratedColumnNames() {
+        return true;
+    }
 
     void initNow();
 
@@ -313,21 +439,76 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         return true;
     }
 
-    // Returns true when the current compile is the CREATE-time or refresh-time
-    // compile of a live view's SELECT. Compile-time switch that lets window
-    // function factories opt into live-view-only machinery (e.g. the
-    // tombstone value-layout slot that drives anchor-driven compaction)
-    // and lets WhereClauseParser suppress indexed-symbol key
-    // extraction so the planner falls back to a plain FilteredRecordCursorFactory
-    // shape that the incremental refresh path can handle.
+    default CharSequence getExpiryMaterializingViewName() {
+        return null;
+    }
+
+    // The one table this compilation reads without its EXPIRE ROWS policy, while every other table follows
+    // getExpiryReadPolicy(). ALTER ... SET EXPIRE ROWS names the view while its compile probe runs, so the
+    // probe reads the view the way a read sees it once the new policy replaces the current one.
+    default @Nullable TableToken getExpiryRawReadTable() {
+        return null;
+    }
+
+    default ExpiryReadPolicy getExpiryReadPolicy() {
+        return isExpiryReadFilterEnabled() ? ExpiryReadPolicy.FILTER : ExpiryReadPolicy.RAW;
+    }
+
+    default ExpiryReadPolicy getExpiryReadPolicy(TableToken tableToken) {
+        return isExpiryReadFilterEnabled(tableToken) ? ExpiryReadPolicy.FILTER : ExpiryReadPolicy.RAW;
+    }
+
+    // Compatibility accessors for contexts that only distinguish filtered and raw reads. Materializing
+    // compilation must use getExpiryReadPolicy(TableToken), where REJECT is distinct from RAW.
+    boolean isExpiryReadFilterEnabled();
+
+    // Per-table refinement of {@link #isExpiryReadFilterEnabled()}: whether the read-time row-expiry
+    // filter applies to reads of THIS table in the current compilation. Follows the global flag by
+    // default; the mat-view refresh context overrides it to keep the filter on every table except the
+    // base, so a policied view referenced as a JOIN table is read filtered during refresh, exactly as
+    // any query reads it.
+    default boolean isExpiryReadFilterEnabled(TableToken tableToken) {
+        return isExpiryReadFilterEnabled();
+    }
+
+    // Returns true when the current compile is the one CairoEngine.createLiveView makes of the SELECT
+    // a CREATE LIVE VIEW stores, see LiveViewCompileMode.CREATE.
+    default boolean isLiveViewCreateCompile() {
+        return getLiveViewCompileMode() == LiveViewCompileMode.CREATE;
+    }
+
+    // Returns true when the current compile plans the SELECT a CREATE LIVE VIEW statement defines: the
+    // compile CREATE makes of it, or the one EXPLAIN CREATE LIVE VIEW makes. Both apply the rules on
+    // the window calls of the SELECT and on the shape of its plan; a refresh compiles what CREATE
+    // accepted.
+    default boolean isLiveViewDefinitionCompile() {
+        final LiveViewCompileMode mode = getLiveViewCompileMode();
+        return mode == LiveViewCompileMode.CREATE || mode == LiveViewCompileMode.EXPLAIN;
+    }
+
+    // Returns true when the current compile is any compile of a live view's SELECT, see
+    // LiveViewCompileMode. Compile-time switch that lets window function factories opt into
+    // live-view-only machinery (e.g. the tombstone value-layout slot that drives anchor-driven
+    // compaction) and lets the planner suppress indexed-symbol key extraction so the planner
+    // falls back to a plain FilteredRecordCursorFactory shape that the incremental refresh path
+    // can handle.
     default boolean isLiveViewCompile() {
+        return getLiveViewCompileMode() != LiveViewCompileMode.NONE;
+    }
+
+    // Returns true for the context the refresh of a live view compiles and runs the view's SELECT on: the
+    // kind of the context, fixed for its life, where getLiveViewCompileMode() is the kind of the compile
+    // it runs, REFRESH and no other. The refresh compiles the SQL that CREATE accepted, with no caller to
+    // authorize: a catalogue function written in that SQL needs no SYSTEM ADMIN here, see
+    // SqlExecutionRequirements.DISCLOSES_OBJECTS.
+    default boolean isLiveViewRefresh() {
         return false;
     }
 
-    // The refresh of a live view compiles the SQL that CREATE accepted, with no caller to authorize:
-    // a catalogue function written in that SQL needs no SYSTEM ADMIN here, see
-    // SqlExecutionRequirements.DISCLOSES_OBJECTS.
-    default boolean isLiveViewRefresh() {
+    // Returns true while CREATE MATERIALIZED VIEW binds its SELECT. FunctionResolver then defers the checks of the
+    // functions the view may not store, which the compiler decides once binding finished, see
+    // SqlExecutionRequirements.checkDeferred().
+    default boolean isMatViewCompile() {
         return false;
     }
 
@@ -345,10 +526,12 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     /**
      * Returns true while a statement opens a cursor only to check a SELECT, not to hand anyone its
-     * rows: {@code CREATE VIEW} derives the view's column types from it, and
-     * {@code CREATE MATERIALIZED VIEW} and {@code ALTER VIEW} validate their SELECT with it. No
-     * principal is reading data through such a cursor, so view auditing skips it: an audit row for
-     * it would assert an access to rows that nobody asked for.
+     * rows: {@code CREATE MATERIALIZED VIEW} validates its SELECT with it, a row-expiry policy of a
+     * materialized view is checked against the view with it, and a WAL {@code UPDATE} checks the values
+     * of its statement with it before the WAL records the statement. {@code CREATE VIEW} and
+     * {@code ALTER VIEW} open no cursor of their SELECT. No principal is reading data through such a
+     * cursor, so view auditing skips it: an audit row for it would assert an access to rows that nobody
+     * asked for.
      */
     default boolean isMetadataProbe() {
         return false;
@@ -382,7 +565,7 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     /**
      * A table-name function or a SHOW statement in a view reads the object it names through that
      * view, not as the caller, when the view's definition names the object, see
-     * {@link TableFunctionView#isDependency(TableToken)}. Any other object, such as one a caller
+     * {@link TableFunctionView#isDependency(TableToken, CairoEngine)}. Any other object, such as one a caller
      * substitutes through an OVERRIDABLE variable of the view, is read as the caller. Recheck the
      * view's identity, definition and SELECT grant when the cursor opens: a cached cursor may outlive
      * a revoke, a replacement or a drop and recreation under the same name. A view that changed since
@@ -417,7 +600,7 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
      * missing, or fail a PostgreSQL Parse, which does not recompile.
      */
     default boolean isTableFunctionVisibleAtCompile(TableToken tableToken, TableFunctionView view) {
-        if (view == null || !view.isDependency(tableToken)) {
+        if (view == null || !view.isDependency(tableToken, getCairoEngine())) {
             return getSecurityContext().isTableVisible(tableToken);
         }
         final ViewDefinition viewDefinition = view.definition();
@@ -431,16 +614,19 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     /**
      * Returns whether a factory may keep the plan choices that its compile took from the tables'
      * row counts after the tables change size. A context that runs a factory which no holder
-     * compiles again, such as a queued export, tolerates the change: a fused GROUP BY over a hash
-     * join then keeps its compile-time build side and key table presizing, which cost memory and
-     * never change the rows, instead of throwing {@link TableReferenceOutOfDateException} to ask
-     * for a recompile. A RIGHT join that took the fused plan while the table before it held no
-     * more rows than the table after it therefore keeps building the table before it, however
-     * large that table grows.
+     * compiles again tolerates the change: a fused GROUP BY over a hash join then keeps its
+     * compile-time build side and key table presizing, which cost memory and never change the
+     * rows, instead of throwing {@link TableReferenceOutOfDateException} to ask for a recompile.
+     * A RIGHT join that took the fused plan while the table before it held no more rows than the
+     * table after it therefore keeps building the table before it, however large that table
+     * grows. A light hash join asks for no recompile: it picks the input to hash again at each
+     * cursor open.
      */
     default boolean isTableRowCountChangeTolerated() {
         return false;
     }
+
+    boolean isStreamGroupByEnabled();
 
     boolean isTimestampRequired();
 
@@ -449,6 +635,31 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     boolean isValidationOnly();
+
+    /**
+     * Whether the current compile derives an ordinary view's metadata, at CREATE, ALTER or
+     * recompilation. PIVOT IN subqueries execute now and must also work without the caller later.
+     */
+    default boolean isViewCompile() {
+        return false;
+    }
+
+    /**
+     * Whether this compile is inside a PIVOT IN subquery that derives an ordinary view's metadata.
+     * Unlike the rest of the view's SELECT, its functions execute during detached recompilation.
+     */
+    default boolean isViewMetadataSubquery() {
+        return false;
+    }
+
+    /**
+     * Returns true while the context compiles a materialized view's own SQL, as refresh does. In this mode the
+     * parser checks whether the SQL names its columns and reports it through
+     * {@link #setViewSqlGeneratedColumnNames(boolean)}.
+     */
+    default boolean isViewSqlCompile() {
+        return false;
+    }
 
     boolean isWalApplication();
 
@@ -459,10 +670,11 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         return 0;
     }
 
-    // This method is used to override intrinsic values in the query execution context
-    // Its initial usage is in the materialized view refresh
-    // where the queried timestamp of the base table is limited to the range affected since last refresh
-    default void overrideWhereIntrinsics(TableToken tableToken, IntrinsicModel intrinsicModel, int timestampType) {
+    /**
+     * Overrides the extracted designated-timestamp intervals of a scan. Materialized view refresh
+     * uses it to limit the base table scan to the range affected since the last refresh.
+     */
+    default void overrideWhereIntervals(TableToken tableToken, RuntimeIntervalModelBuilder intervals, int timestampType) {
     }
 
     RuntimeIntrinsicIntervalModel peekIntervalModel();
@@ -489,6 +701,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
      */
     void pushWindowContext();
 
+    default void registerPageFrameSequence(PageFrameSequence<?> frameSequence) {
+    }
+
     void reset();
 
     default void restoreCancelledFlag(
@@ -508,6 +723,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     void restoreToDefaultPageFrameSizes();
 
+    default void setAllowBareNoArgFunctionCalls(boolean value) {
+    }
+
     void setAllowNonDeterministicFunction(boolean value);
 
     void setCacheHit(boolean value);
@@ -526,6 +744,20 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     void setCloneSymbolTables(boolean cloneSymbolTables);
 
+    // A context without per-table read policies ignores this and reads every table under
+    // getExpiryReadPolicy().
+    default void setExpiryRawReadTable(@Nullable TableToken tableToken) {
+    }
+
+    void setExpiryReadFilterEnabled(boolean enabled);
+
+    default void setExpiryReadPolicy(ExpiryReadPolicy policy, @Nullable CharSequence materializingViewName) {
+        if (policy == ExpiryReadPolicy.REJECT) {
+            throw new UnsupportedOperationException("this SQL execution context cannot enter expiry REJECT mode");
+        }
+        setExpiryReadFilterEnabled(policy == ExpiryReadPolicy.FILTER);
+    }
+
     void setIntervalFunctionType(int intervalType);
 
     default void setIntervalPlanGeneration(long generation) {
@@ -533,7 +765,13 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     void setJitMode(int jitMode);
 
-    default void setLiveViewCompile(boolean value) {
+    default void setLiveViewCompileMode(LiveViewCompileMode mode) {
+    }
+
+    default void setExecutionResources(@Nullable SqlExecutionResources resources) {
+    }
+
+    default void setMatViewCompile(boolean value) {
     }
 
     /**
@@ -602,7 +840,40 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         }
     }
 
+    void setStreamGroupByEnabled(boolean isEnabled);
+
+    // For a materialized view refresh, the compiler reports whether the SELECT it has just parsed has a wildcard
+    // in its top-level select list, before binding expands it. The refresh compares the query's column
+    // names with the view's only then: without a wildcard the query text fixes what every column computes, and
+    // the names can differ only in how the alias rules in effect name unaliased columns.
+    default void setTopLevelProjectionWildcard(boolean hasTopLevelProjectionWildcard) {
+    }
+
     void setUseSimpleCircuitBreaker(boolean value);
+
+    default void setViewCompile(boolean value) {
+    }
+
+    default void setViewMetadataSubquery(boolean value) {
+    }
+
+    /**
+     * Turns view-SQL compile mode on or off, see {@link #isViewSqlCompile()}. A context whose mode is fixed
+     * ignores the call.
+     */
+    default void setViewSqlCompile(boolean isViewSqlCompile) {
+    }
+
+    /**
+     * The parser reports here, in view-SQL compile mode, whether the materialized view SQL it has just parsed
+     * relies on generated column names: a select model of the SQL's own text has a column without an explicit
+     * alias that is not a wildcard or a plain column reference named after its column, or a reference to a column
+     * whose name is longer than 64 characters, the default generated name size. Generated names change
+     * with the server version and the {@code cairo.sql.column.alias.*} settings, so refresh maps such a view's
+     * columns by position instead of by name.
+     */
+    default void setViewSqlGeneratedColumnNames(boolean hasViewSqlGeneratedColumnNames) {
+    }
 
     default boolean shouldLogSql() {
         return true;
@@ -614,17 +885,43 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     default void toSink(@NotNull CharSink<?> sink) {
     }
 
-    // the view definition, as of the compile, that a table-name function or SHOW statement reads through
-    record TableFunctionView(ViewDefinition definition) {
+    default void unregisterPageFrameSequence(PageFrameSequence<?> frameSequence) {
+    }
+
+    /**
+     * The view definition, as of the compile, that a table-name function, a SHOW statement or a scan reads through.
+     *
+     * @param definition          the definition the parser expanded the view from
+     * @param isReadOverridden    whether a value reaches an OVERRIDABLE variable of the view, or of a view it reads,
+     *                            from the declarations in effect where the view is read, those of the statement or of a
+     *                            view whose text reads it, or from the body of a view it reads. A scan that reads
+     *                            its table through the view then takes only the columns the view lends to every read,
+     *                            those its dependencies list without {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX},
+     *                            and those the views below it that the value reaches lend every read, of the views the
+     *                            principal may read, see {@link io.questdb.cairo.TableReadAuthorizer}
+     * @param isOwnReadOverridden whether such a value reaches a variable the body of the view itself reads, so no view
+     *                            below it lends its columns to the read, see
+     *                            {@link io.questdb.cairo.view.ViewRead#getLenders()}
+     */
+    record TableFunctionView(ViewDefinition definition, boolean isReadOverridden, boolean isOwnReadOverridden) {
 
         /**
-         * Returns whether the view's definition names the object, i.e. whether CREATE VIEW or ALTER
-         * VIEW recorded it among the dependencies of the view, the tables it reads and the arguments of
-         * its table-name functions. The view lends its authority to those objects only: an object a
-         * caller substitutes into the view, e.g. through an OVERRIDABLE variable, is read as the caller.
+         * A view whose read counts every value that reaches it as one its own body reads.
          */
-        public boolean isDependency(TableToken tableToken) {
-            return definition.getDependencies().contains(tableToken.getTableName());
+        public TableFunctionView(ViewDefinition definition, boolean isReadOverridden) {
+            this(definition, isReadOverridden, isReadOverridden);
+        }
+
+        /**
+         * Returns whether the view's definition names the object, directly or through the views it reads as
+         * they are defined now, i.e. whether CREATE VIEW or ALTER VIEW recorded it among the dependencies of
+         * the view or of a view it reads, the tables they read and the arguments of their table-name
+         * functions, see {@link io.questdb.cairo.view.ViewGraph#readsTable}. The view lends its authority to
+         * those objects only: an object a caller substitutes into the view, e.g. through an OVERRIDABLE
+         * variable, is read as the caller.
+         */
+        public boolean isDependency(TableToken tableToken, CairoEngine engine) {
+            return engine.getViewGraph().readsTable(engine, definition, tableToken.getTableName());
         }
     }
 }

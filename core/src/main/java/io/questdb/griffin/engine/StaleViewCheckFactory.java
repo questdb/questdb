@@ -43,18 +43,24 @@ import io.questdb.std.Transient;
 public class StaleViewCheckFactory implements RecordCursorFactory {
     private final RecordCursorFactory base;
     private final CairoEngine engine;
-    private final TableToken[] viewTokens;
-    private final long[] viewTxns;
+    // the definitions of the views the plan expanded, which the view graph owns and never changes
+    private final ObjList<ViewDefinition> views;
 
     public StaleViewCheckFactory(RecordCursorFactory base, ObjList<ViewDefinition> views, CairoEngine engine) {
         this.base = base;
-        this.viewTokens = new TableToken[views.size()];
-        this.viewTxns = new long[views.size()];
-        for (int i = 0; i < views.size(); i++) {
-            this.viewTokens[i] = views.getQuick(i).getViewToken();
-            this.viewTxns[i] = views.getQuick(i).getSeqTxn();
-        }
+        this.views = new ObjList<>(views);
         this.engine = engine;
+    }
+
+    /**
+     * Throws {@link io.questdb.cairo.sql.TableReferenceOutOfDateException} when a view of {@code views}, the views a plan
+     * expanded, has changed since the plan expanded it, so the caller compiles the plan again.
+     */
+    public static void verifyViews(CairoEngine engine, ObjList<ViewDefinition> views) {
+        for (int i = 0, n = views.size(); i < n; i++) {
+            final ViewDefinition view = views.getQuick(i);
+            engine.verifyViewToken(view.getViewToken(), view.getSeqTxn());
+        }
     }
 
     @Override
@@ -97,7 +103,7 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
         // Consult the breaker once at open, so a view read whose base cursor is served from a cached
         // result (and therefore performs no per-frame checks) still observes cancellation.
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-        verifyViews();
+        verifyViews(engine, views);
         return base.getCursor(executionContext);
     }
 
@@ -112,7 +118,7 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
         // so a view redefined since the plan compiled has to be caught here too. Otherwise the
         // plan keeps serving the old body, and whatever the new definition compiles in, such as
         // Enterprise's audit of a view re-created WITH AUDIT, never reaches it.
-        verifyViews();
+        verifyViews(engine, views);
         return base.getPageFrameCursor(executionContext, order);
     }
 
@@ -127,8 +133,27 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
     }
 
     @Override
+    public boolean hasParquetConvertedColumns(SqlExecutionContext executionContext) {
+        // Must delegate to the immediate base: the default asks getBaseFactory(), which skips
+        // this wrapper's own base. A Parquet export would then miss a column whose type changed
+        // after its Parquet partition was written, and hand the encoder the old layout.
+        return base.hasParquetConvertedColumns(executionContext);
+    }
+
+    @Override
+    public boolean hasTableScanTimestamp() {
+        // Must delegate to the immediate base, see hasParquetConvertedColumns().
+        return base.hasTableScanTimestamp();
+    }
+
+    @Override
     public boolean implementsLimit() {
         return base.implementsLimit();
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
     }
 
     @Override
@@ -158,6 +183,11 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
     }
 
     @Override
+    public boolean supportsReversePageFrameScan() {
+        return base.supportsReversePageFrameScan();
+    }
+
+    @Override
     public boolean supportsUpdateRowId(TableToken tableName) {
         return base.supportsUpdateRowId(tableName);
     }
@@ -172,9 +202,9 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
         return base.usesCompiledFilter();
     }
 
-    private void verifyViews() {
-        for (int i = 0, n = viewTokens.length; i < n; i++) {
-            engine.verifyViewToken(viewTokens[i], viewTxns[i]);
-        }
+    @Override
+    public boolean usesExternalDataSource() {
+        // Must delegate to the immediate base, see hasParquetConvertedColumns().
+        return base.usesExternalDataSource();
     }
 }

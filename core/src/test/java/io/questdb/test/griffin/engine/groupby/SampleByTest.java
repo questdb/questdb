@@ -25,37 +25,54 @@
 package io.questdb.test.griffin.engine.groupby;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SingleSymbolFilter;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.engine.functions.columns.IntColumn;
+import io.questdb.griffin.engine.functions.columns.LongColumn;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.functions.groupby.SumLongGroupByFunction;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
+import io.questdb.griffin.engine.groupby.SampleByFillNoneNotKeyedRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.SampleByFillNoneRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.SampleByFirstLastRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.SampleByInterpolateRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.SimpleTimestampSampler;
-import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.QueryColumn;
+import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -64,7 +81,9 @@ import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cutlass.text.SqlExecutionContextStub;
 import io.questdb.test.mp.TestWorkerPool;
@@ -76,6 +95,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.text.SimpleDateFormat;
+import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.TimeZone;
 import java.util.concurrent.CyclicBarrier;
@@ -110,8 +130,8 @@ public class SampleByTest extends AbstractCairoTest {
     // 03:00 CEST becomes 02:00 CET. Before it: S3 101.0 at 22:09Z, S4 102.0 at 22:46Z, S0 103.0 at
     // 23:23Z, S1 104.0 at 00:00Z and S2 105.0 at 00:37Z. After it: S3 106.0 at 01:14Z (02:14 CET),
     // S4 100.0 at 01:51Z (02:51 CET), S0 101.0 at 02:28Z and S1 102.0 at 03:05Z. Key k groups S1 and S3
-    // as A and the other symbols as B. The sub-query keeps SAMPLE BY on its cursors, which merge the
-    // repeated hour 02:00 CET into the bucket of 02:00 CEST, at 00:00Z.
+    // as A and the other symbols as B. The sub-query keeps SAMPLE BY on its cursors, which split the
+    // repeated hour into the UTC buckets at 00:00Z and 01:00Z, as the GROUP BY path does.
     private static final String DST_FALL_BACK_ROWS = """
             (
                 SELECT ts, sym, CASE WHEN sym IN ('S1', 'S3') THEN 'A' ELSE 'B' END k, price, price::VARCHAR v
@@ -215,6 +235,41 @@ public class SampleByTest extends AbstractCairoTest {
             "WITH maxUncommittedRows=500000, o3MaxLag=600000000us;";
 
     @Test
+    public void testSampleByInterpolateNestedSampleBySubquery() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'a', 10.0),
+                        ('2024-01-01T00:30:00.000000Z', 'a', 20.0),
+                        ('2024-01-01T02:00:00.000000Z', 'a', 50.0)
+                    """);
+            execute("CREATE TABLE s (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO s VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'a', 2.0),
+                        ('2024-01-01T02:00:00.000000Z', 'a', 6.0)
+                    """);
+            assertQuery("""
+                    SELECT ts, k,
+                           sum(CASE WHEN k IN (SELECT k FROM (SELECT ts, k, avg(v) AS sv FROM s SAMPLE BY 1h FILL(LINEAR))) THEN v + 2.0 ELSE 0.0 END) AS total
+                    FROM t
+                    WHERE v > 0
+                    SAMPLE BY 1h FILL(LINEAR)
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tk\ttotal
+                            2024-01-01T00:00:00.000000Z\ta\t34.0
+                            2024-01-01T01:00:00.000000Z\ta\t43.0
+                            2024-01-01T02:00:00.000000Z\ta\t52.0
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByKeyOnQuoteProtectedAlias() throws Exception {
         // A SAMPLE BY key that is a compiler-protected alias (dotted or operator token), referenced
         // through the qualified subquery form, must resolve and surface a clean column name.
@@ -227,6 +282,38 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("SELECT sub.\"a.b\", sum(v) FROM (SELECT ts, g AS \"a.b\", v FROM t) sub SAMPLE BY 1h ORDER BY 1")
                     .noLeakCheck()
                     .returns("a.b\tsum\n1\t30.0\n2\t30.0\n");
+        });
+    }
+
+    @Test
+    public void testSampleByTimestampUnderAnyName() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sbn_t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO sbn_t VALUES ('2024-01-01T00:00:00Z', 1), ('2024-01-01T00:00:01Z', 2)");
+            execute("CREATE TABLE sbn_v (ts TIMESTAMP, y INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO sbn_v VALUES ('2023-12-31T00:00:00Z', 10)");
+            final String[] sources = {
+                    "sbn_t a ASOF JOIN sbn_v b",
+                    "sbn_t \"\"\"a\"\"\" ASOF JOIN sbn_v b",
+                    "sbn_t \"a\"\"b\" ASOF JOIN sbn_v b",
+                    "sbn_t \"a.b\" ASOF JOIN sbn_v b",
+                    "sbn_t \"Select\" ASOF JOIN sbn_v b",
+                    "(SELECT * FROM sbn_t) \"a\"\"b\"",
+                    "(SELECT ts \"t.s\", x FROM sbn_t) a ASOF JOIN sbn_v b",
+                    "(SELECT ts \"t.s\", x FROM sbn_t) a",
+            };
+            for (String source : sources) {
+                assertQuery("SELECT count() c FROM " + source + " SAMPLE BY 1d")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("c\n2\n");
+                assertQuery("SELECT count() c FROM " + source + " SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-03' FILL(0)")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("c\n2\n0\n");
+            }
         });
     }
 
@@ -264,6 +351,23 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBadTimezoneFailsBeforeOffset() throws Exception {
+        // TIME ZONE binds before WITH OFFSET, whatever the source and the stride.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            for (String source : new String[]{"x", "(SELECT i, ts FROM x WHERE i > 0)"}) {
+                for (String stride : new String[]{"1h", "1d"}) {
+                    for (String offset : new String[]{"", " WITH OFFSET rnd_str('00:10', '00:20')"}) {
+                        final String query = "SELECT count(), ts FROM " + source + " SAMPLE BY " + stride
+                                + " ALIGN TO CALENDAR TIME ZONE 'Invalid/TZ'" + offset;
+                        assertExceptionNoLeakCheck(query, query.indexOf("'Invalid/TZ'"), "invalid timezone: Invalid/TZ");
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testBadTimezoneSubDayNoFrom() throws Exception {
         // Sub-day stride + timezone without FROM: the timezone is passed to
         // timestamp_floor_utc which validates it in AbstractTimestampFloorFromOffsetFunctionFactory.
@@ -275,20 +379,13 @@ public class SampleByTest extends AbstractCairoTest {
     @Test
     public void testBadTimezoneSubDayNoFromSubQuery() throws Exception {
         // Sub-day stride + timezone without FROM or TO over a sub-query, which keeps the statement on
-        // the SAMPLE BY cursor. Code generation reads the timezone only to convert FROM and TO, so the
-        // statement compiles, and the cursor rejects the timezone when it opens, even with no rows.
+        // the SAMPLE BY cursor. Binding validates a constant timezone, so the statement fails to compile
+        // at the timezone, even with no rows.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            try (RecordCursorFactory factory = select(
-                    "SELECT count(), ts FROM (SELECT i, ts FROM x WHERE i > 0) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Invalid/TZ'"
-            )) {
-                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
-                    Assert.fail();
-                } catch (SqlException e) {
-                    Assert.assertEquals(99, e.getPosition());
-                    TestUtils.assertContains(e.getFlyweightMessage(), "invalid timezone: Invalid/TZ");
-                }
-            }
+            assertQuery("SELECT count(), ts FROM (SELECT i, ts FROM x WHERE i > 0) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Invalid/TZ'")
+                    .noLeakCheck()
+                    .fails(99, "invalid timezone: Invalid/TZ");
         });
     }
 
@@ -298,7 +395,7 @@ public class SampleByTest extends AbstractCairoTest {
         // to_utc(FROM, tz), which validates the timezone BEFORE the code
         // generator's catch(NumericException) block at SqlCodeGenerator:6813.
         //
-        // The catch(NumericException) in SqlCodeGenerator.generateSampleBy()
+        // The catch(NumericException) in SampleByFactoryGenerator.generateSampleBy()
         // is dead code because timestampDriver.getTimezoneRules() wraps
         // NumericException in CairoException. If it were the only validation,
         // this test would get CairoException (position=0) instead of
@@ -340,18 +437,14 @@ public class SampleByTest extends AbstractCairoTest {
                     "FROM trades " +
                     "SAMPLE BY 1h")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tsymbol\tswitch
                             1970-01-03T00:00:00.000000Z\tBTC-USD\t101.0
-                            1970-01-03T00:00:00.000000Z\tETH-USD\t202.0
-                            1970-01-03T01:00:00.000000Z\tBTC-USD\t103.0
-                            1970-01-03T01:00:00.000000Z\tETH-USD\t204.0
-                            1970-01-03T02:00:00.000000Z\tBTC-USD\t105.0
-                            1970-01-03T02:00:00.000000Z\tETH-USD\t206.0
-                            1970-01-03T03:00:00.000000Z\tBTC-USD\t107.0
-                            1970-01-03T03:00:00.000000Z\tETH-USD\t208.0
+                            1970-01-03T00:00:00.000000Z\tETH-USD\t204.0
+                            1970-01-03T01:00:00.000000Z\tBTC-USD\t105.0
+                            1970-01-03T01:00:00.000000Z\tETH-USD\t208.0
                             """);
 
             // Same query, but with additionally SELECTed aggregates
@@ -366,18 +459,14 @@ public class SampleByTest extends AbstractCairoTest {
                     "FROM trades " +
                     "SAMPLE BY 1h ALIGN TO CALENDAR")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tsymbol\tfirst_price\tlast_price\tswitch
-                            1970-01-03T00:00:00.000000Z\tBTC-USD\t101.0\t102.0\t101.0
-                            1970-01-03T00:00:00.000000Z\tETH-USD\t201.0\t202.0\t202.0
-                            1970-01-03T01:00:00.000000Z\tBTC-USD\t103.0\t104.0\t103.0
-                            1970-01-03T01:00:00.000000Z\tETH-USD\t203.0\t204.0\t204.0
-                            1970-01-03T02:00:00.000000Z\tBTC-USD\t105.0\t106.0\t105.0
-                            1970-01-03T02:00:00.000000Z\tETH-USD\t205.0\t206.0\t206.0
-                            1970-01-03T03:00:00.000000Z\tBTC-USD\t107.0\t108.0\t107.0
-                            1970-01-03T03:00:00.000000Z\tETH-USD\t207.0\t208.0\t208.0
+                            1970-01-03T00:00:00.000000Z\tBTC-USD\t101.0\t104.0\t101.0
+                            1970-01-03T00:00:00.000000Z\tETH-USD\t201.0\t204.0\t204.0
+                            1970-01-03T01:00:00.000000Z\tBTC-USD\t105.0\t108.0\t105.0
+                            1970-01-03T01:00:00.000000Z\tETH-USD\t205.0\t208.0\t208.0
                             """);
         });
     }
@@ -539,8 +628,6 @@ public class SampleByTest extends AbstractCairoTest {
 
             // todo: return values for "prev" function are incorrect. This is a bug.
             // [nwoolmer] I think I've fixed this now, dirty state in SimpleMapValuePeeker
-            // Before the first row, the FILL(PREV) column shows NULL, as on the GROUP BY path, see
-            // testSampleFillValueNotKeyedFromBeforeFirstRow()
             assertQuery("""
                     select created, avg(latency) avg, last(latency) latency
                       from telem
@@ -1197,7 +1284,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .mutateWith("insert into x select * from (" +
                         "select" +
                         " rnd_float(0)*100 a," +
@@ -1507,7 +1594,7 @@ public class SampleByTest extends AbstractCairoTest {
                     "from (" +
                     "   select symbol, amount, price, timestamp_floor('5m', timestamp) as timestamp from trades" +
                     ")\n")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             symbol\tcolumn\tcolumn1
@@ -1520,24 +1607,24 @@ public class SampleByTest extends AbstractCairoTest {
 
             assertQuery("select symbol, sum(amount), timestamp_floor('1d', timestamp), last(timestamp) last_timestamp " +
                     "from trades\n")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             symbol\tsum\ttimestamp_floor\tlast_timestamp
-                            a\t0.6390492980774742\t2022-02-24T00:00:00.000000Z\t2022-02-24T00:03:00.000000Z
-                            c\t2.3759005540157383\t2022-02-24T00:00:00.000000Z\t2022-02-24T00:09:00.000000Z
                             b\t1.6749086742799453\t2022-02-24T00:00:00.000000Z\t2022-02-24T00:07:00.000000Z
+                            c\t2.3759005540157383\t2022-02-24T00:00:00.000000Z\t2022-02-24T00:09:00.000000Z
+                            a\t0.6390492980774742\t2022-02-24T00:00:00.000000Z\t2022-02-24T00:03:00.000000Z
                             """);
 
             assertQuery("select symbol, sum(amount), timestamp_floor('1d', timestamp) timestamp, last(timestamp) last_timestamp " +
                     "from trades\n")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             symbol\tsum\ttimestamp\tlast_timestamp
-                            a\t0.6390492980774742\t2022-02-24T00:00:00.000000Z\t2022-02-24T00:03:00.000000Z
-                            c\t2.3759005540157383\t2022-02-24T00:00:00.000000Z\t2022-02-24T00:09:00.000000Z
                             b\t1.6749086742799453\t2022-02-24T00:00:00.000000Z\t2022-02-24T00:07:00.000000Z
+                            c\t2.3759005540157383\t2022-02-24T00:00:00.000000Z\t2022-02-24T00:09:00.000000Z
+                            a\t0.6390492980774742\t2022-02-24T00:00:00.000000Z\t2022-02-24T00:03:00.000000Z
                             """);
         });
     }
@@ -1574,8 +1661,8 @@ public class SampleByTest extends AbstractCairoTest {
                 "from x " +
                 "where k > '1970-01-04' and s in ('a') " +
                 "sample by 1h")
+                .noRandomAccess()
                 .timestamp("k")
-                .expectSize()
                 .returns("""
                         k\ts\tlat\tlon
                         1970-01-04T00:00:00.000000Z\ta\t70.00560222114518\t168.04971262491318
@@ -1586,8 +1673,8 @@ public class SampleByTest extends AbstractCairoTest {
                 "from x " +
                 "where k > '1970-01-04' and s in ('a') " +
                 "sample by 1h align to calendar")
+                .noRandomAccess()
                 .timestamp("k")
-                .expectSize()
                 .returns("""
                         k\ts\tlat\tlon
                         1970-01-04T00:00:00.000000Z\ta\t70.00560222114518\t168.04971262491318
@@ -1616,8 +1703,8 @@ public class SampleByTest extends AbstractCairoTest {
                 "from xx " +
                 "where k in '1970-01-01T00:00:00.000000Z;30m;5h;10' and s in ('a')" +
                 "sample by 2h align to calendar")
+                .noRandomAccess()
                 .timestamp("k")
-                .expectSize()
                 .returns("k\ts\tlat\tlon\n");
     }
 
@@ -1739,9 +1826,7 @@ public class SampleByTest extends AbstractCairoTest {
                         timestamp_sequence(0, 10 * 60 * 1000000L) k
                         from
                         long_sequence(150)
-                        """,
-                true,
-                true
+                        """
         );
     }
 
@@ -1839,10 +1924,10 @@ public class SampleByTest extends AbstractCairoTest {
                 "from xx " +
                 "where k in '1970-01-01T00:00:00.000000Z;30m;5h;10' and s in ('a')" +
                 "sample by 2h align to calendar")
+                .noRandomAccess()
                 .ddl("create table xx (lat double, lon double, s symbol, k timestamp)" +
                         ", index(s capacity 256) timestamp(k) partition by DAY")
                 .timestamp("k")
-                .expectSize()
                 .returns("k\ts\tlat\tlon\n");
 
         assertSampleByIndexQuery(
@@ -1886,9 +1971,7 @@ public class SampleByTest extends AbstractCairoTest {
                         timestamp_sequence(0, 10 * 60 * 1000000L) k
                         from
                         long_sequence(150)
-                        """,
-                true,
-                true
+                        """
         );
 
         assertWithSymbolColumnTop(
@@ -1912,9 +1995,7 @@ public class SampleByTest extends AbstractCairoTest {
                         select k, s, first(lat) lat, last(lon) lon\s
                         from xx\s
                         where k > '1970-01-01' and s = null\s
-                        sample by 2h align to calendar""",
-                true,
-                true
+                        sample by 2h align to calendar"""
         );
     }
 
@@ -1938,8 +2019,8 @@ public class SampleByTest extends AbstractCairoTest {
                 "from xx " +
                 "where k in '1970-01-01T00:00:00.000000Z;30m;5h;10' and s in ('a')" +
                 "sample by 2h align to calendar")
+                .noRandomAccess()
                 .timestamp("k")
-                .expectSize()
                 .returns("k\ts\tlat\tlon\n");
     }
 
@@ -2021,9 +2102,7 @@ public class SampleByTest extends AbstractCairoTest {
                         timestamp_sequence(0, 10 * 60 * 1000000L) k
                         from
                         long_sequence(180)
-                        """,
-                true,
-                true
+                        """
         );
     }
 
@@ -2094,10 +2173,10 @@ public class SampleByTest extends AbstractCairoTest {
                 "from xx " +
                 "where k in '1970-01-01T00:00:00.000000Z;30m;5h;10' and s in ('a')" +
                 "sample by 2h align to calendar")
+                .noRandomAccess()
                 .ddl("create table xx (lat double, lon double, s symbol, k timestamp)" +
                         ", index(s capacity 256) timestamp(k) partition by DAY")
                 .timestamp("k")
-                .expectSize()
                 .returns("k\ts\tlat\tlon\n");
 
         assertSampleByIndexQuery(
@@ -2121,9 +2200,7 @@ public class SampleByTest extends AbstractCairoTest {
                         timestamp_sequence(0, 10 * 60 * 1000000L) k
                         from
                         long_sequence(180)
-                        """,
-                true,
-                true
+                        """
         );
 
         assertWithSymbolColumnTop(
@@ -2136,9 +2213,7 @@ public class SampleByTest extends AbstractCairoTest {
                 "select k, s, first(lat) lat, first(lon) lon " +
                         "from xx " +
                         "where k > '1970-01-01T21:00' and s = null " +
-                        "sample by 2h align to calendar",
-                true,
-                true
+                        "sample by 2h align to calendar"
         );
     }
 
@@ -2161,6 +2236,7 @@ public class SampleByTest extends AbstractCairoTest {
                 """;
 
         assertQuery(forceNoIndexQuery)
+                .noRandomAccess()
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -2172,12 +2248,11 @@ public class SampleByTest extends AbstractCairoTest {
                         "   long_sequence(100)" +
                         "),index(s) timestamp(k) partition by DAY")
                 .timestamp("k")
-                .expectSize()
                 .returns(expected);
 
         assertQuery(query)
+                .noRandomAccess()
                 .timestamp("k")
-                .expectSize()
                 .returns(expected);
     }
 
@@ -2319,6 +2394,7 @@ public class SampleByTest extends AbstractCairoTest {
                 "from x " +
                 "where s in ('a') " +
                 "sample by 1h align to calendar time zone 'Europe/Berlin')")
+                .noRandomAccess()
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -2329,7 +2405,6 @@ public class SampleByTest extends AbstractCairoTest {
                         "   from" +
                         "   long_sequence(100)" +
                         "), index(s) timestamp(k) partition by DAY")
-                .expectSize()
                 .returns("""
                         k\ts\tlat\tlon
                         2021-03-28T01:00:00.000000Z\ta\t144.77803379943109\t15.276535618609202
@@ -2347,6 +2422,7 @@ public class SampleByTest extends AbstractCairoTest {
                 "from x " +
                 "where s in ('a') " +
                 "sample by 1h align to calendar time zone 'Europe/Berlin')")
+                .noRandomAccess()
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -2357,7 +2433,6 @@ public class SampleByTest extends AbstractCairoTest {
                         "   from" +
                         "   long_sequence(100)" +
                         "), index(s) timestamp(k) partition by DAY")
-                .expectSize()
                 .returns("""
                         k\ts\tlat\tlon
                         2021-03-28T03:00:00.000000Z\ta\t144.77803379943109\tnull
@@ -2374,6 +2449,7 @@ public class SampleByTest extends AbstractCairoTest {
                 "from x " +
                 "where s in ('a') " +
                 "sample by 1h align to calendar time zone 'Europe/Berlin')")
+                .noRandomAccess()
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -2384,7 +2460,6 @@ public class SampleByTest extends AbstractCairoTest {
                         "   from" +
                         "   long_sequence(100)" +
                         "), index(s) timestamp(k) partition by DAY")
-                .expectSize()
                 .returns("""
                         k\ts\tlat\tlon
                         2021-03-28T03:00:00.000000Z\ta\t144.77803379943109\t15.276535618609202
@@ -2402,6 +2477,7 @@ public class SampleByTest extends AbstractCairoTest {
                 "from x " +
                 "where s in ('a') " +
                 "sample by 1h align to calendar time zone 'Europe/Berlin'")
+                .noRandomAccess()
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -2413,7 +2489,6 @@ public class SampleByTest extends AbstractCairoTest {
                         "   long_sequence(100)" +
                         "), index(s) timestamp(k) partition by DAY")
                 .timestamp("k")
-                .expectSize()
                 .returns("""
                         k\ts\tlat\tlon
                         2021-03-27T23:00:00.000000Z\ta\t142.30215575416736\t167.4566019970139
@@ -2481,9 +2556,7 @@ public class SampleByTest extends AbstractCairoTest {
                         "   timestamp_sequence('2021-03-26T20:30:00.00000Z', 13 * 60 * 1000000L) k" +
                         "   from" +
                         "   long_sequence(1000)" +
-                        "),index(s) timestamp(k)",
-                true,
-                true
+                        "),index(s) timestamp(k)"
         );
     }
 
@@ -2769,9 +2842,7 @@ public class SampleByTest extends AbstractCairoTest {
                         "   timestamp_sequence('2021-03-26T20:30:00.00000Z', 13 * 60 * 1000000L) k" +
                         "   from" +
                         "   long_sequence(1000)" +
-                        "),index(s) timestamp(k)",
-                true,
-                true
+                        "),index(s) timestamp(k)"
         );
     }
 
@@ -2834,9 +2905,7 @@ public class SampleByTest extends AbstractCairoTest {
                         "   timestamp_sequence('2020-10-23 20:30:00.00000Z', 259 * 1000000L) k" +
                         "   from" +
                         "   long_sequence(1000)" +
-                        "),index(s) timestamp(k)",
-                true,
-                true
+                        "),index(s) timestamp(k)"
         );
     }
 
@@ -2997,6 +3066,48 @@ public class SampleByTest extends AbstractCairoTest {
                         "where k in '1970-02' and k < '1970-02-16' and s = null " +
                         "sample by 3d align to first observation"
         );
+    }
+
+    @Test
+    public void testIndexSampleByFirstObservationFill() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sb (sym SYMBOL INDEX, s STRING, v VARCHAR, i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO sb VALUES
+                        ('a', 'x', 'vx', 1, '2024-01-01T00:10:00.000000Z'),
+                        ('b', 'q', 'vq', 2, '2024-01-01T00:20:00.000000Z'),
+                        ('a', NULL, NULL, NULL, '2024-01-01T01:10:00.000000Z'),
+                        ('a', 'y', 'vy', 3, '2024-01-01T03:10:00.000000Z'),
+                        ('b', 'r', 'vr', 4, '2024-01-01T04:10:00.000000Z'),
+                        ('a', 'z', 'vz', 5, '2024-01-01T05:30:00.000000Z')
+                    """);
+            assertQuery("SELECT ts, first(s) s, last(v) v, last(i) i FROM sb WHERE sym = 'a' SAMPLE BY 1h FILL(PREV) ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\ts\tv\ti
+                            2024-01-01T00:10:00.000000Z\tx\tvx\t1
+                            2024-01-01T01:10:00.000000Z\t\t\tnull
+                            2024-01-01T02:10:00.000000Z\t\t\tnull
+                            2024-01-01T03:10:00.000000Z\ty\tvy\t3
+                            2024-01-01T04:10:00.000000Z\ty\tvy\t3
+                            2024-01-01T05:10:00.000000Z\tz\tvz\t5
+                            """);
+            assertQuery("SELECT ts, first(s) s FROM sb WHERE sym = 'a' SAMPLE BY 1h FILL(NULL) ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\ts
+                            2024-01-01T00:10:00.000000Z\tx
+                            2024-01-01T01:10:00.000000Z\t
+                            2024-01-01T02:10:00.000000Z\t
+                            2024-01-01T03:10:00.000000Z\ty
+                            2024-01-01T04:10:00.000000Z\t
+                            2024-01-01T05:10:00.000000Z\tz
+                            """);
+        });
     }
 
     @Test
@@ -3660,7 +3771,7 @@ public class SampleByTest extends AbstractCairoTest {
                     where s = null or s = 'none'
                     sample by 1h""")
                     .timestamp("k")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns(expected);
 
@@ -3670,8 +3781,8 @@ public class SampleByTest extends AbstractCairoTest {
                     from xx
                     where s = null
                     sample by 1h""")
+                    .noRandomAccess()
                     .timestamp("k")
-                    .expectSize()
                     .noLeakCheck()
                     .returns(expected);
         });
@@ -3983,16 +4094,14 @@ public class SampleByTest extends AbstractCairoTest {
                         " timestamp_sequence(172800000000, 3600000000) ts" +
                         " from long_sequence(20)" +
                         ") timestamp(ts) partition by day")
-                .fails(0, "FROM-TO intervals are not supported for keyed SAMPLE BY queries");
+                .noRandomAccess()
+                .returns("day\tsym2\tc\n");
     }
 
     @Test
     public void testKeyedSampleByFillNoneDstFallBack() throws Exception {
-        // S3 at 01:14Z is the first row after the clock moves back, and it joins the bucket at 00:00Z,
-        // see DST_FALL_BACK_ROWS. FILL(NONE) starts every bucket with an empty map, so the row creates
-        // the map entry of S3, and the cursor used to add the row to that uninitialised entry: the count
-        // was a random number. The cursor also passed a row id of zero for that row, so first() and
-        // last() of key A, which already had S1 at 00:00Z in the bucket, returned 106.0 and 104.0.
+        // One grid on every path: the repeated hour of the Europe/Berlin fall-back splits into the UTC buckets at
+        // 00:00Z and 01:00Z, as on the table, see DST_FALL_BACK_ROWS. Every row aggregates once, in row order.
         assertMemoryLeak(() -> {
             execute(SUB_DAY_TIME_ZONE_DDL);
             assertQuery("SELECT ts, sym, count() c, sum(price) s FROM " + DST_FALL_BACK_ROWS
@@ -4008,8 +4117,8 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-30T23:00:00.000000Z\tS0\t1\t103.0
                             2021-10-31T00:00:00.000000Z\tS1\t1\t104.0
                             2021-10-31T00:00:00.000000Z\tS2\t1\t105.0
-                            2021-10-31T00:00:00.000000Z\tS3\t1\t106.0
-                            2021-10-31T00:00:00.000000Z\tS4\t1\t100.0
+                            2021-10-31T01:00:00.000000Z\tS3\t1\t106.0
+                            2021-10-31T01:00:00.000000Z\tS4\t1\t100.0
                             2021-10-31T02:00:00.000000Z\tS0\t1\t101.0
                             2021-10-31T03:00:00.000000Z\tS1\t1\t102.0
                             """);
@@ -4024,8 +4133,10 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-30T22:00:00.000000Z\tA\t1\t101.0\t101.0
                             2021-10-30T22:00:00.000000Z\tB\t1\t102.0\t102.0
                             2021-10-30T23:00:00.000000Z\tB\t1\t103.0\t103.0
-                            2021-10-31T00:00:00.000000Z\tA\t2\t104.0\t106.0
-                            2021-10-31T00:00:00.000000Z\tB\t2\t105.0\t100.0
+                            2021-10-31T00:00:00.000000Z\tA\t1\t104.0\t104.0
+                            2021-10-31T00:00:00.000000Z\tB\t1\t105.0\t105.0
+                            2021-10-31T01:00:00.000000Z\tA\t1\t106.0\t106.0
+                            2021-10-31T01:00:00.000000Z\tB\t1\t100.0\t100.0
                             2021-10-31T02:00:00.000000Z\tB\t1\t101.0\t101.0
                             2021-10-31T03:00:00.000000Z\tA\t1\t102.0\t102.0
                             """);
@@ -4034,8 +4145,8 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testKeyedSampleByFillNoneDstFallBackVarchar() throws Exception {
-        // first() and last() over VARCHAR keep a pointer to the value in the map entry, so the
-        // uninitialised entry of testKeyedSampleByFillNoneDstFallBack() handed them a garbage pointer
+        // The buckets of testKeyedSampleByFillNoneDstFallBack() with first() and last() over VARCHAR, which keep a
+        // pointer to the value in the map entry.
         assertMemoryLeak(() -> {
             execute(SUB_DAY_TIME_ZONE_DDL);
             assertQuery("SELECT ts, sym, first(v) f, last(v) l FROM " + DST_FALL_BACK_ROWS
@@ -4051,8 +4162,8 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-30T23:00:00.000000Z\tS0\t103.0\t103.0
                             2021-10-31T00:00:00.000000Z\tS1\t104.0\t104.0
                             2021-10-31T00:00:00.000000Z\tS2\t105.0\t105.0
-                            2021-10-31T00:00:00.000000Z\tS3\t106.0\t106.0
-                            2021-10-31T00:00:00.000000Z\tS4\t100.0\t100.0
+                            2021-10-31T01:00:00.000000Z\tS3\t106.0\t106.0
+                            2021-10-31T01:00:00.000000Z\tS4\t100.0\t100.0
                             2021-10-31T02:00:00.000000Z\tS0\t101.0\t101.0
                             2021-10-31T03:00:00.000000Z\tS1\t102.0\t102.0
                             """);
@@ -4067,8 +4178,10 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-30T22:00:00.000000Z\tA\t101.0\t101.0
                             2021-10-30T22:00:00.000000Z\tB\t102.0\t102.0
                             2021-10-30T23:00:00.000000Z\tB\t103.0\t103.0
-                            2021-10-31T00:00:00.000000Z\tA\t104.0\t106.0
-                            2021-10-31T00:00:00.000000Z\tB\t105.0\t100.0
+                            2021-10-31T00:00:00.000000Z\tA\t104.0\t104.0
+                            2021-10-31T00:00:00.000000Z\tB\t105.0\t105.0
+                            2021-10-31T01:00:00.000000Z\tA\t106.0\t106.0
+                            2021-10-31T01:00:00.000000Z\tB\t100.0\t100.0
                             2021-10-31T02:00:00.000000Z\tB\t101.0\t101.0
                             2021-10-31T03:00:00.000000Z\tA\t102.0\t102.0
                             """);
@@ -4097,12 +4210,8 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testKeyedSampleByFillNullDstFallBack() throws Exception {
-        // S3 at 01:14Z is the first row after the clock moves back, and it joins the bucket at 00:00Z,
-        // see DST_FALL_BACK_ROWS. The cursor used to add that row to the aggregate of the last bucket
-        // that had S3, then end the bucket and read the row again into the next bucket, together with
-        // S4 at 01:51Z. It also compared the bucket of each key with a bucket start that the change of
-        // the time zone offset had moved, so the bucket at 00:00Z showed NULL for the keys that had rows
-        // in it, and the aggregate of S0 from the bucket at 23:00Z.
+        // Keyed FILL(NULL) over DST_FALL_BACK_ROWS: the repeated hour splits into the UTC buckets at 00:00Z and
+        // 01:00Z, and a key without rows in a bucket reads NULL.
         assertMemoryLeak(() -> {
             execute(SUB_DAY_TIME_ZONE_DDL);
             assertQuery("SELECT ts, sym, count() c, sum(price) s FROM " + DST_FALL_BACK_ROWS
@@ -4110,7 +4219,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n  fill: null\n  keys: [ts,sym]\n")
+                    .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,sym]\n")
                     .returns("""
                             ts\tsym\tc\ts
                             2021-10-30T22:00:00.000000Z\tS3\t1\t101.0
@@ -4123,11 +4232,16 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-30T23:00:00.000000Z\tS0\t1\t103.0
                             2021-10-30T23:00:00.000000Z\tS1\tnull\tnull
                             2021-10-30T23:00:00.000000Z\tS2\tnull\tnull
-                            2021-10-31T00:00:00.000000Z\tS3\t1\t106.0
-                            2021-10-31T00:00:00.000000Z\tS4\t1\t100.0
+                            2021-10-31T00:00:00.000000Z\tS3\tnull\tnull
+                            2021-10-31T00:00:00.000000Z\tS4\tnull\tnull
                             2021-10-31T00:00:00.000000Z\tS0\tnull\tnull
                             2021-10-31T00:00:00.000000Z\tS1\t1\t104.0
                             2021-10-31T00:00:00.000000Z\tS2\t1\t105.0
+                            2021-10-31T01:00:00.000000Z\tS3\t1\t106.0
+                            2021-10-31T01:00:00.000000Z\tS4\t1\t100.0
+                            2021-10-31T01:00:00.000000Z\tS0\tnull\tnull
+                            2021-10-31T01:00:00.000000Z\tS1\tnull\tnull
+                            2021-10-31T01:00:00.000000Z\tS2\tnull\tnull
                             2021-10-31T02:00:00.000000Z\tS3\tnull\tnull
                             2021-10-31T02:00:00.000000Z\tS4\tnull\tnull
                             2021-10-31T02:00:00.000000Z\tS0\t1\t101.0
@@ -4139,48 +4253,52 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-31T03:00:00.000000Z\tS1\t1\t102.0
                             2021-10-31T03:00:00.000000Z\tS2\tnull\tnull
                             """);
-            // Key B gets S4 at 01:51Z after the clock moves back, and S0 at 02:28Z in the next bucket,
-            // which must not add to the bucket at 00:00Z. Key A has S1 at 00:00Z before S3 at 01:14Z.
+            // key B has rows on both sides of the fall-back, key A has S1 at 00:00Z and S3 at 01:14Z
             assertQuery("SELECT ts, k, count() c, first(price) f, last(price) l FROM " + DST_FALL_BACK_ROWS
                     + " SAMPLE BY 1h FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n  fill: null\n  keys: [ts,k]\n")
+                    .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,k]\n")
                     .returns("""
                             ts\tk\tc\tf\tl
                             2021-10-30T22:00:00.000000Z\tA\t1\t101.0\t101.0
                             2021-10-30T22:00:00.000000Z\tB\t1\t102.0\t102.0
                             2021-10-30T23:00:00.000000Z\tA\tnull\tnull\tnull
                             2021-10-30T23:00:00.000000Z\tB\t1\t103.0\t103.0
-                            2021-10-31T00:00:00.000000Z\tA\t2\t104.0\t106.0
-                            2021-10-31T00:00:00.000000Z\tB\t2\t105.0\t100.0
+                            2021-10-31T00:00:00.000000Z\tA\t1\t104.0\t104.0
+                            2021-10-31T00:00:00.000000Z\tB\t1\t105.0\t105.0
+                            2021-10-31T01:00:00.000000Z\tA\t1\t106.0\t106.0
+                            2021-10-31T01:00:00.000000Z\tB\t1\t100.0\t100.0
                             2021-10-31T02:00:00.000000Z\tA\tnull\tnull\tnull
                             2021-10-31T02:00:00.000000Z\tB\t1\t101.0\t101.0
                             2021-10-31T03:00:00.000000Z\tA\t1\t102.0\t102.0
                             2021-10-31T03:00:00.000000Z\tB\tnull\tnull\tnull
                             """);
-            // With a stride of 2h, the offset changes inside the bucket of 02:00 CEST, at 00:00Z, without
-            // the clock moving back into an earlier bucket. The bucket start that the cursor compared
-            // with moved by an hour as well, so the bucket showed NULL for every key.
+            // with a stride of 2h, the buckets stay 2h apart in UTC across the change
             assertQuery("SELECT ts, sym, count() c, sum(price) s FROM " + DST_FALL_BACK_ROWS
                     + " WHERE ts < '2021-10-31T02:00' SAMPLE BY 2h FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n  fill: null\n  keys: [ts,sym]\n")
+                    .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,sym]\n")
                     .returns("""
                             ts\tsym\tc\ts
-                            2021-10-30T22:00:00.000000Z\tS3\t1\t101.0
-                            2021-10-30T22:00:00.000000Z\tS4\t1\t102.0
-                            2021-10-30T22:00:00.000000Z\tS0\t1\t103.0
-                            2021-10-30T22:00:00.000000Z\tS1\tnull\tnull
-                            2021-10-30T22:00:00.000000Z\tS2\tnull\tnull
-                            2021-10-31T00:00:00.000000Z\tS3\t1\t106.0
-                            2021-10-31T00:00:00.000000Z\tS4\t1\t100.0
-                            2021-10-31T00:00:00.000000Z\tS0\tnull\tnull
-                            2021-10-31T00:00:00.000000Z\tS1\t1\t104.0
-                            2021-10-31T00:00:00.000000Z\tS2\t1\t105.0
+                            2021-10-30T21:00:00.000000Z\tS3\t1\t101.0
+                            2021-10-30T21:00:00.000000Z\tS4\t1\t102.0
+                            2021-10-30T21:00:00.000000Z\tS0\tnull\tnull
+                            2021-10-30T21:00:00.000000Z\tS1\tnull\tnull
+                            2021-10-30T21:00:00.000000Z\tS2\tnull\tnull
+                            2021-10-30T23:00:00.000000Z\tS3\tnull\tnull
+                            2021-10-30T23:00:00.000000Z\tS4\tnull\tnull
+                            2021-10-30T23:00:00.000000Z\tS0\t1\t103.0
+                            2021-10-30T23:00:00.000000Z\tS1\t1\t104.0
+                            2021-10-30T23:00:00.000000Z\tS2\t1\t105.0
+                            2021-10-31T01:00:00.000000Z\tS3\t1\t106.0
+                            2021-10-31T01:00:00.000000Z\tS4\t1\t100.0
+                            2021-10-31T01:00:00.000000Z\tS0\tnull\tnull
+                            2021-10-31T01:00:00.000000Z\tS1\tnull\tnull
+                            2021-10-31T01:00:00.000000Z\tS2\tnull\tnull
                             """);
         });
     }
@@ -4210,7 +4328,7 @@ public class SampleByTest extends AbstractCairoTest {
                 )
                 .timestamp("ts")
                 .noRandomAccess()
-                .withPlanContaining("Sample By\n  fill: null\n  keys: [ts,sym]\n")
+                .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,sym]\n")
                 .returns("""
                         ts\tsym\tc\ts
                         2021-10-30T23:00:00.000000Z\tA\t1\t1.0
@@ -4252,7 +4370,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n  fill: null\n  keys: [ts,sym]\n")
+                    .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,sym]\n")
                     .returns("""
                             ts\tsym\tc\ts
                             2021-03-27T23:00:00.000000Z\tA\t1\t1.0
@@ -4277,7 +4395,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n  fill: value\n  keys: [ts,sym]\n")
+                    .withPlanContaining("Sample By Fill\n", "Sample By\n", "keys: [ts,sym]\n")
                     .returns("""
                             ts\tsym\tc\ts
                             2021-03-27T23:00:00.000000Z\tA\t1\t1.0
@@ -4303,7 +4421,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n  fill: null\n  keys: [ts,sym]\n")
+                    .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n", "keys: [ts,sym]\n")
                     .returns("""
                             ts\tsym\tc\ts
                             2021-03-27T23:00:00.000000Z\tA\t4\t17.0
@@ -4370,7 +4488,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n  fill: prev\n")
+                    .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n")
                     .returns(expected);
             // PREV for some columns and NULL for others takes the FILL(value) cursor, which reads the
             // PREV columns of B from the same map value
@@ -4383,7 +4501,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n  fill: value\n")
+                    .withPlanContaining("Sample By Fill\n", "Sample By\n")
                     .returns(expected);
             // the GROUP BY path, which emits the keys of a bucket in another order
             assertQuery("""
@@ -4410,10 +4528,8 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testKeyedSampleByFillPrevDstFallBack() throws Exception {
-        // S3 at 01:14Z is the first row after the clock moves back, and it joins the bucket at 00:00Z,
-        // see DST_FALL_BACK_ROWS. The cursor used to add that row to the aggregate of S3 from the
-        // bucket at 22:00Z, which returned a count of 2, then end the bucket and read the row again
-        // into the next bucket, together with S4 at 01:51Z.
+        // Keyed FILL(PREV) over DST_FALL_BACK_ROWS: the repeated hour splits into the UTC buckets at 00:00Z and
+        // 01:00Z, and a key without rows in a bucket repeats its previous bucket.
         assertMemoryLeak(() -> {
             execute(SUB_DAY_TIME_ZONE_DDL);
             assertQuery("SELECT ts, sym, count() c, sum(price) s FROM " + DST_FALL_BACK_ROWS
@@ -4421,7 +4537,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n  fill: prev\n  keys: [ts,sym]\n")
+                    .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n", "keys: [ts,sym]\n")
                     .returns("""
                             ts\tsym\tc\ts
                             2021-10-30T22:00:00.000000Z\tS3\t1\t101.0
@@ -4434,11 +4550,16 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-30T23:00:00.000000Z\tS0\t1\t103.0
                             2021-10-30T23:00:00.000000Z\tS1\tnull\tnull
                             2021-10-30T23:00:00.000000Z\tS2\tnull\tnull
-                            2021-10-31T00:00:00.000000Z\tS3\t1\t106.0
-                            2021-10-31T00:00:00.000000Z\tS4\t1\t100.0
+                            2021-10-31T00:00:00.000000Z\tS3\t1\t101.0
+                            2021-10-31T00:00:00.000000Z\tS4\t1\t102.0
                             2021-10-31T00:00:00.000000Z\tS0\t1\t103.0
                             2021-10-31T00:00:00.000000Z\tS1\t1\t104.0
                             2021-10-31T00:00:00.000000Z\tS2\t1\t105.0
+                            2021-10-31T01:00:00.000000Z\tS3\t1\t106.0
+                            2021-10-31T01:00:00.000000Z\tS4\t1\t100.0
+                            2021-10-31T01:00:00.000000Z\tS0\t1\t103.0
+                            2021-10-31T01:00:00.000000Z\tS1\t1\t104.0
+                            2021-10-31T01:00:00.000000Z\tS2\t1\t105.0
                             2021-10-31T02:00:00.000000Z\tS3\t1\t106.0
                             2021-10-31T02:00:00.000000Z\tS4\t1\t100.0
                             2021-10-31T02:00:00.000000Z\tS0\t1\t101.0
@@ -4450,23 +4571,24 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-31T03:00:00.000000Z\tS1\t1\t102.0
                             2021-10-31T03:00:00.000000Z\tS2\t1\t105.0
                             """);
-            // Key B gets S4 at 01:51Z after the clock moves back, and S0 at 02:28Z in the next bucket,
-            // which must not add to the bucket at 00:00Z. Key A has S1 at 00:00Z before S3 at 01:14Z.
+            // key B has rows on both sides of the fall-back, key A has S1 at 00:00Z and S3 at 01:14Z
             assertQuery("SELECT ts, k, count() c, first(price) f, last(price) l FROM " + DST_FALL_BACK_ROWS
                     + " SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n  fill: prev\n  keys: [ts,k]\n")
+                    .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n", "keys: [ts,k]\n")
                     .returns("""
                             ts\tk\tc\tf\tl
                             2021-10-30T22:00:00.000000Z\tA\t1\t101.0\t101.0
                             2021-10-30T22:00:00.000000Z\tB\t1\t102.0\t102.0
                             2021-10-30T23:00:00.000000Z\tA\t1\t101.0\t101.0
                             2021-10-30T23:00:00.000000Z\tB\t1\t103.0\t103.0
-                            2021-10-31T00:00:00.000000Z\tA\t2\t104.0\t106.0
-                            2021-10-31T00:00:00.000000Z\tB\t2\t105.0\t100.0
-                            2021-10-31T02:00:00.000000Z\tA\t2\t104.0\t106.0
+                            2021-10-31T00:00:00.000000Z\tA\t1\t104.0\t104.0
+                            2021-10-31T00:00:00.000000Z\tB\t1\t105.0\t105.0
+                            2021-10-31T01:00:00.000000Z\tA\t1\t106.0\t106.0
+                            2021-10-31T01:00:00.000000Z\tB\t1\t100.0\t100.0
+                            2021-10-31T02:00:00.000000Z\tA\t1\t106.0\t106.0
                             2021-10-31T02:00:00.000000Z\tB\t1\t101.0\t101.0
                             2021-10-31T03:00:00.000000Z\tA\t1\t102.0\t102.0
                             2021-10-31T03:00:00.000000Z\tB\t1\t101.0\t101.0
@@ -4496,13 +4618,13 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testKeyedSampleByFillValueDstFallBack() throws Exception {
-        // FILL(value) runs on the cursor of FILL(NULL), see testKeyedSampleByFillNullDstFallBack()
+        // FILL(value) over the buckets of testKeyedSampleByFillNullDstFallBack()
         assertQuery("SELECT ts, sym, count() c, sum(price) s FROM " + DST_FALL_BACK_ROWS
                 + " SAMPLE BY 1h FILL(0, 0) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                 .ddl(SUB_DAY_TIME_ZONE_DDL)
                 .timestamp("ts")
                 .noRandomAccess()
-                .withPlanContaining("Sample By\n  fill: value\n  keys: [ts,sym]\n")
+                .withPlanContaining("Sample By Fill\n", "Sample By\n", "keys: [ts,sym]\n")
                 .returns("""
                         ts\tsym\tc\ts
                         2021-10-30T22:00:00.000000Z\tS3\t1\t101.0
@@ -4515,11 +4637,16 @@ public class SampleByTest extends AbstractCairoTest {
                         2021-10-30T23:00:00.000000Z\tS0\t1\t103.0
                         2021-10-30T23:00:00.000000Z\tS1\t0\t0.0
                         2021-10-30T23:00:00.000000Z\tS2\t0\t0.0
-                        2021-10-31T00:00:00.000000Z\tS3\t1\t106.0
-                        2021-10-31T00:00:00.000000Z\tS4\t1\t100.0
+                        2021-10-31T00:00:00.000000Z\tS3\t0\t0.0
+                        2021-10-31T00:00:00.000000Z\tS4\t0\t0.0
                         2021-10-31T00:00:00.000000Z\tS0\t0\t0.0
                         2021-10-31T00:00:00.000000Z\tS1\t1\t104.0
                         2021-10-31T00:00:00.000000Z\tS2\t1\t105.0
+                        2021-10-31T01:00:00.000000Z\tS3\t1\t106.0
+                        2021-10-31T01:00:00.000000Z\tS4\t1\t100.0
+                        2021-10-31T01:00:00.000000Z\tS0\t0\t0.0
+                        2021-10-31T01:00:00.000000Z\tS1\t0\t0.0
+                        2021-10-31T01:00:00.000000Z\tS2\t0\t0.0
                         2021-10-31T02:00:00.000000Z\tS3\t0\t0.0
                         2021-10-31T02:00:00.000000Z\tS4\t0\t0.0
                         2021-10-31T02:00:00.000000Z\tS0\t1\t101.0
@@ -4711,7 +4838,7 @@ public class SampleByTest extends AbstractCairoTest {
         // CTE form of the same cross-boundary regression. The CTE inliner in the parser
         // does not always set nestedModelIsSubQuery=true on the reference, so a walker
         // relying on that flag would silently descend past the CTE boundary. Fix routes
-        // fill state explicitly through rewriteSelectClause0, eliminating the walker.
+        // fill state explicitly through SampleByBinder, eliminating the walker.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tabA (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -4739,7 +4866,7 @@ public class SampleByTest extends AbstractCairoTest {
         // recovered the inner FILL(0) list, and falsely rejected the outer aggregate
         // whose getSampleByFlags() omits SAMPLE_BY_FILL_VALUE - e.g. last(D[]),
         // first(D[]), array_agg. Replaced by explicit fill-list propagation in
-        // SqlOptimiser.rewriteSelectClause0.
+        // SampleByBinder.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tabA (ts TIMESTAMP, grp SYMBOL, val INT) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE tabB (grp SYMBOL, arr DOUBLE[])");
@@ -4772,8 +4899,8 @@ public class SampleByTest extends AbstractCairoTest {
         // was unreliable across optimizer-inserted intermediate wrappers, so the walker
         // descended past the inner SAMPLE BY ... FILL(0) and falsely validated the
         // outer array_agg against the inner FILL. Replaced by explicit fill-list
-        // propagation in SqlOptimiser.rewriteSelectClause0; the outer GROUP BY model
-        // now picks up fill state only when its own baseModel carries it.
+        // propagation in SampleByBinder; the outer GROUP BY picks up fill state only
+        // when its own source carries it.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tabA (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -5002,7 +5129,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("SELECT min(i), max(i), count(), ts FROM x " +
                     "SAMPLE BY 27m FROM '2021-03-01' ALIGN TO CALENDAR WITH OFFSET '+00:15';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tcount\tts
@@ -5045,7 +5172,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("SELECT min(i), max(i), count(), ts FROM x " +
                     "SAMPLE BY 27m FROM '2021-03-01' ALIGN TO CALENDAR TIME ZONE 'America/Anchorage' WITH OFFSET '-00:20';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tcount\tts
@@ -5091,13 +5218,11 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts]
-                                Async Group By workers: 1
+                            SelectedRecord
+                                Async Stream Group By workers: 1
                                   keys: [ts]
                                   keyFunctions: [timestamp_floor_utc('17m',ts,null,'00:00','Europe/Berlin')]
                                   values: [min(i),max(i)]
-                                  filter: null
                                     PageFrame
                                         Row forward scan
                                         Interval forward scan on: x
@@ -5107,7 +5232,7 @@ public class SampleByTest extends AbstractCairoTest {
             // 17m
             assertQuery(query)
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tts
@@ -5130,7 +5255,7 @@ public class SampleByTest extends AbstractCairoTest {
                     "where ts between '2021-03-28T01:43:00.000000Z' and '2021-03-28T11:55:00.000000Z' " +
                     "sample by 17m align to calendar time zone 'Europe/Berlin';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tts
@@ -5178,7 +5303,7 @@ public class SampleByTest extends AbstractCairoTest {
                     "where ts between '2021-03-27T23:00:00.000000Z' and '2021-03-28T01:42:59.999999Z' " +
                     "sample by 5m align to calendar time zone 'Europe/Berlin';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tts
@@ -5221,7 +5346,7 @@ public class SampleByTest extends AbstractCairoTest {
                     "where ts between '2021-03-28T01:43:00.000000Z' and '2021-03-28T11:55:00.000000Z' " +
                     "sample by 5m align to calendar time zone 'Europe/Berlin';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tts
@@ -5356,7 +5481,7 @@ public class SampleByTest extends AbstractCairoTest {
                     "where ts between '2021-03-27T23:00:00.000000Z' and '2021-03-28T01:42:59.999999Z' " +
                     "sample by 15m align to calendar time zone 'Europe/Berlin';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tts
@@ -5377,7 +5502,7 @@ public class SampleByTest extends AbstractCairoTest {
                     "where ts between '2021-03-28T01:43:00.000000Z' and '2021-03-28T11:55:00.000000Z' " +
                     "sample by 15m align to calendar time zone 'Europe/Berlin';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tts
@@ -5430,7 +5555,7 @@ public class SampleByTest extends AbstractCairoTest {
                     "where ts between '2021-03-27T23:00:00.000000Z' and '2021-03-28T01:42:59.999999Z' " +
                     "sample by 30m align to calendar time zone 'Europe/Berlin';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tts
@@ -5446,7 +5571,7 @@ public class SampleByTest extends AbstractCairoTest {
                     "where ts between '2021-03-28T01:43:00.000000Z' and '2021-03-28T11:55:00.000000Z' " +
                     "sample by 30m align to calendar time zone 'Europe/Berlin';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tts
@@ -5544,7 +5669,7 @@ public class SampleByTest extends AbstractCairoTest {
                     "where ts between '2021-03-27T23:00:00.000000Z' and '2021-03-28T01:42:59.999999Z' " +
                     "sample by 17m from '2021-03-27' align to calendar time zone 'Europe/Berlin';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tts
@@ -5567,7 +5692,7 @@ public class SampleByTest extends AbstractCairoTest {
                     "where ts between '2021-03-28T01:43:00.000000Z' and '2021-03-28T11:55:00.000000Z' " +
                     "sample by 17m from '2021-03-28' align to calendar time zone 'Europe/Berlin';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tts
@@ -5967,63 +6092,55 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSampleByAlignToCalendarSubDayTimeZoneBindVariableWithFromToRejected() throws Exception {
-        // TIME ZONE as a bind variable with FROM or TO and a stride shorter than a day. Code generation
-        // converts FROM and TO from the time zone to UTC before execution, see
-        // testSampleByFromToSubDayTimeZoneLimit(), when the bind variable has no value yet. It rejects
-        // the statement at the bind variable instead of failing with an internal error. A stride of a
-        // day doesn't need the conversion and takes the bind variable. A zone without a bind variable
-        // keeps compiling, see SampleByTemporalFunctionOwnershipTest.
+    public void testSampleByAlignToCalendarSubDayTimeZoneBindVariableWithFromTo() throws Exception {
+        // TIME ZONE as a bind variable with FROM or TO and a stride shorter than a day. The bounds convert
+        // from the time zone to UTC with the zone that each execution reads, so the statement compiles before
+        // the bind variable has a value and returns the rows of the statement with the zone as a literal.
         assertMemoryLeak(() -> {
             execute(SUB_DAY_TIME_ZONE_DDL);
-            final String message = "timezone must not contain a bind variable when SAMPLE BY has FROM or TO and a stride shorter than a day";
             bindVariableService.clear();
             bindVariableService.setStr(0, "+02:00");
-            assertQuery("""
+            assertBindMatchesLiteral("""
                     SELECT ts, count() c FROM (SELECT ts, price FROM trades WHERE price > 0)
                     SAMPLE BY 5h FROM '2021-10-29' TO '2021-10-31' ALIGN TO CALENDAR TIME ZONE $1
                     LIMIT 3
-                    """)
-                    .noLeakCheck()
-                    .fails(148, message);
+                    """, "$1", "'+02:00'");
             // FROM alone
-            assertQuery("""
+            assertBindMatchesLiteral("""
                     SELECT ts, count() c FROM (SELECT ts, price FROM trades WHERE price > 0)
                     SAMPLE BY 5h FROM '2021-10-29' ALIGN TO CALENDAR TIME ZONE $1
-                    """)
-                    .noLeakCheck()
-                    .fails(132, message);
+                    """, "$1", "'+02:00'");
             // TO alone, with FILL(NULL)
-            assertQuery("""
+            assertBindMatchesLiteral("""
                     SELECT ts, count() c FROM (SELECT ts, price FROM trades WHERE price > 0)
                     SAMPLE BY 30m TO '2021-10-31' FILL(NULL) ALIGN TO CALENDAR TIME ZONE $1
-                    """)
-                    .noLeakCheck()
-                    .fails(142, message);
-            // an expression over the bind variable, positioned at the bind variable
-            assertQuery("""
+                    """, "$1", "'+02:00'");
+            // an expression over the bind variable
+            bindVariableService.setStr(0, "2:00");
+            assertBindMatchesLiteral("""
                     SELECT ts, count() c FROM (SELECT ts, price FROM trades WHERE price > 0)
                     SAMPLE BY 5h FROM '2021-10-29' ALIGN TO CALENDAR TIME ZONE '+0' || $1
-                    """)
-                    .noLeakCheck()
-                    .fails(140, message);
+                    """, "$1", "'2:00'");
             // a named bind variable
             bindVariableService.clear();
             bindVariableService.setStr("tz", "+02:00");
-            assertQuery("""
+            assertBindMatchesLiteral("""
                     SELECT ts, count() c FROM (SELECT ts, price FROM trades WHERE price > 0)
                     SAMPLE BY 5h FROM '2021-10-29' ALIGN TO CALENDAR TIME ZONE :tz
-                    """)
-                    .noLeakCheck()
-                    .fails(132, message);
+                    """, ":tz", "'+02:00'");
+            // over the table, only the cursor converts FROM with the zone the execution reads
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "+02:00");
+            assertBindMatchesLiteral("""
+                    SELECT ts, count() c FROM trades
+                    SAMPLE BY 5h FROM '2021-10-29' TO '2021-10-31' ALIGN TO CALENDAR TIME ZONE $1
+                    """, "$1", "'+02:00'");
             // no value bound yet, as when a client prepares the statement before it binds the values
             bindVariableService.clear();
-            assertQuery("""
+            select("""
                     SELECT ts, count() c FROM (SELECT ts, price FROM trades WHERE price > 0)
                     SAMPLE BY 5h FROM '2021-10-29' ALIGN TO CALENDAR TIME ZONE $1
-                    """)
-                    .noLeakCheck()
-                    .fails(132, message);
+                    """).close();
 
             // a stride of a day takes the bind variable
             bindVariableService.clear();
@@ -6046,62 +6163,46 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSampleByAlignToCalendarSubDayTimeZoneBoundBindVariableRejected() throws Exception {
-        // FROM or TO as a bind variable with a time zone and a stride shorter than a day. Code generation
-        // converts the bound from the time zone to UTC before execution, see
-        // testSampleByFromToSubDayTimeZoneLimit(), when the bind variable has no value yet. It rejects
-        // the statement at the bind variable instead of failing with an internal error. Without a time
-        // zone, or with a stride of a day, nothing converts the bound and the bind variable works. A
-        // bound without a bind variable keeps compiling, such as FROM dateadd('d', -1, now()).
+    public void testSampleByAlignToCalendarSubDayTimeZoneBoundBindVariable() throws Exception {
+        // FROM or TO as a bind variable with a time zone and a stride shorter than a day. The bound converts
+        // from the time zone to UTC when the cursor reads it, so the statement returns the rows of the
+        // statement with the bound as a literal. Without a time zone, or with a stride of a day, nothing
+        // converts the bound. A bound without a bind variable compiles too, such as FROM dateadd('d', -1, now()).
         assertMemoryLeak(() -> {
             execute(SUB_DAY_TIME_ZONE_DDL);
-            final String fromMessage = "from lower bound must not contain a bind variable when SAMPLE BY has a time zone and a stride shorter than a day";
-            final String toMessage = "to upper bound must not contain a bind variable when SAMPLE BY has a time zone and a stride shorter than a day";
             bindVariableService.clear();
             bindVariableService.setStr(0, "2021-10-29");
-            assertQuery("""
+            assertBindMatchesLiteral("""
                     SELECT ts, count() c FROM (SELECT ts, price FROM trades WHERE price > 0)
                     SAMPLE BY 5h FROM $1 TO '2021-10-31' ALIGN TO CALENDAR TIME ZONE '+02:00'
-                    """)
-                    .noLeakCheck()
-                    .fails(91, fromMessage);
+                    """, "$1", "'2021-10-29'");
             // the bind variable inside an expression
-            assertQuery("""
+            assertBindMatchesLiteral("""
                     SELECT ts, count() c FROM (SELECT ts, price FROM trades WHERE price > 0)
                     SAMPLE BY 5h FROM $1::TIMESTAMP TO '2021-10-31' ALIGN TO CALENDAR TIME ZONE '+02:00'
-                    """)
-                    .noLeakCheck()
-                    .fails(91, fromMessage);
+                    """, "$1", "'2021-10-29'");
             // over the table, a bind variable FROM keeps the statement on the SAMPLE BY cursor
-            assertQuery("""
+            assertBindMatchesLiteral("""
                     SELECT ts, count() c FROM trades
                     SAMPLE BY 5h FROM $1 TO '2021-10-31' ALIGN TO CALENDAR TIME ZONE '+02:00'
-                    """)
-                    .noLeakCheck()
-                    .fails(51, fromMessage);
+                    """, "$1", "'2021-10-29'");
             bindVariableService.clear();
             bindVariableService.setTimestamp(0, MicrosTimestampDriver.floor("2021-10-29"));
-            assertQuery("""
+            assertBindMatchesLiteral("""
                     SELECT ts, count() c FROM (SELECT ts, price FROM trades WHERE price > 0)
                     SAMPLE BY 5h FROM dateadd('h', 0, $1) TO '2021-10-31' ALIGN TO CALENDAR TIME ZONE '+02:00'
-                    """)
-                    .noLeakCheck()
-                    .fails(107, fromMessage);
+                    """, "$1", "'2021-10-29'::TIMESTAMP");
             // TO, with FILL(NONE) and with FILL(NULL)
             bindVariableService.clear();
             bindVariableService.setStr(0, "2021-10-31");
-            assertQuery("""
+            assertBindMatchesLiteral("""
                     SELECT ts, count() c FROM (SELECT ts, price FROM trades WHERE price > 0)
                     SAMPLE BY 5h FROM '2021-10-29' TO $1 ALIGN TO CALENDAR TIME ZONE '+02:00'
-                    """)
-                    .noLeakCheck()
-                    .fails(107, toMessage);
-            assertQuery("""
+                    """, "$1", "'2021-10-31'");
+            assertBindMatchesLiteral("""
                     SELECT ts, count() c FROM (SELECT ts, price FROM trades WHERE price > 0)
                     SAMPLE BY 30m TO $1 FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'
-                    """)
-                    .noLeakCheck()
-                    .fails(90, toMessage);
+                    """, "$1", "'2021-10-31'");
 
             // without a time zone the bind variable works
             bindVariableService.clear();
@@ -6175,7 +6276,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tcount
                         1970-01-03T00:00:00.000000Z\t6
@@ -6231,6 +6332,39 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByAlignToFirstObservationKeepsUnreadKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, i INT, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('a', 1, 10.0, '2024-01-01T00:15:00.000000Z'),
+                        ('b', 2, 20.0, '2024-01-01T00:30:00.000000Z'),
+                        ('a', 3, 30.0, '2024-01-01T02:20:00.000000Z'),
+                        ('b', 4, 40.0, '2024-01-01T03:40:00.000000Z')
+                    """);
+            assertQuery("SELECT ts, ls FROM (SELECT ts, k, sum(v) sv, last(i) ls FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tls
+                            2024-01-01T00:15:00.000000Z\t1
+                            2024-01-01T00:15:00.000000Z\t2
+                            2024-01-01T02:15:00.000000Z\t3
+                            2024-01-01T03:15:00.000000Z\t4
+                            """);
+            assertQuery("SELECT count() FROM (SELECT ts, k, last(i) ls FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            4
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByAlignedToCalendarWithTimezoneAndLimit() throws Exception {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
@@ -6246,7 +6380,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tcount
                         1970-01-03T00:00:00.000000Z\t6
@@ -6269,7 +6403,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tcount
                         1970-01-03T00:00:00.000000Z\t6
@@ -6277,6 +6411,33 @@ public class SampleByTest extends AbstractCairoTest {
                         1970-01-03T12:00:00.000000Z\t6
                         1970-01-03T18:00:00.000000Z\t2
                         """);
+    }
+
+    @Test
+    public void testSampleByAlignmentReadsNoColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('a', '2024-03-31T00:05:00Z'), ('b', '2024-03-31T01:10:00Z')");
+            // The time zone, the offset and the range bounds are constants of the clause, whatever computes it.
+            for (String source : new String[]{"t", "(SELECT * FROM t)"}) {
+                final String prefix = "SELECT ts, count() FROM " + source + " SAMPLE BY 1h ";
+                final String aggregate = "Aggregate function cannot be passed as an argument";
+                String query = prefix + "ALIGN TO CALENDAR TIME ZONE max(k)";
+                assertExceptionNoLeakCheck(query, query.indexOf("max"), aggregate);
+                query = prefix + "ALIGN TO CALENDAR WITH OFFSET max(k)";
+                assertExceptionNoLeakCheck(query, query.indexOf("max"), aggregate);
+                query = prefix + "ALIGN TO CALENDAR TIME ZONE k";
+                assertExceptionNoLeakCheck(query, query.length() - 1, "Invalid column: k");
+                query = prefix + "ALIGN TO CALENDAR WITH OFFSET k";
+                assertExceptionNoLeakCheck(query, query.length() - 1, "Invalid column: k");
+                query = prefix + "FROM k";
+                assertExceptionNoLeakCheck(query, query.length() - 1, "Invalid column: k");
+                query = prefix + "FROM 'abc'";
+                assertExceptionNoLeakCheck(query, query.indexOf("'abc'"), "Invalid date [str=abc]");
+            }
+            final String query = "SELECT ts, count() FROM (SELECT * FROM t ORDER BY ts DESC) SAMPLE BY 1h ALIGN TO CALENDAR WITH OFFSET 'abc'";
+            assertExceptionNoLeakCheck(query, query.indexOf("'abc'"), "invalid offset: abc");
+        });
     }
 
     @Test
@@ -6386,8 +6547,23 @@ public class SampleByTest extends AbstractCairoTest {
                                 Frame forward scan on: #TABLE#
                 """;
 
-        testSampleByPushdown("", "align to calendar", plan);
-        testSampleByPushdown("none", "align to calendar", plan);
+        String streamPlan = """
+                Filter filter: (tstmp>=2022-12-01T00:00:00.000000Z and 0<length(sym)*tstmp::long)
+                    Async JIT Stream Group By workers: 1
+                      segmentKey: timestamp_floor_utc('1m',ts)
+                      keys: [tstmp,sym]
+                      keyFunctions: [timestamp_floor_utc('1m',ts)]
+                      values: [first(val),avg(val),last(val),max(val)]
+                      filter: sym='B'
+                        PageFrame
+                            Row forward scan
+                            Frame forward scan on: #TABLE#
+                """;
+
+        for (String fill : new String[]{"", "none"}) {
+            testSampleByPushdownWithDesignatedTs(fill, "align to calendar", streamPlan);
+            testSampleByPushdownWithoutDesignatedTs(fill, "align to calendar", plan);
+        }
     }
 
     @Test
@@ -6405,16 +6581,15 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Encode sort light
-                                  keys: [ts1]
-                                    Async Group By workers: 1
-                                      keys: [tstmp,sym,ts1]
-                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                      values: [first(val),avg(val),last(val),max(val)]
-                                      filter: (ts2>=2022-12-01T00:00:00.000000Z and sym='B' and 0<length(sym)*ts2::long)
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                                Async JIT Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1m',ts1)
+                                  keys: [tstmp,sym,ts1]
+                                  keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                  values: [first(val),avg(val),last(val),max(val)]
+                                  filter: (ts2>=2022-12-01T00:00:00.000000Z and sym='B' and 0<length(sym)*ts2::long)
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -6445,6 +6620,83 @@ public class SampleByTest extends AbstractCairoTest {
                     "ORDER BY hour ASC;")
                     .noLeakCheck()
                     .fails(65, "unknown function name: timestamp(TIMESTAMP)");
+        });
+    }
+
+    @Test
+    public void testSampleByCastBucketIsDesignatedTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('a', '2024-03-31T00:05:00Z'), ('b', '2024-03-31T00:20:00Z'), ('a', '2024-03-31T01:10:00Z'),
+                        ('b', '2024-03-31T01:50:00Z'), ('a', '2024-03-31T04:00:00Z'), ('b', '2024-03-31T04:30:00Z'),
+                        ('a', '2024-04-01T02:00:00Z')
+                    """);
+            // A same-type cast of the bucket designates the timestamp of the SAMPLE BY output whatever its source, so
+            // the outer SAMPLE BY buckets the hours into days.
+            for (String source : new String[]{"t", "(SELECT * FROM t)"}) {
+                for (String fill : new String[]{"", " FILL(NULL)"}) {
+                    assertQuery("SELECT ts2, sum(c) s FROM (SELECT ts::TIMESTAMP ts2, count() c FROM " + source + " SAMPLE BY 1h" + fill + ") SAMPLE BY 1d")
+                            .noLeakCheck()
+                            .timestamp("ts2")
+                            .noRandomAccess()
+                            .returns("""
+                                    ts2\ts
+                                    2024-03-31T00:00:00.000000Z\t6
+                                    2024-04-01T00:00:00.000000Z\t1
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByConstantArgumentAggregates() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                        ('a', '2024-01-01T09:00:00.000000Z'),
+                        ('a', '2024-01-01T09:01:00.000000Z'),
+                        ('b', '2024-01-01T09:02:00.000000Z'),
+                        ('b', '2024-01-01T09:05:00.000000Z')""");
+
+            assertQuery("SELECT ts, bit_xor(5) x, bool_or(false) o, geomean(4.0) g, count() c FROM trades SAMPLE BY 2m")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tx\to\tg\tc
+                            2024-01-01T09:00:00.000000Z\t0\tfalse\t4.0\t2
+                            2024-01-01T09:02:00.000000Z\t5\tfalse\t4.0\t1
+                            2024-01-01T09:04:00.000000Z\t5\tfalse\t4.0\t1
+                            """);
+
+            assertQuery("SELECT ts, sym, bit_xor(5) x, count() c FROM trades SAMPLE BY 2m")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsym\tx\tc
+                            2024-01-01T09:00:00.000000Z\ta\t0\t2
+                            2024-01-01T09:02:00.000000Z\tb\t5\t1
+                            2024-01-01T09:04:00.000000Z\tb\t5\t1
+                            """);
+
+            assertQuery("SELECT ts, bit_xor(5) x, count() c FROM trades SAMPLE BY 1m FILL(NULL)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tx\tc
+                            2024-01-01T09:00:00.000000Z\t5\t1
+                            2024-01-01T09:01:00.000000Z\t5\t1
+                            2024-01-01T09:02:00.000000Z\t5\t1
+                            2024-01-01T09:03:00.000000Z\tnull\tnull
+                            2024-01-01T09:04:00.000000Z\tnull\tnull
+                            2024-01-01T09:05:00.000000Z\t5\t1
+                            """);
         });
     }
 
@@ -6657,7 +6909,7 @@ public class SampleByTest extends AbstractCairoTest {
                 )
                 .timestamp("ts")
                 .noRandomAccess()
-                .withPlanContaining("Sample By\n  fill: null\n")
+                .withPlanContaining("Sample By Fill\n", "fill: null\n", "Sample By\n")
                 .returns("""
                         ts\tc\ts
                         2021-11-06T04:00:00.000000Z\t1\t1.0
@@ -7005,7 +7257,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("SELECT min(i), max(i), count(), ts FROM x " +
                     "SAMPLE BY 1d FROM '2021-03-01' ALIGN TO CALENDAR WITH OFFSET '+00:15';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tcount\tts
@@ -7213,13 +7465,13 @@ public class SampleByTest extends AbstractCairoTest {
             if (isNone(fill)) {
                 continue;
             }
-            testSampleByPushdown(fill, align, sampleByPushdownPlan(fill, align));
+            testSampleByPushdown(fill, align);
         }
 
         align = "align to first observation";
 
         for (String fill : Arrays.asList("", "none", "null", "linear", "prev")) {
-            testSampleByPushdown(fill, align, sampleByPushdownPlan(fill, align));
+            testSampleByPushdown(fill, align);
         }
 
         align = "align to calendar";
@@ -7228,7 +7480,7 @@ public class SampleByTest extends AbstractCairoTest {
             if (isNone(fill)) {
                 continue;
             }
-            testSampleByPushdown(fill, align, sampleByPushdownPlan(fill, align));
+            testSampleByPushdown(fill, align);
         }
 
     }
@@ -7261,11 +7513,12 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("select * from (select ts, s, first(v) from tab sample by 30m fill(prev) align to first observation) where s = 'B'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Filter filter: s='B'
+                            Filter filter: s='B'
+                                Sample By Fill
+                                  stride: '30m'
+                                  fill: prev
                                     Sample By
-                                      fill: prev
-                                      keys: [s,ts]
+                                      keys: [ts,s]
                                       values: [first(v)]
                                         PageFrame
                                             Row forward scan
@@ -7299,12 +7552,15 @@ public class SampleByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Filter filter: 2022-12-01T01:10:00.000000Z<ts
-                                Sample By
+                                Sample By Fill
+                                  stride: '30m'
                                   fill: prev
-                                  values: [first(v)]
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: tab
+                                    Sample By
+                                      fill: none
+                                      values: [first(v)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
                             """);
 
             assertQuery("select * from (select ts, first(v) from tab sample by 30m fill(prev) align to first observation) where ts > '2022-12-01T01:10:00.000000Z' ")
@@ -7474,9 +7730,8 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testSampleByDstFallBackNotKeyedFirstLast() throws Exception {
-        // S3 at 01:14Z is the first row after the clock moves back, and it joins the bucket at 00:00Z,
-        // see DST_FALL_BACK_ROWS. The cursor gave that row the row id of the next row, S4 100.0 at
-        // 01:51Z, so last() skipped S4 and returned 106.0.
+        // Not keyed over DST_FALL_BACK_ROWS: S3 at 01:14Z and S4 at 01:51Z share the UTC bucket at 01:00Z, and
+        // first() and last() read them in row order.
         assertMemoryLeak(() -> {
             execute(SUB_DAY_TIME_ZONE_DDL);
             for (String fill : new String[]{"", " FILL(PREV)", " FILL(NULL)", " FILL(42, 42, 42)"}) {
@@ -7490,11 +7745,105 @@ public class SampleByTest extends AbstractCairoTest {
                                 ts\tc\tf\tl
                                 2021-10-30T22:00:00.000000Z\t2\t101.0\t102.0
                                 2021-10-30T23:00:00.000000Z\t1\t103.0\t103.0
-                                2021-10-31T00:00:00.000000Z\t4\t104.0\t100.0
+                                2021-10-31T00:00:00.000000Z\t2\t104.0\t105.0
+                                2021-10-31T01:00:00.000000Z\t2\t106.0\t100.0
                                 2021-10-31T02:00:00.000000Z\t1\t101.0\t101.0
                                 2021-10-31T03:00:00.000000Z\t1\t102.0\t102.0
                                 """);
             }
+        });
+    }
+
+    @Test
+    public void testSampleByDstFallBackRepeatedHourOverSampleByCursor() throws Exception {
+        // The repeated hour of a fall-back splits across two UTC buckets, as on a table source: every row
+        // aggregates once and in row order.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE fa1 (ts TIMESTAMP, sym SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO fa1 VALUES
+                    ('2024-10-26T21:15:00.000000Z', 'A', 1),
+                    ('2024-10-27T00:30:00.000000Z', 'A', 2),
+                    ('2024-10-27T00:40:00.000000Z', 'B', 7),
+                    ('2024-10-27T01:10:00.000000Z', 'D', 5),
+                    ('2024-10-27T01:30:00.000000Z', 'B', 3),
+                    ('2024-10-27T01:40:00.000000Z', 'C', 6),
+                    ('2024-10-27T01:50:00.000000Z', 'B', 8),
+                    ('2024-10-27T05:00:00.000000Z', 'B', 4)
+                    """);
+            assertQuery("SELECT ts, sym, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa1) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsym\tsum\tfirst\tlast\tcount
+                            2024-10-26T21:00:00.000000Z\tA\t1.0\t1.0\t1.0\t1
+                            2024-10-27T00:00:00.000000Z\tA\t2.0\t2.0\t2.0\t1
+                            2024-10-27T00:00:00.000000Z\tB\t7.0\t7.0\t7.0\t1
+                            2024-10-27T01:00:00.000000Z\tD\t5.0\t5.0\t5.0\t1
+                            2024-10-27T01:00:00.000000Z\tB\t11.0\t3.0\t8.0\t2
+                            2024-10-27T01:00:00.000000Z\tC\t6.0\t6.0\t6.0\t1
+                            2024-10-27T05:00:00.000000Z\tB\t4.0\t4.0\t4.0\t1
+                            """);
+            assertQuery("SELECT ts, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa1) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsum\tfirst\tlast\tcount
+                            2024-10-26T21:00:00.000000Z\t1.0\t1.0\t1.0\t1
+                            2024-10-27T00:00:00.000000Z\t9.0\t2.0\t7.0\t2
+                            2024-10-27T01:00:00.000000Z\t22.0\t5.0\t8.0\t4
+                            2024-10-27T05:00:00.000000Z\t4.0\t4.0\t4.0\t1
+                            """);
+            execute("CREATE TABLE fa2 (ts TIMESTAMP, sym SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO fa2 VALUES
+                    ('2024-10-26T21:15:00.000000Z', 'A', 1),
+                    ('2024-10-27T00:40:00.000000Z', 'B', 7),
+                    ('2024-10-27T01:10:00.000000Z', 'B', 3),
+                    ('2024-10-27T01:20:00.000000Z', 'B', 8),
+                    ('2024-10-27T05:00:00.000000Z', 'B', 4)
+                    """);
+            assertQuery("SELECT ts, sym, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa2) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsym\tsum\tfirst\tlast\tcount
+                            2024-10-26T21:00:00.000000Z\tA\t1.0\t1.0\t1.0\t1
+                            2024-10-27T00:00:00.000000Z\tB\t7.0\t7.0\t7.0\t1
+                            2024-10-27T01:00:00.000000Z\tB\t11.0\t3.0\t8.0\t2
+                            2024-10-27T05:00:00.000000Z\tB\t4.0\t4.0\t4.0\t1
+                            """);
+            assertQuery("SELECT ts, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa2) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsum\tfirst\tlast\tcount
+                            2024-10-26T21:00:00.000000Z\t1.0\t1.0\t1.0\t1
+                            2024-10-27T00:00:00.000000Z\t7.0\t7.0\t7.0\t1
+                            2024-10-27T01:00:00.000000Z\t11.0\t3.0\t8.0\t2
+                            2024-10-27T05:00:00.000000Z\t4.0\t4.0\t4.0\t1
+                            """);
+            assertQuery("SELECT ts, sym, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa2) SAMPLE BY 2h FILL(PREV) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsym\tsum\tfirst\tlast\tcount
+                            2024-10-26T21:00:00.000000Z\tA\t1.0\t1.0\t1.0\t1
+                            2024-10-26T21:00:00.000000Z\tB\tnull\tnull\tnull\tnull
+                            2024-10-26T23:00:00.000000Z\tA\t1.0\t1.0\t1.0\t1
+                            2024-10-26T23:00:00.000000Z\tB\t7.0\t7.0\t7.0\t1
+                            2024-10-27T01:00:00.000000Z\tA\t1.0\t1.0\t1.0\t1
+                            2024-10-27T01:00:00.000000Z\tB\t11.0\t3.0\t8.0\t2
+                            2024-10-27T03:00:00.000000Z\tA\t1.0\t1.0\t1.0\t1
+                            2024-10-27T03:00:00.000000Z\tB\t11.0\t3.0\t8.0\t2
+                            2024-10-27T05:00:00.000000Z\tA\t1.0\t1.0\t1.0\t1
+                            2024-10-27T05:00:00.000000Z\tB\t4.0\t4.0\t4.0\t1
+                            """);
         });
     }
 
@@ -7947,6 +8296,34 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFillNoneComputesRepeatedAggregateOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('a', 1, '2024-03-31T00:05:00Z'), ('b', 2, '2024-03-31T00:20:00Z'),
+                        ('a', 3, '2024-03-31T01:10:00Z'), ('b', NULL, '2024-03-31T01:50:00Z')
+                    """);
+            for (String query : new String[]{
+                    "SELECT k, first(i) f1, first(i) f2 FROM (SELECT * FROM t) SAMPLE BY 1h FILL(NONE)",
+                    "SELECT k, first(i) f1, first(i) f2 FROM t SAMPLE BY 1h FILL(NONE) ALIGN TO FIRST OBSERVATION"
+            }) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Sample By\n", "values: [first(i)]\n")
+                        .returns("""
+                                k\tf1\tf2
+                                a\t1\t1
+                                b\t2\t2
+                                a\t3\t3
+                                b\tnull\tnull
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testSampleByFillNullDecimal() throws Exception {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
@@ -8023,6 +8400,80 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFillTimestampCopyOrderedByTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                    (10.0, '2024-01-01T00:10:00.000000Z'),
+                    (20.0, '2024-01-01T00:40:00.000000Z'),
+                    (30.0, '2024-01-01T01:40:00.000000Z')
+                    """);
+            assertQuery("SELECT ts, ts AS ts2, sum(qty) total FROM trades SAMPLE BY 30m FILL(NULL) ORDER BY ts")
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .withPlan("""
+                            SelectedRecord
+                                Sample By Fill
+                                  stride: '30m'
+                                  fill: null
+                                    Async Stream Group By workers: 1
+                                      keys: [ts2]
+                                      keyFunctions: [timestamp_floor_utc('30m',ts)]
+                                      values: [sum(qty)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trades
+                            """)
+                    .returns("""
+                            ts\tts2\ttotal
+                            2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z\t10.0
+                            2024-01-01T00:30:00.000000Z\t2024-01-01T00:30:00.000000Z\t20.0
+                            2024-01-01T01:00:00.000000Z\t2024-01-01T01:00:00.000000Z\tnull
+                            2024-01-01T01:30:00.000000Z\t2024-01-01T01:30:00.000000Z\t30.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByFillTimestampOffsetWithLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                    (10.0, '2024-01-01T00:10:00.000000Z'),
+                    (20.0, '2024-01-01T00:40:00.000000Z'),
+                    (30.0, '2024-01-01T01:40:00.000000Z')
+                    """);
+            assertQuery("SELECT dateadd('m', 1, ts) AS ts, sum(qty) total FROM trades SAMPLE BY 30m FILL(NULL) LIMIT 2")
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .withPlan("""
+                            Limit value: 2 skip-rows-max: 0 take-rows-max: 2
+                                VirtualRecord
+                                  functions: [dateadd('m',1,ts1),total]
+                                    Sample By Fill
+                                      stride: '30m'
+                                      fill: null
+                                        Async Stream Group By workers: 1
+                                          keys: [ts1]
+                                          keyFunctions: [timestamp_floor_utc('30m',ts)]
+                                          values: [sum(qty)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: trades
+                            """)
+                    .returns("""
+                            ts\ttotal
+                            2024-01-01T00:01:00.000000Z\t10.0
+                            2024-01-01T00:31:00.000000Z\t20.0
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByFilteredByIndex() throws Exception {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
@@ -8056,7 +8507,7 @@ public class SampleByTest extends AbstractCairoTest {
                 "WHERE ts BETWEEN '2023-05-16T00:00:00.00Z' AND '2023-05-16T00:10:00.00Z' " +
                 "AND s2 = ('foo') " +
                 "SAMPLE BY 5m ALIGN TO CALENDAR;")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         time\ts1\tdd
                         2023-05-16T00:04:00.000000Z\ta\tnull
@@ -8065,6 +8516,71 @@ public class SampleByTest extends AbstractCairoTest {
                         2023-05-16T00:07:00.000000Z\tb\t0.6778564558839208
                         2023-05-16T00:10:00.000000Z\tb\t0.21583224269349388
                         """);
+    }
+
+    @Test
+    public void testSampleByFirstLastCalendarStrideKeepsOffsetWithFromExpression() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL INDEX, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY MONTH");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('a', 1.0, '2024-01-15T00:00:00Z'),
+                        ('a', 2.0, '2024-02-01T05:00:00Z'),
+                        ('a', 3.0, '2024-02-20T00:00:00Z'),
+                        ('a', 4.0, '2024-03-01T05:00:00Z'),
+                        ('a', 5.0, '2024-03-10T00:00:00Z')""");
+            final String[][] cases = {
+                    {"1M", """
+                            ts\tfirst\tlast
+                            2024-01-01T10:00:00.000000Z\t1.0\t2.0
+                            2024-02-01T10:00:00.000000Z\t3.0\t4.0
+                            2024-03-01T10:00:00.000000Z\t5.0\t5.0
+                            """},
+                    {"3M", """
+                            ts\tfirst\tlast
+                            2024-01-01T10:00:00.000000Z\t1.0\t5.0
+                            """},
+                    {"1y", """
+                            ts\tfirst\tlast
+                            2024-01-01T10:00:00.000000Z\t1.0\t5.0
+                            """},
+                    {"1w", """
+                            ts\tfirst\tlast
+                            2024-01-11T10:00:00.000000Z\t1.0\t1.0
+                            2024-01-25T10:00:00.000000Z\t2.0\t2.0
+                            2024-02-15T10:00:00.000000Z\t3.0\t3.0
+                            2024-02-29T10:00:00.000000Z\t4.0\t4.0
+                            2024-03-07T10:00:00.000000Z\t5.0\t5.0
+                            """},
+            };
+            for (String[] c : cases) {
+                final String head = "SELECT ts, first(v), last(v) FROM t WHERE s = 'a' SAMPLE BY " + c[0] + " FROM ";
+                final String tail = " ALIGN TO CALENDAR WITH OFFSET '10:00'";
+                assertQuery(head + "'1970-01-01'" + tail)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(c[1]);
+                assertQuery(head + "'1970-01-01'::TIMESTAMP" + tail)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .withPlanContaining("SampleByFirstLast")
+                        .returns(c[1]);
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, 0);
+                assertQuery(head + "$1" + tail)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .withPlanContaining("SampleByFirstLast")
+                        .returns(c[1]);
+                bindVariableService.clear();
+            }
+        });
     }
 
     @Test
@@ -8087,15 +8603,14 @@ public class SampleByTest extends AbstractCairoTest {
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
+                            Stream Group By
                               keys: [time]
-                                GroupBy vectorized: false
-                                  keys: [time]
-                                  values: [last(lat),last(lon)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='A'
-                                        Frame forward scan on: pos
+                              keyFunctions: [timestamp_floor_utc('15m',time)]
+                              values: [last(lat),last(lon)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='A'
+                                    Frame forward scan on: pos
                             """);
         });
     }
@@ -8120,15 +8635,15 @@ public class SampleByTest extends AbstractCairoTest {
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [time]
-                                GroupBy vectorized: false
-                                  keys: [id,time,ts]
-                                  values: [last(lat),last(lon)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='A'
-                                        Frame forward scan on: pos
+                            Stream Group By
+                              segmentKey: timestamp_floor_utc('15m',time)
+                              keys: [id,time,ts]
+                              keyFunctions: [timestamp_floor_utc('15m',time)]
+                              values: [last(lat),last(lon)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='A'
+                                    Frame forward scan on: pos
                             """);
         });
     }
@@ -8153,15 +8668,15 @@ public class SampleByTest extends AbstractCairoTest {
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [time]
-                                GroupBy vectorized: false
-                                  keys: [time,type]
-                                  values: [last(lat),last(lon)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='A'
-                                        Frame forward scan on: pos
+                            Stream Group By
+                              segmentKey: timestamp_floor_utc('15m',time)
+                              keys: [time,type]
+                              keyFunctions: [timestamp_floor_utc('15m',time)]
+                              values: [last(lat),last(lon)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='A'
+                                    Frame forward scan on: pos
                             """);
 
             assertQuery("select   id, time, type, last(lat) lat, last(lon) lon " +
@@ -8169,15 +8684,15 @@ public class SampleByTest extends AbstractCairoTest {
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [time]
-                                GroupBy vectorized: false
-                                  keys: [id,time,type]
-                                  values: [last(lat),last(lon)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='A'
-                                        Frame forward scan on: pos
+                            Stream Group By
+                              segmentKey: timestamp_floor_utc('15m',time)
+                              keys: [id,time,type]
+                              keyFunctions: [timestamp_floor_utc('15m',time)]
+                              values: [last(lat),last(lon)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='A'
+                                    Frame forward scan on: pos
                             """);
         });
     }
@@ -8201,15 +8716,15 @@ public class SampleByTest extends AbstractCairoTest {
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [time]
-                                GroupBy vectorized: false
-                                  keys: [id,time,geo6]
-                                  values: [last(lat),last(lon)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='A'
-                                        Frame forward scan on: pos
+                            Stream Group By
+                              segmentKey: timestamp_floor_utc('15m',time)
+                              keys: [id,time,geo6]
+                              keyFunctions: [timestamp_floor_utc('15m',time)]
+                              values: [last(lat),last(lon)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='A'
+                                    Frame forward scan on: pos
                             """);
 
             assertQuery("select   id, time, lat, last(lat) lastlat, last(lon) lon " +
@@ -8217,15 +8732,15 @@ public class SampleByTest extends AbstractCairoTest {
                     " where id = 'A' sample by 15m ALIGN to CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [time]
-                                GroupBy vectorized: false
-                                  keys: [id,time,lat]
-                                  values: [last(lat),last(lon)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='A'
-                                        Frame forward scan on: pos
+                            Stream Group By
+                              segmentKey: timestamp_floor_utc('15m',time)
+                              keys: [id,time,lat]
+                              keyFunctions: [timestamp_floor_utc('15m',time)]
+                              values: [last(lat),last(lon)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='A'
+                                    Frame forward scan on: pos
                             """);
         });
     }
@@ -8255,6 +8770,331 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFirstLastKeepsRowsBeforeOffsetAnchor() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL INDEX, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00', 'a', 10), ('2024-01-08T06:00', 'a', 20)");
+            // FROM plus OFFSET anchors the grid at 2024-01-01T05:30, and the rows from FROM up to the anchor
+            // belong to the bucket at the anchor
+            final String[][] cases = {
+                    {"1w", """
+                            ts\tfirst\tlast
+                            2024-01-01T05:30:00.000000Z\t10\t10
+                            2024-01-08T05:30:00.000000Z\t20\t20
+                            """},
+                    {"2w", """
+                            ts\tfirst\tlast
+                            2024-01-01T05:30:00.000000Z\t10\t20
+                            """},
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT ts, first(v), last(v) FROM t WHERE k = 'a' SAMPLE BY " + c[0]
+                        + " FROM '2024-01-01'::TIMESTAMP ALIGN TO CALENDAR WITH OFFSET '05:30'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .withPlanContaining("SampleByFirstLast")
+                        .returns(c[1]);
+            }
+
+            execute("CREATE TABLE one (ts TIMESTAMP, k SYMBOL INDEX, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO one VALUES ('2024-01-01T01:00', 'a', 10)");
+            final String bindFrom = "SELECT ts, first(v) FROM one WHERE k = 'a' SAMPLE BY 1w FROM $1"
+                    + " ALIGN TO CALENDAR WITH OFFSET '05:30'";
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, 1_704_067_200_000_000L);
+            assertQuery(bindFrom)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withPlanContaining("SampleByFirstLast")
+                    .returns("""
+                            ts\tfirst
+                            2024-01-01T05:30:00.000000Z\t10
+                            """);
+            bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+            assertQuery(bindFrom)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withPlanContaining("SampleByFirstLast")
+                    .returns("ts\tfirst\n");
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
+    public void testSampleByFirstLastLayoutSurvivesCompilerReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL INDEX, val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('A',10,'2024-01-01T00:00:00.000000Z'),
+                    ('A',20,'2024-01-01T00:10:00.000000Z'),
+                    ('A',30,'2024-01-01T01:00:00.000000Z')
+                    """);
+            RecordCursorFactory retained = null;
+            try {
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                    retained = compiler.compile("SELECT ts,sym,first(val) fv,last(val) lv FROM t "
+                            + "WHERE sym='A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION", sqlExecutionContext).getRecordCursorFactory();
+                    RecordCursorFactory sample = retained;
+                    while (sample != null && !(sample instanceof SampleByFirstLastRecordCursorFactory)) {
+                        sample = sample.getBaseFactory();
+                    }
+                    Assert.assertNotNull(sample);
+                    compiler.clear();
+                    try (RecordCursorFactory ignored = compiler.compile("SELECT last(val) lv,first(val) fv,sym,ts FROM t "
+                            + "WHERE sym='A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION", sqlExecutionContext).getRecordCursorFactory()) {
+                        Assert.assertNotNull(ignored);
+                    }
+                }
+                assertFactory(retained).withContext(sqlExecutionContext).timestamp("ts").noRandomAccess().returns("""
+                        ts\tsym\tfv\tlv
+                        2024-01-01T00:00:00.000000Z\tA\t10\t20
+                        2024-01-01T01:00:00.000000Z\tA\t30\t30
+                        """);
+            } finally {
+                Misc.free(retained);
+            }
+            assertQuery("SELECT ts,min(val),last(val) FROM t WHERE sym='A' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .timestamp("ts").noRandomAccess().withPlanContaining("Sample By").returns("""
+                            ts\tmin\tlast
+                            2024-01-01T00:00:00.000000Z\t10\t20
+                            2024-01-01T01:00:00.000000Z\t30\t30
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByFirstLastNullFilterAbsentColumnAndColumnTop() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_SAMPLEBY_PAGE_SIZE, 16);
+        assertMemoryLeak(() -> {
+            // Partition 2024-01-01 predates column s (IndexFwdNullReader, > 16 buckets to exercise STATE_OUT_BUFFER_FULL).
+            execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t
+                    SELECT x, dateadd('h', (x - 1)::int, '2024-01-01'::timestamp)
+                    FROM long_sequence(20)
+                    """);
+            // Partition 2024-01-02 starts before s is added (columnTop = 3), then gets 'a', NULL, 'a'.
+            execute("""
+                    INSERT INTO t
+                    SELECT 100 + x, dateadd('h', (x - 1)::int, '2024-01-02'::timestamp)
+                    FROM long_sequence(3)
+                    """);
+            execute("ALTER TABLE t ADD COLUMN s SYMBOL INDEX");
+            execute("""
+                    INSERT INTO t VALUES
+                    (104, '2024-01-02T03:00:00', 'a'),
+                    (105, '2024-01-02T04:00:00', NULL),
+                    (106, '2024-01-02T05:00:00', 'a')
+                    """);
+            // Partition 2024-01-03 has zero NULLs.
+            execute("""
+                    INSERT INTO t VALUES
+                    (201, '2024-01-03T00:00:00', 'a'),
+                    (202, '2024-01-03T01:00:00', 'b')
+                    """);
+            // Partition 2024-01-04 has NULL followed by trailing non-nulls.
+            execute("""
+                    INSERT INTO t VALUES
+                    (301, '2024-01-04T00:00:00', NULL),
+                    (302, '2024-01-04T01:00:00', 'a'),
+                    (303, '2024-01-04T02:00:00', 'b')
+                    """);
+
+            final String expected = """
+                    ts\tfirst\tlast
+                    2024-01-01T00:00:00.000000Z\t1\t1
+                    2024-01-01T01:00:00.000000Z\t2\t2
+                    2024-01-01T02:00:00.000000Z\t3\t3
+                    2024-01-01T03:00:00.000000Z\t4\t4
+                    2024-01-01T04:00:00.000000Z\t5\t5
+                    2024-01-01T05:00:00.000000Z\t6\t6
+                    2024-01-01T06:00:00.000000Z\t7\t7
+                    2024-01-01T07:00:00.000000Z\t8\t8
+                    2024-01-01T08:00:00.000000Z\t9\t9
+                    2024-01-01T09:00:00.000000Z\t10\t10
+                    2024-01-01T10:00:00.000000Z\t11\t11
+                    2024-01-01T11:00:00.000000Z\t12\t12
+                    2024-01-01T12:00:00.000000Z\t13\t13
+                    2024-01-01T13:00:00.000000Z\t14\t14
+                    2024-01-01T14:00:00.000000Z\t15\t15
+                    2024-01-01T15:00:00.000000Z\t16\t16
+                    2024-01-01T16:00:00.000000Z\t17\t17
+                    2024-01-01T17:00:00.000000Z\t18\t18
+                    2024-01-01T18:00:00.000000Z\t19\t19
+                    2024-01-01T19:00:00.000000Z\t20\t20
+                    2024-01-02T00:00:00.000000Z\t101\t101
+                    2024-01-02T01:00:00.000000Z\t102\t102
+                    2024-01-02T02:00:00.000000Z\t103\t103
+                    2024-01-02T04:00:00.000000Z\t105\t105
+                    2024-01-04T00:00:00.000000Z\t301\t301
+                    """;
+            final String query = "SELECT ts, first(x), last(x) FROM t WHERE s = NULL SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
+            assertQuery(query)
+                    .withPlanContaining("SampleByFirstLast")
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(expected);
+
+            // Convert 2024-01-01 (absent column), 2024-01-02 (single row group crossing columnTop), and 2024-01-03 (0 NULLs) to Parquet.
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02', '2024-01-03'");
+            assertQuery(query)
+                    .withPlanContaining("SampleByFirstLast")
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(expected);
+
+            // Non-null filter must still skip the column-absent partition and return only 'a'.
+            assertQuery("SELECT ts, first(x), last(x) FROM t WHERE s = 'a' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .withPlanContaining("SampleByFirstLast")
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tfirst\tlast
+                            2024-01-02T03:00:00.000000Z\t104\t104
+                            2024-01-02T05:00:00.000000Z\t106\t106
+                            2024-01-03T00:00:00.000000Z\t201\t201
+                            2024-01-04T01:00:00.000000Z\t302\t302
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByFirstLastOffsetGridSameAsNonIndexed() throws Exception {
+        assertMemoryLeak(() -> {
+            final String rows = """
+                    ('2023-12-31T18:30', 'a', 1),
+                    ('2023-12-31T20:00', 'a', 2),
+                    ('2024-01-01T00:00', 'a', 3),
+                    ('2024-01-01T01:00', 'a', 4),
+                    ('2024-01-01T01:00', 'b', 5),
+                    ('2024-01-01T05:30', 'a', 6),
+                    ('2024-01-01T06:00', 'a', 7),
+                    ('2024-01-01T18:30', 'a', 8),
+                    ('2024-01-02T05:30', 'a', 9),
+                    ('2024-01-07T18:30', 'a', 10),
+                    ('2024-01-08T05:30', 'a', 11),
+                    ('2024-01-15T05:30', 'b', 12),
+                    ('2024-02-01T05:30', 'a', 13),
+                    ('2024-04-01T05:30', 'a', 14),
+                    ('2024-06-01T00:00', 'a', 15),
+                    ('2025-01-01T05:30', 'a', 16),
+                    ('2025-01-01T06:00', 'a', 17)""";
+            for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                execute("CREATE TABLE fl (ts " + type + ", k SYMBOL INDEX, v LONG) TIMESTAMP(ts) PARTITION BY HOUR");
+                execute("CREATE TABLE nfl (ts " + type + ", k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY HOUR");
+                execute("INSERT INTO fl VALUES " + rows);
+                execute("INSERT INTO nfl SELECT * FROM fl");
+                for (String zone : new String[]{"", " TIME ZONE '+03:00'", " TIME ZONE 'Europe/Berlin'"}) {
+                    for (String stride : new String[]{"1h", "1d", "1w", "2w", "1M", "3M", "1y"}) {
+                        for (String offset : new String[]{"05:30", "-05:30", "00:00"}) {
+                            for (boolean hasTo : new boolean[]{false, true}) {
+                                final String sampleBy = " WHERE k = 'a' SAMPLE BY " + stride + " FROM ";
+                                final String tail = " ALIGN TO CALENDAR" + zone + " WITH OFFSET '" + offset + "'";
+                                final String literal = "'2024-01-01'" + (hasTo ? " TO '2024-06-01'" : "");
+                                printSql("SELECT ts, first(v), last(v) FROM nfl" + sampleBy + literal + tail);
+                                final String expected = sink.toString();
+                                final String cast = "'2024-01-01'::" + type
+                                        + (hasTo ? " TO '2024-06-01'::" + type : "");
+                                assertSampleByFirstLast("fl" + sampleBy + literal + tail, false, expected);
+                                for (String table : new String[]{"fl", "nfl"}) {
+                                    final boolean isIndexed = "fl".equals(table);
+                                    assertSampleByFirstLast(table + sampleBy + cast + tail, isIndexed, expected);
+                                    bindVariableService.clear();
+                                    if ("TIMESTAMP".equals(type)) {
+                                        bindVariableService.setTimestamp(0, 1_704_067_200_000_000L);
+                                    } else {
+                                        bindVariableService.setTimestampNano(0, 1_704_067_200_000_000_000L);
+                                    }
+                                    if (hasTo) {
+                                        bindVariableService.setStr(1, "2024-06-01");
+                                    }
+                                    final String bind = hasTo ? "$1 TO $2" : "$1";
+                                    assertSampleByFirstLast(table + sampleBy + bind + tail, isIndexed, expected);
+                                    bindVariableService.clear();
+                                }
+                            }
+                        }
+                    }
+                }
+                execute("DROP TABLE fl");
+                execute("DROP TABLE nfl");
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByFirstLastOffsetGridSameAsNonIndexedAcrossFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[][] layouts = {{"INDEX CAPACITY 4", "HOUR"}, {"INDEX", "DAY"}};
+            for (String[] layout : layouts) {
+                execute("CREATE TABLE fl (ts TIMESTAMP, k SYMBOL " + layout[0] + ", v LONG) TIMESTAMP(ts) PARTITION BY "
+                        + layout[1]);
+                execute("CREATE TABLE nfl (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY HOUR");
+                execute("""
+                        INSERT INTO fl
+                        SELECT timestamp_sequence('2023-12-31T20:00', 60_000_000L),
+                            CASE WHEN x % 3 = 0 THEN 'b' ELSE 'a' END,
+                            x
+                        FROM long_sequence(20_000)""");
+                execute("INSERT INTO nfl SELECT * FROM fl");
+                for (String zone : new String[]{"", " TIME ZONE 'Europe/Berlin'"}) {
+                    for (String stride : new String[]{"7m", "1h", "1d", "1w"}) {
+                        for (String offset : new String[]{"05:30", "-05:30", "00:00"}) {
+                            final String sampleBy = " WHERE k = 'a' SAMPLE BY " + stride + " FROM ";
+                            final String tail = " ALIGN TO CALENDAR" + zone + " WITH OFFSET '" + offset + "'";
+                            printSql("SELECT ts, first(v), last(v) FROM nfl" + sampleBy + "'2024-01-01'" + tail);
+                            final String expected = sink.toString();
+                            assertSampleByFirstLast("fl" + sampleBy + "'2024-01-01'::TIMESTAMP" + tail, true, expected);
+                        }
+                    }
+                }
+                execute("DROP TABLE fl");
+                execute("DROP TABLE nfl");
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByFirstLastParquetKeyInLaterRowGroups() throws Exception {
+        // A parquet partition decodes one row group per page frame, and the index frame of a page frame does not stop
+        // at its last row: over the row groups before the key's first row, it holds hits of later row groups only.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10);
+        assertMemoryLeak(() -> {
+            // 'b' on the even x past 60, rows 61, 63, ..., 99, and 'a' on the rest. With 4 hits in each index value
+            // block, the row group of rows 60 to 69 also meets an index frame whose hits, 77 to 83, are all past it.
+            execute("CREATE TABLE t (x LONG, s SYMBOL INDEX CAPACITY 4, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t
+                    SELECT x, CASE WHEN x > 60 AND x % 2 = 0 THEN 'b' ELSE 'a' END, dateadd('m', ((x - 1) * 10)::int, '2024-01-01'::timestamp)
+                    FROM long_sequence(100)
+                    """);
+            execute("INSERT INTO t VALUES (1000, 'a', '2024-01-02')");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            assertQuery("SELECT ts, first(x), last(x) FROM t WHERE s = 'b' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .withPlanContaining("SampleByFirstLast")
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tfirst\tlast
+                            2024-01-01T10:10:00.000000Z\t62\t66
+                            2024-01-01T11:10:00.000000Z\t68\t72
+                            2024-01-01T12:10:00.000000Z\t74\t78
+                            2024-01-01T13:10:00.000000Z\t80\t84
+                            2024-01-01T14:10:00.000000Z\t86\t90
+                            2024-01-01T15:10:00.000000Z\t92\t96
+                            2024-01-01T16:10:00.000000Z\t98\t100
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByFirstLastRecordCursorFactoryInvalidColumns() {
         try {
             GenericRecordMetadata groupByMeta = new GenericRecordMetadata();
@@ -8263,18 +9103,21 @@ public class SampleByTest extends AbstractCairoTest {
             GenericRecordMetadata meta = new GenericRecordMetadata();
             meta.add(new TableColumnMetadata("col1", ColumnType.LONG, IndexType.NONE, 0, false, null));
 
-            ObjList<QueryColumn> columns = new ObjList<>();
-            ExpressionNode first = ExpressionNode.FACTORY.newInstance().of(ColumnType.LONG, "first", 0, 0);
-            first.rhs = ExpressionNode.FACTORY.newInstance().of(ColumnType.LONG, "col1", 0, 0);
-            QueryColumn col = QueryColumn.FACTORY.newInstance().of("col1", first);
-            columns.add(col);
+            IntList inputIndexes = new IntList();
+            inputIndexes.add(0);
+            IntList kinds = new IntList();
+            kinds.add(SampleByFirstLastRecordCursorFactory.FIRST);
+            IntList positions = new IntList();
+            positions.add(0);
 
             new SampleByFirstLastRecordCursorFactory(
                     configuration,
                     null,
                     new SimpleTimestampSampler(100L, ColumnType.TIMESTAMP_MICRO),
                     groupByMeta,
-                    columns,
+                    inputIndexes,
+                    kinds,
+                    positions,
                     meta,
                     null,
                     0,
@@ -8286,7 +9129,8 @@ public class SampleByTest extends AbstractCairoTest {
                     null,
                     0,
                     null,
-                    0
+                    0,
+                    'U'
             ).close();
             Assert.fail();
         } catch (SqlException e) {
@@ -8295,7 +9139,7 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSampleByFirstLastRecordCursorFactoryInvalidNotFirstLast() {
+    public void testSampleByFirstLastRecordCursorFactoryInvalidKind() throws Exception {
         try {
             GenericRecordMetadata groupByMeta = new GenericRecordMetadata();
             TableColumnMetadata column = new TableColumnMetadata("col1", ColumnType.LONG, IndexType.NONE, 0, false, null);
@@ -8304,18 +9148,21 @@ public class SampleByTest extends AbstractCairoTest {
             GenericRecordMetadata meta = new GenericRecordMetadata();
             meta.add(column);
 
-            ObjList<QueryColumn> columns = new ObjList<>();
-            ExpressionNode first = ExpressionNode.FACTORY.newInstance().of(ColumnType.LONG, "min", 0, 0);
-            first.rhs = ExpressionNode.FACTORY.newInstance().of(ColumnType.LONG, "col1", 0, 0);
-            QueryColumn col = QueryColumn.FACTORY.newInstance().of("col1", first);
-            columns.add(col);
+            IntList inputIndexes = new IntList();
+            inputIndexes.add(0);
+            IntList kinds = new IntList();
+            kinds.add(2);
+            IntList positions = new IntList();
+            positions.add(0);
 
             new SampleByFirstLastRecordCursorFactory(
                     configuration,
                     null,
                     new SimpleTimestampSampler(100L, ColumnType.TIMESTAMP_MICRO),
                     groupByMeta,
-                    columns,
+                    inputIndexes,
+                    kinds,
+                    positions,
                     meta,
                     null,
                     0,
@@ -8327,11 +9174,12 @@ public class SampleByTest extends AbstractCairoTest {
                     null,
                     0,
                     null,
-                    0
+                    0,
+                    'U'
             ).close();
             Assert.fail();
-        } catch (SqlException e) {
-            TestUtils.assertContains(e.getFlyweightMessage(), "expected first() or last() functions but got min");
+        } catch (IllegalArgumentException e) {
+            TestUtils.assertContains(e.getMessage(), "invalid first/last column kind: 2");
         }
     }
 
@@ -8402,7 +9250,6 @@ public class SampleByTest extends AbstractCairoTest {
                         "  geo6 GEOHASH(6c)" +
                         ") timestamp (time) PARTITION BY DAY")
                 .timestamp("time")
-                .expectSize()
                 .mutateWith("insert into pos " +
                         "select dateadd('m',x::int, '1970-01-01T00:00:00.000000Z') , 'A', x, x, " +
                         "case when x%2 = 0 then 'yyyyyy' else 'zzzzzz' end  from long_sequence(40) " +
@@ -8418,6 +9265,99 @@ public class SampleByTest extends AbstractCairoTest {
                         A\t1970-01-01T00:30:00.000000Z\tzzzzzz\t39.0\t39.0
                         A\t1970-01-01T01:00:00.000000Z\tzzzzzz\t101.0\t101.0
                         """);
+    }
+
+    @Test
+    public void testSampleByFromColumnFails() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            assertQuery("SELECT count() FROM x SAMPLE BY 1h FROM i")
+                    .fails(40, "Invalid column: i");
+            assertQuery("SELECT count() FROM x SAMPLE BY 1h FROM ts")
+                    .fails(40, "Invalid column: ts");
+        });
+    }
+
+    @Test
+    public void testSampleByFromFillLinearLeadingGap() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2021-01-01T03:10:00.000000Z', 4.0), ('2021-01-01T05:10:00.000000Z', 8.0)");
+            for (String source : new String[]{"t", "(SELECT ts, v FROM t WHERE v > 0)"}) {
+                final String select = "SELECT ts, count() c, sum(v) s FROM " + source + " SAMPLE BY 1h FROM '2021-01-01'";
+                assertSampleByCursorFrom(
+                        select + " FILL(NULL, LINEAR)",
+                        "fill: value\n",
+                        """
+                                ts\tc\ts
+                                2021-01-01T00:00:00.000000Z\tnull\tnull
+                                2021-01-01T01:00:00.000000Z\tnull\tnull
+                                2021-01-01T02:00:00.000000Z\tnull\tnull
+                                2021-01-01T03:00:00.000000Z\t1\t4.0
+                                2021-01-01T04:00:00.000000Z\tnull\t6.0
+                                2021-01-01T05:00:00.000000Z\t1\t8.0
+                                """
+                );
+                assertSampleByCursorFrom(
+                        select + " FILL(LINEAR, NULL)",
+                        "fill: value\n",
+                        """
+                                ts\tc\ts
+                                2021-01-01T00:00:00.000000Z\tnull\tnull
+                                2021-01-01T01:00:00.000000Z\tnull\tnull
+                                2021-01-01T02:00:00.000000Z\tnull\tnull
+                                2021-01-01T03:00:00.000000Z\t1\t4.0
+                                2021-01-01T04:00:00.000000Z\t1\tnull
+                                2021-01-01T05:00:00.000000Z\t1\t8.0
+                                """
+                );
+                assertSampleByCursorFrom(
+                        select + " TO '2021-01-01T07:00' FILL(5, LINEAR)",
+                        "fill: value\n",
+                        """
+                                ts\tc\ts
+                                2021-01-01T00:00:00.000000Z\t5\tnull
+                                2021-01-01T01:00:00.000000Z\t5\tnull
+                                2021-01-01T02:00:00.000000Z\t5\tnull
+                                2021-01-01T03:00:00.000000Z\t1\t4.0
+                                2021-01-01T04:00:00.000000Z\t5\t6.0
+                                2021-01-01T05:00:00.000000Z\t1\t8.0
+                                2021-01-01T06:00:00.000000Z\t5\t8.0
+                                """
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByFromRuntimeConstantWithTimezone() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE k (l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO k VALUES
+                        (1, '2024-01-01T00:00:00.000000Z'),
+                        (2, '2024-01-01T12:00:00.000000Z'),
+                        (3, '2024-01-02T00:00:00.000000Z')
+                    """);
+            final String from = "SELECT ts, count() c FROM k SAMPLE BY 12h FROM now() - (now() - '2023-12-31T12:00:00'::TIMESTAMP) TO '2024-01-03'";
+            final String berlin = " ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'";
+            final String unfilled = """
+                    ts\tc
+                    2023-12-31T23:00:00.000000Z\t1
+                    2024-01-01T11:00:00.000000Z\t1
+                    2024-01-01T23:00:00.000000Z\t1
+                    """;
+            assertScalarSubQueryBound(from + berlin, unfilled);
+            assertScalarSubQueryBound(from + " FILL(LINEAR)" + berlin, unfilled);
+            assertScalarSubQueryBound(from + " FILL(NULL)" + berlin, """
+                    ts\tc
+                    2023-12-31T11:00:00.000000Z\tnull
+                    2023-12-31T23:00:00.000000Z\t1
+                    2024-01-01T11:00:00.000000Z\t1
+                    2024-01-01T23:00:00.000000Z\t1
+                    2024-01-02T11:00:00.000000Z\tnull
+                    """);
+        });
     }
 
     @Test
@@ -8553,7 +9493,7 @@ public class SampleByTest extends AbstractCairoTest {
                     FROM '2026-02-11T20:06:26.916' TO '2026-02-11T20:07:26.916'
                     """)
                     .timestamp("value_time")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             sum\tvalue_time
@@ -8677,7 +9617,7 @@ public class SampleByTest extends AbstractCairoTest {
                     SAMPLE BY 5d FROM '2018-01-01' TO '2018-01-31'
                     """)
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tavg
@@ -8883,10 +9823,6 @@ public class SampleByTest extends AbstractCairoTest {
             drainWalQueue();
 
             // FILL(LINEAR) with 1h buckets spanning the DST transition.
-            // The interpolation cursor uses fixed UTC intervals, so it
-            // produces uniform 1h UTC buckets regardless of DST transitions.
-            // This differs from streaming cursors (FILL(NULL), FILL(PREV))
-            // which adjust for DST and would skip the non-existent local hour.
             assertQuery("""
                     SELECT ts, sum(val) FROM dst_data
                     SAMPLE BY 1h
@@ -8920,7 +9856,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("select ts, avg(x) from fromto\n" +
                     "sample by 5d")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tavg
@@ -9032,6 +9968,36 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFromToOuterGroupByKeepsFilteredBucketOut() throws Exception {
+        assertMemoryLeak(() -> {
+            execute(FROM_TO_DDL);
+            assertQuery("""
+                    SELECT ts, count(*) rows FROM (
+                        SELECT ts, avg(x), x FROM fromto
+                        WHERE s != '5'
+                        SAMPLE BY 5d FROM '2017-12-20' TO '2018-01-31' FILL(42)
+                    )
+                    WHERE ts != '2017-12-25'
+                    GROUP BY ts
+                    ORDER BY ts""")
+                    .timestamp("ts")
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("""
+                            ts\trows
+                            2017-12-20T00:00:00.000000Z\t479
+                            2017-12-30T00:00:00.000000Z\t479
+                            2018-01-04T00:00:00.000000Z\t479
+                            2018-01-09T00:00:00.000000Z\t479
+                            2018-01-14T00:00:00.000000Z\t479
+                            2018-01-19T00:00:00.000000Z\t479
+                            2018-01-24T00:00:00.000000Z\t479
+                            2018-01-29T00:00:00.000000Z\t479
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByFromToNoFill() throws Exception {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
@@ -9042,7 +10008,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("select ts, avg(x) from fromto\n" +
                     "sample by 5d")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tavg
@@ -9053,7 +10019,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("select ts, avg(x) from fromto\n" +
                     "sample by 5d from '2017-12-20'")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tavg
@@ -9064,7 +10030,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("select ts, avg(x) from fromto\n" +
                     "sample by 5d from '2018-01-01'")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tavg
@@ -9074,7 +10040,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("select ts, avg(x) from fromto\n" +
                     "sample by 5d from '2018-01-01' to '2018-01-31'")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tavg
@@ -9102,64 +10068,52 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01' to '2019-01-01' align to calendar with offset '10:00'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
+                            Async Stream Group By workers: 1
                               keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5m',ts,'2018-01-01T10:00:00.000Z')]
-                                  values: [avg(price)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: tbl
-                                          intervals: [("2018-01-01T00:00:00.000000Z","2018-12-31T23:59:59.999999Z")]
+                              keyFunctions: [timestamp_floor_utc('5m',ts,'2018-01-01T10:00:00.000Z')]
+                              values: [avg(price)]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: tbl
+                                      intervals: [("2018-01-01T00:00:00.000000Z","2018-12-31T23:59:59.999999Z")]
                             """);
 
             assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01' align to calendar with offset '10:00'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
+                            Async Stream Group By workers: 1
                               keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5m',ts,'2018-01-01T10:00:00.000Z')]
-                                  values: [avg(price)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: tbl
-                                          intervals: [("2018-01-01T00:00:00.000000Z","MAX")]
+                              keyFunctions: [timestamp_floor_utc('5m',ts,'2018-01-01T10:00:00.000Z')]
+                              values: [avg(price)]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: tbl
+                                      intervals: [("2018-01-01T00:00:00.000000Z","MAX")]
                             """);
 
             assertQuery("select ts, avg(price) from tbl sample by 5m to '2019-01-01' align to calendar with offset '10:00'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
+                            Async Stream Group By workers: 1
                               keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5m',ts,'1970-01-01T10:00:00.000Z')]
-                                  values: [avg(price)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: tbl
-                                          intervals: [("MIN","2018-12-31T23:59:59.999999Z")]
+                              keyFunctions: [timestamp_floor_utc('5m',ts,'1970-01-01T10:00:00.000Z')]
+                              values: [avg(price)]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: tbl
+                                      intervals: [("MIN","2018-12-31T23:59:59.999999Z")]
                             """);
 
             assertQuery("select ts, avg(price) from tbl sample by 5m align to calendar with offset '10:00'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
+                            Async Stream Group By workers: 1
                               keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5m',ts,'1970-01-01T10:00:00.000Z')]
-                                  values: [avg(price)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: tbl
+                              keyFunctions: [timestamp_floor_utc('5m',ts,'1970-01-01T10:00:00.000Z')]
+                              values: [avg(price)]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: tbl
                             """);
         });
     }
@@ -9381,10 +10335,61 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFromNullTimeZoneKeepsNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2021-03-01T12:00:00.000000Z', 1),
+                        ('2021-03-09T12:00:00.000000Z', 2),
+                        ('2021-03-16T12:00:00.000000Z', 4)
+                    """);
+            final String[] zones = {"America/New_York", "+02:00"};
+            final String[] strides = {"1w", "1d", "5h"};
+            final String[] fills = {"", " FILL(NONE)", " FILL(NULL)", " FILL(PREV)", " FILL(42)"};
+            for (String zone : zones) {
+                for (String stride : strides) {
+                    for (String fill : fills) {
+                        final String tail = fill + " ALIGN TO CALENDAR TIME ZONE '" + zone + "'";
+                        assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY " + stride + " FROM NULL" + tail)
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns("ts\ts\n");
+                        assertQuery("DECLARE @f := NULL SELECT ts, sum(v) s FROM t SAMPLE BY " + stride
+                                + " FROM @f" + tail)
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns("ts\ts\n");
+                        bindVariableService.clear();
+                        bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+                        assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY " + stride + " FROM $1" + tail)
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns("ts\ts\n");
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, null);
+                        assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY " + stride + " FROM $1" + tail)
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns("ts\ts\n");
+                        bindVariableService.clear();
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSampleByFromToSubDayTimeZoneLimitNotConvertedNullTo() throws Exception {
-        // A NULL TO leaves code generation nothing to convert to UTC, so the cursor keeps the numeric
-        // offset for the rewind that LIMIT makes, see testSampleByFromToSubDayTimeZoneLimit(). The rows
-        // equal those of the same statement without LIMIT and of the GROUP BY path.
+        // A NULL TO keeps no rows, see testSampleByToNullNoEndFill(), also under LIMIT.
         assertMemoryLeak(() -> {
             execute(SUB_DAY_TIME_ZONE_DDL);
             final String sql = """
@@ -9395,15 +10400,9 @@ public class SampleByTest extends AbstractCairoTest {
                     sql,
                     """
                             ts\tc
-                            2021-10-29T17:00:00.000000Z\t3
-                            2021-10-29T22:00:00.000000Z\t8
-                            2021-10-30T03:00:00.000000Z\t9
                             """,
                     """
                             ts\tc
-                            2021-11-04T13:00:00.000000Z\t8
-                            2021-11-04T18:00:00.000000Z\t8
-                            2021-11-04T23:00:00.000000Z\t2
                             """
             );
         });
@@ -9684,6 +10683,600 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFromToSubDayTimeZoneMatchesGroupBy() throws Exception {
+        // Code generation converts FROM and TO to UTC for a stride shorter than a day, and the cursor must not add
+        // the time zone offset on top of them: without LIMIT, it returns the rows of the GROUP BY path. The expected
+        // rows bucket the table at the bounds in UTC, 2021-10-28T22:00Z and 2021-10-30T22:00Z.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT (100 + (x % 7))::DOUBLE v, timestamp_sequence('2021-10-29T20:15:00', 37 * 60_000_000L) ts
+                        FROM long_sequence(240)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String fromTo = " SAMPLE BY 5h FROM '2021-10-29' TO '2021-10-31'";
+            final String rows = """
+                    ts\tc\ts
+                    2021-10-29T18:00:00.000000Z\t5\t515.0
+                    2021-10-29T23:00:00.000000Z\t8\t827.0
+                    2021-10-30T04:00:00.000000Z\t8\t821.0
+                    2021-10-30T09:00:00.000000Z\t8\t822.0
+                    2021-10-30T14:00:00.000000Z\t8\t823.0
+                    2021-10-30T19:00:00.000000Z\t5\t518.0
+                    """;
+            assertSampleByCursorMatchesGroupBy("t", fromTo + " ALIGN TO CALENDAR TIME ZONE '+02:00'", null, rows);
+            assertSampleByCursorMatchesGroupBy("t", fromTo + " ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'", null, rows);
+            assertSampleByCursorMatchesGroupBy(
+                    "t",
+                    fromTo + " ALIGN TO CALENDAR TIME ZONE '+02:00' WITH OFFSET '00:30'",
+                    null,
+                    """
+                            ts\tc\ts
+                            2021-10-29T18:30:00.000000Z\t6\t621.0
+                            2021-10-29T23:30:00.000000Z\t8\t821.0
+                            2021-10-30T04:30:00.000000Z\t8\t822.0
+                            2021-10-30T09:30:00.000000Z\t8\t823.0
+                            2021-10-30T14:30:00.000000Z\t8\t824.0
+                            2021-10-30T19:30:00.000000Z\t4\t415.0
+                            """
+            );
+            // TO alone: the buckets stay on the local grid, and the fill ends at the converted TO
+            final String toRows = """
+                    ts\tc\ts
+                    2021-10-29T17:00:00.000000Z\t3\t306.0
+                    2021-10-29T22:00:00.000000Z\t8\t825.0
+                    2021-10-30T03:00:00.000000Z\t9\t932.0
+                    2021-10-30T08:00:00.000000Z\t8\t821.0
+                    2021-10-30T13:00:00.000000Z\t8\t822.0
+                    2021-10-30T18:00:00.000000Z\t6\t620.0
+                    """;
+            final String to = " SAMPLE BY 5h TO '2021-10-31' FILL(%s) ALIGN TO CALENDAR TIME ZONE '+02:00'";
+            assertSampleByCursorMatchesGroupBy("t", to.formatted("NULL"), "fill: null\n", toRows);
+            assertSampleByCursorMatchesGroupBy("t", to.formatted("42"), "fill: value\n", toRows);
+            // the 21:30Z bucket is a gap
+            final String gap = " SAMPLE BY 30m FROM '2021-10-29T22:00' TO '2021-10-30T01:00' FILL(%s) ALIGN TO CALENDAR TIME ZONE '+02:00'";
+            final String gapRows = """
+                    ts\tc\ts
+                    2021-10-29T20:00:00.000000Z\t1\t101.0
+                    2021-10-29T20:30:00.000000Z\t1\t102.0
+                    2021-10-29T21:00:00.000000Z\t1\t103.0
+                    2021-10-29T21:30:00.000000Z\t%s\t%s
+                    2021-10-29T22:00:00.000000Z\t1\t104.0
+                    2021-10-29T22:30:00.000000Z\t1\t105.0
+                    """;
+            assertSampleByCursorMatchesGroupBy("t", gap.formatted("NULL"), "fill: null\n", gapRows.formatted("null", "null"));
+            assertSampleByCursorMatchesGroupBy("t", gap.formatted("PREV"), "fill: prev\n", gapRows.formatted("1", "103.0"));
+            assertSampleByCursorMatchesGroupBy("t", gap.formatted("42"), "fill: value\n", gapRows.formatted("42", "42.0"));
+            // a day or more keeps FROM in local time, here 11:00Z, and WITH OFFSET anchors the buckets at 10:00Z
+            assertSampleByCursorMatchesGroupBy(
+                    "t",
+                    " SAMPLE BY 1d FROM '2021-10-30T10:00' ALIGN TO CALENDAR TIME ZONE '-01:00' WITH OFFSET '-01:00' LIMIT 3",
+                    null,
+                    """
+                            ts\tc\ts
+                            2021-10-30T10:00:00.000000Z\t38\t3920.0
+                            2021-10-31T10:00:00.000000Z\t39\t4011.0
+                            2021-11-01T10:00:00.000000Z\t39\t4020.0
+                            """
+            );
+        });
+    }
+
+    @Test
+    public void testSampleByFromToScalarSubQuery() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE k (sym SYMBOL, s SYMBOL, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO k VALUES
+                        ('a', 'a', 1, '2024-01-01T00:00:00.000000Z'),
+                        ('b', 'b', 2, '2024-01-01T12:00:00.000000Z'),
+                        ('a', 'a', 3, '2024-01-02T00:00:00.000000Z')
+                    """);
+            final String unfilled = """
+                    ts\tc
+                    2024-01-01T00:00:00.000000Z\t1
+                    2024-01-01T12:00:00.000000Z\t1
+                    2024-01-02T00:00:00.000000Z\t1
+                    """;
+            final String unfilledBerlin = """
+                    ts\tc
+                    2023-12-31T23:00:00.000000Z\t1
+                    2024-01-01T11:00:00.000000Z\t1
+                    2024-01-01T23:00:00.000000Z\t1
+                    """;
+            final String[][] cases = {
+                    {"", unfilled, unfilledBerlin},
+                    {" FILL(NONE)", unfilled, unfilledBerlin},
+                    {" FILL(LINEAR)", unfilled, unfilledBerlin},
+                    {" FILL(NULL)", """
+                            ts\tc
+                            2023-12-31T12:00:00.000000Z\tnull
+                            2024-01-01T00:00:00.000000Z\t1
+                            2024-01-01T12:00:00.000000Z\t1
+                            2024-01-02T00:00:00.000000Z\t1
+                            2024-01-02T12:00:00.000000Z\tnull
+                            """, """
+                            ts\tc
+                            2023-12-31T11:00:00.000000Z\tnull
+                            2023-12-31T23:00:00.000000Z\t1
+                            2024-01-01T11:00:00.000000Z\t1
+                            2024-01-01T23:00:00.000000Z\t1
+                            2024-01-02T11:00:00.000000Z\tnull
+                            """},
+                    {" FILL(PREV)", """
+                            ts\tc
+                            2023-12-31T12:00:00.000000Z\tnull
+                            2024-01-01T00:00:00.000000Z\t1
+                            2024-01-01T12:00:00.000000Z\t1
+                            2024-01-02T00:00:00.000000Z\t1
+                            2024-01-02T12:00:00.000000Z\t1
+                            """, """
+                            ts\tc
+                            2023-12-31T11:00:00.000000Z\tnull
+                            2023-12-31T23:00:00.000000Z\t1
+                            2024-01-01T11:00:00.000000Z\t1
+                            2024-01-01T23:00:00.000000Z\t1
+                            2024-01-02T11:00:00.000000Z\t1
+                            """},
+                    {" FILL(0)", """
+                            ts\tc
+                            2023-12-31T12:00:00.000000Z\t0
+                            2024-01-01T00:00:00.000000Z\t1
+                            2024-01-01T12:00:00.000000Z\t1
+                            2024-01-02T00:00:00.000000Z\t1
+                            2024-01-02T12:00:00.000000Z\t0
+                            """, """
+                            ts\tc
+                            2023-12-31T11:00:00.000000Z\t0
+                            2023-12-31T23:00:00.000000Z\t1
+                            2024-01-01T11:00:00.000000Z\t1
+                            2024-01-01T23:00:00.000000Z\t1
+                            2024-01-02T11:00:00.000000Z\t0
+                            """},
+            };
+            final String[] bounds = {
+                    "'2023-12-31T12:00:00' TO '2024-01-03'",
+                    "(SELECT '2023-12-31T12:00:00') TO '2024-01-03'",
+                    "'2023-12-31T12:00:00' TO (SELECT '2024-01-03')",
+                    "(SELECT '2023-12-31T12:00:00'::TIMESTAMP) TO (SELECT '2024-01-03'::DATE)",
+                    "(SELECT '2023-12-31T12:00:00'::VARCHAR) TO (SELECT '2024-01-03T00:00:00.000000000Z'::TIMESTAMP_NS)"
+            };
+            final String berlin = " ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'";
+            for (String[] c : cases) {
+                for (String bound : bounds) {
+                    final String sql = "SELECT ts, count() c FROM k SAMPLE BY 12h FROM " + bound + c[0];
+                    assertScalarSubQueryBound(sql, c[1]);
+                    assertScalarSubQueryBound(sql + berlin, c[2]);
+                }
+            }
+
+            // a NULL bound, a zero-row sub-query included, keeps no rows, as the NULL constant does, with or without a time zone
+            for (String[] c : cases) {
+                for (String bound : new String[]{
+                        "NULL TO '2024-01-03'",
+                        "(SELECT NULL::TIMESTAMP) TO '2024-01-03'",
+                        "(SELECT ts FROM k WHERE l > 3) TO '2024-01-03'",
+                        "'2023-12-31T12:00:00' TO NULL",
+                        "'2023-12-31T12:00:00' TO (SELECT NULL)"
+                }) {
+                    final String sql = "SELECT ts, count() c FROM k SAMPLE BY 12h FROM " + bound + c[0];
+                    assertScalarSubQueryBound(sql, "ts\tc\n");
+                    assertScalarSubQueryBound(sql + berlin, "ts\tc\n");
+                }
+            }
+
+            assertScalarSubQueryBound("SELECT ts, count() FROM k SAMPLE BY 12h FROM (SELECT '2024-01-01') TO '2024-01-03'", """
+                    ts\tcount
+                    2024-01-01T00:00:00.000000Z\t1
+                    2024-01-01T12:00:00.000000Z\t1
+                    2024-01-02T00:00:00.000000Z\t1
+                    """);
+            assertScalarSubQueryBound("SELECT ts, count() FROM k SAMPLE BY 12h FROM '2024-01-01' TO (SELECT '2024-01-04') FILL(NULL)", """
+                    ts\tcount
+                    2024-01-01T00:00:00.000000Z\t1
+                    2024-01-01T12:00:00.000000Z\t1
+                    2024-01-02T00:00:00.000000Z\t1
+                    2024-01-02T12:00:00.000000Z\tnull
+                    2024-01-03T00:00:00.000000Z\tnull
+                    2024-01-03T12:00:00.000000Z\tnull
+                    """);
+
+            for (String fill : new String[]{"", " FILL(NULL)", " FILL(LINEAR)"}) {
+                assertQuery("SELECT ts, count() FROM k SAMPLE BY 12h FROM (SELECT ts FROM k) TO '2024-01-03'" + fill)
+                        .noLeakCheck()
+                        .fails(46, "scalar sub-query returned more than one row");
+                assertQuery("SELECT ts, count() FROM k SAMPLE BY 12h FROM (SELECT ts, l FROM k) TO '2024-01-03'" + fill)
+                        .noLeakCheck()
+                        .fails(46, "from lower bound must be a constant expression convertible to a TIMESTAMP");
+                assertQuery("SELECT ts, count() FROM k SAMPLE BY 12h FROM '2024-01-01' TO (SELECT true)" + fill)
+                        .noLeakCheck()
+                        .fails(62, "to upper bound must be a constant expression convertible to a TIMESTAMP");
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByDstGridSameForEverySource() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE dst (sym SYMBOL, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String[] windows = {
+                    "2024-03-09T20:00", "2024-03-30T20:00", "2024-04-05T20:00",
+                    "2024-10-05T20:00", "2024-10-26T20:00", "2024-11-02T20:00"
+            };
+            for (String start : windows) {
+                execute("INSERT INTO dst SELECT CASE WHEN x % 3 = 0 THEN 'a' ELSE 'b' END, x, timestamp_sequence('"
+                        + start + "', 97 * 60_000_000L) FROM long_sequence(40)");
+            }
+            execute("CREATE VIEW dst_view AS (SELECT * FROM dst)");
+            final String trigger = """
+                    ts\tc\tsx
+                    2024-10-26T23:00:00.000000Z\t1\t1
+                    2024-10-27T00:00:00.000000Z\t1\t2
+                    2024-10-27T01:00:00.000000Z\t2\t7
+                    2024-10-27T02:00:00.000000Z\t1\t5
+                    """;
+            for (String fill : new String[]{"", " FILL(NULL)", " FILL(PREV)"}) {
+                assertQuery("SELECT ts, count() c, sum(x) sx FROM (SELECT timestamp_sequence('2024-10-26T23:54', 2_220_000_000L) ts, x FROM long_sequence(5)) TIMESTAMP(ts) SAMPLE BY 1h"
+                        + fill + " ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(trigger);
+            }
+            for (String source : new String[]{"dst", "(SELECT * FROM dst LIMIT 1_000)"}) {
+                assertQuery("SELECT ts, count() c, sum(x) sx FROM " + source + " WHERE ts >= '2024-03-31' AND ts < '2024-04-02'"
+                        + " SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin' WITH OFFSET '02:00'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                ts\tc\tsx
+                                2024-03-30T01:00:00.000000Z\t1\t4
+                                2024-03-31T01:00:00.000000Z\t14\t161
+                                2024-04-01T00:00:00.000000Z\t15\t390
+                                """);
+            }
+
+            final String[] zones = {"Europe/Berlin", "America/New_York", "Australia/Sydney", "Europe/London"};
+            final String[] strides = {"1h", "30m", "15m", "1d", "1d WITH OFFSET '02:00'"};
+            final String[] fills = {"", " FILL(NULL)", " FILL(PREV)", " FILL(0)"};
+            final String[] sources = {
+                    "(SELECT * FROM dst%s)",
+                    "(SELECT * FROM dst%s LIMIT 1_000)",
+                    "(SELECT * FROM dst_view%s)",
+                    "s"
+            };
+            int grid = 0;
+            for (String zone : zones) {
+                for (String window : windows) {
+                    final String range = " WHERE ts IN '" + window.substring(0, 10) + ";4d'";
+                    for (String stride : strides) {
+                        final int offsetAt = stride.indexOf(' ');
+                        final String sampleBy = " SAMPLE BY " + (offsetAt < 0 ? stride : stride.substring(0, offsetAt))
+                                + (stride.startsWith("30m") ? " FROM '" + window + "' TO '" + LocalDate.parse(window.substring(0, 10)).plusDays(3) + "'" : "");
+                        final String alignment = " ALIGN TO CALENDAR TIME ZONE '" + zone + "'" + (offsetAt < 0 ? "" : stride.substring(offsetAt));
+                        final String fill = fills[grid % fills.length];
+                        final String keys = grid / fills.length % 2 == 0 ? "" : "sym, ";
+                        grid++;
+                        final String projection = "SELECT ts, " + keys + "count() c, sum(x) sx FROM ";
+                        final String order = keys.isEmpty() ? "" : " ORDER BY ts, sym";
+                        final String tableSql = "SELECT * FROM (" + projection + "dst" + range + sampleBy + fill + alignment + ")" + order;
+                        printSql(tableSql);
+                        final String expected = sink.toString();
+                        if (keys.isEmpty() && fill.equals(" FILL(NULL)") && !sampleBy.contains(" FROM ")) {
+                            printSql(tableSql.replace(" FILL(NULL)", " FILL(LINEAR)"));
+                            Assert.assertEquals(tableSql, expected.replaceAll("\t[^\n]*", ""), sink.toString().replaceAll("\t[^\n]*", ""));
+                        }
+                        for (String source : sources) {
+                            if (sampleBy.contains(" FROM ") && (source.contains("LIMIT") || source.contains("dst_view"))) {
+                                continue;
+                            }
+                            final String with = source.equals("s") ? "WITH s AS (SELECT * FROM dst" + range + ") " : "";
+                            assertQuery(with + "SELECT * FROM (" + projection + String.format(source, range) + sampleBy + fill + alignment + ")" + order)
+                                    .noLeakCheck()
+                                    .inferTimestamp()
+                                    .inferRandomAccess()
+                                    .sizeMayVary()
+                                    .returns(expected);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByFirstLastIndexDstGridSameAsGroupBy() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE fl (s SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO fl SELECT CASE WHEN x % 2 = 0 THEN 'a' ELSE 'b' END, x, timestamp_sequence('2024-03-30T20:00', 7 * 60_000_000L) FROM long_sequence(80)");
+            execute("INSERT INTO fl SELECT CASE WHEN x % 2 = 0 THEN 'a' ELSE 'b' END, x + 100, timestamp_sequence('2024-10-26T20:00', 7 * 60_000_000L) FROM long_sequence(80)");
+            for (String zone : new String[]{"Europe/Berlin", "America/New_York", "Australia/Sydney"}) {
+                for (String stride : new String[]{"1h", "2h", "3h", "1d"}) {
+                    for (String from : new String[]{"2024-03-30T00:00:00", "2024-10-26T00:00:00"}) {
+                        final String tail = " ALIGN TO CALENDAR TIME ZONE '" + zone + "'";
+                        printSql("SELECT ts, min(v) f, max(v) l FROM fl WHERE s = 'a' SAMPLE BY " + stride + " FROM '" + from + "'" + tail);
+                        final String sql = "SELECT ts, first(v) f, last(v) l FROM fl WHERE s = 'a' SAMPLE BY " + stride
+                                + " FROM dateadd('d', 0, '" + from + "'::TIMESTAMP)" + tail;
+                        assertQuery(sql)
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .withPlanContaining("SampleByFirstLast")
+                                .returns(sink.toString());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByFromEpochAlignsToEpoch() throws Exception {
+        // FROM '1970-01-01' anchors the weeks at that Thursday, not at the calendar's Monday
+        assertMemoryLeak(() -> {
+            for (int precision = 0; precision < 2; precision++) {
+                final String type = precision == 0 ? "TIMESTAMP" : "TIMESTAMP_NS";
+                final String midnight = precision == 0 ? "T00:00:00.000000Z" : "T00:00:00.000000000Z";
+                execute("DROP TABLE IF EXISTS t");
+                execute("CREATE TABLE t (v LONG, ts " + type + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t VALUES
+                        (1, '1970-01-01T00:00:00Z'), (2, '1970-01-04T00:00:00Z'), (3, '1970-01-07T00:00:00Z'),
+                        (4, '1970-01-10T00:00:00Z'), (5, '1970-01-13T00:00:00Z'), (6, '1970-01-16T00:00:00Z')
+                        """);
+                final String fromEpoch = "ts\ts\n1970-01-01" + midnight + "\t6\n1970-01-08" + midnight + "\t9\n1970-01-15" + midnight + "\t6\n";
+                assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY 1w FROM '1970-01-01'")
+                        .noLeakCheck().timestamp("ts").noRandomAccess().returns(fromEpoch);
+                assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY 1w FROM '1970-01-01' FILL(NULL)")
+                        .noLeakCheck().timestamp("ts").noRandomAccess().returns(fromEpoch);
+                assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY 1w FROM '1970-01-01' TO '1970-01-29' FILL(NULL)")
+                        .noLeakCheck().timestamp("ts").noRandomAccess()
+                        .returns(fromEpoch + "1970-01-22" + midnight + "\tnull\n");
+                assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY 2w FROM '1970-01-01'")
+                        .noLeakCheck().timestamp("ts").noRandomAccess()
+                        .returns("ts\ts\n1970-01-01" + midnight + "\t15\n1970-01-15" + midnight + "\t6\n");
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByYearGridSameForEverySpelling() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringBuilder values = new StringBuilder();
+            for (int year = 2019; year <= 2031; year++) {
+                final boolean isLeap = year % 4 == 0;
+                for (String date : new String[]{"01-01T00:30", "02-28T12:00", "02-29T12:00", "03-01T00:00", "03-01T12:00", "06-15T00:00", "12-31T23:30"}) {
+                    if (!isLeap && date.startsWith("02-29")) {
+                        continue;
+                    }
+                    values.append(values.length() == 0 ? "" : ", ").append("(").append(year).append(", '").append(year).append('-').append(date).append(":00.000000Z')");
+                }
+            }
+            final String[] strides = {"1y", "2y", "3y", "5y"};
+            final String[] froms = {"2020-02-29", "2021-02-28", "2021-03-01", "2020-12-31", "2021-01-01", "2021-06-15"};
+            for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                execute("CREATE TABLE yr (v LONG, ts " + type + ") TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("INSERT INTO yr VALUES " + values);
+                for (String stride : strides) {
+                    for (String fill : new String[]{"", " FILL(NULL)"}) {
+                        for (String from : froms) {
+                            printSql("SELECT ts, count() c, sum(v) s FROM yr SAMPLE BY " + stride + " FROM '" + from + "'" + fill);
+                            final String expected = sink.toString();
+                            for (String sql : new String[]{
+                                    "SELECT ts, count() c, sum(v) s FROM yr SAMPLE BY " + stride + " FROM dateadd('d', 0, '" + from + "'::TIMESTAMP)" + fill,
+                                    "SELECT ts, count() c, sum(v) s FROM (SELECT * FROM yr WHERE v > 0) TIMESTAMP(ts) SAMPLE BY " + stride + " FROM '" + from + "'" + fill
+                            }) {
+                                assertQuery(sql).noLeakCheck().timestamp("ts").inferRandomAccess().sizeMayVary().returns(expected);
+                            }
+                        }
+                        for (String offset : new String[]{"-01:00", "02:00"}) {
+                            final String tail = " ALIGN TO CALENDAR WITH OFFSET '" + offset + "'";
+                            printSql("SELECT ts, count() c, sum(v) s FROM yr SAMPLE BY " + stride + fill + tail);
+                            assertQuery("SELECT ts, count() c, sum(v) s FROM (SELECT * FROM yr WHERE v > 0) TIMESTAMP(ts) SAMPLE BY " + stride + fill + tail)
+                                    .noLeakCheck().timestamp("ts").inferRandomAccess().sizeMayVary().returns(sink.toString());
+                        }
+                    }
+                }
+                assertQuery("SELECT ts, count() c FROM yr SAMPLE BY 1y FROM dateadd('d', 0, '2020-02-29'::TIMESTAMP) LIMIT 3")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("TIMESTAMP".equals(type) ? """
+                                ts\tc
+                                2020-02-29T00:00:00.000000Z\t6
+                                2021-02-28T00:00:00.000000Z\t6
+                                2022-02-28T00:00:00.000000Z\t6
+                                """ : """
+                                ts\tc
+                                2020-02-29T00:00:00.000000000Z\t6
+                                2021-02-28T00:00:00.000000000Z\t6
+                                2022-02-28T00:00:00.000000000Z\t6
+                                """);
+                execute("DROP TABLE yr");
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByMonthNegativeOffsetStartsBucketAtOffset() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[][] cases = {
+                    {"1M", "", """
+                            ts\tc\ts
+                            2023-12-31T23:00:00.000000Z\t1\t1
+                            2024-01-31T23:00:00.000000Z\t3\t9
+                            2024-02-29T23:00:00.000000Z\t2\t11
+                            2024-03-31T23:00:00.000000Z\t2\t15
+                            """},
+                    {"3M", "", """
+                            ts\tc\ts
+                            2023-12-31T23:00:00.000000Z\t6\t21
+                            2024-03-31T23:00:00.000000Z\t2\t15
+                            """},
+                    {"1y", "", """
+                            ts\tc\ts
+                            2023-12-31T23:00:00.000000Z\t8\t36
+                            """},
+                    {"1M", " TIME ZONE 'Europe/Berlin'", """
+                            ts\tc\ts
+                            2024-01-31T22:00:00.000000Z\t3\t6
+                            2024-02-29T22:00:00.000000Z\t3\t15
+                            2024-03-31T21:00:00.000000Z\t1\t7
+                            2024-04-30T21:00:00.000000Z\t1\t8
+                            """}
+            };
+            for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                execute("CREATE TABLE mo (v LONG, ts " + type + ") TIMESTAMP(ts) PARTITION BY MONTH");
+                execute("""
+                        INSERT INTO mo VALUES
+                            (1, '2024-01-31T22:30:00.000000Z'),
+                            (2, '2024-01-31T23:00:00.000000Z'),
+                            (3, '2024-02-15T00:00:00.000000Z'),
+                            (4, '2024-02-29T22:59:00.000000Z'),
+                            (5, '2024-02-29T23:00:00.000000Z'),
+                            (6, '2024-02-29T23:30:00.000000Z'),
+                            (7, '2024-03-31T23:00:00.000000Z'),
+                            (8, '2024-04-30T22:00:00.000000Z')
+                        """);
+                for (String[] c : cases) {
+                    final String expected = "TIMESTAMP_NS".equals(type) ? c[2].replace(".000000Z", ".000000000Z") : c[2];
+                    for (String source : new String[]{"mo", "(SELECT * FROM mo LIMIT 100)"}) {
+                        for (String fill : new String[]{"", " FILL(NULL)", " FILL(PREV)"}) {
+                            assertQuery("SELECT ts, count() c, sum(v) s FROM " + source + " SAMPLE BY " + c[0] + fill
+                                    + " ALIGN TO CALENDAR" + c[1] + " WITH OFFSET '-01:00'")
+                                    .noLeakCheck()
+                                    .timestamp("ts")
+                                    .inferRandomAccess()
+                                    .sizeMayVary()
+                                    .returns(expected);
+                        }
+                    }
+                }
+                execute("DROP TABLE mo");
+            }
+
+            execute("CREATE TABLE m31 (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY MONTH");
+            execute("""
+                    INSERT INTO m31 VALUES
+                        (1, '2024-01-31T12:00:00.000000Z'),
+                        (2, '2024-02-29T12:00:00.000000Z'),
+                        (3, '2024-03-15T00:00:00.000000Z'),
+                        (4, '2024-03-31T12:00:00.000000Z'),
+                        (5, '2024-06-30T12:00:00.000000Z')
+                    """);
+            for (String source : new String[]{"m31", "(SELECT * FROM m31 WHERE v > 0) TIMESTAMP(ts)"}) {
+                for (String from : new String[]{"'2024-01-31'", "dateadd('d', 0, '2024-01-31'::TIMESTAMP)"}) {
+                    assertQuery("SELECT ts, count() c, sum(v) s FROM " + source + " SAMPLE BY 1M FROM " + from)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    ts\tc\ts
+                                    2024-01-31T00:00:00.000000Z\t1\t1
+                                    2024-02-29T00:00:00.000000Z\t2\t5
+                                    2024-03-31T00:00:00.000000Z\t1\t4
+                                    2024-06-30T00:00:00.000000Z\t1\t5
+                                    """);
+                }
+                for (String from : new String[]{"'2024-02-15'", "dateadd('d', 0, '2024-02-15'::TIMESTAMP)"}) {
+                    assertQuery("SELECT ts, count() c, sum(v) s FROM " + source + " SAMPLE BY 3M FROM " + from)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    ts\tc\ts
+                                    2024-02-15T00:00:00.000000Z\t3\t9
+                                    2024-05-15T00:00:00.000000Z\t1\t5
+                                    """);
+                }
+                assertQuery("SELECT ts, count() c, sum(v) s FROM " + source + " SAMPLE BY 1M FROM '2024-01-31' FILL(NULL)")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                ts\tc\ts
+                                2024-01-31T00:00:00.000000Z\t1\t1
+                                2024-02-29T00:00:00.000000Z\t2\t5
+                                2024-03-31T00:00:00.000000Z\t1\t4
+                                2024-04-30T00:00:00.000000Z\tnull\tnull
+                                2024-05-31T00:00:00.000000Z\tnull\tnull
+                                2024-06-30T00:00:00.000000Z\t1\t5
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByFromToScalarSubQueryConvertsEveryAdmittedType() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE events (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO events VALUES (0::TIMESTAMP), (2::TIMESTAMP), (4::TIMESTAMP), (6::TIMESTAMP), (8::TIMESTAMP)");
+            final String[][] cases = {
+                    {"", """
+                            ts\tc
+                            1970-01-01T00:00:00.000006Z\t1
+                            1970-01-01T00:00:00.000008Z\t1
+                            """, """
+                            ts\tc
+                            1970-01-01T00:00:00.000000Z\t1
+                            1970-01-01T00:00:00.000002Z\t1
+                            1970-01-01T00:00:00.000004Z\t1
+                            """},
+                    {" FILL(NULL)", """
+                            ts\tc
+                            1970-01-01T00:00:00.000005Z\tnull
+                            1970-01-01T00:00:00.000006Z\t1
+                            1970-01-01T00:00:00.000007Z\tnull
+                            1970-01-01T00:00:00.000008Z\t1
+                            """, """
+                            ts\tc
+                            1970-01-01T00:00:00.000000Z\t1
+                            1970-01-01T00:00:00.000001Z\tnull
+                            1970-01-01T00:00:00.000002Z\t1
+                            1970-01-01T00:00:00.000003Z\tnull
+                            1970-01-01T00:00:00.000004Z\t1
+                            """},
+                    {" FILL(LINEAR)", """
+                            ts\tc
+                            1970-01-01T00:00:00.000006Z\t1
+                            1970-01-01T00:00:00.000007Z\t1
+                            1970-01-01T00:00:00.000008Z\t1
+                            """, """
+                            ts\tc
+                            1970-01-01T00:00:00.000000Z\t1
+                            1970-01-01T00:00:00.000001Z\t1
+                            1970-01-01T00:00:00.000002Z\t1
+                            1970-01-01T00:00:00.000003Z\t1
+                            1970-01-01T00:00:00.000004Z\t1
+                            """}
+            };
+            for (String five : new String[]{"5", "5::BYTE", "5::SHORT", "5::INT", "5::LONG", "'5'::CHAR", "'5'::CHAR::INT", "'5'::VARCHAR"}) {
+                for (String[] c : cases) {
+                    assertScalarSubQueryBound("SELECT ts, count() c FROM events SAMPLE BY 1U FROM (SELECT " + five + ") TO 9" + c[0], c[1]);
+                    assertScalarSubQueryBound("SELECT ts, count() c FROM events SAMPLE BY 1U FROM 0 TO (SELECT " + five + ")" + c[0], c[2]);
+                }
+            }
+            for (String[] c : cases) {
+                assertScalarSubQueryBound("SELECT ts, count() c FROM events SAMPLE BY 1U FROM 5 TO 9" + c[0], c[1]);
+                assertScalarSubQueryBound("SELECT ts, count() c FROM events SAMPLE BY 1U FROM 0 TO 5" + c[0], c[2]);
+            }
+            assertQuery("SELECT ts, count() c FROM events SAMPLE BY 1U FROM (SELECT 'x'::CHAR) TO 9")
+                    .noLeakCheck()
+                    .fails(0, "inconvertible value: x [CHAR -> TIMESTAMP]");
+            assertQuery("SELECT ts, count() c FROM events SAMPLE BY 1U FROM (SELECT 5.0::DOUBLE) TO 9")
+                    .noLeakCheck()
+                    .fails(52, "from lower bound must be a constant expression convertible to a TIMESTAMP");
+        });
+    }
+
+    @Test
     public void testSampleByHourFromAlignToCalendarDSTBerlinFallBack() throws Exception {
         // Europe/Berlin: UTC+2 (CEST) -> UTC+1 (CET)
         // Fall back: Oct 31, 2021 at 3:00 CEST -> 2:00 CET (= Oct 31 01:00 UTC)
@@ -9699,7 +11292,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("SELECT min(i), max(i), ts FROM x " +
                     "SAMPLE BY 1h FROM '2021-10-30' ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tts
@@ -9739,7 +11332,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("SELECT min(i), max(i), ts FROM x " +
                     "SAMPLE BY 1h FROM '2021-03-27' ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin';")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             min\tmax\tts
@@ -9769,7 +11362,7 @@ public class SampleByTest extends AbstractCairoTest {
         // with the default sentinel of -1 for the empty-slot marker. length(null_sym)
         // returns -1, which collided with the sentinel, so each call inserted a fresh
         // entry instead of reusing the cached id. Pass 1 (initMap) and pass 2 (buildMap)
-        // of SampleByFillValueRecordCursor consequently produced different keys for
+        // of the keyed SAMPLE BY fill cursor consequently produced different keys for
         // the same row, tripping `assert value != null` in buildMap.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t_sb_intsym (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -9835,16 +11428,18 @@ public class SampleByTest extends AbstractCairoTest {
                     """);
             assertQuery("SELECT dateadd('h', 1, ts) x, count() FROM t SAMPLE BY 1d LIMIT 2")
                     .noLeakCheck()
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             x\tcount
                             2024-01-28T01:00:00.000000Z\t24
                             2024-01-29T01:00:00.000000Z\t24
                             """);
+            // the stream GROUP BY emits the buckets in order, so no sort runs under the LIMIT
             assertQuery("SELECT count(), dateadd('h', 1, ts) x FROM t SAMPLE BY 1d LIMIT 1, 3")
                     .noLeakCheck()
-                    .expectSize()
-                    .withPlanContaining("Encode sort light lo: 1 hi: 3")
+                    .noRandomAccess()
+                    .withPlanContaining("Limit left: 1 right: 3")
+                    .withPlanNotContaining("sort")
                     .returns("""
                             count\tx
                             24\t2024-01-29T01:00:00.000000Z
@@ -9852,9 +11447,10 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT ts, ts AS ts2, count() FROM t SAMPLE BY 1d LIMIT 2")
                     .noLeakCheck()
+                    .noRandomAccess()
                     .timestamp("ts2")
-                    .expectSize()
-                    .withPlanContaining("Long Top K lo: 2")
+                    .withPlanContaining("Limit value: 2")
+                    .withPlanNotContaining("sort")
                     .returns("""
                             ts\tts2\tcount
                             2024-01-28T00:00:00.000000Z\t2024-01-28T00:00:00.000000Z\t24
@@ -9862,9 +11458,10 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT ts, ts AS ts2, count() FROM t SAMPLE BY 1d LIMIT 1, 3")
                     .noLeakCheck()
+                    .noRandomAccess()
                     .timestamp("ts2")
-                    .expectSize()
-                    .withPlanContaining("Encode sort light lo: 1 hi: 3")
+                    .withPlanContaining("Limit left: 1 right: 3")
+                    .withPlanNotContaining("sort")
                     .returns("""
                             ts\tts2\tcount
                             2024-01-29T00:00:00.000000Z\t2024-01-29T00:00:00.000000Z\t24
@@ -9872,6 +11469,7 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT ts, ts AS ts2, count() FROM t SAMPLE BY 1d LIMIT -2")
                     .noLeakCheck()
+                    .noRandomAccess()
                     .timestamp("ts2")
                     .expectSize()
                     .returns("""
@@ -9881,8 +11479,8 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT ts, ts AS ts2, count() FROM t SAMPLE BY 1d ORDER BY ts DESC LIMIT 2")
                     .noLeakCheck()
-                    .timestampDesc("ts2")
-                    .expectSize()
+                    .timestampDesc("ts")
+                    .noRandomAccess()
                     .returns("""
                             ts\tts2\tcount
                             2024-01-31T00:00:00.000000Z\t2024-01-31T00:00:00.000000Z\t24
@@ -9890,7 +11488,7 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT ts, sym, ts AS ts2, count() FROM t SAMPLE BY 1d ORDER BY ts, sym LIMIT 3")
                     .noLeakCheck()
-                    .timestamp("ts2")
+                    .timestamp("ts")
                     .expectSize()
                     .returns("""
                             ts\tsym\tts2\tcount
@@ -9960,7 +11558,7 @@ public class SampleByTest extends AbstractCairoTest {
 
         assertQuery("select sum(a), k from x sample by 100U fill(none) align to calendar")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         sum\tk
                         11.427984775756228\t1970-01-04T05:00:00.000000Z
@@ -10059,7 +11657,7 @@ public class SampleByTest extends AbstractCairoTest {
 
         assertQuery("select sum(a), k from x sample by 100T fill(none) align to calendar")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         sum\tk
                         0.35983672154330515\t1970-01-04T05:00:00.000000Z
@@ -10140,16 +11738,9 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testSampleByMonthDstGapBeforeShiftedBucket() throws Exception {
-        // GitHub issue #7753 with a stride of a month. A bucket that begins before a change of the time zone
-        // offset and gets its first row after the change starts at a shifted local time that keeps its label,
-        // see testSampleByMonthDstFallBackAtBucketBoundary(). The month sampler keeps only the year and month
-        // of the time it adds a month to, so the gap chain misses the shifted start, and every fill mode of the
-        // cursor emits a fill an hour off the start of a month: at 2021-10-01T05:00Z before the November bucket
-        // after the fall-back, and at 2021-03-01T04:00Z before the March bucket after the spring-forward. The
-        // not-keyed FILL(NULL) and FILL(value) cursor used to label the bucket after that fill from the gap
-        // chain: November came an hour late, at 2021-11-01T05:00Z, and March a month late, at
-        // 2021-04-01T04:00Z, the timestamp of the April fill after it. The rows equal those of the cursor's
-        // FILL(PREV) and keyed FILL(NULL), and the rows with data equal those of the GROUP BY path.
+        // A month stride in America/New_York with gaps on both sides of a DST change. Every bucket starts at local
+        // midnight on the first of a month, floored monotonically to UTC, so every fill mode fills the empty months
+        // only, on that grid, and the rows with data equal those of the GROUP BY path.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE fall_back (ts TIMESTAMP, sym SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -10168,57 +11759,44 @@ public class SampleByTest extends AbstractCairoTest {
                     """);
             // the sub-queries keep the statements on the SAMPLE BY cursor
             final String timeZone = " ALIGN TO CALENDAR TIME ZONE 'America/New_York'";
-            // The fill at 2021-10-01T05:00Z, 01:00 EDT on Oct 1, is a phantom, as October has a row. It is
-            // the cursor path's existing phantom fill at a DST change, where kludge() moves the gap chain by
-            // the offset delta and the chain misses the shifted start, in every fill mode. See GitHub issue
-            // #7439 for the same defect with a stride of a day.
             assertSampleByCursorDst(
                     "SELECT ts, count() c, sum(v) s FROM (SELECT ts, sym, v FROM fall_back WHERE v > 0) SAMPLE BY 1M FILL(NULL)" + timeZone,
                     "fill: null\n",
                     """
                             ts\tc\ts
                             2021-10-01T04:00:00.000000Z\t1\t1.0
-                            2021-10-01T05:00:00.000000Z\tnull\tnull
                             2021-11-01T04:00:00.000000Z\t2\t6.0
                             2021-12-01T05:00:00.000000Z\t1\t8.0
                             """
             );
-            // the same phantom fill at 2021-10-01T05:00Z, GitHub issue #7439
             assertSampleByCursorDst(
                     "SELECT ts, count() c, sum(v) s FROM (SELECT ts, sym, v FROM fall_back WHERE v > 0) SAMPLE BY 1M FILL(PREV)" + timeZone,
                     "fill: prev\n",
                     """
                             ts\tc\ts
                             2021-10-01T04:00:00.000000Z\t1\t1.0
-                            2021-10-01T05:00:00.000000Z\t1\t1.0
                             2021-11-01T04:00:00.000000Z\t2\t6.0
                             2021-12-01T05:00:00.000000Z\t1\t8.0
                             """
             );
-            // The fill at 2021-03-01T04:00Z, 23:00 EST on Feb 28, is off the local month grid, an hour before
-            // the March bucket at 05:00Z. It is the same existing phantom fill at a DST change, in every fill
-            // mode, see GitHub issue #7439.
             assertSampleByCursorDst(
                     "SELECT ts, count() c, sum(v) s FROM (SELECT ts, sym, v FROM spring_forward WHERE v > 0) SAMPLE BY 1M FILL(NULL)" + timeZone,
                     "fill: null\n",
                     """
                             ts\tc\ts
                             2021-02-01T05:00:00.000000Z\t1\t1.0
-                            2021-03-01T04:00:00.000000Z\tnull\tnull
                             2021-03-01T05:00:00.000000Z\t1\t2.0
                             2021-04-01T04:00:00.000000Z\tnull\tnull
                             2021-05-01T04:00:00.000000Z\tnull\tnull
                             2021-06-01T04:00:00.000000Z\t1\t4.0
                             """
             );
-            // the same phantom fill at 2021-03-01T04:00Z, GitHub issue #7439
             assertSampleByCursorDst(
                     "SELECT ts, sym, count() c, sum(v) s FROM (SELECT ts, sym, v FROM spring_forward WHERE v > 0) SAMPLE BY 1M FILL(NULL)" + timeZone,
                     "fill: null\n",
                     """
                             ts\tsym\tc\ts
                             2021-02-01T05:00:00.000000Z\tA\t1\t1.0
-                            2021-03-01T04:00:00.000000Z\tA\tnull\tnull
                             2021-03-01T05:00:00.000000Z\tA\t1\t2.0
                             2021-04-01T04:00:00.000000Z\tA\tnull\tnull
                             2021-05-01T04:00:00.000000Z\tA\tnull\tnull
@@ -10636,8 +12214,8 @@ public class SampleByTest extends AbstractCairoTest {
                             2024-01-31T23:50:00.000000Z\tB\t1\t4.043956043956044
                             2024-02-29T23:50:00.000000Z\tA\t1\t21.432098765432098
                             2024-02-29T23:50:00.000000Z\tB\t1\t5.956043956043956
-                            2024-03-31T23:50:00.000000Z\tB\t1\t8.0
                             2024-03-31T23:50:00.000000Z\tA\t1\t22.962962962962962
+                            2024-03-31T23:50:00.000000Z\tB\t1\t8.0
                             2024-04-30T23:50:00.000000Z\tA\t1\t24.444444444444443
                             2024-04-30T23:50:00.000000Z\tB\t1\t9.978021978021978
                             2024-05-31T23:50:00.000000Z\tA\t1\t25.97530864197531
@@ -11103,8 +12681,8 @@ public class SampleByTest extends AbstractCairoTest {
                             1969-12-31T20:00:00.000000Z\tb\t1\t2.0
                             1969-12-31T21:00:00.000000Z\ta\t1\t3.0
                             1969-12-31T21:00:00.000000Z\tb\t1\t3.0
-                            1969-12-31T22:00:00.000000Z\tb\t1\t4.0
                             1969-12-31T22:00:00.000000Z\ta\t1\t4.0
+                            1969-12-31T22:00:00.000000Z\tb\t1\t4.0
                             1969-12-31T23:00:00.000000Z\ta\t1\t5.0
                             1969-12-31T23:00:00.000000Z\tb\t1\t6.0
                             """);
@@ -11191,8 +12769,8 @@ public class SampleByTest extends AbstractCairoTest {
                             ts\tsym\tc\ts
                             1969-12-31T20:00:00.000000Z\ta\t1\t1.0
                             1969-12-31T20:00:00.000000Z\tb\tnull\tnull
-                            1969-12-31T21:00:00.000000Z\tb\t1\t2.0
                             1969-12-31T21:00:00.000000Z\ta\t1\t2.0
+                            1969-12-31T21:00:00.000000Z\tb\t1\t2.0
                             1969-12-31T22:00:00.000000Z\ta\t1\t3.0
                             1969-12-31T22:00:00.000000Z\tb\tnull\tnull
                             1969-12-31T23:00:00.000000Z\ta\t1\t4.0
@@ -11384,7 +12962,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(100)" +
                         ") timestamp(k) partition by NONE")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tc
                         2021-03-28T04:00:00.000000Z\t3
@@ -11415,7 +12993,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " timestamp_sequence(cast('2021-03-28T00:15:00.000000Z' as timestamp), 6*60000000) k" +
                         " from long_sequence(100)" +
                         ") timestamp(k) partition by NONE")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tc
                         2021-03-28T01:00:00.000000Z\t8
@@ -11447,7 +13025,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(100)" +
                         ") timestamp(k) partition by NONE")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tc
                         2021-10-31T02:00:00.000000Z\t8
@@ -11479,7 +13057,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(100)" +
                         ") timestamp(k) partition by NONE")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tc
                         2021-10-31T02:00:00.000000Z\t3
@@ -11616,6 +13194,63 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByNoFillNotKeyedAlignToCalendarTimezoneVariableFromTo() throws Exception {
+        // FROM/TO binds keep the SAMPLE BY cursor, which takes FROM/TO in UTC for a sub-day
+        // stride. The TIME ZONE bind converts them on every execution of the same factory.
+        final ObjList<BindVarTuple> cases = new ObjList<>();
+        cases.add(BindVarTuple.ok(
+                "Europe/Berlin",
+                """
+                        ts\tc\ts
+                        2021-03-27T23:00:00.000000Z\t1\t1.0
+                        2021-03-28T00:00:00.000000Z\t1\t2.0
+                        """,
+                bindVariableService -> {
+                    bindVariableService.setStr(0, "Europe/Berlin");
+                    bindVariableService.setStr(1, "2021-03-28");
+                    bindVariableService.setStr(2, "2021-03-28T04");
+                }
+        ));
+        cases.add(BindVarTuple.fails(
+                "invalid timezone",
+                93,
+                "invalid timezone: Oopsie",
+                bindVariableService -> {
+                    bindVariableService.setStr(0, "Oopsie");
+                    bindVariableService.setStr(1, "2021-03-28");
+                    bindVariableService.setStr(2, "2021-03-28T04");
+                }
+        ));
+        cases.add(BindVarTuple.ok(
+                "America/New_York",
+                """
+                        ts\tc\ts
+                        2021-03-28T06:00:00.000000Z\t1\t4.0
+                        """,
+                bindVariableService -> {
+                    bindVariableService.setStr(0, "America/New_York");
+                    bindVariableService.setStr(1, "2021-03-28");
+                    bindVariableService.setStr(2, "2021-03-28T04");
+                }
+        ));
+        assertQuery("SELECT ts, count() c, sum(v) s FROM x SAMPLE BY 1h FROM $2 TO $3 ALIGN TO CALENDAR TIME ZONE $1")
+                .ddl(
+                        "CREATE TABLE x (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY",
+                        """
+                                INSERT INTO x VALUES
+                                (1.0, '2021-03-27T23:30:00.000000Z'),
+                                (2.0, '2021-03-28T00:30:00.000000Z'),
+                                (3.0, '2021-03-28T02:30:00.000000Z'),
+                                (4.0, '2021-03-28T06:30:00.000000Z'),
+                                (5.0, '2021-03-28T09:30:00.000000Z')
+                                """
+                )
+                .timestamp("ts")
+                .noRandomAccess()
+                .assertBinds(cases);
+    }
+
+    @Test
     public void testSampleByNoFillNotKeyedAlignToCalendarUTC() throws Exception {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
@@ -11631,7 +13266,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(100)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tcount
                         1970-01-03T00:00:00.000000Z\t18
@@ -11659,7 +13294,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(100)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tcount
                         1970-01-02T23:12:00.000000Z\t9
@@ -11670,6 +13305,67 @@ public class SampleByTest extends AbstractCairoTest {
                         1970-01-03T06:42:00.000000Z\t18
                         1970-01-03T08:12:00.000000Z\t1
                         """);
+    }
+
+    @Test
+    public void testSampleByNotKeyedStringDistinctAggVarchar() throws Exception {
+        // the not-keyed cursor clears string_distinct_agg() over VARCHAR when it closes, after its factory closed
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, s VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T02:00:00.000000Z', 'a', 'a1'),
+                        ('2024-01-01T02:10:00.000000Z', 'c', 'c3'),
+                        ('2024-01-01T04:30:00.000000Z', 'a', 'a4'),
+                        ('2024-01-01T06:30:00.000000Z', 'c', 'c5')
+                    """);
+            assertQuery("SELECT ts, string_distinct_agg(s, ',') sa FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("Sample By\n")
+                    .returns("""
+                            ts\tsa
+                            2024-01-01T02:00:00.000000Z\ta1,c3
+                            2024-01-01T04:00:00.000000Z\ta4
+                            2024-01-01T06:00:00.000000Z\tc5
+                            """);
+            assertQuery("SELECT ts, string_distinct_agg(s, ',') sa FROM t SAMPLE BY 1h FILL(PREV) ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("Sample By\n")
+                    .returns("""
+                            ts\tsa
+                            2024-01-01T02:00:00.000000Z\ta1,c3
+                            2024-01-01T03:00:00.000000Z\ta1,c3
+                            2024-01-01T04:00:00.000000Z\ta4
+                            2024-01-01T05:00:00.000000Z\ta4
+                            2024-01-01T06:00:00.000000Z\tc5
+                            """);
+            assertQuery("SELECT ts, string_distinct_agg(s, ',') sa, count() c FROM (SELECT * FROM t WHERE sym = 'a') SAMPLE BY 1h FILL(PREV, 0)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("Sample By\n")
+                    .returns("""
+                            ts\tsa\tc
+                            2024-01-01T02:00:00.000000Z\ta1\t1
+                            2024-01-01T03:00:00.000000Z\ta1\t0
+                            2024-01-01T04:00:00.000000Z\ta4\t1
+                            """);
+            assertQuery("SELECT ts, string_distinct_agg(s, ',') sa, count() c FROM (SELECT * FROM t WHERE sym = 'a') SAMPLE BY 1h FILL(PREV, LINEAR)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("fill: value\n")
+                    .returns("""
+                            ts\tsa\tc
+                            2024-01-01T02:00:00.000000Z\ta1\t1
+                            2024-01-01T03:00:00.000000Z\ta1\t1
+                            2024-01-01T04:00:00.000000Z\ta4\t1
+                            """);
+        });
     }
 
     @Test
@@ -11848,19 +13544,21 @@ public class SampleByTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n", "fill: none\n")
                     .returns(expected);
-            // the table alone and the sub-query in single parentheses take the GROUP BY path
+            // the table alone and the sub-query in single parentheses take the GROUP BY path, which streams over the
+            // sorted sub-query but not over the timestamp only the TIMESTAMP clause declares
             assertQuery("SELECT filled_at, sum(qty) s FROM orders TIMESTAMP(filled_at) SAMPLE BY 1M")
                     .noLeakCheck()
                     .timestamp("filled_at")
                     .expectSize()
                     .withPlanContaining("keyFunctions: [timestamp_floor_utc('1M',filled_at)]")
+                    .withPlanNotContaining("Stream Group By")
                     .returns(expected);
             assertQuery("SELECT filled_at, sum(qty) s"
                     + " FROM (SELECT filled_at, sym, qty FROM orders ORDER BY filled_at) TIMESTAMP(filled_at) SAMPLE BY 1M")
                     .noLeakCheck()
                     .timestamp("filled_at")
-                    .expectSize()
-                    .withPlanContaining("GroupBy vectorized: false\n")
+                    .noRandomAccess()
+                    .withPlanContaining("Stream Group By")
                     .returns(expected);
 
             // the keyed statement, with a stride of a year
@@ -12395,6 +14093,74 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByNullOffset() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-15T08:00:00Z', 1),
+                        ('2024-02-10T12:00:00Z', 2),
+                        ('2024-04-20T06:00:00Z', 8)
+                    """);
+            final String[] sources = {"(SELECT * FROM t WHERE v > 0)", "t"};
+            final String[] clauses = {
+                    "SAMPLE BY 1M ALIGN TO CALENDAR WITH OFFSET NULL",
+                    "SAMPLE BY 1M FILL(NULL) ALIGN TO CALENDAR WITH OFFSET NULL",
+                    "SAMPLE BY 1M FILL(PREV) ALIGN TO CALENDAR WITH OFFSET NULL",
+                    "SAMPLE BY 1M FILL(LINEAR) ALIGN TO CALENDAR WITH OFFSET NULL",
+                    "SAMPLE BY 1M ALIGN TO CALENDAR TIME ZONE 'UTC' WITH OFFSET NULL",
+                    "SAMPLE BY 1d ALIGN TO CALENDAR WITH OFFSET NULL",
+                    "SAMPLE BY 1M ALIGN TO CALENDAR WITH OFFSET NULL::STRING"
+            };
+            final StringSink expected = new StringSink();
+            final StringSink actual = new StringSink();
+            for (String source : sources) {
+                for (String clause : clauses) {
+                    // a NULL offset aligns the buckets as an omitted one does, on the cursor and GROUP BY paths alike
+                    final String query = "SELECT ts, sum(v) s FROM " + source + ' ' + clause;
+                    printSql(query.substring(0, query.indexOf(" WITH OFFSET")), expected);
+                    printSql(query, actual);
+                    TestUtils.assertEquals(query, expected, actual);
+                }
+                final ObjList<BindVarTuple> cases = new ObjList<>();
+                cases.add(BindVarTuple.ok(
+                        "offset 00:00",
+                        """
+                                ts\ts
+                                2024-01-01T00:00:00.000000Z\t1.0
+                                2024-02-01T00:00:00.000000Z\t2.0
+                                2024-04-01T00:00:00.000000Z\t8.0
+                                """,
+                        bindVariableService -> bindVariableService.setStr(0, "00:00")
+                ));
+                final String query = "SELECT ts, sum(v) s FROM " + source + " SAMPLE BY 1M ALIGN TO CALENDAR WITH OFFSET $1";
+                cases.add(BindVarTuple.ok(
+                        "null offset",
+                        """
+                                ts\ts
+                                2024-01-01T00:00:00.000000Z\t1.0
+                                2024-02-01T00:00:00.000000Z\t2.0
+                                2024-04-01T00:00:00.000000Z\t8.0
+                                """,
+                        bindVariableService -> bindVariableService.setStr(0, null)
+                ));
+                cases.add(BindVarTuple.ok(
+                        "offset 12:00",
+                        """
+                                ts\ts
+                                2024-01-01T12:00:00.000000Z\t1.0
+                                2024-02-01T12:00:00.000000Z\t2.0
+                                2024-04-01T12:00:00.000000Z\t8.0
+                                """,
+                        bindVariableService -> bindVariableService.setStr(0, "12:00")
+                ));
+                final QueryAssertion assertion = assertQuery(query).noLeakCheck().timestamp("ts");
+                (source.equals("t") ? assertion.expectSize() : assertion.noRandomAccess()).assertBinds(cases);
+            }
+        });
+    }
+
+    @Test
     public void testSampleByNullTimestampRowsFromSubQuery() throws Exception {
         // A sub-query can declare a nullable expression as its designated timestamp. Ascending
         // order puts the NULL-timestamp rows first, and the SAMPLE BY cursors that do not rewrite
@@ -12450,15 +14216,17 @@ public class SampleByTest extends AbstractCairoTest {
             }
             assertQuery("SELECT ts, k, count() c, sum(v) s" + from + " FILL(NULL)")
                     .assertsPlan("""
-                            Sample By
+                            Sample By Fill
+                              stride: '1h'
                               fill: null
-                              keys: [ts,k]
-                              values: [count(*),sum(v)]
-                                VirtualRecord
-                                  functions: [case([v<3,null,ts]),k,v]
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: e
+                                Sample By
+                                  keys: [ts,k]
+                                  values: [count(*),sum(v)]
+                                    VirtualRecord
+                                      functions: [k,v,case([v<3,null,ts])]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: e
                             """);
 
             // no timestamped rows at all: just the NULL-timestamp groups
@@ -12479,6 +14247,155 @@ public class SampleByTest extends AbstractCairoTest {
                             \tc\t1\t2.0
                             \tb\t2\t10.0
                             """);
+        });
+    }
+
+    @Test
+    public void testSampleByOffsetIsNoSqlFunction() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("SELECT count() FROM functions() WHERE name = 'sample_by_offset'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+            assertQuery("SELECT sample_by_offset('00:00')")
+                    .noLeakCheck()
+                    .fails(7, "unknown function name");
+        });
+    }
+
+    @Test
+    public void testSampleByOffsetMustBeString() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v DOUBLE, i INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:10:00', 1.0, 5), ('2024-01-01T01:40:00', 2.0, 5)");
+            final String[] clauses = {
+                    "SAMPLE BY 1h ALIGN TO CALENDAR",
+                    "SAMPLE BY 1h FILL(NULL) ALIGN TO CALENDAR",
+                    "SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR",
+                    "SAMPLE BY 1h FILL(LINEAR) ALIGN TO CALENDAR",
+                    "SAMPLE BY 1h FROM '2024-01-01' TO '2024-01-01T03:00' FILL(NULL) ALIGN TO CALENDAR",
+                    "SAMPLE BY 1d FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'"
+            };
+            final String[][] offsets = {
+                    {"1 + 1", "+"},
+                    {"now()", "now"},
+                    {"1::LONG", "::"},
+                    {"30", "30"}
+            };
+            final String message = "offset must be a constant expression of STRING or CHAR type";
+            for (String clause : clauses) {
+                final String prefix = "SELECT ts, avg(v) FROM t " + clause + " WITH OFFSET ";
+                for (String[] offset : offsets) {
+                    final String query = prefix + offset[0];
+                    assertException(query, query.indexOf(offset[1], prefix.length()), message);
+                }
+                final String bound = prefix + "$1";
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 30);
+                assertException(bound, prefix.length(), message);
+                bindVariableService.clear();
+                bindVariableService.setLong(0, 30);
+                assertException(bound, prefix.length(), message);
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, 30);
+                assertException(bound, prefix.length(), message);
+                bindVariableService.clear();
+                assertException(prefix + "i", prefix.length(), "Invalid column: i");
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByOffsetStringBindVariable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:10:00', 1.0), ('2024-01-01T01:40:00', 2.0), ('2024-01-01T03:50:00', 4.0)");
+            final String[] clauses = {
+                    "SAMPLE BY 1h ALIGN TO CALENDAR",
+                    "SAMPLE BY 1h FILL(NULL) ALIGN TO CALENDAR",
+                    "SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR",
+                    "SAMPLE BY 1h FILL(LINEAR) ALIGN TO CALENDAR",
+                    "SAMPLE BY 1h FROM '2024-01-01' TO '2024-01-01T05:00' FILL(NULL) ALIGN TO CALENDAR",
+                    "SAMPLE BY 1d FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'"
+            };
+            final StringSink expected = new StringSink();
+            final StringSink actual = new StringSink();
+            for (String clause : clauses) {
+                final String query = "SELECT ts, avg(v) FROM t " + clause;
+                bindVariableService.clear();
+                printSql(query + " WITH OFFSET '00:30'", expected);
+                bindVariableService.setStr(0, "00:30");
+                printSql(query + " WITH OFFSET $1", actual);
+                TestUtils.assertEquals(query, expected, actual);
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, new Utf8String("00:30"));
+                printSql(query + " WITH OFFSET $1", actual);
+                TestUtils.assertEquals(query, expected, actual);
+                bindVariableService.clear();
+                printSql(query, expected);
+                bindVariableService.setStr(0, null);
+                printSql(query + " WITH OFFSET $1", actual);
+                TestUtils.assertEquals(query, expected, actual);
+            }
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
+    public void testSampleByOffsetUntypedBindVariable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:10:00', 1.0), ('2024-01-01T01:40:00', 2.0), ('2024-01-01T03:50:00', 4.0)");
+            final String hourly = """
+                    ts\tavg
+                    2024-01-01T00:00:00.000000Z\t1.0
+                    2024-01-01T01:00:00.000000Z\t2.0
+                    2024-01-01T03:00:00.000000Z\t4.0
+                    """;
+            final String halfPast = """
+                    ts\tavg
+                    2023-12-31T23:30:00.000000Z\t1.0
+                    2024-01-01T01:30:00.000000Z\t2.0
+                    2024-01-01T03:30:00.000000Z\t4.0
+                    """;
+            final String hourlyLinear = """
+                    ts\tavg
+                    2024-01-01T00:00:00.000000Z\t1.0
+                    2024-01-01T01:00:00.000000Z\t2.0
+                    2024-01-01T02:00:00.000000Z\t3.0
+                    2024-01-01T03:00:00.000000Z\t4.0
+                    """;
+            final String halfPastLinear = """
+                    ts\tavg
+                    2023-12-31T23:30:00.000000Z\t1.0
+                    2024-01-01T00:30:00.000000Z\t1.5
+                    2024-01-01T01:30:00.000000Z\t2.0
+                    2024-01-01T02:30:00.000000Z\t3.0
+                    2024-01-01T03:30:00.000000Z\t4.0
+                    """;
+            final String[] queries = {
+                    "SELECT ts, avg(v) FROM t SAMPLE BY 1h ALIGN TO CALENDAR WITH OFFSET $1",
+                    "SELECT ts, avg(v) FROM (SELECT * FROM t WHERE v > 0) SAMPLE BY 1h ALIGN TO CALENDAR WITH OFFSET $1",
+                    "SELECT ts, avg(v) FROM t SAMPLE BY 1h FILL(LINEAR) ALIGN TO CALENDAR WITH OFFSET $1"
+            };
+            final String[][] expected = {{halfPast, hourly}, {halfPast, hourly}, {halfPastLinear, hourlyLinear}};
+            final String[] offsets = {"00:30", null};
+            for (int i = 0; i < queries.length; i++) {
+                bindVariableService.clear();
+                try (RecordCursorFactory factory = select(queries[i])) {
+                    Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                    for (int k = 0; k < offsets.length; k++) {
+                        bindVariableService.setStr(0, offsets[k]);
+                        final QueryAssertion assertion = assertFactory(factory).withContext(sqlExecutionContext).timestamp("ts");
+                        (i == 1 ? assertion.noRandomAccess() : assertion.expectSize()).returns(expected[i][k]);
+                    }
+                }
+            }
+            bindVariableService.clear();
         });
     }
 
@@ -12513,16 +14430,21 @@ public class SampleByTest extends AbstractCairoTest {
             for (boolean isFusedEnabled : new boolean[]{true, false}) {
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(isFusedEnabled);
                 for (String input : inputs) {
-                    // GROUP BY rewrite; a RIGHT JOIN null-extends l.ts, which forms a NULL bucket
+                    // GROUP BY rewrite; a RIGHT JOIN null-extends l.ts, which forms a NULL bucket; a GROUP BY that does
+                    // not fuse into the hash join, as over a LIMIT, streams the buckets of an INNER or LEFT join, which
+                    // yields the same rows on every evaluation in the order of a, and so gives no random access or size
+                    final boolean isFused = isFusedEnabled && !input.contains("LIMIT");
                     assertQuery("SELECT count() c, sum(r.c1) s FROM a l JOIN " + input + " r ON l.k = r.k SAMPLE BY 1h")
-                            .expectSize()
+                            .supportsRandomAccess(isFused)
+                            .expectSize(isFused)
                             .returns("""
                                     c\ts
                                     2\t20.0
                                     2\t40.0
                                     """);
                     assertQuery("SELECT count() c, sum(r.c1) s FROM a l LEFT JOIN " + input + " r ON l.k = r.k SAMPLE BY 1h")
-                            .expectSize()
+                            .supportsRandomAccess(isFused)
+                            .expectSize(isFused)
                             .returns("""
                                     c\ts
                                     2\t20.0
@@ -12622,28 +14544,53 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("SELECT count() c, sum(r.c1) s FROM a l JOIN (SELECT * FROM b LIMIT 10) r ON l.k = r.k SAMPLE BY 1h")
                     .assertsPlan("""
                             SelectedRecord
-                                Encode sort light
+                                Stream Group By
                                   keys: [ts]
-                                    GroupBy vectorized: false
-                                      keys: [ts]
-                                      values: [count(*),sum(c1)]
-                                        SelectedRecord
-                                            Hash Join Light
-                                              condition: r.k=l.k
+                                  keyFunctions: [timestamp_floor_utc('1h',l.ts)]
+                                  values: [count(*),sum(r.c1)]
+                                    Hash Join Light
+                                      condition: r.k=l.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            Limit value: 10 skip-rows: 0 take-rows: 4
                                                 PageFrame
                                                     Row forward scan
-                                                    Frame forward scan on: a
-                                                Hash
-                                                    Limit value: 10 skip-rows: 0 take-rows: 4
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: b
+                                                    Frame forward scan on: b
                             """);
             assertQuery("SELECT count() c, sum(r.c1) s FROM a l JOIN b r ON l.k = r.k SAMPLE BY 1h FROM '2024-01-01' TO '2024-01-01T04:00'")
                     .assertsPlanContaining(
                             "Interval forward scan on: a",
                             "intervals: [(\"2024-01-01T00:00:00.000000Z\",\"2024-01-01T03:59:59.999999Z\")]"
                     );
+        });
+    }
+
+    @Test
+    public void testSampleByOverOuterJoinSubQueryRequiresTimestamp() throws Exception {
+        // Buckets floor the first input's timestamp of a RIGHT or FULL join that is the SAMPLE BY source itself. A
+        // sub-query over that join designates no timestamp, whether it renames or computes its columns.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r (k INT, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO l VALUES (1, '2024-01-01T00:00'), (2, '2024-01-01T02:00')");
+            execute("INSERT INTO r VALUES (1, 10.0, '2024-01-01T00:30'), (3, 30.0, '2024-01-01T01:30')");
+            assertQuery("SELECT l.ts, count() c, sum(r.v) v FROM l FULL JOIN r ON l.k = r.k SAMPLE BY 1h")
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tc\tv
+                            \t1\t30.0
+                            2024-01-01T00:00:00.000000Z\t1\t10.0
+                            2024-01-01T02:00:00.000000Z\t1\tnull
+                            """);
+            for (String projection : new String[]{"l.ts, r.v * 2 v", "l.ts, r.v", "l.k, l.ts, r.k k1, r.v, r.ts ts1"}) {
+                for (String fill : new String[]{"", " FILL(NULL)"}) {
+                    assertQuery("SELECT ts, count() c FROM (SELECT " + projection + " FROM l FULL JOIN r ON l.k = r.k) SAMPLE BY 1h" + fill)
+                            .fails(0, "base query does not provide designated TIMESTAMP column");
+                }
+            }
         });
     }
 
@@ -12711,6 +14658,99 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByOverNullDeclaredTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[] sources = {
+                    "((SELECT NULL::TIMESTAMP ts, 1 k, 1 v FROM long_sequence(1)) TIMESTAMP(ts))",
+                    "((SELECT CASE WHEN x = 1 THEN NULL ELSE (x * 3_600_000_000)::TIMESTAMP END ts, x % 2 k, x v FROM long_sequence(3)) TIMESTAMP(ts))"
+            };
+            // without FILL, the NULL rows form a bucket of their own, see testSampleByNullDesignatedTimestampNoFill()
+            final String[] clauses = {
+                    " FILL(NULL)",
+                    " FILL(PREV)",
+                    " FILL(LINEAR)",
+                    " FILL(42)",
+                    " FILL(NULL) ALIGN TO FIRST OBSERVATION",
+                    " FILL(PREV) ALIGN TO FIRST OBSERVATION"
+            };
+            for (String source : sources) {
+                for (String clause : clauses) {
+                    for (String keys : new String[]{"", "k, "}) {
+                        assertQuery("SELECT ts, " + keys + "sum(v) s FROM " + source + " SAMPLE BY 1h" + clause)
+                                .noLeakCheck()
+                                .failsWith("SAMPLE BY designated timestamp cannot be NULL");
+                    }
+                }
+            }
+            assertQuery("SELECT ts, sum(v) s FROM ((SELECT (x * 3_600_000_000)::TIMESTAMP ts, x v FROM long_sequence(3)) TIMESTAMP(ts)) SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\ts
+                            1970-01-01T01:00:00.000000Z\t1
+                            1970-01-01T02:00:00.000000Z\t2
+                            1970-01-01T03:00:00.000000Z\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByOverNullRedesignatedTableTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts2 TIMESTAMP, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        (NULL, 1, '2024-01-01T01:00:00.000000Z'),
+                        ('2024-01-01T02:00:00.000000Z', 2, '2024-01-01T02:00:00.000000Z'),
+                        ('2024-01-01T03:00:00.000000Z', 3, '2024-01-01T03:00:00.000000Z')
+                    """);
+            assertQuery("SELECT ts2, sum(v) s FROM t TIMESTAMP(ts2) SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .timestamp("ts2")
+                    .expectSize()
+                    .returns("""
+                            ts2\ts
+                            \t1
+                            2024-01-01T02:00:00.000000Z\t2
+                            2024-01-01T03:00:00.000000Z\t3
+                            """);
+            assertQuery("SELECT ts2, sum(v) s FROM t TIMESTAMP(ts2) SAMPLE BY 1h FROM '2024-01-01T01:00:00.000000Z' TO '2024-01-01T05:00:00.000000Z' FILL(NULL)")
+                    .noLeakCheck()
+                    .timestamp("ts2")
+                    .noRandomAccess()
+                    .returns("""
+                            ts2\ts
+                            2024-01-01T01:00:00.000000Z\tnull
+                            2024-01-01T02:00:00.000000Z\t2
+                            2024-01-01T03:00:00.000000Z\t3
+                            2024-01-01T04:00:00.000000Z\tnull
+                            """);
+            final String[] clauses = {
+                    " FILL(NULL) LIMIT 3",
+                    " FILL(PREV) LIMIT 3",
+                    " FILL(LINEAR)",
+                    " FILL(NULL) ALIGN TO FIRST OBSERVATION"
+            };
+            for (String clause : clauses) {
+                assertQuery("SELECT ts2, sum(v) s FROM t TIMESTAMP(ts2) SAMPLE BY 1h" + clause)
+                        .noLeakCheck()
+                        .failsWith("SAMPLE BY designated timestamp cannot be NULL");
+            }
+            assertQuery("SELECT ts2, sum(v) s FROM t TIMESTAMP(ts2) SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .timestamp("ts2")
+                    .noRandomAccess()
+                    .returns("""
+                            ts2\ts
+                            \t1
+                            2024-01-01T02:00:00.000000Z\t2
+                            2024-01-01T03:00:00.000000Z\t3
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByRewriteJoinNoTimestamp() throws Exception {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
@@ -12732,25 +14772,22 @@ public class SampleByTest extends AbstractCairoTest {
                                   condition: b.sym=a.sym
                                   symbolKeyJoin: true
                                     SelectedRecord
-                                        Encode sort light
-                                          keys: [ts1]
-                                            Async Group By workers: 1
-                                              keys: [sym,ts1]
-                                              keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                              values: [first(val),avg(val),last(val),max(val)]
-                                              filter: null
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                        Async Stream Group By workers: 1
+                                          segmentKey: timestamp_floor_utc('1m',ts1)
+                                          keys: [sym,ts1]
+                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                          values: [first(val),avg(val),last(val),max(val)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                                     Hash
-                                        SelectedRecord
-                                            Encode sort light
-                                              keys: [ts1]
-                                                Async Group By workers: 1
+                                        Materialize
+                                            SelectedRecord
+                                                Async Stream Group By workers: 1
+                                                  segmentKey: timestamp_floor_utc('1m',ts1)
                                                   keys: [sym,ts1]
                                                   keyFunctions: [timestamp_floor_utc('1m',ts1)]
                                                   values: [first(val),avg(val),last(val),max(val)]
-                                                  filter: null
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: x
@@ -12777,26 +14814,23 @@ public class SampleByTest extends AbstractCairoTest {
                     .assertsPlan("""
                             SelectedRecord
                                 AsOf Join
-                                    Encode sort light
-                                      keys: [ts1]
-                                        Async Group By workers: 1
-                                          keys: [ts1,sym]
-                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                          values: [first(val),avg(val),last(val),max(val)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
-                                    Encode sort light
-                                      keys: [ts1]
-                                        Async Group By workers: 1
-                                          keys: [ts1,sym]
-                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                          values: [first(val),avg(val),last(val),max(val)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                                  condition:\s
+                                    Async Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('1m',ts1)
+                                      keys: [ts1,sym]
+                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                      values: [first(val),avg(val),last(val),max(val)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
+                                    Async Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('1m',ts1)
+                                      keys: [ts1,sym]
+                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                      values: [first(val),avg(val),last(val),max(val)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
                             """);
         });
     }
@@ -12806,7 +14840,7 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
-        assertQuery("select k, sum(lat) from x sample by 6h  align to calendar order by k")
+        assertQuery("select k, round(sum(lat), 8) sum from x sample by 6h  align to calendar order by k")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -12818,27 +14852,27 @@ public class SampleByTest extends AbstractCairoTest {
                         "   long_sequence(120)" +
                         ") timestamp(k)")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tsum
-                        2021-03-25T18:00:00.000000Z\t144.77803379943109
-                        2021-03-26T00:00:00.000000Z\t698.7189685053112
-                        2021-03-26T06:00:00.000000Z\t421.5252426971489
-                        2021-03-26T12:00:00.000000Z\t857.8810676038881
-                        2021-03-26T18:00:00.000000Z\t524.368651615222
-                        2021-03-27T00:00:00.000000Z\t288.92342312668086
-                        2021-03-27T06:00:00.000000Z\t678.7325602767398
-                        2021-03-27T12:00:00.000000Z\t58.67828100564961
-                        2021-03-27T18:00:00.000000Z\t762.6041348070386
-                        2021-03-28T00:00:00.000000Z\t573.4016951272048
-                        2021-03-28T06:00:00.000000Z\t410.12198091384363
-                        2021-03-28T12:00:00.000000Z\t271.0334715592426
-                        2021-03-28T18:00:00.000000Z\t315.30154566415314
-                        2021-03-29T00:00:00.000000Z\t344.7845399344325
-                        2021-03-29T06:00:00.000000Z\t736.152959556984
-                        2021-03-29T12:00:00.000000Z\t620.835997838767
-                        2021-03-29T18:00:00.000000Z\t464.7487719927086
-                        2021-03-30T00:00:00.000000Z\t200.4147829883567
+                        2021-03-25T18:00:00.000000Z\t144.7780338
+                        2021-03-26T00:00:00.000000Z\t698.71896851
+                        2021-03-26T06:00:00.000000Z\t421.52524270000004
+                        2021-03-26T12:00:00.000000Z\t857.8810676
+                        2021-03-26T18:00:00.000000Z\t524.36865162
+                        2021-03-27T00:00:00.000000Z\t288.92342313
+                        2021-03-27T06:00:00.000000Z\t678.73256028
+                        2021-03-27T12:00:00.000000Z\t58.67828101
+                        2021-03-27T18:00:00.000000Z\t762.60413481
+                        2021-03-28T00:00:00.000000Z\t573.40169513
+                        2021-03-28T06:00:00.000000Z\t410.12198091
+                        2021-03-28T12:00:00.000000Z\t271.03347156
+                        2021-03-28T18:00:00.000000Z\t315.30154566
+                        2021-03-29T00:00:00.000000Z\t344.78453993
+                        2021-03-29T06:00:00.000000Z\t736.15295956
+                        2021-03-29T12:00:00.000000Z\t620.83599784
+                        2021-03-29T18:00:00.000000Z\t464.74877199
+                        2021-03-30T00:00:00.000000Z\t200.41478299
                         """);
     }
 
@@ -12854,17 +14888,15 @@ public class SampleByTest extends AbstractCairoTest {
                     "sample by 1m align to calendar ")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [b]
-                                SelectedRecord
-                                    Async Group By workers: 1
-                                      keys: [b,sym]
-                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                      values: [first(val),avg(val),last(val),max(val)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            SelectedRecord
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1m',ts1)
+                                  keys: [b,sym]
+                                  keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                  values: [first(val),avg(val),last(val),max(val)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -12881,17 +14913,14 @@ public class SampleByTest extends AbstractCairoTest {
                     "sample by 1m align to calendar ")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [b]
-                                SelectedRecord
-                                    Async Group By workers: 1
-                                      keys: [b]
-                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                      values: [first(val),avg(val),last(val),max(val)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            SelectedRecord
+                                Async Stream Group By workers: 1
+                                  keys: [b]
+                                  keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                  values: [first(val),avg(val),last(val),max(val)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -12908,17 +14937,15 @@ public class SampleByTest extends AbstractCairoTest {
                     "sample by 1m align to calendar ")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [d]
-                                SelectedRecord
-                                    Async Group By workers: 1
-                                      keys: [d,sym]
-                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                      values: [first(val),avg(val),last(val),max(val)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            SelectedRecord
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1m',ts1)
+                                  keys: [d,sym]
+                                  keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                  values: [first(val),avg(val),last(val),max(val)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -12940,9 +14967,8 @@ public class SampleByTest extends AbstractCairoTest {
             final String query = "select ts1, ts2, ts1 - ts2 as ts_diff, count() " +
                     "from x " +
                     "sample by 2m";
-            assertQuery(query)
+            assertQuery(query + " ORDER BY ts1, ts2")
                     .timestamp("ts1")
-                    .expectSize()
                     .noLeakCheck()
                     .returns("""
                             ts1\tts2\tts_diff\tcount
@@ -12953,26 +14979,23 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts1]
-                                VirtualRecord
-                                  functions: [ts1,ts2,ts1-ts2,count]
-                                    Async Group By workers: 1
-                                      keys: [ts1,ts2]
-                                      keyFunctions: [timestamp_floor_utc('2m',ts1)]
-                                      values: [count(*)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            VirtualRecord
+                              functions: [ts1,ts2,ts1-ts2,count]
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('2m',ts1)
+                                  keys: [ts1,ts2]
+                                  keyFunctions: [timestamp_floor_utc('2m',ts1)]
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
 
             final String query2 = "select ts1, ts1 - ts2 as ts_diff, count() " +
                     "from x " +
                     "sample by 2m";
-            assertQuery(query2)
+            assertQuery(query2 + " ORDER BY ts1, ts2")
                     .timestamp("ts1")
-                    .expectSize()
                     .noLeakCheck()
                     .returns("""
                             ts1\tts_diff\tcount
@@ -12983,18 +15006,16 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(query2)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts1]
-                                VirtualRecord
-                                  functions: [ts1,ts1-ts2,count]
-                                    Async Group By workers: 1
-                                      keys: [ts1,ts2]
-                                      keyFunctions: [timestamp_floor_utc('2m',ts1)]
-                                      values: [count(*)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            VirtualRecord
+                              functions: [ts1,ts1-ts2,count]
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('2m',ts1)
+                                  keys: [ts1,ts2]
+                                  keyFunctions: [timestamp_floor_utc('2m',ts1)]
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -13051,7 +15072,7 @@ public class SampleByTest extends AbstractCairoTest {
                     """;
             assertQuery(query)
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tcount\tts_divided
@@ -13062,18 +15083,15 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts]
-                                VirtualRecord
-                                  functions: [ts,count,max::long/count]
-                                    Async Group By workers: 1
-                                      keys: [ts]
-                                      keyFunctions: [timestamp_floor_utc('1d',ts)]
-                                      values: [count(*),max(ts)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            VirtualRecord
+                              functions: [ts,count,max::long/count]
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1d',ts)]
+                                  values: [count(*),max(ts)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
 
             query = """
@@ -13083,7 +15101,7 @@ public class SampleByTest extends AbstractCairoTest {
                     """;
             assertQuery(query)
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tdiff1\tdiff2
@@ -13094,18 +15112,15 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts]
-                                VirtualRecord
-                                  functions: [ts,datediff('h',ts,1262304000000000)/max,datediff('d',ts,1262304000000000)/max]
-                                    Async Group By workers: 1
-                                      keys: [ts]
-                                      keyFunctions: [timestamp_floor_utc('1h',ts)]
-                                      values: [max(i)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            VirtualRecord
+                              functions: [ts,datediff('h',ts,1262304000000000)/max,datediff('d',ts,1262304000000000)/max]
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [max(i)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
 
             query = """
@@ -13115,7 +15130,7 @@ public class SampleByTest extends AbstractCairoTest {
                     """;
             assertQuery(query)
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tdiff1\tdiff2
@@ -13126,18 +15141,15 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts]
-                                VirtualRecord
-                                  functions: [ts,max+datediff('m',ts,1262304000000000),max+datediff('m',ts,1262304000000000)]
-                                    Async Group By workers: 1
-                                      keys: [ts]
-                                      keyFunctions: [timestamp_floor_utc('1h',ts)]
-                                      values: [max(i)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            VirtualRecord
+                              functions: [ts,max+datediff('m',ts,1262304000000000),max+datediff('m',ts,1262304000000000)]
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [max(i)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
 
             query = """
@@ -13147,7 +15159,7 @@ public class SampleByTest extends AbstractCairoTest {
                     """;
             assertQuery(query)
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tmax\tdiff1\tdiff2
@@ -13158,18 +15170,15 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts]
-                                VirtualRecord
-                                  functions: [ts,max,datediff('h',ts,1262304000000000)/max,datediff('d',ts,1262304000000000)/max]
-                                    Async Group By workers: 1
-                                      keys: [ts]
-                                      keyFunctions: [timestamp_floor_utc('1h',ts)]
-                                      values: [max(i)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            VirtualRecord
+                              functions: [ts,max,datediff('h',ts,1262304000000000)/max,datediff('d',ts,1262304000000000)/max]
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [max(i)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
 
             query = """
@@ -13179,7 +15188,7 @@ public class SampleByTest extends AbstractCairoTest {
                     """;
             assertQuery(query)
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tdiff
@@ -13190,18 +15199,16 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts]
-                                VirtualRecord
-                                  functions: [ts,datediff('h',ts2,ts)/count]
-                                    Async Group By workers: 1
-                                      keys: [ts,ts2]
-                                      keyFunctions: [timestamp_floor_utc('12h',ts)]
-                                      values: [count(*)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            VirtualRecord
+                              functions: [ts,datediff('h',ts2,ts)/count]
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('12h',ts)
+                                  keys: [ts,ts2]
+                                  keyFunctions: [timestamp_floor_utc('12h',ts)]
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
 
             query = """
@@ -13211,7 +15218,7 @@ public class SampleByTest extends AbstractCairoTest {
                     """;
             assertQuery(query)
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tdiff1\tdiff2
@@ -13222,20 +15229,16 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts]
-                                VirtualRecord
-                                  functions: [ts,datediff('h',ts2,ts)/count,diff2]
-                                    VirtualRecord
-                                      functions: [ts,count,ts2,datediff('M',ts2,1262307600000000)/count]
-                                        Async Group By workers: 1
-                                          keys: [ts,ts2]
-                                          keyFunctions: [timestamp_floor_utc('12h',ts)]
-                                          values: [count(*)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                            VirtualRecord
+                              functions: [ts,datediff('h',ts2,ts)/count,datediff('M',ts2,1262307600000000)/count]
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('12h',ts)
+                                  keys: [ts,ts2]
+                                  keyFunctions: [timestamp_floor_utc('12h',ts)]
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -13252,16 +15255,14 @@ public class SampleByTest extends AbstractCairoTest {
                     "sample by 1m align to calendar time zone 'UTC'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts1]
-                                Async Group By workers: 1
-                                  keys: [ts1,sym]
-                                  keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                  values: [min(val),avg(val),max(val)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: x
+                            Async Stream Group By workers: 1
+                              segmentKey: timestamp_floor_utc('1m',ts1)
+                              keys: [ts1,sym]
+                              keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                              values: [min(val),avg(val),max(val)]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: x
                             """);
         });
     }
@@ -13286,27 +15287,23 @@ public class SampleByTest extends AbstractCairoTest {
                               functions: [sym::symbol,first,avg,last,max]
                                 Union All
                                     SelectedRecord
-                                        Encode sort light
-                                          keys: [ts1]
-                                            Async Group By workers: 1
-                                              keys: [sym,ts1]
-                                              keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                              values: [first(val),avg(val),last(val),max(val)]
-                                              filter: null
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                        Async Stream Group By workers: 1
+                                          segmentKey: timestamp_floor_utc('1m',ts1)
+                                          keys: [sym,ts1]
+                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                          values: [first(val),avg(val),last(val),max(val)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                                     SelectedRecord
-                                        Encode sort light
-                                          keys: [ts1]
-                                            Async Group By workers: 1
-                                              keys: [sym,ts1]
-                                              keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                              values: [first(val),avg(val),last(val),max(val)]
-                                              filter: null
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                        Async Stream Group By workers: 1
+                                          segmentKey: timestamp_floor_utc('1m',ts1)
+                                          keys: [sym,ts1]
+                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                          values: [first(val),avg(val),last(val),max(val)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """);
         });
     }
@@ -13330,26 +15327,22 @@ public class SampleByTest extends AbstractCairoTest {
                             UnionSymbolCast
                               functions: [tstmp,sym::symbol,first,avg,last,max]
                                 Union All
-                                    Encode sort light
-                                      keys: [tstmp]
-                                        Async Group By workers: 1
-                                          keys: [tstmp,sym]
-                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                          values: [first(val),avg(val),last(val),max(val)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
-                                    Encode sort light
-                                      keys: [tstmp]
-                                        Async Group By workers: 1
-                                          keys: [tstmp,sym]
-                                          keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                          values: [first(val),avg(val),last(val),max(val)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                                    Async Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('1m',ts1)
+                                      keys: [tstmp,sym]
+                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                      values: [first(val),avg(val),last(val),max(val)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
+                                    Async Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('1m',ts1)
+                                      keys: [tstmp,sym]
+                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                      values: [first(val),avg(val),last(val),max(val)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
                             """);
         });
     }
@@ -13366,17 +15359,15 @@ public class SampleByTest extends AbstractCairoTest {
                     "sample by 1m align to calendar) select * from y ")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [d]
-                                SelectedRecord
-                                    Async Group By workers: 1
-                                      keys: [d,sym]
-                                      keyFunctions: [timestamp_floor_utc('1m',ts1)]
-                                      values: [first(val),avg(val),last(val),max(val)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                            SelectedRecord
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1m',ts1)
+                                  keys: [d,sym]
+                                  keyFunctions: [timestamp_floor_utc('1m',ts1)]
+                                  values: [first(val),avg(val),last(val),max(val)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -13406,14 +15397,18 @@ public class SampleByTest extends AbstractCairoTest {
             formatter.setTimeZone(TimeZone.getTimeZone("UTC"));
             assertQuery(query)
                     .noLeakCheck()
-                    .assertsPlan("Sample By\n" +
+                    .assertsPlan("Sample By Fill\n" +
+                            "  range: (timestamp_floor('day',now()),null)\n" +
+                            "  stride: '1m'\n" +
                             "  fill: null\n" +
-                            "  range: (timestamp_floor('day',now()),)\n" +
-                            "  values: [count(*)]\n" +
-                            "    PageFrame\n" +
-                            "        Row forward scan\n" +
-                            "        Interval forward scan on: trades\n" +
-                            "          intervals: [(\"" + formatter.format(Os.currentTimeMicros() / 1000) + "T00:00:00.000000Z\",\"MAX\")]\n");
+                            "    Sample By\n" +
+                            "      fill: none\n" +
+                            "      range: (timestamp_floor('day',now()),null)\n" +
+                            "      values: [count(*)]\n" +
+                            "        PageFrame\n" +
+                            "            Row forward scan\n" +
+                            "            Interval forward scan on: trades\n" +
+                            "              intervals: [(\"" + formatter.format(Os.currentTimeMicros() / 1000) + "T00:00:00.000000Z\",\"MAX\")]\n");
 
             assertQuery(query)
                     .timestamp("timestamp")
@@ -13425,21 +15420,10 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testSampleBySubDayDstBucketStartInSkippedHour() throws Exception {
-        // Europe/Berlin moves the clock forward from 02:00 CET to 03:00 CEST at 2021-03-28T01:00Z. With a stride
-        // of 40m, the change skips the local grid points 02:00 and 02:40, and the bucket from 02:40 to 03:20
-        // local covers only 01:00Z to 01:20Z. The cursor labels a bucket that starts before the change with its
-        // start read in the offset before the change. For a start that the change skipped, that label, 02:40 CET
-        // or 01:40Z, came after the bucket and after the label of the next bucket, 03:20 CEST or 01:20Z, so the
-        // timestamps went back. The fill cursors also emitted a fill row at 01:00Z for the bucket from 02:00 to
-        // 02:40 local, which covers no instant. Now such a bucket takes the first instant that it covers, the
-        // change at 01:00Z, whenever the label from the old offset would fall at or after the end of the
-        // bucket, that is, when the stride is not longer than the change. With a stride of 1h and an offset of
-        // 00:15, Europe/Prague repeated the label 01:15Z, and with a stride of 40m America/New_York went back
-        // from 07:40Z to 07:20Z at its change, at 2021-03-14T07:00Z. The rows of each bucket follow the local
-        // grid of the cursor. A stride longer than the change keeps the label from the old offset, which lies
-        // inside the bucket: with a stride of 2h and an offset of 00:30, the bucket from 02:30 to 04:30 local
-        // covers 01:00Z to 02:30Z and keeps 01:30Z. Antarctica/Troll moves the clock forward by two hours at
-        // 01:00Z. The fill up to TO labels no bucket, and keeps the rows of the GROUP BY path.
+        // Sub-day strides at a spring-forward step on one grid in the standard offset of the zone, so the buckets
+        // stay a stride apart in UTC and no bucket starts in the skipped hour: Europe/Berlin with 40m and 2h
+        // strides, Europe/Prague with 1h and an offset of 00:15, America/New_York with 40m, and Antarctica/Troll,
+        // which moves the clock forward by two hours.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE berlin (ts TIMESTAMP, sym SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -13461,10 +15445,10 @@ public class SampleByTest extends AbstractCairoTest {
                     """
                             ts\tc\ts
                             2021-03-28T00:20:00.000000Z\t2\t3.0
-                            2021-03-28T01:00:00.000000Z\t1\t3.0
-                            2021-03-28T01:20:00.000000Z\t1\t4.0
-                            2021-03-28T02:00:00.000000Z\t2\t11.0
-                            2021-03-28T04:00:00.000000Z\t1\t7.0
+                            2021-03-28T01:00:00.000000Z\t2\t7.0
+                            2021-03-28T01:40:00.000000Z\t1\t5.0
+                            2021-03-28T02:20:00.000000Z\t1\t6.0
+                            2021-03-28T03:40:00.000000Z\t1\t7.0
                             """
             );
             assertSampleByCursorDst(
@@ -13473,12 +15457,11 @@ public class SampleByTest extends AbstractCairoTest {
                     """
                             ts\tc\ts
                             2021-03-28T00:20:00.000000Z\t2\t3.0
-                            2021-03-28T01:00:00.000000Z\t1\t3.0
-                            2021-03-28T01:20:00.000000Z\t1\t4.0
-                            2021-03-28T02:00:00.000000Z\t2\t11.0
-                            2021-03-28T02:40:00.000000Z\tnull\tnull
-                            2021-03-28T03:20:00.000000Z\tnull\tnull
-                            2021-03-28T04:00:00.000000Z\t1\t7.0
+                            2021-03-28T01:00:00.000000Z\t2\t7.0
+                            2021-03-28T01:40:00.000000Z\t1\t5.0
+                            2021-03-28T02:20:00.000000Z\t1\t6.0
+                            2021-03-28T03:00:00.000000Z\tnull\tnull
+                            2021-03-28T03:40:00.000000Z\t1\t7.0
                             """
             );
             assertSampleByCursorDst(
@@ -13487,12 +15470,11 @@ public class SampleByTest extends AbstractCairoTest {
                     """
                             ts\tc\ts
                             2021-03-28T00:20:00.000000Z\t2\t3.0
-                            2021-03-28T01:00:00.000000Z\t1\t3.0
-                            2021-03-28T01:20:00.000000Z\t1\t4.0
-                            2021-03-28T02:00:00.000000Z\t2\t11.0
-                            2021-03-28T02:40:00.000000Z\t2\t11.0
-                            2021-03-28T03:20:00.000000Z\t2\t11.0
-                            2021-03-28T04:00:00.000000Z\t1\t7.0
+                            2021-03-28T01:00:00.000000Z\t2\t7.0
+                            2021-03-28T01:40:00.000000Z\t1\t5.0
+                            2021-03-28T02:20:00.000000Z\t1\t6.0
+                            2021-03-28T03:00:00.000000Z\t1\t6.0
+                            2021-03-28T03:40:00.000000Z\t1\t7.0
                             """
             );
             assertSampleByCursorDst(
@@ -13503,10 +15485,10 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-03-28T00:20:00.000000Z\ta\t1\t1.0
                             2021-03-28T00:20:00.000000Z\tb\t1\t2.0
                             2021-03-28T01:00:00.000000Z\ta\t1\t3.0
-                            2021-03-28T01:20:00.000000Z\tb\t1\t4.0
-                            2021-03-28T02:00:00.000000Z\ta\t1\t5.0
-                            2021-03-28T02:00:00.000000Z\tb\t1\t6.0
-                            2021-03-28T04:00:00.000000Z\ta\t1\t7.0
+                            2021-03-28T01:00:00.000000Z\tb\t1\t4.0
+                            2021-03-28T01:40:00.000000Z\ta\t1\t5.0
+                            2021-03-28T02:20:00.000000Z\tb\t1\t6.0
+                            2021-03-28T03:40:00.000000Z\ta\t1\t7.0
                             """
             );
             assertSampleByCursorDst(
@@ -13517,17 +15499,15 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-03-28T00:20:00.000000Z\ta\t1\t1.0
                             2021-03-28T00:20:00.000000Z\tb\t1\t2.0
                             2021-03-28T01:00:00.000000Z\ta\t1\t3.0
-                            2021-03-28T01:00:00.000000Z\tb\tnull\tnull
-                            2021-03-28T01:20:00.000000Z\ta\tnull\tnull
-                            2021-03-28T01:20:00.000000Z\tb\t1\t4.0
-                            2021-03-28T02:00:00.000000Z\ta\t1\t5.0
-                            2021-03-28T02:00:00.000000Z\tb\t1\t6.0
-                            2021-03-28T02:40:00.000000Z\ta\tnull\tnull
-                            2021-03-28T02:40:00.000000Z\tb\tnull\tnull
-                            2021-03-28T03:20:00.000000Z\ta\tnull\tnull
-                            2021-03-28T03:20:00.000000Z\tb\tnull\tnull
-                            2021-03-28T04:00:00.000000Z\ta\t1\t7.0
-                            2021-03-28T04:00:00.000000Z\tb\tnull\tnull
+                            2021-03-28T01:00:00.000000Z\tb\t1\t4.0
+                            2021-03-28T01:40:00.000000Z\ta\t1\t5.0
+                            2021-03-28T01:40:00.000000Z\tb\tnull\tnull
+                            2021-03-28T02:20:00.000000Z\ta\tnull\tnull
+                            2021-03-28T02:20:00.000000Z\tb\t1\t6.0
+                            2021-03-28T03:00:00.000000Z\ta\tnull\tnull
+                            2021-03-28T03:00:00.000000Z\tb\tnull\tnull
+                            2021-03-28T03:40:00.000000Z\ta\t1\t7.0
+                            2021-03-28T03:40:00.000000Z\tb\tnull\tnull
                             """
             );
             assertSampleByCursorDst(
@@ -13538,17 +15518,15 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-03-28T00:20:00.000000Z\ta\t1\t1.0
                             2021-03-28T00:20:00.000000Z\tb\t1\t2.0
                             2021-03-28T01:00:00.000000Z\ta\t1\t3.0
-                            2021-03-28T01:00:00.000000Z\tb\t1\t2.0
-                            2021-03-28T01:20:00.000000Z\ta\t1\t3.0
-                            2021-03-28T01:20:00.000000Z\tb\t1\t4.0
-                            2021-03-28T02:00:00.000000Z\ta\t1\t5.0
-                            2021-03-28T02:00:00.000000Z\tb\t1\t6.0
-                            2021-03-28T02:40:00.000000Z\ta\t1\t5.0
-                            2021-03-28T02:40:00.000000Z\tb\t1\t6.0
-                            2021-03-28T03:20:00.000000Z\ta\t1\t5.0
-                            2021-03-28T03:20:00.000000Z\tb\t1\t6.0
-                            2021-03-28T04:00:00.000000Z\ta\t1\t7.0
-                            2021-03-28T04:00:00.000000Z\tb\t1\t6.0
+                            2021-03-28T01:00:00.000000Z\tb\t1\t4.0
+                            2021-03-28T01:40:00.000000Z\ta\t1\t5.0
+                            2021-03-28T01:40:00.000000Z\tb\t1\t4.0
+                            2021-03-28T02:20:00.000000Z\ta\t1\t5.0
+                            2021-03-28T02:20:00.000000Z\tb\t1\t6.0
+                            2021-03-28T03:00:00.000000Z\ta\t1\t5.0
+                            2021-03-28T03:00:00.000000Z\tb\t1\t6.0
+                            2021-03-28T03:40:00.000000Z\ta\t1\t7.0
+                            2021-03-28T03:40:00.000000Z\tb\t1\t6.0
                             """
             );
 
@@ -13566,7 +15544,7 @@ public class SampleByTest extends AbstractCairoTest {
                     """
                             ts\tc\ts
                             2021-03-27T23:15:00.000000Z\t1\t1.0
-                            2021-03-28T01:00:00.000000Z\t1\t2.0
+                            2021-03-28T00:15:00.000000Z\t1\t2.0
                             2021-03-28T01:15:00.000000Z\t1\t4.0
                             """
             );
@@ -13577,10 +15555,8 @@ public class SampleByTest extends AbstractCairoTest {
                             ts\tsym\tc\ts
                             2021-03-27T23:15:00.000000Z\ta\t1\t1.0
                             2021-03-27T23:15:00.000000Z\tb\tnull\tnull
-                            2021-03-28T00:15:00.000000Z\ta\tnull\tnull
+                            2021-03-28T00:15:00.000000Z\ta\t1\t2.0
                             2021-03-28T00:15:00.000000Z\tb\tnull\tnull
-                            2021-03-28T01:00:00.000000Z\ta\t1\t2.0
-                            2021-03-28T01:00:00.000000Z\tb\tnull\tnull
                             2021-03-28T01:15:00.000000Z\ta\tnull\tnull
                             2021-03-28T01:15:00.000000Z\tb\t1\t4.0
                             """
@@ -13601,10 +15577,10 @@ public class SampleByTest extends AbstractCairoTest {
                     """
                             ts\tc\ts
                             2021-03-14T06:20:00.000000Z\t1\t1.0
-                            2021-03-14T07:00:00.000000Z\t1\t2.0
-                            2021-03-14T07:20:00.000000Z\t1\t4.0
-                            2021-03-14T08:00:00.000000Z\t0\t0.0
-                            2021-03-14T08:40:00.000000Z\t1\t8.0
+                            2021-03-14T07:00:00.000000Z\t2\t6.0
+                            2021-03-14T07:40:00.000000Z\t0\t0.0
+                            2021-03-14T08:20:00.000000Z\t0\t0.0
+                            2021-03-14T09:00:00.000000Z\t1\t8.0
                             """
             );
             assertSampleByCursorDst(
@@ -13614,14 +15590,14 @@ public class SampleByTest extends AbstractCairoTest {
                             ts\tsym\tc\ts
                             2021-03-14T06:20:00.000000Z\ta\t1\t1.0
                             2021-03-14T06:20:00.000000Z\tb\tnull\tnull
-                            2021-03-14T07:00:00.000000Z\ta\t1\t1.0
+                            2021-03-14T07:00:00.000000Z\ta\t1\t4.0
                             2021-03-14T07:00:00.000000Z\tb\t1\t2.0
-                            2021-03-14T07:20:00.000000Z\ta\t1\t4.0
-                            2021-03-14T07:20:00.000000Z\tb\t1\t2.0
-                            2021-03-14T08:00:00.000000Z\ta\t1\t4.0
-                            2021-03-14T08:00:00.000000Z\tb\t1\t2.0
-                            2021-03-14T08:40:00.000000Z\ta\t1\t4.0
-                            2021-03-14T08:40:00.000000Z\tb\t1\t8.0
+                            2021-03-14T07:40:00.000000Z\ta\t1\t4.0
+                            2021-03-14T07:40:00.000000Z\tb\t1\t2.0
+                            2021-03-14T08:20:00.000000Z\ta\t1\t4.0
+                            2021-03-14T08:20:00.000000Z\tb\t1\t2.0
+                            2021-03-14T09:00:00.000000Z\ta\t1\t4.0
+                            2021-03-14T09:00:00.000000Z\tb\t1\t8.0
                             """
             );
 
@@ -13639,9 +15615,8 @@ public class SampleByTest extends AbstractCairoTest {
                     """
                             ts\tc\ts
                             2021-03-27T21:30:00.000000Z\t1\t1.0
-                            2021-03-27T23:30:00.000000Z\tnull\tnull
-                            2021-03-28T01:30:00.000000Z\t1\t2.0
-                            2021-03-28T02:30:00.000000Z\t1\t4.0
+                            2021-03-27T23:30:00.000000Z\t1\t2.0
+                            2021-03-28T01:30:00.000000Z\t1\t4.0
                             """
             );
 
@@ -13676,16 +15651,9 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testSampleBySubDayDstChangeAtBucketBoundary() throws Exception {
-        // GitHub issue #7752 with a stride of 2h. The cursor buckets local time, and a bucket that starts
-        // before a change of the time zone offset keeps the label of its start when its first row comes
-        // after the change, see testSampleByDayDstFallBackRowInLastLocalHour(). America/New_York moves the
-        // clock back at 2021-11-07T06:00Z, so the bucket from 00:00 to 02:00 local lasts three hours, from
-        // 04:00Z to 07:00Z. The cursor used to end it at 06:00Z, before its first row at 06:30Z, 01:30 EST,
-        // and the keyed FILL cursors emitted the bucket at 04:00Z without end. Europe/Berlin moves the clock
-        // forward at 2021-03-28T01:00Z, so the bucket from 02:00 to 04:00 local lasts an hour, from 01:00Z
-        // to 02:00Z. The cursor used to end it at 03:00Z, which added the row at 02:30Z, 04:30 CEST, to it.
-        // The GROUP BY path aligns sub-day buckets differently around a change of the offset, so the
-        // expected rows follow the local buckets of the cursor path.
+        // A 2h stride across a fall-back in America/New_York and a spring-forward in Europe/Berlin. The buckets
+        // step in the standard offset of the zone, 2h apart in UTC, so a change of the offset at a bucket boundary
+        // splits no bucket. FILL(NULL) and FILL(PREV) fill the bucket that has no row.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE fall_back (ts TIMESTAMP, sym SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -13706,20 +15674,26 @@ public class SampleByTest extends AbstractCairoTest {
             final String fallBackKeyed = "SELECT ts, sym, count() c, sum(v) s FROM (SELECT ts, sym, v FROM fall_back WHERE v > 0) SAMPLE BY 2h";
             final String fallBackRows = """
                     ts\tsym\tc\ts
-                    2021-11-07T02:00:00.000000Z\tA\t1\t1.0
-                    2021-11-07T04:00:00.000000Z\tA\t1\t2.0
+                    2021-11-07T01:00:00.000000Z\tA\t1\t1.0
+                    2021-11-07T03:00:00.000000Z\tA\tnull\tnull
+                    2021-11-07T05:00:00.000000Z\tA\t1\t2.0
                     2021-11-07T07:00:00.000000Z\tA\t1\t4.0
                     """;
             assertSampleByCursorDst(fallBackKeyed + " FILL(NULL)" + newYork, "fill: null\n", fallBackRows);
-            assertSampleByCursorDst(fallBackKeyed + " FILL(PREV)" + newYork, "fill: prev\n", fallBackRows);
-            assertSampleByCursorDst(fallBackKeyed + newYork, null, fallBackRows);
+            assertSampleByCursorDst(
+                    fallBackKeyed + " FILL(PREV)" + newYork,
+                    "fill: prev\n",
+                    fallBackRows.replace("03:00:00.000000Z\tA\tnull\tnull", "03:00:00.000000Z\tA\t1\t1.0")
+            );
+            assertSampleByCursorDst(fallBackKeyed + newYork, null, fallBackRows.replace("2021-11-07T03:00:00.000000Z\tA\tnull\tnull\n", ""));
             assertSampleByCursorDst(
                     "SELECT ts, count() c, sum(v) s FROM (SELECT ts, sym, v FROM fall_back WHERE v > 0) SAMPLE BY 2h FILL(NULL)" + newYork,
                     "fill: null\n",
                     """
                             ts\tc\ts
-                            2021-11-07T02:00:00.000000Z\t1\t1.0
-                            2021-11-07T04:00:00.000000Z\t1\t2.0
+                            2021-11-07T01:00:00.000000Z\t1\t1.0
+                            2021-11-07T03:00:00.000000Z\tnull\tnull
+                            2021-11-07T05:00:00.000000Z\t1\t2.0
                             2021-11-07T07:00:00.000000Z\t1\t4.0
                             """
             );
@@ -13732,8 +15706,8 @@ public class SampleByTest extends AbstractCairoTest {
                             ts\tsym\tc\ts
                             2021-03-27T21:00:00.000000Z\tA\t1\t1.0
                             2021-03-27T23:00:00.000000Z\tA\tnull\tnull
-                            2021-03-28T01:00:00.000000Z\tA\t1\t2.0
-                            2021-03-28T02:00:00.000000Z\tA\t2\t12.0
+                            2021-03-28T01:00:00.000000Z\tA\t2\t6.0
+                            2021-03-28T03:00:00.000000Z\tA\t1\t8.0
                             """
             );
             assertSampleByCursorDst(
@@ -13742,8 +15716,8 @@ public class SampleByTest extends AbstractCairoTest {
                     """
                             ts\tc\ts
                             2021-03-27T21:00:00.000000Z\t1\t1.0
-                            2021-03-28T01:00:00.000000Z\t1\t2.0
-                            2021-03-28T02:00:00.000000Z\t2\t12.0
+                            2021-03-28T01:00:00.000000Z\t2\t6.0
+                            2021-03-28T03:00:00.000000Z\t1\t8.0
                             """
             );
         });
@@ -13796,14 +15770,9 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testSampleBySubDayDstGapBeforeFallBack() throws Exception {
-        // GitHub issue #7753 at a fall-back. Europe/Berlin moves the clock back from 03:00 CEST to 02:00 CET
-        // at 2021-10-31T01:00Z. With a stride of 15m, the bucket at 00:30Z has no row. The cursor reads the
-        // row at 01:10Z, the first after the change, while it aggregates the bucket after the gap, at 00:45Z,
-        // and it merges the repeated hour into that bucket, see DST_FALL_BACK_ROWS: the rows at 01:10Z and
-        // 01:40Z join it. The not-keyed FILL(NULL) and FILL(value) cursor aggregates the bucket after a gap
-        // before it emits the gap, and it used to label the gap and that bucket with the offset after the
-        // change, an hour late, at 01:30Z and 01:45Z. The buckets equal those of the not-keyed FILL(PREV)
-        // cursor and of the keyed FILL(NULL) cursor.
+        // A 15m stride across the Europe/Berlin fall-back at 2021-10-31T01:00Z. The repeated hour splits into
+        // UTC buckets, one grid on every path, so the rows after the change fill their own buckets and the gaps
+        // between them.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, id LONG, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -13827,7 +15796,11 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-31T00:00:00.000000Z\t1\t1
                             2021-10-31T00:15:00.000000Z\t1\t2
                             2021-10-31T00:30:00.000000Z\tnull\tnull
-                            2021-10-31T00:45:00.000000Z\t3\t3
+                            2021-10-31T00:45:00.000000Z\t1\t3
+                            2021-10-31T01:00:00.000000Z\t1\t4
+                            2021-10-31T01:15:00.000000Z\tnull\tnull
+                            2021-10-31T01:30:00.000000Z\t1\t5
+                            2021-10-31T01:45:00.000000Z\tnull\tnull
                             2021-10-31T02:00:00.000000Z\t1\t6
                             2021-10-31T02:15:00.000000Z\tnull\tnull
                             2021-10-31T02:30:00.000000Z\t1\t7
@@ -13841,7 +15814,11 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-31T00:00:00.000000Z\t1\t1
                             2021-10-31T00:15:00.000000Z\t1\t2
                             2021-10-31T00:30:00.000000Z\t0\t0
-                            2021-10-31T00:45:00.000000Z\t3\t3
+                            2021-10-31T00:45:00.000000Z\t1\t3
+                            2021-10-31T01:00:00.000000Z\t1\t4
+                            2021-10-31T01:15:00.000000Z\t0\t0
+                            2021-10-31T01:30:00.000000Z\t1\t5
+                            2021-10-31T01:45:00.000000Z\t0\t0
                             2021-10-31T02:00:00.000000Z\t1\t6
                             2021-10-31T02:15:00.000000Z\t0\t0
                             2021-10-31T02:30:00.000000Z\t1\t7
@@ -13855,7 +15832,11 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-31T00:00:00.000000Z\t1\t1
                             2021-10-31T00:15:00.000000Z\t1\t2
                             2021-10-31T00:30:00.000000Z\t1\t2
-                            2021-10-31T00:45:00.000000Z\t3\t3
+                            2021-10-31T00:45:00.000000Z\t1\t3
+                            2021-10-31T01:00:00.000000Z\t1\t4
+                            2021-10-31T01:15:00.000000Z\t1\t4
+                            2021-10-31T01:30:00.000000Z\t1\t5
+                            2021-10-31T01:45:00.000000Z\t1\t5
                             2021-10-31T02:00:00.000000Z\t1\t6
                             2021-10-31T02:15:00.000000Z\t1\t6
                             2021-10-31T02:30:00.000000Z\t1\t7
@@ -13872,8 +15853,16 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-31T00:15:00.000000Z\tS0\t1\t2
                             2021-10-31T00:30:00.000000Z\tS1\tnull\tnull
                             2021-10-31T00:30:00.000000Z\tS0\tnull\tnull
-                            2021-10-31T00:45:00.000000Z\tS1\t2\t3
-                            2021-10-31T00:45:00.000000Z\tS0\t1\t4
+                            2021-10-31T00:45:00.000000Z\tS1\t1\t3
+                            2021-10-31T00:45:00.000000Z\tS0\tnull\tnull
+                            2021-10-31T01:00:00.000000Z\tS1\tnull\tnull
+                            2021-10-31T01:00:00.000000Z\tS0\t1\t4
+                            2021-10-31T01:15:00.000000Z\tS1\tnull\tnull
+                            2021-10-31T01:15:00.000000Z\tS0\tnull\tnull
+                            2021-10-31T01:30:00.000000Z\tS1\t1\t5
+                            2021-10-31T01:30:00.000000Z\tS0\tnull\tnull
+                            2021-10-31T01:45:00.000000Z\tS1\tnull\tnull
+                            2021-10-31T01:45:00.000000Z\tS0\tnull\tnull
                             2021-10-31T02:00:00.000000Z\tS1\tnull\tnull
                             2021-10-31T02:00:00.000000Z\tS0\t1\t6
                             2021-10-31T02:15:00.000000Z\tS1\tnull\tnull
@@ -13887,18 +15876,10 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testSampleBySubDayDstGapBeforeFallBackMultiHour() throws Exception {
-        // GitHub issue #7753 at a fall-back, with a stride that the change of the offset moves off the grid.
-        // America/New_York moves the clock back from 02:00 EDT to 01:00 EST at 2021-11-07T06:00Z. With a
-        // stride of 6h, the bucket at 2021-11-06T22:00Z has no row, and the bucket after it, at 04:00Z,
-        // holds the rows at 04:30Z and 07:00Z, on both sides of the change. The not-keyed FILL(NULL) and
-        // FILL(value) cursor aggregates that bucket before it emits the gap. Crossing the change moves the
-        // gap chain back by an hour, off the 6h grid, so the fills after that bucket fall at 10:00Z and
-        // 16:00Z in every fill mode of the cursor. The bucket of the row at 20:00Z starts at 17:00Z. Labelled
-        // from the chain, it would come 5h late, at 22:00Z, and so would every later bucket after a gap. The
-        // rows equal those of the cursor's FILL(NONE), FILL(PREV) and keyed FILL(NULL), and the GROUP BY path
-        // labels the rows of ids 4 and 5 the same way. Europe/Berlin shows the same with a stride of 2h at
-        // its change, at 2021-10-31T01:00Z, also with a fill list that pairs LINEAR with other fills, which
-        // reaches this cursor for any table. A single FILL(LINEAR) takes a different cursor.
+        // Strides of several hours across a fall-back: 6h in America/New_York and 2h in Europe/Berlin. The buckets
+        // step in the standard offset of the zone, a stride apart in UTC, so the change moves no bucket off the
+        // grid and every fill mode fills on that grid. A fill list that pairs LINEAR with other fills takes the
+        // FILL(value) cursor; a single FILL(LINEAR) takes a different cursor.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE new_york (ts TIMESTAMP, id LONG, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -13921,37 +15902,32 @@ public class SampleByTest extends AbstractCairoTest {
             // the sub-queries keep the statements on the SAMPLE BY cursor
             final String newYorkNotKeyed = "SELECT ts, count() c, min(id) mn FROM (SELECT ts, id, sym FROM new_york WHERE id > 0) SAMPLE BY 6h";
             final String newYork = " ALIGN TO CALENDAR TIME ZONE 'America/New_York'";
-            // The fills at 10:00Z and 16:00Z are off the local 6h grid, which has a single fill at 11:00Z.
-            // They are the cursor path's existing off-grid fills: kludge() moves the gap chain by the offset
-            // delta at the change, in every fill mode. See GitHub issue #7439 for the same defect with a
-            // stride of a day.
             assertSampleByCursorDst(
                     newYorkNotKeyed + " FILL(NULL)" + newYork,
                     "fill: null\n",
                     """
                             ts\tc\tmn
-                            2021-11-06T16:00:00.000000Z\t1\t1
-                            2021-11-06T22:00:00.000000Z\tnull\tnull
-                            2021-11-07T04:00:00.000000Z\t2\t2
-                            2021-11-07T10:00:00.000000Z\tnull\tnull
-                            2021-11-07T16:00:00.000000Z\tnull\tnull
+                            2021-11-06T11:00:00.000000Z\t1\t1
+                            2021-11-06T17:00:00.000000Z\tnull\tnull
+                            2021-11-06T23:00:00.000000Z\t1\t2
+                            2021-11-07T05:00:00.000000Z\t1\t3
+                            2021-11-07T11:00:00.000000Z\tnull\tnull
                             2021-11-07T17:00:00.000000Z\t1\t4
                             2021-11-07T23:00:00.000000Z\tnull\tnull
                             2021-11-08T05:00:00.000000Z\tnull\tnull
                             2021-11-08T11:00:00.000000Z\t1\t5
                             """
             );
-            // the same off-grid fills at 10:00Z and 16:00Z, GitHub issue #7439
             assertSampleByCursorDst(
                     newYorkNotKeyed + " FILL(0, 0)" + newYork,
                     "fill: value\n",
                     """
                             ts\tc\tmn
-                            2021-11-06T16:00:00.000000Z\t1\t1
-                            2021-11-06T22:00:00.000000Z\t0\t0
-                            2021-11-07T04:00:00.000000Z\t2\t2
-                            2021-11-07T10:00:00.000000Z\t0\t0
-                            2021-11-07T16:00:00.000000Z\t0\t0
+                            2021-11-06T11:00:00.000000Z\t1\t1
+                            2021-11-06T17:00:00.000000Z\t0\t0
+                            2021-11-06T23:00:00.000000Z\t1\t2
+                            2021-11-07T05:00:00.000000Z\t1\t3
+                            2021-11-07T11:00:00.000000Z\t0\t0
                             2021-11-07T17:00:00.000000Z\t1\t4
                             2021-11-07T23:00:00.000000Z\t0\t0
                             2021-11-08T05:00:00.000000Z\t0\t0
@@ -13963,28 +15939,28 @@ public class SampleByTest extends AbstractCairoTest {
                     null,
                     """
                             ts\tc\tmn
-                            2021-11-06T16:00:00.000000Z\t1\t1
-                            2021-11-07T04:00:00.000000Z\t2\t2
+                            2021-11-06T11:00:00.000000Z\t1\t1
+                            2021-11-06T23:00:00.000000Z\t1\t2
+                            2021-11-07T05:00:00.000000Z\t1\t3
                             2021-11-07T17:00:00.000000Z\t1\t4
                             2021-11-08T11:00:00.000000Z\t1\t5
                             """
             );
-            // the same off-grid fills at 10:00Z and 16:00Z for both keys, GitHub issue #7439
             assertSampleByCursorDst(
                     "SELECT ts, sym, count() c, min(id) mn FROM (SELECT ts, id, sym FROM new_york WHERE id > 0) SAMPLE BY 6h FILL(NULL)" + newYork,
                     "fill: null\n",
                     """
                             ts\tsym\tc\tmn
-                            2021-11-06T16:00:00.000000Z\tS0\t1\t1
-                            2021-11-06T16:00:00.000000Z\tS1\tnull\tnull
-                            2021-11-06T22:00:00.000000Z\tS0\tnull\tnull
-                            2021-11-06T22:00:00.000000Z\tS1\tnull\tnull
-                            2021-11-07T04:00:00.000000Z\tS0\t1\t3
-                            2021-11-07T04:00:00.000000Z\tS1\t1\t2
-                            2021-11-07T10:00:00.000000Z\tS0\tnull\tnull
-                            2021-11-07T10:00:00.000000Z\tS1\tnull\tnull
-                            2021-11-07T16:00:00.000000Z\tS0\tnull\tnull
-                            2021-11-07T16:00:00.000000Z\tS1\tnull\tnull
+                            2021-11-06T11:00:00.000000Z\tS0\t1\t1
+                            2021-11-06T11:00:00.000000Z\tS1\tnull\tnull
+                            2021-11-06T17:00:00.000000Z\tS0\tnull\tnull
+                            2021-11-06T17:00:00.000000Z\tS1\tnull\tnull
+                            2021-11-06T23:00:00.000000Z\tS0\tnull\tnull
+                            2021-11-06T23:00:00.000000Z\tS1\t1\t2
+                            2021-11-07T05:00:00.000000Z\tS0\t1\t3
+                            2021-11-07T05:00:00.000000Z\tS1\tnull\tnull
+                            2021-11-07T11:00:00.000000Z\tS0\tnull\tnull
+                            2021-11-07T11:00:00.000000Z\tS1\tnull\tnull
                             2021-11-07T17:00:00.000000Z\tS0\tnull\tnull
                             2021-11-07T17:00:00.000000Z\tS1\t1\t4
                             2021-11-07T23:00:00.000000Z\tS0\tnull\tnull
@@ -13998,75 +15974,65 @@ public class SampleByTest extends AbstractCairoTest {
 
             final String berlinNotKeyed = "SELECT ts, count() c, min(id) mn FROM (SELECT ts, id, sym FROM berlin WHERE id > 0) SAMPLE BY 2h";
             final String berlin = " ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'";
-            // The fills at 02:00Z and 04:00Z are off the local 2h grid, which has a single fill at 03:00Z.
-            // They are the cursor path's existing off-grid fills: kludge() moves the gap chain by the offset
-            // delta at the change, in every fill mode. See GitHub issue #7439 for the same defect with a
-            // stride of a day.
             assertSampleByCursorDst(
                     berlinNotKeyed + " FILL(NULL)" + berlin,
                     "fill: null\n",
                     """
                             ts\tc\tmn
-                            2021-10-30T20:00:00.000000Z\t1\t1
-                            2021-10-30T22:00:00.000000Z\tnull\tnull
-                            2021-10-31T00:00:00.000000Z\t2\t2
-                            2021-10-31T02:00:00.000000Z\tnull\tnull
-                            2021-10-31T04:00:00.000000Z\tnull\tnull
+                            2021-10-30T19:00:00.000000Z\t1\t1
+                            2021-10-30T21:00:00.000000Z\tnull\tnull
+                            2021-10-30T23:00:00.000000Z\t1\t2
+                            2021-10-31T01:00:00.000000Z\t1\t3
+                            2021-10-31T03:00:00.000000Z\tnull\tnull
                             2021-10-31T05:00:00.000000Z\t1\t4
                             2021-10-31T07:00:00.000000Z\tnull\tnull
                             2021-10-31T09:00:00.000000Z\tnull\tnull
                             2021-10-31T11:00:00.000000Z\t1\t5
                             """
             );
-            // the same off-grid fills at 02:00Z and 04:00Z, GitHub issue #7439
             assertSampleByCursorDst(
                     berlinNotKeyed + " FILL(0, 0)" + berlin,
                     "fill: value\n",
                     """
                             ts\tc\tmn
-                            2021-10-30T20:00:00.000000Z\t1\t1
-                            2021-10-30T22:00:00.000000Z\t0\t0
-                            2021-10-31T00:00:00.000000Z\t2\t2
-                            2021-10-31T02:00:00.000000Z\t0\t0
-                            2021-10-31T04:00:00.000000Z\t0\t0
+                            2021-10-30T19:00:00.000000Z\t1\t1
+                            2021-10-30T21:00:00.000000Z\t0\t0
+                            2021-10-30T23:00:00.000000Z\t1\t2
+                            2021-10-31T01:00:00.000000Z\t1\t3
+                            2021-10-31T03:00:00.000000Z\t0\t0
                             2021-10-31T05:00:00.000000Z\t1\t4
                             2021-10-31T07:00:00.000000Z\t0\t0
                             2021-10-31T09:00:00.000000Z\t0\t0
                             2021-10-31T11:00:00.000000Z\t1\t5
                             """
             );
-            // the same off-grid fills at 02:00Z and 04:00Z, GitHub issue #7439
             assertSampleByCursorDst(
                     berlinNotKeyed + " FILL(PREV)" + berlin,
                     "fill: prev\n",
                     """
                             ts\tc\tmn
-                            2021-10-30T20:00:00.000000Z\t1\t1
-                            2021-10-30T22:00:00.000000Z\t1\t1
-                            2021-10-31T00:00:00.000000Z\t2\t2
-                            2021-10-31T02:00:00.000000Z\t2\t2
-                            2021-10-31T04:00:00.000000Z\t2\t2
+                            2021-10-30T19:00:00.000000Z\t1\t1
+                            2021-10-30T21:00:00.000000Z\t1\t1
+                            2021-10-30T23:00:00.000000Z\t1\t2
+                            2021-10-31T01:00:00.000000Z\t1\t3
+                            2021-10-31T03:00:00.000000Z\t1\t3
                             2021-10-31T05:00:00.000000Z\t1\t4
                             2021-10-31T07:00:00.000000Z\t1\t4
                             2021-10-31T09:00:00.000000Z\t1\t4
                             2021-10-31T11:00:00.000000Z\t1\t5
                             """
             );
-            // A fill list with LINEAR and another fill takes the FILL(value) cursor without a sub-query, while a
-            // single FILL(LINEAR) takes a different cursor. avg(id) interpolates on the line between the
-            // neighbouring rows with data at the timestamps that the cursor emits, including the same
-            // off-grid fills at 02:00Z and 04:00Z (GitHub issue #7439): 1.75 at 22:00Z between 1.0 and 2.5,
-            // 3.1 and 3.7 between 2.5 at 00:00Z and 4.0 at 05:00Z, and 4.33 and 4.67 between 4.0 and 5.0.
+            // avg(id) interpolates on the line between the neighbouring buckets with data, at the buckets of the grid
             assertSampleByCursorDst(
                     "SELECT ts, count() c, min(id) mn, avg(id) a FROM berlin SAMPLE BY 2h FILL(LINEAR, NULL, LINEAR)" + berlin,
                     "fill: value\n",
                     """
                             ts\tc\tmn\ta
-                            2021-10-30T20:00:00.000000Z\t1\t1\t1.0
-                            2021-10-30T22:00:00.000000Z\t1\tnull\t1.75
-                            2021-10-31T00:00:00.000000Z\t2\t2\t2.5
-                            2021-10-31T02:00:00.000000Z\t1\tnull\t3.1
-                            2021-10-31T04:00:00.000000Z\t1\tnull\t3.7
+                            2021-10-30T19:00:00.000000Z\t1\t1\t1.0
+                            2021-10-30T21:00:00.000000Z\t1\tnull\t1.5
+                            2021-10-30T23:00:00.000000Z\t1\t2\t2.0
+                            2021-10-31T01:00:00.000000Z\t1\t3\t3.0
+                            2021-10-31T03:00:00.000000Z\t1\tnull\t3.5
                             2021-10-31T05:00:00.000000Z\t1\t4\t4.0
                             2021-10-31T07:00:00.000000Z\t1\tnull\t4.333333333333333
                             2021-10-31T09:00:00.000000Z\t1\tnull\t4.666666666666667
@@ -14906,6 +16872,7 @@ public class SampleByTest extends AbstractCairoTest {
                         expected
                 );
                 assertSampleByCursorFrom("DECLARE @tz := " + overNow + ' ' + filtered + fromTo + noneZone + "@tz", "fill: none\n", expected);
+                assertSampleByCursorFrom("SELECT ts, count() c, sum(v) s FROM t" + fromTo + noneZone + overNow, "fill: none\n", expected);
                 // FROM that is not a constant keeps the table alone on the cursor
                 assertSampleByCursorFrom(
                         "SELECT ts, count() c, sum(v) s FROM t SAMPLE BY 1h FROM dateadd('h', 0, '2021-03-14T00:00'::timestamp)"
@@ -15410,13 +17377,8 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testSampleBySubDayToWithoutFromEndFillAfterGap() throws Exception {
-        // With TO but no FROM, code generation converts TO alone to UTC, and the FILL(NULL) and FILL(value)
-        // cursor samples on a local grid but ends its fill at a UTC TO (#7743). That cursor skips the end fill
-        // repairs that assume one time coordinate for the grid and TO, see
-        // SampleByFillValueNotKeyedRecordCursor.hasNext(): when the cursor reads the last bucket with rows
-        // ahead, after a gap, the end fill does not start. Here TO, 2020-12-31T22:00 at -05:00 or 03:00Z,
-        // ends the fill right after that bucket, so the rows equal those of the GROUP BY path. The test pins that
-        // kept behaviour: no end fill runs after that bucket.
+        // TO, 2020-12-31T22:00 at -05:00 or 03:00Z, ends the fill right after the last bucket with rows, which follows
+        // a gap, so no end fill runs after that bucket and the rows equal those of the GROUP BY path.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -15611,12 +17573,9 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testSampleByToNullNoEndFill() throws Exception {
-        // A TO that reads NULL sets no upper bound, so the not-keyed FILL(NULL) and FILL(value) cursor fills no
-        // bucket after the last bucket with rows. The end fill stayed off only without TO, or with a TO that folds
-        // to the NULL constant of the timestamp type. TO NULL, a NULL DECLARE variable or a NULL of the other
-        // timestamp type started it with the NULL as its bound. The sampler rounded that bound to a bucket near the
-        // end of the timestamp range, and the cursor filled every bucket up to there. LIMIT bounds each statement on
-        // the cursor. Table t has a gap before its last bucket of 30 minutes, and table u has none.
+        // A TO that reads NULL keeps no rows on every SAMPLE BY path, as the NULL bound of
+        // testSampleByFromToScalarSubQuery() does: TO NULL, a NULL DECLARE variable and a NULL of the
+        // other timestamp type.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -15639,11 +17598,6 @@ public class SampleByTest extends AbstractCairoTest {
             // the only bucket with rows.
             final String dayFromNull = """
                     ts\tc\ts
-                    2021-01-09T23:00:00.000000Z\tnull\tnull
-                    2021-01-10T23:00:00.000000Z\tnull\tnull
-                    2021-01-11T23:00:00.000000Z\tnull\tnull
-                    2021-01-12T23:00:00.000000Z\tnull\tnull
-                    2021-01-13T23:00:00.000000Z\t3\t11.0
                     """;
             assertSampleByToNullMatchesGroupBy(
                     "",
@@ -15659,11 +17613,6 @@ public class SampleByTest extends AbstractCairoTest {
                     "fill: value\n",
                     """
                             ts\tc\ts
-                            2021-01-09T23:00:00.000000Z\t0\t0.0
-                            2021-01-10T23:00:00.000000Z\t0\t0.0
-                            2021-01-11T23:00:00.000000Z\t0\t0.0
-                            2021-01-12T23:00:00.000000Z\t0\t0.0
-                            2021-01-13T23:00:00.000000Z\t3\t11.0
                             """
             );
             assertSampleByToNullMatchesGroupBy(
@@ -15673,10 +17622,6 @@ public class SampleByTest extends AbstractCairoTest {
                     "fill: null\n",
                     """
                             ts\tc\ts
-                            2021-01-07T23:00:00.000000Z\tnull\tnull
-                            2021-01-09T23:00:00.000000Z\tnull\tnull
-                            2021-01-11T23:00:00.000000Z\tnull\tnull
-                            2021-01-13T23:00:00.000000Z\t3\t11.0
                             """
             );
             // LIMIT -3 rewinds the cursor
@@ -15685,21 +17630,14 @@ public class SampleByTest extends AbstractCairoTest {
                             + " SAMPLE BY 1d FROM '2021-01-10' TO NULL FILL(NULL)" + berlin,
                     """
                             ts\tc\ts
-                            2021-01-09T23:00:00.000000Z\tnull\tnull
-                            2021-01-10T23:00:00.000000Z\tnull\tnull
-                            2021-01-11T23:00:00.000000Z\tnull\tnull
                             """,
                     """
                             ts\tc\ts
-                            2021-01-11T23:00:00.000000Z\tnull\tnull
-                            2021-01-12T23:00:00.000000Z\tnull\tnull
-                            2021-01-13T23:00:00.000000Z\t3\t11.0
                             """
             );
             // no gap precedes the only bucket with rows
             final String dayNoGap = """
                     ts\tc\ts
-                    2021-01-13T23:00:00.000000Z\t3\t11.0
                     """;
             assertSampleByToNullMatchesGroupBy("", "u", " SAMPLE BY 1d TO NULL FILL(NULL)" + berlin, "fill: null\n", dayNoGap);
             assertSampleByToNullMatchesGroupBy(declareNull, "u", " SAMPLE BY 1d TO @to FILL(0, 0)" + berlin, "fill: value\n", dayNoGap);
@@ -15708,11 +17646,6 @@ public class SampleByTest extends AbstractCairoTest {
             // the last bucket with rows. A gap precedes the last bucket with rows of t.
             final String subDayNull = """
                     ts\tc\ts
-                    2021-01-14T07:00:00.000000Z\t1\t1.0
-                    2021-01-14T07:30:00.000000Z\t1\t2.0
-                    2021-01-14T08:00:00.000000Z\tnull\tnull
-                    2021-01-14T08:30:00.000000Z\tnull\tnull
-                    2021-01-14T09:00:00.000000Z\t1\t8.0
                     """;
             final String selectT = "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM t WHERE v > 0)";
             assertSampleByCursorFrom(
@@ -15731,13 +17664,6 @@ public class SampleByTest extends AbstractCairoTest {
                     "fill: null\n",
                     """
                             ts\tc\ts
-                            2021-01-14T06:00:00.000000Z\tnull\tnull
-                            2021-01-14T06:30:00.000000Z\tnull\tnull
-                            2021-01-14T07:00:00.000000Z\t1\t1.0
-                            2021-01-14T07:30:00.000000Z\t1\t2.0
-                            2021-01-14T08:00:00.000000Z\tnull\tnull
-                            2021-01-14T08:30:00.000000Z\tnull\tnull
-                            2021-01-14T09:00:00.000000Z\t1\t8.0
                             """
             );
             // LINEAR in the FILL list keeps the table alone on the cursor as well
@@ -15747,11 +17673,6 @@ public class SampleByTest extends AbstractCairoTest {
                         "fill: value\n",
                         """
                                 ts\tc\ts
-                                2021-01-14T07:00:00.000000Z\t1\t1.0
-                                2021-01-14T07:30:00.000000Z\t1\t2.0
-                                2021-01-14T08:00:00.000000Z\t0\t4.0
-                                2021-01-14T08:30:00.000000Z\t0\t6.0
-                                2021-01-14T09:00:00.000000Z\t1\t8.0
                                 """
                 );
             }
@@ -15762,9 +17683,6 @@ public class SampleByTest extends AbstractCairoTest {
                     "fill: value\n",
                     """
                             ts\tc\ts
-                            2021-01-14T07:00:00.000000Z\t1\t1.0
-                            2021-01-14T07:30:00.000000Z\t1\t2.0
-                            2021-01-14T08:00:00.000000Z\t1\t8.0
                             """
             );
             assertSampleByCursorFrom(
@@ -15772,8 +17690,6 @@ public class SampleByTest extends AbstractCairoTest {
                     "fill: null\n",
                     """
                             ts\tc\ts
-                            2021-01-14T07:00:00.000000Z\t2\t3.0
-                            2021-01-14T08:00:00.000000Z\t1\t8.0
                             """
             );
         });
@@ -15781,7 +17697,7 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testSampleByToNullNoEndFillBindVariable() throws Exception {
-        // The cursor reads TO on each execution. A bind variable that reads NULL sets no upper bound, see
+        // The cursor reads TO on each execution. A bind variable that reads NULL keeps no rows, see
         // testSampleByToNullNoEndFill(), and the next execution of the same factory with a TO fills up to it again.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
@@ -15822,11 +17738,6 @@ public class SampleByTest extends AbstractCairoTest {
                     "TO NULL on the same factory",
                     """
                             ts\tc\ts
-                            2021-01-09T23:00:00.000000Z\tnull\tnull
-                            2021-01-10T23:00:00.000000Z\tnull\tnull
-                            2021-01-11T23:00:00.000000Z\tnull\tnull
-                            2021-01-12T23:00:00.000000Z\tnull\tnull
-                            2021-01-13T23:00:00.000000Z\t3\t11.0
                             """,
                     bindVariableService -> bindVariableService.setTimestamp(0, Numbers.LONG_NULL)
             ));
@@ -15840,6 +17751,44 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .assertBinds(cases);
+        });
+    }
+
+    @Test
+    public void testSampleByUnderscoreStrideOnCursorShapes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                        (1.0, '2024-01-01T00:00:00.000000Z'),
+                        (3.0, '2024-01-01T01:00:00.000000Z')
+                    """);
+            final String filled = """
+                    ts\tfv
+                    2024-01-01T00:00:00.000000Z\t1.0
+                    2024-01-01T00:20:00.000000Z\tnull
+                    2024-01-01T00:40:00.000000Z\tnull
+                    2024-01-01T01:00:00.000000Z\t3.0
+                    """;
+            assertQuery("SELECT ts, first(val) fv FROM x SAMPLE BY 1_200s FILL(NULL) ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(filled);
+            assertQuery("SELECT ts, first(val) fv FROM (SELECT * FROM x) SAMPLE BY 1_200s FILL(NULL)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(filled);
+            assertQuery("SELECT ts, first(val) fv FROM x SAMPLE BY 1_200s ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tfv
+                            2024-01-01T00:00:00.000000Z\t1.0
+                            2024-01-01T01:00:00.000000Z\t3.0
+                            """);
         });
     }
 
@@ -15877,7 +17826,7 @@ public class SampleByTest extends AbstractCairoTest {
                     SAMPLE BY 1w
                     ALIGN TO CALENDAR""")
                     .timestamp("timestamp")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             timestamp\tfirst
@@ -16077,6 +18026,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " from long_sequence(20)" +
                         ") timestamp(created_at) partition by day")
                 .timestampDesc("timestamp")
+                .expectSize()
                 .returns("""
                         open\thigh\tlow\tclose\tvolume\ttimestamp
                         22.463013424972587\t90.75843364017028\t16.381374773748515\t75.88175403454873\t440.2232295756601\t1970-01-03T00:00:00.000000Z
@@ -16105,6 +18055,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " from long_sequence(20)" +
                         ") timestamp(created_at) partition by day")
                 .timestampDesc("timestamp")
+                .expectSize()
                 .returns("""
                         open\thigh\tlow\tclose\tvolume\ttimestamp
                         65.51335839796312\t94.55893004802432\t18.336217509438512\t77.0079809007092\t519.2795145577336\t1970-01-03T00:00:00.000000Z
@@ -16288,16 +18239,18 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By
+                            Sample By Fill
+                              stride: '30m'
                               fill: prev
-                              keys: [ts,s]
-                              values: [first(v)]
-                                Async Filter workers: 1
-                                  filter: s='B'
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: tab
-                                          intervals: [("2022-12-01T00:00:00.000001Z","MAX")]
+                                Sample By
+                                  keys: [ts,s]
+                                  values: [first(v)]
+                                    Async Filter workers: 1
+                                      filter: s='B'
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: tab
+                                              intervals: [("2022-12-01T00:00:00.000001Z","MAX")]
                             """);
 
             assertQuery(query)
@@ -16470,7 +18423,7 @@ public class SampleByTest extends AbstractCairoTest {
                     "from trades\n" +
                     "sample by 5m";
             assertQuery(query)
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             symbol\tsum\tvwap\tts\tNYTime
@@ -16617,19 +18570,19 @@ public class SampleByTest extends AbstractCairoTest {
                         CPSW\t2\t1970-01-03T02:00:00.000000Z
                         \t14\t1970-01-03T05:00:00.000000Z
                         VTJW\t4\t1970-01-03T05:00:00.000000Z
-                        CPSW\t5\t1970-01-03T05:00:00.000000Z
-                        HYRX\t4\t1970-01-03T05:00:00.000000Z
                         RXGZ\t2\t1970-01-03T05:00:00.000000Z
                         PEHN\t1\t1970-01-03T05:00:00.000000Z
+                        HYRX\t4\t1970-01-03T05:00:00.000000Z
+                        CPSW\t5\t1970-01-03T05:00:00.000000Z
                         \t17\t1970-01-03T08:00:00.000000Z
                         VTJW\t4\t1970-01-03T08:00:00.000000Z
-                        HYRX\t3\t1970-01-03T08:00:00.000000Z
                         RXGZ\t4\t1970-01-03T08:00:00.000000Z
                         PEHN\t2\t1970-01-03T08:00:00.000000Z
+                        HYRX\t3\t1970-01-03T08:00:00.000000Z
                         CPSW\t8\t1970-01-03T08:00:00.000000Z
                         \t4\t1970-01-03T11:00:00.000000Z
-                        RXGZ\t3\t1970-01-03T11:00:00.000000Z
                         VTJW\t3\t1970-01-03T11:00:00.000000Z
+                        RXGZ\t3\t1970-01-03T11:00:00.000000Z
                         PEHN\t3\t1970-01-03T11:00:00.000000Z
                         HYRX\t2\t1970-01-03T11:00:00.000000Z
                         CPSW\t11\t1970-01-03T11:00:00.000000Z
@@ -16648,10 +18601,10 @@ public class SampleByTest extends AbstractCairoTest {
                         ZNFK\tnull\t1970-01-03T02:00:00.000000Z
                         \t14\t1970-01-03T05:00:00.000000Z
                         VTJW\t4\t1970-01-03T05:00:00.000000Z
-                        CPSW\t5\t1970-01-03T05:00:00.000000Z
-                        HYRX\t4\t1970-01-03T05:00:00.000000Z
                         RXGZ\t2\t1970-01-03T05:00:00.000000Z
                         PEHN\t1\t1970-01-03T05:00:00.000000Z
+                        HYRX\t4\t1970-01-03T05:00:00.000000Z
+                        CPSW\t5\t1970-01-03T05:00:00.000000Z
                         CGFN\t-1\t1970-01-03T05:00:00.000000Z
                         NPIW\t1\t1970-01-03T05:00:00.000000Z
                         PEVM\t-1\t1970-01-03T05:00:00.000000Z
@@ -16659,9 +18612,9 @@ public class SampleByTest extends AbstractCairoTest {
                         ZNFK\tnull\t1970-01-03T05:00:00.000000Z
                         \t17\t1970-01-03T08:00:00.000000Z
                         VTJW\t4\t1970-01-03T08:00:00.000000Z
-                        HYRX\t3\t1970-01-03T08:00:00.000000Z
                         RXGZ\t4\t1970-01-03T08:00:00.000000Z
                         PEHN\t2\t1970-01-03T08:00:00.000000Z
+                        HYRX\t3\t1970-01-03T08:00:00.000000Z
                         CPSW\t8\t1970-01-03T08:00:00.000000Z
                         CGFN\t0\t1970-01-03T08:00:00.000000Z
                         NPIW\t1\t1970-01-03T08:00:00.000000Z
@@ -16669,32 +18622,32 @@ public class SampleByTest extends AbstractCairoTest {
                         WGRM\tnull\t1970-01-03T08:00:00.000000Z
                         ZNFK\tnull\t1970-01-03T08:00:00.000000Z
                         \t10\t1970-01-03T11:00:00.000000Z
-                        RXGZ\t3\t1970-01-03T11:00:00.000000Z
                         VTJW\t3\t1970-01-03T11:00:00.000000Z
-                        CGFN\t1\t1970-01-03T11:00:00.000000Z
-                        NPIW\t1\t1970-01-03T11:00:00.000000Z
-                        PEVM\t1\t1970-01-03T11:00:00.000000Z
+                        RXGZ\t3\t1970-01-03T11:00:00.000000Z
                         PEHN\t3\t1970-01-03T11:00:00.000000Z
                         HYRX\t2\t1970-01-03T11:00:00.000000Z
                         CPSW\t11\t1970-01-03T11:00:00.000000Z
+                        CGFN\t1\t1970-01-03T11:00:00.000000Z
+                        NPIW\t1\t1970-01-03T11:00:00.000000Z
+                        PEVM\t1\t1970-01-03T11:00:00.000000Z
                         WGRM\tnull\t1970-01-03T11:00:00.000000Z
                         ZNFK\tnull\t1970-01-03T11:00:00.000000Z
                         \t15\t1970-01-03T14:00:00.000000Z
-                        WGRM\t3\t1970-01-03T14:00:00.000000Z
-                        CGFN\t2\t1970-01-03T14:00:00.000000Z
-                        PEVM\t2\t1970-01-03T14:00:00.000000Z
-                        ZNFK\t3\t1970-01-03T14:00:00.000000Z
-                        NPIW\t1\t1970-01-03T14:00:00.000000Z
                         VTJW\t2\t1970-01-03T14:00:00.000000Z
                         RXGZ\t2\t1970-01-03T14:00:00.000000Z
                         PEHN\t4\t1970-01-03T14:00:00.000000Z
                         HYRX\t1\t1970-01-03T14:00:00.000000Z
                         CPSW\t14\t1970-01-03T14:00:00.000000Z
+                        CGFN\t2\t1970-01-03T14:00:00.000000Z
+                        NPIW\t1\t1970-01-03T14:00:00.000000Z
+                        PEVM\t2\t1970-01-03T14:00:00.000000Z
+                        WGRM\t3\t1970-01-03T14:00:00.000000Z
+                        ZNFK\t3\t1970-01-03T14:00:00.000000Z
                         """);
 
         execute("drop table x");
 
-        assertQuery("select b, count(), k from x sample by 3h fill(linear) align to calendar")
+        assertQuery("select b, count(), k from x sample by 3h fill(linear) align to calendar order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -16717,97 +18670,97 @@ public class SampleByTest extends AbstractCairoTest {
                 .returns("""
                         b\tcount\tk
                         \t6\t1970-01-03T00:00:00.000000Z
+                        CBWL\t2\t1970-01-03T00:00:00.000000Z
                         NLRH\t2\t1970-01-03T00:00:00.000000Z
                         PFYX\t1\t1970-01-03T00:00:00.000000Z
-                        WQXY\t1\t1970-01-03T00:00:00.000000Z
                         PVKN\t1\t1970-01-03T00:00:00.000000Z
-                        CBWL\t2\t1970-01-03T00:00:00.000000Z
-                        NLRH\t4\t1970-01-03T03:00:00.000000Z
+                        WQXY\t1\t1970-01-03T00:00:00.000000Z
                         \t14\t1970-01-03T03:00:00.000000Z
-                        PVKN\t3\t1970-01-03T03:00:00.000000Z
                         CBWL\t4\t1970-01-03T03:00:00.000000Z
-                        WQXY\t3\t1970-01-03T03:00:00.000000Z
+                        NLRH\t4\t1970-01-03T03:00:00.000000Z
                         PFYX\t2\t1970-01-03T03:00:00.000000Z
+                        PVKN\t3\t1970-01-03T03:00:00.000000Z
+                        WQXY\t3\t1970-01-03T03:00:00.000000Z
                         \t13\t1970-01-03T06:00:00.000000Z
-                        NLRH\t4\t1970-01-03T06:00:00.000000Z
-                        PVKN\t5\t1970-01-03T06:00:00.000000Z
-                        PFYX\t4\t1970-01-03T06:00:00.000000Z
-                        WQXY\t4\t1970-01-03T06:00:00.000000Z
                         CBWL\t5\t1970-01-03T06:00:00.000000Z
+                        NLRH\t4\t1970-01-03T06:00:00.000000Z
+                        PFYX\t4\t1970-01-03T06:00:00.000000Z
+                        PVKN\t5\t1970-01-03T06:00:00.000000Z
+                        WQXY\t4\t1970-01-03T06:00:00.000000Z
                         \t15\t1970-01-03T09:00:00.000000Z
-                        PFYX\t4\t1970-01-03T09:00:00.000000Z
-                        WQXY\t2\t1970-01-03T09:00:00.000000Z
                         CBWL\t7\t1970-01-03T09:00:00.000000Z
                         NLRH\t2\t1970-01-03T09:00:00.000000Z
+                        PFYX\t4\t1970-01-03T09:00:00.000000Z
                         PVKN\t7\t1970-01-03T09:00:00.000000Z
+                        WQXY\t2\t1970-01-03T09:00:00.000000Z
                         """, """
                         b\tcount\tk
                         \t6\t1970-01-03T00:00:00.000000Z
-                        NLRH\t2\t1970-01-03T00:00:00.000000Z
-                        PFYX\t1\t1970-01-03T00:00:00.000000Z
-                        WQXY\t1\t1970-01-03T00:00:00.000000Z
-                        PVKN\t1\t1970-01-03T00:00:00.000000Z
                         CBWL\t2\t1970-01-03T00:00:00.000000Z
-                        QWPK\tnull\t1970-01-03T00:00:00.000000Z
-                        ONNL\t2\t1970-01-03T00:00:00.000000Z
                         ITWG\t7\t1970-01-03T00:00:00.000000Z
                         LFCY\t1\t1970-01-03T00:00:00.000000Z
                         LHTI\tnull\t1970-01-03T00:00:00.000000Z
-                        NLRH\t4\t1970-01-03T03:00:00.000000Z
+                        NLRH\t2\t1970-01-03T00:00:00.000000Z
+                        ONNL\t2\t1970-01-03T00:00:00.000000Z
+                        PFYX\t1\t1970-01-03T00:00:00.000000Z
+                        PVKN\t1\t1970-01-03T00:00:00.000000Z
+                        QWPK\tnull\t1970-01-03T00:00:00.000000Z
+                        WQXY\t1\t1970-01-03T00:00:00.000000Z
                         \t14\t1970-01-03T03:00:00.000000Z
-                        PVKN\t3\t1970-01-03T03:00:00.000000Z
                         CBWL\t4\t1970-01-03T03:00:00.000000Z
-                        WQXY\t3\t1970-01-03T03:00:00.000000Z
-                        PFYX\t2\t1970-01-03T03:00:00.000000Z
-                        QWPK\tnull\t1970-01-03T03:00:00.000000Z
-                        ONNL\t2\t1970-01-03T03:00:00.000000Z
                         ITWG\t6\t1970-01-03T03:00:00.000000Z
                         LFCY\t1\t1970-01-03T03:00:00.000000Z
                         LHTI\tnull\t1970-01-03T03:00:00.000000Z
+                        NLRH\t4\t1970-01-03T03:00:00.000000Z
+                        ONNL\t2\t1970-01-03T03:00:00.000000Z
+                        PFYX\t2\t1970-01-03T03:00:00.000000Z
+                        PVKN\t3\t1970-01-03T03:00:00.000000Z
+                        QWPK\tnull\t1970-01-03T03:00:00.000000Z
+                        WQXY\t3\t1970-01-03T03:00:00.000000Z
                         \t13\t1970-01-03T06:00:00.000000Z
-                        NLRH\t4\t1970-01-03T06:00:00.000000Z
-                        PVKN\t5\t1970-01-03T06:00:00.000000Z
-                        PFYX\t4\t1970-01-03T06:00:00.000000Z
-                        WQXY\t4\t1970-01-03T06:00:00.000000Z
                         CBWL\t5\t1970-01-03T06:00:00.000000Z
-                        QWPK\tnull\t1970-01-03T06:00:00.000000Z
-                        ONNL\t2\t1970-01-03T06:00:00.000000Z
                         ITWG\t5\t1970-01-03T06:00:00.000000Z
                         LFCY\t1\t1970-01-03T06:00:00.000000Z
                         LHTI\tnull\t1970-01-03T06:00:00.000000Z
+                        NLRH\t4\t1970-01-03T06:00:00.000000Z
+                        ONNL\t2\t1970-01-03T06:00:00.000000Z
+                        PFYX\t4\t1970-01-03T06:00:00.000000Z
+                        PVKN\t5\t1970-01-03T06:00:00.000000Z
+                        QWPK\tnull\t1970-01-03T06:00:00.000000Z
+                        WQXY\t4\t1970-01-03T06:00:00.000000Z
                         \t15\t1970-01-03T09:00:00.000000Z
-                        PFYX\t4\t1970-01-03T09:00:00.000000Z
-                        WQXY\t2\t1970-01-03T09:00:00.000000Z
                         CBWL\t7\t1970-01-03T09:00:00.000000Z
-                        NLRH\t2\t1970-01-03T09:00:00.000000Z
-                        PVKN\t7\t1970-01-03T09:00:00.000000Z
-                        QWPK\tnull\t1970-01-03T09:00:00.000000Z
-                        ONNL\t2\t1970-01-03T09:00:00.000000Z
                         ITWG\t4\t1970-01-03T09:00:00.000000Z
                         LFCY\t1\t1970-01-03T09:00:00.000000Z
                         LHTI\tnull\t1970-01-03T09:00:00.000000Z
-                        QWPK\t1\t1970-01-03T12:00:00.000000Z
+                        NLRH\t2\t1970-01-03T09:00:00.000000Z
+                        ONNL\t2\t1970-01-03T09:00:00.000000Z
+                        PFYX\t4\t1970-01-03T09:00:00.000000Z
+                        PVKN\t7\t1970-01-03T09:00:00.000000Z
+                        QWPK\tnull\t1970-01-03T09:00:00.000000Z
+                        WQXY\t2\t1970-01-03T09:00:00.000000Z
                         \t12\t1970-01-03T12:00:00.000000Z
-                        ONNL\t2\t1970-01-03T12:00:00.000000Z
+                        CBWL\t9\t1970-01-03T12:00:00.000000Z
                         ITWG\t3\t1970-01-03T12:00:00.000000Z
                         LFCY\t1\t1970-01-03T12:00:00.000000Z
-                        NLRH\t0\t1970-01-03T12:00:00.000000Z
-                        PFYX\t4\t1970-01-03T12:00:00.000000Z
-                        WQXY\t0\t1970-01-03T12:00:00.000000Z
-                        PVKN\t9\t1970-01-03T12:00:00.000000Z
-                        CBWL\t9\t1970-01-03T12:00:00.000000Z
                         LHTI\tnull\t1970-01-03T12:00:00.000000Z
+                        NLRH\t0\t1970-01-03T12:00:00.000000Z
+                        ONNL\t2\t1970-01-03T12:00:00.000000Z
+                        PFYX\t4\t1970-01-03T12:00:00.000000Z
+                        PVKN\t9\t1970-01-03T12:00:00.000000Z
+                        QWPK\t1\t1970-01-03T12:00:00.000000Z
+                        WQXY\t0\t1970-01-03T12:00:00.000000Z
                         \t10\t1970-01-03T15:00:00.000000Z
-                        ONNL\t2\t1970-01-03T15:00:00.000000Z
-                        LHTI\t1\t1970-01-03T15:00:00.000000Z
-                        LFCY\t1\t1970-01-03T15:00:00.000000Z
-                        ITWG\t2\t1970-01-03T15:00:00.000000Z
-                        NLRH\t-2\t1970-01-03T15:00:00.000000Z
-                        PFYX\t4\t1970-01-03T15:00:00.000000Z
-                        WQXY\t-2\t1970-01-03T15:00:00.000000Z
-                        PVKN\t11\t1970-01-03T15:00:00.000000Z
                         CBWL\t11\t1970-01-03T15:00:00.000000Z
+                        ITWG\t2\t1970-01-03T15:00:00.000000Z
+                        LFCY\t1\t1970-01-03T15:00:00.000000Z
+                        LHTI\t1\t1970-01-03T15:00:00.000000Z
+                        NLRH\t-2\t1970-01-03T15:00:00.000000Z
+                        ONNL\t2\t1970-01-03T15:00:00.000000Z
+                        PFYX\t4\t1970-01-03T15:00:00.000000Z
+                        PVKN\t11\t1970-01-03T15:00:00.000000Z
                         QWPK\tnull\t1970-01-03T15:00:00.000000Z
+                        WQXY\t-2\t1970-01-03T15:00:00.000000Z
                         """);
     }
 
@@ -16844,12 +18797,12 @@ public class SampleByTest extends AbstractCairoTest {
                         VTJW\tnull\t1970-01-03T05:24:00.000000Z
                         RXGZ\tnull\t1970-01-03T05:24:00.000000Z
                         \tnull\t1970-01-03T05:24:00.000000Z
-                        VTJW\t1\t1970-01-03T08:24:00.000000Z
-                        RXGZ\t1\t1970-01-03T08:24:00.000000Z
-                        \t1\t1970-01-03T08:24:00.000000Z
                         CPSW\tnull\t1970-01-03T08:24:00.000000Z
                         PEHN\tnull\t1970-01-03T08:24:00.000000Z
                         HYRX\tnull\t1970-01-03T08:24:00.000000Z
+                        VTJW\t1\t1970-01-03T08:24:00.000000Z
+                        RXGZ\t1\t1970-01-03T08:24:00.000000Z
+                        \t1\t1970-01-03T08:24:00.000000Z
                         """, """
                         b\tcount\tk
                         CPSW\t1\t1970-01-03T05:24:00.000000Z
@@ -16863,11 +18816,11 @@ public class SampleByTest extends AbstractCairoTest {
                         ZNFK\tnull\t1970-01-03T05:24:00.000000Z
                         PEVM\tnull\t1970-01-03T05:24:00.000000Z
                         \tnull\t1970-01-03T05:24:00.000000Z
-                        VTJW\t1\t1970-01-03T08:24:00.000000Z
-                        RXGZ\t1\t1970-01-03T08:24:00.000000Z
                         CPSW\tnull\t1970-01-03T08:24:00.000000Z
                         PEHN\tnull\t1970-01-03T08:24:00.000000Z
                         HYRX\tnull\t1970-01-03T08:24:00.000000Z
+                        VTJW\t1\t1970-01-03T08:24:00.000000Z
+                        RXGZ\t1\t1970-01-03T08:24:00.000000Z
                         WGRM\tnull\t1970-01-03T08:24:00.000000Z
                         NPIW\tnull\t1970-01-03T08:24:00.000000Z
                         CGFN\tnull\t1970-01-03T08:24:00.000000Z
@@ -16940,18 +18893,17 @@ public class SampleByTest extends AbstractCairoTest {
                         ZNFK\tnull\t1970-01-04T02:24:00.000000Z
                         PEVM\tnull\t1970-01-04T02:24:00.000000Z
                         \tnull\t1970-01-04T02:24:00.000000Z
-                        WGRM\t1\t1970-01-04T05:24:00.000000Z
-                        NPIW\t1\t1970-01-04T05:24:00.000000Z
-                        CGFN\t1\t1970-01-04T05:24:00.000000Z
-                        ZNFK\t1\t1970-01-04T05:24:00.000000Z
-                        PEVM\t1\t1970-01-04T05:24:00.000000Z
                         CPSW\tnull\t1970-01-04T05:24:00.000000Z
                         PEHN\tnull\t1970-01-04T05:24:00.000000Z
                         HYRX\tnull\t1970-01-04T05:24:00.000000Z
                         VTJW\tnull\t1970-01-04T05:24:00.000000Z
                         RXGZ\tnull\t1970-01-04T05:24:00.000000Z
+                        WGRM\t1\t1970-01-04T05:24:00.000000Z
+                        NPIW\t1\t1970-01-04T05:24:00.000000Z
+                        CGFN\t1\t1970-01-04T05:24:00.000000Z
+                        ZNFK\t1\t1970-01-04T05:24:00.000000Z
+                        PEVM\t1\t1970-01-04T05:24:00.000000Z
                         \tnull\t1970-01-04T05:24:00.000000Z
-                        \t1\t1970-01-04T08:24:00.000000Z
                         CPSW\tnull\t1970-01-04T08:24:00.000000Z
                         PEHN\tnull\t1970-01-04T08:24:00.000000Z
                         HYRX\tnull\t1970-01-04T08:24:00.000000Z
@@ -16962,10 +18914,13 @@ public class SampleByTest extends AbstractCairoTest {
                         CGFN\tnull\t1970-01-04T08:24:00.000000Z
                         ZNFK\tnull\t1970-01-04T08:24:00.000000Z
                         PEVM\tnull\t1970-01-04T08:24:00.000000Z
+                        \t1\t1970-01-04T08:24:00.000000Z
                         """);
 
         execute("drop table x");
 
+        // LATEST ON yields the same rows on every evaluation, so a stream GROUP BY aggregates its buckets, as it does
+        // over a table, and the fill emits the keys in the order that GROUP BY first yields them
         assertQuery("select b, count(), k from (x latest on k partition by b) sample by 3h fill(linear) align to calendar")
                 .ddl("create table x as " +
                         "(" +
@@ -16988,119 +18943,119 @@ public class SampleByTest extends AbstractCairoTest {
                         ") timestamp(k)")
                 .returns("""
                         b\tcount\tk
-                        PVKN\t1\t1970-01-03T06:00:00.000000Z
                         WQXY\t1\t1970-01-03T06:00:00.000000Z
-                        NLRH\tnull\t1970-01-03T06:00:00.000000Z
+                        PVKN\t1\t1970-01-03T06:00:00.000000Z
                         CBWL\tnull\t1970-01-03T06:00:00.000000Z
                         PFYX\tnull\t1970-01-03T06:00:00.000000Z
                         \tnull\t1970-01-03T06:00:00.000000Z
-                        NLRH\t1\t1970-01-03T09:00:00.000000Z
+                        NLRH\tnull\t1970-01-03T06:00:00.000000Z
+                        WQXY\tnull\t1970-01-03T09:00:00.000000Z
+                        PVKN\tnull\t1970-01-03T09:00:00.000000Z
                         CBWL\t1\t1970-01-03T09:00:00.000000Z
                         PFYX\t1\t1970-01-03T09:00:00.000000Z
                         \t1\t1970-01-03T09:00:00.000000Z
-                        PVKN\tnull\t1970-01-03T09:00:00.000000Z
-                        WQXY\tnull\t1970-01-03T09:00:00.000000Z
+                        NLRH\t1\t1970-01-03T09:00:00.000000Z
                         """, """
                         b\tcount\tk
-                        PVKN\t1\t1970-01-03T06:00:00.000000Z
                         WQXY\t1\t1970-01-03T06:00:00.000000Z
-                        NLRH\tnull\t1970-01-03T06:00:00.000000Z
+                        PVKN\t1\t1970-01-03T06:00:00.000000Z
                         CBWL\tnull\t1970-01-03T06:00:00.000000Z
                         PFYX\tnull\t1970-01-03T06:00:00.000000Z
+                        NLRH\tnull\t1970-01-03T06:00:00.000000Z
                         QWPK\tnull\t1970-01-03T06:00:00.000000Z
-                        ONNL\tnull\t1970-01-03T06:00:00.000000Z
                         LHTI\tnull\t1970-01-03T06:00:00.000000Z
                         LFCY\tnull\t1970-01-03T06:00:00.000000Z
-                        \tnull\t1970-01-03T06:00:00.000000Z
                         ITWG\tnull\t1970-01-03T06:00:00.000000Z
-                        NLRH\t1\t1970-01-03T09:00:00.000000Z
+                        \tnull\t1970-01-03T06:00:00.000000Z
+                        ONNL\tnull\t1970-01-03T06:00:00.000000Z
+                        WQXY\tnull\t1970-01-03T09:00:00.000000Z
+                        PVKN\tnull\t1970-01-03T09:00:00.000000Z
                         CBWL\t1\t1970-01-03T09:00:00.000000Z
                         PFYX\t1\t1970-01-03T09:00:00.000000Z
-                        PVKN\tnull\t1970-01-03T09:00:00.000000Z
-                        WQXY\tnull\t1970-01-03T09:00:00.000000Z
+                        NLRH\t1\t1970-01-03T09:00:00.000000Z
                         QWPK\tnull\t1970-01-03T09:00:00.000000Z
-                        ONNL\tnull\t1970-01-03T09:00:00.000000Z
                         LHTI\tnull\t1970-01-03T09:00:00.000000Z
                         LFCY\tnull\t1970-01-03T09:00:00.000000Z
-                        \tnull\t1970-01-03T09:00:00.000000Z
                         ITWG\tnull\t1970-01-03T09:00:00.000000Z
-                        PVKN\tnull\t1970-01-03T12:00:00.000000Z
+                        \tnull\t1970-01-03T09:00:00.000000Z
+                        ONNL\tnull\t1970-01-03T09:00:00.000000Z
                         WQXY\tnull\t1970-01-03T12:00:00.000000Z
-                        NLRH\tnull\t1970-01-03T12:00:00.000000Z
+                        PVKN\tnull\t1970-01-03T12:00:00.000000Z
                         CBWL\tnull\t1970-01-03T12:00:00.000000Z
                         PFYX\tnull\t1970-01-03T12:00:00.000000Z
+                        NLRH\tnull\t1970-01-03T12:00:00.000000Z
                         QWPK\tnull\t1970-01-03T12:00:00.000000Z
-                        ONNL\tnull\t1970-01-03T12:00:00.000000Z
                         LHTI\tnull\t1970-01-03T12:00:00.000000Z
                         LFCY\tnull\t1970-01-03T12:00:00.000000Z
-                        \tnull\t1970-01-03T12:00:00.000000Z
                         ITWG\tnull\t1970-01-03T12:00:00.000000Z
-                        PVKN\tnull\t1970-01-03T15:00:00.000000Z
+                        \tnull\t1970-01-03T12:00:00.000000Z
+                        ONNL\tnull\t1970-01-03T12:00:00.000000Z
                         WQXY\tnull\t1970-01-03T15:00:00.000000Z
-                        NLRH\tnull\t1970-01-03T15:00:00.000000Z
+                        PVKN\tnull\t1970-01-03T15:00:00.000000Z
                         CBWL\tnull\t1970-01-03T15:00:00.000000Z
                         PFYX\tnull\t1970-01-03T15:00:00.000000Z
+                        NLRH\tnull\t1970-01-03T15:00:00.000000Z
                         QWPK\tnull\t1970-01-03T15:00:00.000000Z
-                        ONNL\tnull\t1970-01-03T15:00:00.000000Z
                         LHTI\tnull\t1970-01-03T15:00:00.000000Z
                         LFCY\tnull\t1970-01-03T15:00:00.000000Z
-                        \tnull\t1970-01-03T15:00:00.000000Z
                         ITWG\tnull\t1970-01-03T15:00:00.000000Z
-                        PVKN\tnull\t1970-01-03T18:00:00.000000Z
+                        \tnull\t1970-01-03T15:00:00.000000Z
+                        ONNL\tnull\t1970-01-03T15:00:00.000000Z
                         WQXY\tnull\t1970-01-03T18:00:00.000000Z
-                        NLRH\tnull\t1970-01-03T18:00:00.000000Z
+                        PVKN\tnull\t1970-01-03T18:00:00.000000Z
                         CBWL\tnull\t1970-01-03T18:00:00.000000Z
                         PFYX\tnull\t1970-01-03T18:00:00.000000Z
+                        NLRH\tnull\t1970-01-03T18:00:00.000000Z
                         QWPK\tnull\t1970-01-03T18:00:00.000000Z
-                        ONNL\tnull\t1970-01-03T18:00:00.000000Z
                         LHTI\tnull\t1970-01-03T18:00:00.000000Z
                         LFCY\tnull\t1970-01-03T18:00:00.000000Z
-                        \tnull\t1970-01-03T18:00:00.000000Z
                         ITWG\tnull\t1970-01-03T18:00:00.000000Z
-                        PVKN\tnull\t1970-01-03T21:00:00.000000Z
+                        \tnull\t1970-01-03T18:00:00.000000Z
+                        ONNL\tnull\t1970-01-03T18:00:00.000000Z
                         WQXY\tnull\t1970-01-03T21:00:00.000000Z
-                        NLRH\tnull\t1970-01-03T21:00:00.000000Z
+                        PVKN\tnull\t1970-01-03T21:00:00.000000Z
                         CBWL\tnull\t1970-01-03T21:00:00.000000Z
                         PFYX\tnull\t1970-01-03T21:00:00.000000Z
+                        NLRH\tnull\t1970-01-03T21:00:00.000000Z
                         QWPK\tnull\t1970-01-03T21:00:00.000000Z
-                        ONNL\tnull\t1970-01-03T21:00:00.000000Z
                         LHTI\tnull\t1970-01-03T21:00:00.000000Z
                         LFCY\tnull\t1970-01-03T21:00:00.000000Z
-                        \tnull\t1970-01-03T21:00:00.000000Z
                         ITWG\tnull\t1970-01-03T21:00:00.000000Z
-                        PVKN\tnull\t1970-01-04T00:00:00.000000Z
+                        \tnull\t1970-01-03T21:00:00.000000Z
+                        ONNL\tnull\t1970-01-03T21:00:00.000000Z
                         WQXY\tnull\t1970-01-04T00:00:00.000000Z
-                        NLRH\tnull\t1970-01-04T00:00:00.000000Z
+                        PVKN\tnull\t1970-01-04T00:00:00.000000Z
                         CBWL\tnull\t1970-01-04T00:00:00.000000Z
                         PFYX\tnull\t1970-01-04T00:00:00.000000Z
+                        NLRH\tnull\t1970-01-04T00:00:00.000000Z
                         QWPK\tnull\t1970-01-04T00:00:00.000000Z
-                        ONNL\tnull\t1970-01-04T00:00:00.000000Z
                         LHTI\tnull\t1970-01-04T00:00:00.000000Z
                         LFCY\tnull\t1970-01-04T00:00:00.000000Z
-                        \tnull\t1970-01-04T00:00:00.000000Z
                         ITWG\tnull\t1970-01-04T00:00:00.000000Z
-                        QWPK\t1\t1970-01-04T03:00:00.000000Z
-                        PVKN\tnull\t1970-01-04T03:00:00.000000Z
+                        \tnull\t1970-01-04T00:00:00.000000Z
+                        ONNL\tnull\t1970-01-04T00:00:00.000000Z
                         WQXY\tnull\t1970-01-04T03:00:00.000000Z
-                        NLRH\tnull\t1970-01-04T03:00:00.000000Z
+                        PVKN\tnull\t1970-01-04T03:00:00.000000Z
                         CBWL\tnull\t1970-01-04T03:00:00.000000Z
                         PFYX\tnull\t1970-01-04T03:00:00.000000Z
-                        ONNL\tnull\t1970-01-04T03:00:00.000000Z
+                        NLRH\tnull\t1970-01-04T03:00:00.000000Z
+                        QWPK\t1\t1970-01-04T03:00:00.000000Z
                         LHTI\tnull\t1970-01-04T03:00:00.000000Z
                         LFCY\tnull\t1970-01-04T03:00:00.000000Z
-                        \tnull\t1970-01-04T03:00:00.000000Z
                         ITWG\tnull\t1970-01-04T03:00:00.000000Z
-                        ONNL\t1\t1970-01-04T06:00:00.000000Z
-                        LHTI\t1\t1970-01-04T06:00:00.000000Z
-                        LFCY\t1\t1970-01-04T06:00:00.000000Z
-                        \t1\t1970-01-04T06:00:00.000000Z
-                        ITWG\t1\t1970-01-04T06:00:00.000000Z
-                        PVKN\tnull\t1970-01-04T06:00:00.000000Z
+                        \tnull\t1970-01-04T03:00:00.000000Z
+                        ONNL\tnull\t1970-01-04T03:00:00.000000Z
                         WQXY\tnull\t1970-01-04T06:00:00.000000Z
-                        NLRH\tnull\t1970-01-04T06:00:00.000000Z
+                        PVKN\tnull\t1970-01-04T06:00:00.000000Z
                         CBWL\tnull\t1970-01-04T06:00:00.000000Z
                         PFYX\tnull\t1970-01-04T06:00:00.000000Z
+                        NLRH\tnull\t1970-01-04T06:00:00.000000Z
                         QWPK\tnull\t1970-01-04T06:00:00.000000Z
+                        LHTI\t1\t1970-01-04T06:00:00.000000Z
+                        LFCY\t1\t1970-01-04T06:00:00.000000Z
+                        ITWG\t1\t1970-01-04T06:00:00.000000Z
+                        \t1\t1970-01-04T06:00:00.000000Z
+                        ONNL\t1\t1970-01-04T06:00:00.000000Z
                         """);
     }
 
@@ -17131,98 +19086,104 @@ public class SampleByTest extends AbstractCairoTest {
                         ") timestamp(k)")
                 .returns("""
                         b\tcount\tk
-                        \t9\t1970-01-03T00:45:00.000000Z
-                        VTJW\t2\t1970-01-03T00:45:00.000000Z
-                        RXGZ\t1\t1970-01-03T00:45:00.000000Z
-                        PEHN\t4\t1970-01-03T00:45:00.000000Z
-                        HYRX\t2\t1970-01-03T00:45:00.000000Z
-                        CPSW\t5\t1970-01-03T00:45:00.000000Z
-                        \t15\t1970-01-03T03:45:00.000000Z
-                        RXGZ\t2\t1970-01-03T03:45:00.000000Z
-                        PEHN\t1\t1970-01-03T03:45:00.000000Z
-                        VTJW\t5\t1970-01-03T03:45:00.000000Z
-                        CPSW\t4\t1970-01-03T03:45:00.000000Z
-                        HYRX\t3\t1970-01-03T03:45:00.000000Z
-                        \t15\t1970-01-03T06:45:00.000000Z
-                        CPSW\t3\t1970-01-03T06:45:00.000000Z
-                        PEHN\t2\t1970-01-03T06:45:00.000000Z
-                        HYRX\t4\t1970-01-03T06:45:00.000000Z
-                        RXGZ\t3\t1970-01-03T06:45:00.000000Z
-                        VTJW\t3\t1970-01-03T06:45:00.000000Z
-                        \t11\t1970-01-03T09:45:00.000000Z
-                        RXGZ\t5\t1970-01-03T09:45:00.000000Z
-                        PEHN\t1\t1970-01-03T09:45:00.000000Z
-                        HYRX\t1\t1970-01-03T09:45:00.000000Z
-                        VTJW\t4\t1970-01-03T09:45:00.000000Z
-                        CPSW\t2\t1970-01-03T09:45:00.000000Z
+                        \t3\t1970-01-02T23:45:00.000000Z
+                        VTJW\t1\t1970-01-02T23:45:00.000000Z
+                        RXGZ\t1\t1970-01-02T23:45:00.000000Z
+                        PEHN\t2\t1970-01-02T23:45:00.000000Z
+                        HYRX\t1\t1970-01-02T23:45:00.000000Z
+                        CPSW\t2\t1970-01-02T23:45:00.000000Z
+                        \t14\t1970-01-03T02:45:00.000000Z
+                        VTJW\t5\t1970-01-03T02:45:00.000000Z
+                        RXGZ\t2\t1970-01-03T02:45:00.000000Z
+                        PEHN\t3\t1970-01-03T02:45:00.000000Z
+                        HYRX\t3\t1970-01-03T02:45:00.000000Z
+                        CPSW\t3\t1970-01-03T02:45:00.000000Z
+                        \t17\t1970-01-03T05:45:00.000000Z
+                        VTJW\t2\t1970-01-03T05:45:00.000000Z
+                        RXGZ\t2\t1970-01-03T05:45:00.000000Z
+                        PEHN\t1\t1970-01-03T05:45:00.000000Z
+                        HYRX\t4\t1970-01-03T05:45:00.000000Z
+                        CPSW\t4\t1970-01-03T05:45:00.000000Z
+                        \t15\t1970-01-03T08:45:00.000000Z
+                        VTJW\t6\t1970-01-03T08:45:00.000000Z
+                        RXGZ\t5\t1970-01-03T08:45:00.000000Z
+                        PEHN\t2\t1970-01-03T08:45:00.000000Z
+                        HYRX\t2\t1970-01-03T08:45:00.000000Z
+                        CPSW\t5\t1970-01-03T08:45:00.000000Z
+                        \t1\t1970-01-03T11:45:00.000000Z
+                        VTJW\t10\t1970-01-03T11:45:00.000000Z
+                        RXGZ\t1\t1970-01-03T11:45:00.000000Z
+                        PEHN\t3\t1970-01-03T11:45:00.000000Z
+                        HYRX\t0\t1970-01-03T11:45:00.000000Z
+                        CPSW\t6\t1970-01-03T11:45:00.000000Z
                         """, """
                         b\tcount\tk
-                        \t9\t1970-01-03T00:45:00.000000Z
-                        VTJW\t2\t1970-01-03T00:45:00.000000Z
-                        RXGZ\t1\t1970-01-03T00:45:00.000000Z
-                        PEHN\t4\t1970-01-03T00:45:00.000000Z
-                        HYRX\t2\t1970-01-03T00:45:00.000000Z
-                        CPSW\t5\t1970-01-03T00:45:00.000000Z
-                        CGFN\tnull\t1970-01-03T00:45:00.000000Z
-                        NPIW\tnull\t1970-01-03T00:45:00.000000Z
-                        PEVM\t6\t1970-01-03T00:45:00.000000Z
-                        WGRM\tnull\t1970-01-03T00:45:00.000000Z
-                        ZNFK\t6\t1970-01-03T00:45:00.000000Z
-                        \t15\t1970-01-03T03:45:00.000000Z
-                        RXGZ\t2\t1970-01-03T03:45:00.000000Z
-                        PEHN\t1\t1970-01-03T03:45:00.000000Z
-                        VTJW\t5\t1970-01-03T03:45:00.000000Z
-                        CPSW\t4\t1970-01-03T03:45:00.000000Z
-                        HYRX\t3\t1970-01-03T03:45:00.000000Z
-                        CGFN\tnull\t1970-01-03T03:45:00.000000Z
-                        NPIW\tnull\t1970-01-03T03:45:00.000000Z
-                        PEVM\t5\t1970-01-03T03:45:00.000000Z
-                        WGRM\tnull\t1970-01-03T03:45:00.000000Z
-                        ZNFK\t5\t1970-01-03T03:45:00.000000Z
-                        \t15\t1970-01-03T06:45:00.000000Z
-                        CPSW\t3\t1970-01-03T06:45:00.000000Z
-                        PEHN\t2\t1970-01-03T06:45:00.000000Z
-                        HYRX\t4\t1970-01-03T06:45:00.000000Z
-                        RXGZ\t3\t1970-01-03T06:45:00.000000Z
-                        VTJW\t3\t1970-01-03T06:45:00.000000Z
-                        CGFN\tnull\t1970-01-03T06:45:00.000000Z
-                        NPIW\tnull\t1970-01-03T06:45:00.000000Z
-                        PEVM\t4\t1970-01-03T06:45:00.000000Z
-                        WGRM\tnull\t1970-01-03T06:45:00.000000Z
-                        ZNFK\t4\t1970-01-03T06:45:00.000000Z
-                        \t11\t1970-01-03T09:45:00.000000Z
-                        RXGZ\t5\t1970-01-03T09:45:00.000000Z
-                        PEHN\t1\t1970-01-03T09:45:00.000000Z
-                        HYRX\t1\t1970-01-03T09:45:00.000000Z
-                        VTJW\t4\t1970-01-03T09:45:00.000000Z
-                        CPSW\t2\t1970-01-03T09:45:00.000000Z
-                        CGFN\tnull\t1970-01-03T09:45:00.000000Z
-                        NPIW\tnull\t1970-01-03T09:45:00.000000Z
-                        PEVM\t3\t1970-01-03T09:45:00.000000Z
-                        WGRM\tnull\t1970-01-03T09:45:00.000000Z
-                        ZNFK\t3\t1970-01-03T09:45:00.000000Z
-                        \t14\t1970-01-03T12:45:00.000000Z
-                        CGFN\t3\t1970-01-03T12:45:00.000000Z
-                        NPIW\t2\t1970-01-03T12:45:00.000000Z
-                        PEVM\t2\t1970-01-03T12:45:00.000000Z
-                        WGRM\t3\t1970-01-03T12:45:00.000000Z
-                        ZNFK\t2\t1970-01-03T12:45:00.000000Z
-                        VTJW\t5\t1970-01-03T12:45:00.000000Z
-                        RXGZ\t7\t1970-01-03T12:45:00.000000Z
-                        PEHN\t0\t1970-01-03T12:45:00.000000Z
-                        HYRX\t-2\t1970-01-03T12:45:00.000000Z
-                        CPSW\t1\t1970-01-03T12:45:00.000000Z
-                        \t7\t1970-01-03T15:45:00.000000Z
-                        ZNFK\t1\t1970-01-03T15:45:00.000000Z
-                        PEVM\t1\t1970-01-03T15:45:00.000000Z
-                        VTJW\t6\t1970-01-03T15:45:00.000000Z
-                        RXGZ\t9\t1970-01-03T15:45:00.000000Z
-                        PEHN\t-1\t1970-01-03T15:45:00.000000Z
-                        HYRX\t-5\t1970-01-03T15:45:00.000000Z
-                        CPSW\t0\t1970-01-03T15:45:00.000000Z
-                        CGFN\tnull\t1970-01-03T15:45:00.000000Z
-                        NPIW\tnull\t1970-01-03T15:45:00.000000Z
-                        WGRM\tnull\t1970-01-03T15:45:00.000000Z
+                        \t3\t1970-01-02T23:45:00.000000Z
+                        VTJW\t1\t1970-01-02T23:45:00.000000Z
+                        RXGZ\t1\t1970-01-02T23:45:00.000000Z
+                        PEHN\t2\t1970-01-02T23:45:00.000000Z
+                        HYRX\t1\t1970-01-02T23:45:00.000000Z
+                        CPSW\t2\t1970-01-02T23:45:00.000000Z
+                        CGFN\t6\t1970-01-02T23:45:00.000000Z
+                        NPIW\t1\t1970-01-02T23:45:00.000000Z
+                        PEVM\t6\t1970-01-02T23:45:00.000000Z
+                        WGRM\t6\t1970-01-02T23:45:00.000000Z
+                        ZNFK\tnull\t1970-01-02T23:45:00.000000Z
+                        \t14\t1970-01-03T02:45:00.000000Z
+                        VTJW\t5\t1970-01-03T02:45:00.000000Z
+                        RXGZ\t2\t1970-01-03T02:45:00.000000Z
+                        PEHN\t3\t1970-01-03T02:45:00.000000Z
+                        HYRX\t3\t1970-01-03T02:45:00.000000Z
+                        CPSW\t3\t1970-01-03T02:45:00.000000Z
+                        CGFN\t5\t1970-01-03T02:45:00.000000Z
+                        NPIW\t1\t1970-01-03T02:45:00.000000Z
+                        PEVM\t5\t1970-01-03T02:45:00.000000Z
+                        WGRM\t5\t1970-01-03T02:45:00.000000Z
+                        ZNFK\tnull\t1970-01-03T02:45:00.000000Z
+                        \t17\t1970-01-03T05:45:00.000000Z
+                        VTJW\t2\t1970-01-03T05:45:00.000000Z
+                        RXGZ\t2\t1970-01-03T05:45:00.000000Z
+                        PEHN\t1\t1970-01-03T05:45:00.000000Z
+                        HYRX\t4\t1970-01-03T05:45:00.000000Z
+                        CPSW\t4\t1970-01-03T05:45:00.000000Z
+                        CGFN\t4\t1970-01-03T05:45:00.000000Z
+                        NPIW\t1\t1970-01-03T05:45:00.000000Z
+                        PEVM\t4\t1970-01-03T05:45:00.000000Z
+                        WGRM\t4\t1970-01-03T05:45:00.000000Z
+                        ZNFK\tnull\t1970-01-03T05:45:00.000000Z
+                        \t15\t1970-01-03T08:45:00.000000Z
+                        VTJW\t6\t1970-01-03T08:45:00.000000Z
+                        RXGZ\t5\t1970-01-03T08:45:00.000000Z
+                        PEHN\t2\t1970-01-03T08:45:00.000000Z
+                        HYRX\t2\t1970-01-03T08:45:00.000000Z
+                        CPSW\t5\t1970-01-03T08:45:00.000000Z
+                        CGFN\t3\t1970-01-03T08:45:00.000000Z
+                        NPIW\t1\t1970-01-03T08:45:00.000000Z
+                        PEVM\t3\t1970-01-03T08:45:00.000000Z
+                        WGRM\t3\t1970-01-03T08:45:00.000000Z
+                        ZNFK\tnull\t1970-01-03T08:45:00.000000Z
+                        \t10\t1970-01-03T11:45:00.000000Z
+                        VTJW\t10\t1970-01-03T11:45:00.000000Z
+                        RXGZ\t1\t1970-01-03T11:45:00.000000Z
+                        PEHN\t3\t1970-01-03T11:45:00.000000Z
+                        HYRX\t0\t1970-01-03T11:45:00.000000Z
+                        CPSW\t6\t1970-01-03T11:45:00.000000Z
+                        CGFN\t2\t1970-01-03T11:45:00.000000Z
+                        NPIW\t1\t1970-01-03T11:45:00.000000Z
+                        PEVM\t2\t1970-01-03T11:45:00.000000Z
+                        WGRM\t2\t1970-01-03T11:45:00.000000Z
+                        ZNFK\tnull\t1970-01-03T11:45:00.000000Z
+                        \t12\t1970-01-03T14:45:00.000000Z
+                        VTJW\t14\t1970-01-03T14:45:00.000000Z
+                        RXGZ\t-3\t1970-01-03T14:45:00.000000Z
+                        PEHN\t4\t1970-01-03T14:45:00.000000Z
+                        HYRX\t-2\t1970-01-03T14:45:00.000000Z
+                        CPSW\t7\t1970-01-03T14:45:00.000000Z
+                        CGFN\t1\t1970-01-03T14:45:00.000000Z
+                        NPIW\t1\t1970-01-03T14:45:00.000000Z
+                        PEVM\t1\t1970-01-03T14:45:00.000000Z
+                        WGRM\t1\t1970-01-03T14:45:00.000000Z
+                        ZNFK\t3\t1970-01-03T14:45:00.000000Z
                         """);
     }
 
@@ -17268,23 +19229,23 @@ public class SampleByTest extends AbstractCairoTest {
                         CPSW\t33.608253\t76.75673070796104\t422941535\t27\t32312\t4442449726822927731\t1970-01-03T00:00:00.000000Z
                         PEHN\t140.11383\t-63.36813480742224\t2901521895\t9\t16851\t9223372036854775807\t1970-01-03T00:00:00.000000Z
                         RXGZ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T00:00:00.000000Z
-                        PEHN\t81.46808\t12.503042190293423\t2085282008\t9\t11472\t8955092533521658248\t1970-01-03T03:00:00.000000Z
-                        CPSW\t67.61935\t34.35685332942956\t2144581835\t6\t10942\t3152466304308949756\t1970-01-03T03:00:00.000000Z
-                        \t41.381645\t55.22494170511608\t667031149\t38\t22298\t5536695302686527374\t1970-01-03T03:00:00.000000Z
                         HYRX\t23.064602\t50.77786067801929\t435411399\t41\t9083\t5351051939379353600\t1970-01-03T03:00:00.000000Z
+                        \t41.381645\t55.22494170511608\t667031149\t38\t22298\t5536695302686527374\t1970-01-03T03:00:00.000000Z
+                        CPSW\t67.61935\t34.35685332942956\t2144581835\t6\t10942\t3152466304308949756\t1970-01-03T03:00:00.000000Z
+                        PEHN\t81.46808\t12.503042190293423\t2085282008\t9\t11472\t8955092533521658248\t1970-01-03T03:00:00.000000Z
                         RXGZ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T03:00:00.000000Z
-                        \t101.64479\t92.16079308066422\t2815179092\t80\t39010\t-7038722756553554443\t1970-01-03T06:00:00.000000Z
-                        PEHN\t22.822332\t88.37421918800908\t1269042121\t9\t6093\t4608960730952244094\t1970-01-03T06:00:00.000000Z
                         HYRX\t34.701225\t59.378032936344596\t444366830\t41\t13242\t6615301404488457216\t1970-01-03T06:00:00.000000Z
+                        \t101.64479\t92.16079308066422\t2815179092\t80\t39010\t-7038722756553554443\t1970-01-03T06:00:00.000000Z
                         CPSW\t101.63044\t-8.043024049101913\t3866222134\t-15\t-10428\t1862482881794971392\t1970-01-03T06:00:00.000000Z
+                        PEHN\t22.822332\t88.37421918800908\t1269042121\t9\t6093\t4608960730952244094\t1970-01-03T06:00:00.000000Z
                         RXGZ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T06:00:00.000000Z
-                        \t153.94199\t103.11980620255937\t2182089028\t31\t38774\t-4203926486423760584\t1970-01-03T09:00:00.000000Z
-                        RXGZ\t96.40289\t42.02044253932608\t712702244\t46\t22661\t2762535352290012031\t1970-01-03T09:00:00.000000Z
                         HYRX\t46.337845\t67.9782051946699\t453322261\t40\t17401\t7879550869597561856\t1970-01-03T09:00:00.000000Z
+                        \t153.94199\t103.11980620255937\t2182089028\t31\t38774\t-4203926486423760584\t1970-01-03T09:00:00.000000Z
                         CPSW\t135.64154\t-50.442901427633394\t5587862435\t-36\t-31798\t572499459280992448\t1970-01-03T09:00:00.000000Z
                         PEHN\t-35.823414\t164.24539618572473\t452802234\t9\t714\t262828928382831328\t1970-01-03T09:00:00.000000Z
-                        \t82.35564\t189.81728064582336\t2909635248\t54\t2779\t-238979168606022602\t1970-01-03T12:00:00.000000Z
+                        RXGZ\t96.40289\t42.02044253932608\t712702244\t46\t22661\t2762535352290012031\t1970-01-03T09:00:00.000000Z
                         HYRX\t57.97447\t76.57837745299521\t462277692\t40\t21561\t9143800334706665900\t1970-01-03T12:00:00.000000Z
+                        \t82.35564\t189.81728064582336\t2909635248\t54\t2779\t-238979168606022602\t1970-01-03T12:00:00.000000Z
                         CPSW\t169.65262\t-92.84277880616484\t7309502735\t-57\t-53168\t-717483963232985728\t1970-01-03T12:00:00.000000Z
                         PEHN\t-94.46916\t240.11657318344038\t-363437653\t9\t-4665\t-4083302874186582528\t1970-01-03T12:00:00.000000Z
                         RXGZ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T12:00:00.000000Z
@@ -17293,8 +19254,8 @@ public class SampleByTest extends AbstractCairoTest {
                         CPSW\t203.66373\t-135.24265618469636\t9031143035\t-78\t-74538\t-2007467385746963968\t1970-01-03T15:00:00.000000Z
                         PEHN\t-153.1149\t315.98775018115606\t-1179677539\t9\t-10044\t-8429434676755996672\t1970-01-03T15:00:00.000000Z
                         RXGZ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T15:00:00.000000Z
-                        \t151.33606\t120.5188941413223\t2698444286\t40\t37984\t-4160055112489677424\t1970-01-03T18:00:00.000000Z
                         HYRX\t20.060146\t-55.29228476141894\t2014704521\t-14\t39883\t4681614353531994112\t1970-01-03T18:00:00.000000Z
+                        \t151.33606\t120.5188941413223\t2698444286\t40\t37984\t-4160055112489677424\t1970-01-03T18:00:00.000000Z
                         CPSW\t237.6748\t-177.6425335632278\t10752783335\t-99\t-95908\t-3297450808260941824\t1970-01-03T18:00:00.000000Z
                         PEHN\t-211.76065\t391.8589271788717\t-1995917427\t9\t-15423\tnull\t1970-01-03T18:00:00.000000Z
                         RXGZ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T18:00:00.000000Z
@@ -17309,35 +19270,35 @@ public class SampleByTest extends AbstractCairoTest {
                         LOPJ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T00:00:00.000000Z
                         VDKF\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T00:00:00.000000Z
                         OXPK\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T00:00:00.000000Z
-                        PEHN\t81.46808\t12.503042190293423\t2085282008\t9\t11472\t8955092533521658248\t1970-01-03T03:00:00.000000Z
-                        CPSW\t67.61935\t34.35685332942956\t2144581835\t6\t10942\t3152466304308949756\t1970-01-03T03:00:00.000000Z
-                        \t41.381645\t55.22494170511608\t667031149\t38\t22298\t5536695302686527374\t1970-01-03T03:00:00.000000Z
                         HYRX\t23.064602\t50.77786067801929\t435411399\t41\t9083\t5351051939379353600\t1970-01-03T03:00:00.000000Z
+                        \t41.381645\t55.22494170511608\t667031149\t38\t22298\t5536695302686527374\t1970-01-03T03:00:00.000000Z
+                        CPSW\t67.61935\t34.35685332942956\t2144581835\t6\t10942\t3152466304308949756\t1970-01-03T03:00:00.000000Z
+                        PEHN\t81.46808\t12.503042190293423\t2085282008\t9\t11472\t8955092533521658248\t1970-01-03T03:00:00.000000Z
                         RXGZ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T03:00:00.000000Z
                         ZGHW\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T03:00:00.000000Z
                         LOPJ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T03:00:00.000000Z
                         VDKF\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T03:00:00.000000Z
                         OXPK\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T03:00:00.000000Z
-                        \t101.64479\t92.16079308066422\t2815179092\t80\t39010\t-7038722756553554443\t1970-01-03T06:00:00.000000Z
-                        PEHN\t22.822332\t88.37421918800908\t1269042121\t9\t6093\t4608960730952244094\t1970-01-03T06:00:00.000000Z
                         HYRX\t34.701225\t59.378032936344596\t444366830\t41\t13242\t6615301404488457216\t1970-01-03T06:00:00.000000Z
+                        \t101.64479\t92.16079308066422\t2815179092\t80\t39010\t-7038722756553554443\t1970-01-03T06:00:00.000000Z
                         CPSW\t101.63044\t-8.043024049101913\t3866222134\t-15\t-10428\t1862482881794971392\t1970-01-03T06:00:00.000000Z
+                        PEHN\t22.822332\t88.37421918800908\t1269042121\t9\t6093\t4608960730952244094\t1970-01-03T06:00:00.000000Z
                         RXGZ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T06:00:00.000000Z
                         ZGHW\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T06:00:00.000000Z
                         LOPJ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T06:00:00.000000Z
                         VDKF\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T06:00:00.000000Z
                         OXPK\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T06:00:00.000000Z
-                        \t153.94199\t103.11980620255937\t2182089028\t31\t38774\t-4203926486423760584\t1970-01-03T09:00:00.000000Z
-                        RXGZ\t96.40289\t42.02044253932608\t712702244\t46\t22661\t2762535352290012031\t1970-01-03T09:00:00.000000Z
                         HYRX\t46.337845\t67.9782051946699\t453322261\t40\t17401\t7879550869597561856\t1970-01-03T09:00:00.000000Z
+                        \t153.94199\t103.11980620255937\t2182089028\t31\t38774\t-4203926486423760584\t1970-01-03T09:00:00.000000Z
                         CPSW\t135.64154\t-50.442901427633394\t5587862435\t-36\t-31798\t572499459280992448\t1970-01-03T09:00:00.000000Z
                         PEHN\t-35.823414\t164.24539618572473\t452802234\t9\t714\t262828928382831328\t1970-01-03T09:00:00.000000Z
+                        RXGZ\t96.40289\t42.02044253932608\t712702244\t46\t22661\t2762535352290012031\t1970-01-03T09:00:00.000000Z
                         ZGHW\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T09:00:00.000000Z
                         LOPJ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T09:00:00.000000Z
                         VDKF\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T09:00:00.000000Z
                         OXPK\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T09:00:00.000000Z
-                        \t82.35564\t189.81728064582336\t2909635248\t54\t2779\t-238979168606022602\t1970-01-03T12:00:00.000000Z
                         HYRX\t57.97447\t76.57837745299521\t462277692\t40\t21561\t9143800334706665900\t1970-01-03T12:00:00.000000Z
+                        \t82.35564\t189.81728064582336\t2909635248\t54\t2779\t-238979168606022602\t1970-01-03T12:00:00.000000Z
                         CPSW\t169.65262\t-92.84277880616484\t7309502735\t-57\t-53168\t-717483963232985728\t1970-01-03T12:00:00.000000Z
                         PEHN\t-94.46916\t240.11657318344038\t-363437653\t9\t-4665\t-4083302874186582528\t1970-01-03T12:00:00.000000Z
                         RXGZ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T12:00:00.000000Z
@@ -17354,8 +19315,8 @@ public class SampleByTest extends AbstractCairoTest {
                         LOPJ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T15:00:00.000000Z
                         VDKF\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T15:00:00.000000Z
                         OXPK\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T15:00:00.000000Z
-                        \t151.33606\t120.5188941413223\t2698444286\t40\t37984\t-4160055112489677424\t1970-01-03T18:00:00.000000Z
                         HYRX\t20.060146\t-55.29228476141894\t2014704521\t-14\t39883\t4681614353531994112\t1970-01-03T18:00:00.000000Z
+                        \t151.33606\t120.5188941413223\t2698444286\t40\t37984\t-4160055112489677424\t1970-01-03T18:00:00.000000Z
                         CPSW\t237.6748\t-177.6425335632278\t10752783335\t-99\t-95908\t-3297450808260941824\t1970-01-03T18:00:00.000000Z
                         PEHN\t-211.76065\t391.8589271788717\t-1995917427\t9\t-15423\tnull\t1970-01-03T18:00:00.000000Z
                         RXGZ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-03T18:00:00.000000Z
@@ -17381,8 +19342,8 @@ public class SampleByTest extends AbstractCairoTest {
                         LOPJ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T00:00:00.000000Z
                         VDKF\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T00:00:00.000000Z
                         OXPK\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T00:00:00.000000Z
-                        \t98.5907\t98.8401109488745\t1912061086\t30\t17824\t8857660828600848720\t1970-01-04T03:00:00.000000Z
                         HYRX\t-36.811337\t-253.09827808304019\t4343344767\t-95\t67366\t-2011664618230010368\t1970-01-04T03:00:00.000000Z
+                        \t98.5907\t98.8401109488745\t1912061086\t30\t17824\t8857660828600848720\t1970-01-04T03:00:00.000000Z
                         CPSW\t339.7081\t-304.84216569882227\t15917704235\t-162\t-160018\t-7167401075802876928\t1970-01-04T03:00:00.000000Z
                         PEHN\t-387.69788\t619.4724581720187\t-4444637088\t9\t-31560\tnull\t1970-01-04T03:00:00.000000Z
                         RXGZ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T03:00:00.000000Z
@@ -17390,16 +19351,15 @@ public class SampleByTest extends AbstractCairoTest {
                         LOPJ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T03:00:00.000000Z
                         VDKF\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T03:00:00.000000Z
                         OXPK\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T03:00:00.000000Z
-                        ZGHW\t50.258904\t38.42254384471547\t597366062\t21\t23702\t7037372650941669660\t1970-01-04T06:00:00.000000Z
-                        LOPJ\t76.681465\t5.158459929273784\t1920398380\t38\t16628\t3527911398466283309\t1970-01-04T06:00:00.000000Z
-                        VDKF\t4.36064\t35.68111021227658\t503883303\t38\t10895\t7202923278768687325\t1970-01-04T06:00:00.000000Z
                         HYRX\t-55.768497\t-319.0336091902473\t5119558182\t-122\t76527\t-4242757608817349120\t1970-01-04T06:00:00.000000Z
                         \t81.00891\t91.61384988472523\t1649933352\t27\t11104\t9223372036854775807\t1970-01-04T06:00:00.000000Z
                         CPSW\t373.71918\t-347.2420430773538\t17639344535\t-183\t-181388\t-8457384498316854272\t1970-01-04T06:00:00.000000Z
                         PEHN\t-446.34363\t695.3436351697343\t-5260876975\t9\t-36939\tnull\t1970-01-04T06:00:00.000000Z
                         RXGZ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T06:00:00.000000Z
+                        ZGHW\t50.258904\t38.42254384471547\t597366062\t21\t23702\t7037372650941669660\t1970-01-04T06:00:00.000000Z
+                        LOPJ\t76.681465\t5.158459929273784\t1920398380\t38\t16628\t3527911398466283309\t1970-01-04T06:00:00.000000Z
+                        VDKF\t4.36064\t35.68111021227658\t503883303\t38\t10895\t7202923278768687325\t1970-01-04T06:00:00.000000Z
                         OXPK\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T06:00:00.000000Z
-                        OXPK\t45.920677\t76.06252634124596\t2043541236\t21\t19278\t1832315370633201942\t1970-01-04T09:00:00.000000Z
                         HYRX\t-74.72566\t-384.9689402974543\t5895771596\t-149\t85688\t-6473850599404687360\t1970-01-04T09:00:00.000000Z
                         \t63.427124\t84.38758882057594\t1387805620\t24\t4384\t9223372036854775807\t1970-01-04T09:00:00.000000Z
                         CPSW\t407.7303\t-389.6419204558852\t19360984835\t-204\t-202758\tnull\t1970-01-04T09:00:00.000000Z
@@ -17408,6 +19368,7 @@ public class SampleByTest extends AbstractCairoTest {
                         ZGHW\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T09:00:00.000000Z
                         LOPJ\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T09:00:00.000000Z
                         VDKF\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T09:00:00.000000Z
+                        OXPK\t45.920677\t76.06252634124596\t2043541236\t21\t19278\t1832315370633201942\t1970-01-04T09:00:00.000000Z
                         """);
     }
 
@@ -17449,9 +19410,9 @@ public class SampleByTest extends AbstractCairoTest {
                         \t25.168644428253174\t96.69784438858017\t1715501826\t97\t28323\t-3537127814486931722\t1970-01-04T05:00:00.000000Z
                         DEYY\t96.87422943115234\t67.00476391801053\t44173540\t34\t3282\t6794405451419334859\t1970-01-04T05:00:00.000000Z
                         SXUX\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T05:00:00.000000Z
-                        SXUX\t26.922100067138672\t52.98405941762054\t936627841\t16\t5741\t7153335833712179123\t1970-01-04T08:00:00.000000Z
-                        DEYY\t29.313718795776367\t16.47436916993191\t66297136\t4\t3428\t9036423629723776443\t1970-01-04T08:00:00.000000Z
                         \tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T08:00:00.000000Z
+                        DEYY\t29.313718795776367\t16.47436916993191\t66297136\t4\t3428\t9036423629723776443\t1970-01-04T08:00:00.000000Z
+                        SXUX\t26.922100067138672\t52.98405941762054\t936627841\t16\t5741\t7153335833712179123\t1970-01-04T08:00:00.000000Z
                         """);
 
         execute("drop table x");
@@ -17491,11 +19452,11 @@ public class SampleByTest extends AbstractCairoTest {
                         UVSD\t76.92382049560547\t49.42890511958454\t2075675260\t27\t1756\t6190031864817509934\t1970-01-04T03:00:00.000000Z
                         \t96.74316048622131\t93.12424109486786\t1636133448\t-32\t50923\t7035175691104559104\t1970-01-04T03:00:00.000000Z
                         KGHV\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T03:00:00.000000Z
+                        UVSD\t24.008358001708984\t94.55893004802432\t2111250190\t24\t5869\t7973684666911773753\t1970-01-04T06:00:00.000000Z
                         \t49.71342086791992\t48.55868295807066\t876466531\t5\t29572\t5710210982977201267\t1970-01-04T06:00:00.000000Z
                         KGHV\t34.947265625\t28.799739396819312\t2124174232\t11\t25974\t7103100524321179064\t1970-01-04T06:00:00.000000Z
-                        UVSD\t24.008358001708984\t94.55893004802432\t2111250190\t24\t5869\t7973684666911773753\t1970-01-04T06:00:00.000000Z
-                        \t2.6836812496185303\t3.993124821273464\t116799613\t42\t8221\t4385246274849842834\t1970-01-04T09:00:00.000000Z
                         UVSD\t-28.9071044921875\t139.68895497646412\t2146825119\t21\t9982\t9223372036854775807\t1970-01-04T09:00:00.000000Z
+                        \t2.6836812496185303\t3.993124821273464\t116799613\t42\t8221\t4385246274849842834\t1970-01-04T09:00:00.000000Z
                         KGHV\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-04T09:00:00.000000Z
                         """);
     }
@@ -17505,7 +19466,7 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
-        assertQuery("select b, sum(a), k from x sample by 3h fill(linear)")
+        assertQuery("select b, sum(a), k from x sample by 3h fill(linear) order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -17528,126 +19489,126 @@ public class SampleByTest extends AbstractCairoTest {
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
-                        PEHN\t60.419130298418445\t1970-01-03T00:00:00.000000Z
                         HYRX\t269.0808495558698\t1970-01-03T00:00:00.000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        PEHN\t60.419130298418445\t1970-01-03T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000Z
-                        VTJW\t44.39196261932496\t1970-01-03T03:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T03:00:00.000000Z
                         HYRX\t183.3959405081909\t1970-01-03T03:00:00.000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T03:00:00.000000Z
+                        VTJW\t44.39196261932496\t1970-01-03T03:00:00.000000Z
+                        \t57.93466326862211\t1970-01-03T06:00:00.000000Z
                         HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
                         PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
-                        \t57.93466326862211\t1970-01-03T06:00:00.000000Z
-                        VTJW\t46.60623681895594\t1970-01-03T06:00:00.000000Z
                         RXGZ\tnull\t1970-01-03T06:00:00.000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
+                        VTJW\t46.60623681895594\t1970-01-03T06:00:00.000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T09:00:00.000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
                         PEHN\t82.9603306085581\t1970-01-03T09:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T09:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
-                        VTJW\t51.034785218217934\t1970-01-03T12:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T12:00:00.000000Z
                         HYRX\t-73.65878663484577\t1970-01-03T12:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T12:00:00.000000Z
+                        VTJW\t51.034785218217934\t1970-01-03T12:00:00.000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000Z
-                        VTJW\t53.249059417848926\t1970-01-03T15:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T15:00:00.000000Z
                         HYRX\t-159.3436956825247\t1970-01-03T15:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T15:00:00.000000Z
+                        VTJW\t53.249059417848926\t1970-01-03T15:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000Z
-                        VTJW\t55.463333617479904\t1970-01-03T18:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T18:00:00.000000Z
-                        PEHN\t13.557627225594155\t1970-01-03T18:00:00.000000Z
                         HYRX\t-245.0286047302036\t1970-01-03T18:00:00.000000Z
+                        PEHN\t13.557627225594155\t1970-01-03T18:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T18:00:00.000000Z
+                        VTJW\t55.463333617479904\t1970-01-03T18:00:00.000000Z
                         """, """
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
-                        PEHN\t60.419130298418445\t1970-01-03T00:00:00.000000Z
                         HYRX\t269.0808495558698\t1970-01-03T00:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T00:00:00.000000Z
                         KGHV\tnull\t1970-01-03T00:00:00.000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        PEHN\t60.419130298418445\t1970-01-03T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T00:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000Z
-                        VTJW\t44.39196261932496\t1970-01-03T03:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T03:00:00.000000Z
                         HYRX\t183.3959405081909\t1970-01-03T03:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T03:00:00.000000Z
                         KGHV\tnull\t1970-01-03T03:00:00.000000Z
-                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T03:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T03:00:00.000000Z
+                        VTJW\t44.39196261932496\t1970-01-03T03:00:00.000000Z
                         \t57.93466326862211\t1970-01-03T06:00:00.000000Z
-                        VTJW\t46.60623681895594\t1970-01-03T06:00:00.000000Z
+                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
+                        KGHV\tnull\t1970-01-03T06:00:00.000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
                         RXGZ\tnull\t1970-01-03T06:00:00.000000Z
                         UVSD\tnull\t1970-01-03T06:00:00.000000Z
-                        KGHV\tnull\t1970-01-03T06:00:00.000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
+                        VTJW\t46.60623681895594\t1970-01-03T06:00:00.000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T09:00:00.000000Z
-                        PEHN\t82.9603306085581\t1970-01-03T09:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T09:00:00.000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
                         KGHV\tnull\t1970-01-03T09:00:00.000000Z
+                        PEHN\t82.9603306085581\t1970-01-03T09:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T09:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T09:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
-                        VTJW\t51.034785218217934\t1970-01-03T12:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T12:00:00.000000Z
                         HYRX\t-73.65878663484577\t1970-01-03T12:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T12:00:00.000000Z
                         KGHV\tnull\t1970-01-03T12:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T12:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T12:00:00.000000Z
+                        VTJW\t51.034785218217934\t1970-01-03T12:00:00.000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000Z
-                        VTJW\t53.249059417848926\t1970-01-03T15:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T15:00:00.000000Z
                         HYRX\t-159.3436956825247\t1970-01-03T15:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T15:00:00.000000Z
                         KGHV\tnull\t1970-01-03T15:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T15:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T15:00:00.000000Z
+                        VTJW\t53.249059417848926\t1970-01-03T15:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000Z
-                        VTJW\t55.463333617479904\t1970-01-03T18:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T18:00:00.000000Z
-                        PEHN\t13.557627225594155\t1970-01-03T18:00:00.000000Z
                         HYRX\t-245.0286047302036\t1970-01-03T18:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T18:00:00.000000Z
                         KGHV\tnull\t1970-01-03T18:00:00.000000Z
+                        PEHN\t13.557627225594155\t1970-01-03T18:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T18:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T18:00:00.000000Z
+                        VTJW\t55.463333617479904\t1970-01-03T18:00:00.000000Z
                         \t75.55713454429453\t1970-01-03T21:00:00.000000Z
-                        VTJW\t57.67760781711089\t1970-01-03T21:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T21:00:00.000000Z
-                        PEHN\t-21.889850047664094\t1970-01-03T21:00:00.000000Z
                         HYRX\t-330.7135137778825\t1970-01-03T21:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T21:00:00.000000Z
                         KGHV\tnull\t1970-01-03T21:00:00.000000Z
+                        PEHN\t-21.889850047664094\t1970-01-03T21:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T21:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T21:00:00.000000Z
+                        VTJW\t57.67760781711089\t1970-01-03T21:00:00.000000Z
                         \t65.02434237974201\t1970-01-04T00:00:00.000000Z
-                        VTJW\t59.891882016741896\t1970-01-04T00:00:00.000000Z
-                        RXGZ\tnull\t1970-01-04T00:00:00.000000Z
-                        PEHN\t-57.337327320922356\t1970-01-04T00:00:00.000000Z
                         HYRX\t-416.39842282556134\t1970-01-04T00:00:00.000000Z
-                        UVSD\tnull\t1970-01-04T00:00:00.000000Z
                         KGHV\tnull\t1970-01-04T00:00:00.000000Z
+                        PEHN\t-57.337327320922356\t1970-01-04T00:00:00.000000Z
+                        RXGZ\tnull\t1970-01-04T00:00:00.000000Z
+                        UVSD\tnull\t1970-01-04T00:00:00.000000Z
+                        VTJW\t59.891882016741896\t1970-01-04T00:00:00.000000Z
                         \t54.49155021518948\t1970-01-04T03:00:00.000000Z
-                        VTJW\t62.10615621637288\t1970-01-04T03:00:00.000000Z
-                        RXGZ\tnull\t1970-01-04T03:00:00.000000Z
-                        PEHN\t-92.78480459418059\t1970-01-04T03:00:00.000000Z
                         HYRX\t-502.0833318732403\t1970-01-04T03:00:00.000000Z
-                        UVSD\tnull\t1970-01-04T03:00:00.000000Z
                         KGHV\tnull\t1970-01-04T03:00:00.000000Z
+                        PEHN\t-92.78480459418059\t1970-01-04T03:00:00.000000Z
+                        RXGZ\tnull\t1970-01-04T03:00:00.000000Z
+                        UVSD\tnull\t1970-01-04T03:00:00.000000Z
+                        VTJW\t62.10615621637288\t1970-01-04T03:00:00.000000Z
                         \t135.835983782176\t1970-01-04T06:00:00.000000Z
-                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000Z
-                        VTJW\t64.32043041600387\t1970-01-04T06:00:00.000000Z
-                        RXGZ\tnull\t1970-01-04T06:00:00.000000Z
-                        PEHN\t-128.23228186743887\t1970-01-04T06:00:00.000000Z
                         HYRX\t-587.7682409209192\t1970-01-04T06:00:00.000000Z
                         KGHV\tnull\t1970-01-04T06:00:00.000000Z
-                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000Z
+                        PEHN\t-128.23228186743887\t1970-01-04T06:00:00.000000Z
+                        RXGZ\tnull\t1970-01-04T06:00:00.000000Z
+                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000Z
+                        VTJW\t64.32043041600387\t1970-01-04T06:00:00.000000Z
                         \t217.1804173491625\t1970-01-04T09:00:00.000000Z
-                        VTJW\t66.53470461563491\t1970-01-04T09:00:00.000000Z
-                        RXGZ\tnull\t1970-01-04T09:00:00.000000Z
-                        PEHN\t-163.67975914069712\t1970-01-04T09:00:00.000000Z
                         HYRX\t-673.453149968598\t1970-01-04T09:00:00.000000Z
+                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000Z
+                        PEHN\t-163.67975914069712\t1970-01-04T09:00:00.000000Z
+                        RXGZ\tnull\t1970-01-04T09:00:00.000000Z
                         UVSD\tnull\t1970-01-04T09:00:00.000000Z
+                        VTJW\t66.53470461563491\t1970-01-04T09:00:00.000000Z
                         """);
     }
 
@@ -17695,29 +19656,29 @@ public class SampleByTest extends AbstractCairoTest {
                         HYRX\t11272.942252172881\t1970-01-03T00:00:00.000000Z
                         CPSW\t9549.728356483236\t1970-01-03T00:00:00.000000Z
                         \t53480.15115633946\t1970-04-03T00:00:00.000000Z
-                        CPSW\t11636.209302114898\t1970-04-03T00:00:00.000000Z
                         VTJW\t11390.234559637041\t1970-04-03T00:00:00.000000Z
                         RXGZ\t12440.107683784532\t1970-04-03T00:00:00.000000Z
                         PEHN\t11450.78558033701\t1970-04-03T00:00:00.000000Z
                         HYRX\t10356.509551414398\t1970-04-03T00:00:00.000000Z
+                        CPSW\t11636.209302114898\t1970-04-03T00:00:00.000000Z
                         \t54114.54355982458\t1970-07-03T00:00:00.000000Z
+                        VTJW\t10511.596334423533\t1970-07-03T00:00:00.000000Z
+                        RXGZ\t11949.011789400207\t1970-07-03T00:00:00.000000Z
                         PEHN\t11989.334543549547\t1970-07-03T00:00:00.000000Z
                         HYRX\t10581.79116275676\t1970-07-03T00:00:00.000000Z
-                        VTJW\t10511.596334423533\t1970-07-03T00:00:00.000000Z
                         CPSW\t11160.449030359112\t1970-07-03T00:00:00.000000Z
-                        RXGZ\t11949.011789400207\t1970-07-03T00:00:00.000000Z
                         \t53746.717765655616\t1970-10-03T00:00:00.000000Z
+                        VTJW\t10933.352039216545\t1970-10-03T00:00:00.000000Z
+                        RXGZ\t11675.396635775045\t1970-10-03T00:00:00.000000Z
                         PEHN\t11547.526370144547\t1970-10-03T00:00:00.000000Z
                         HYRX\t11615.62616490242\t1970-10-03T00:00:00.000000Z
-                        RXGZ\t11675.396635775045\t1970-10-03T00:00:00.000000Z
-                        VTJW\t10933.352039216545\t1970-10-03T00:00:00.000000Z
                         CPSW\t11749.28339631865\t1970-10-03T00:00:00.000000Z
-                        HYRX\t5996.400733173654\t1971-01-03T00:00:00.000000Z
-                        PEHN\t6609.39249773434\t1971-01-03T00:00:00.000000Z
                         \t32342.983255769585\t1971-01-03T00:00:00.000000Z
                         VTJW\t6569.949280068554\t1971-01-03T00:00:00.000000Z
-                        CPSW\t5769.910688298849\t1971-01-03T00:00:00.000000Z
                         RXGZ\t5669.474123661225\t1971-01-03T00:00:00.000000Z
+                        PEHN\t6609.39249773434\t1971-01-03T00:00:00.000000Z
+                        HYRX\t5996.400733173654\t1971-01-03T00:00:00.000000Z
+                        CPSW\t5769.910688298849\t1971-01-03T00:00:00.000000Z
                         """);
 
         assertQuery("select b, sum_t(a), k from x sample by 3M fill(linear) align to calendar")
@@ -17732,29 +19693,29 @@ public class SampleByTest extends AbstractCairoTest {
                         HYRX\t11080.174817969955\t1970-01-01T00:00:00.000000Z
                         CPSW\t9310.397369439\t1970-01-01T00:00:00.000000Z
                         \t53936.039113863764\t1970-04-01T00:00:00.000000Z
+                        VTJW\t11574.354700279142\t1970-04-01T00:00:00.000000Z
+                        RXGZ\t12082.97398092452\t1970-04-01T00:00:00.000000Z
+                        PEHN\t11225.427167029598\t1970-04-01T00:00:00.000000Z
                         HYRX\t10382.092656987053\t1970-04-01T00:00:00.000000Z
                         CPSW\t11677.451781387846\t1970-04-01T00:00:00.000000Z
-                        RXGZ\t12082.97398092452\t1970-04-01T00:00:00.000000Z
-                        VTJW\t11574.354700279142\t1970-04-01T00:00:00.000000Z
-                        PEHN\t11225.427167029598\t1970-04-01T00:00:00.000000Z
                         \t53719.38559836983\t1970-07-01T00:00:00.000000Z
                         VTJW\t10645.216313875992\t1970-07-01T00:00:00.000000Z
                         RXGZ\t12441.881371617534\t1970-07-01T00:00:00.000000Z
+                        PEHN\t12053.625707887684\t1970-07-01T00:00:00.000000Z
                         HYRX\t10478.918039106036\t1970-07-01T00:00:00.000000Z
                         CPSW\t11215.534064219255\t1970-07-01T00:00:00.000000Z
-                        PEHN\t12053.625707887684\t1970-07-01T00:00:00.000000Z
                         \t54106.362147164444\t1970-10-01T00:00:00.000000Z
-                        HYRX\t11883.354138407445\t1970-10-01T00:00:00.000000Z
-                        RXGZ\t11608.715762809448\t1970-10-01T00:00:00.000000Z
-                        CPSW\t11623.362686708584\t1970-10-01T00:00:00.000000Z
-                        PEHN\t11258.550294609915\t1970-10-01T00:00:00.000000Z
                         VTJW\t10865.136275604094\t1970-10-01T00:00:00.000000Z
+                        RXGZ\t11608.715762809448\t1970-10-01T00:00:00.000000Z
+                        PEHN\t11258.550294609915\t1970-10-01T00:00:00.000000Z
+                        HYRX\t11883.354138407445\t1970-10-01T00:00:00.000000Z
+                        CPSW\t11623.362686708584\t1970-10-01T00:00:00.000000Z
                         \t33152.56289929654\t1971-01-01T00:00:00.000000Z
-                        PEHN\t7219.25966062438\t1971-01-01T00:00:00.000000Z
-                        CPSW\t6038.83487182006\t1971-01-01T00:00:00.000000Z
-                        RXGZ\t5862.505042201944\t1971-01-01T00:00:00.000000Z
                         VTJW\t6677.581919995402\t1971-01-01T00:00:00.000000Z
+                        RXGZ\t5862.505042201944\t1971-01-01T00:00:00.000000Z
+                        PEHN\t7219.25966062438\t1971-01-01T00:00:00.000000Z
                         HYRX\t5998.730211949621\t1971-01-01T00:00:00.000000Z
+                        CPSW\t6038.83487182006\t1971-01-01T00:00:00.000000Z
                         """);
     }
 
@@ -17827,6 +19788,237 @@ public class SampleByTest extends AbstractCairoTest {
                     Assert.assertEquals(0, engine.getBusyWriterCount());
                 }
             }
+        });
+    }
+
+    @Test
+    public void testSampleFillLinearLargeNegativeValues() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE g (d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO g VALUES
+                    (-1.0E300, '2024-01-01T00:00:00.000000Z'),
+                    (-3.0E300, '2024-01-01T02:00:00.000000Z')
+                    """);
+            // the product of a value and the bucket width in micros overflows to -Infinity,
+            // where the positive large-value tests overflow to +Infinity or NaN
+            assertQuery("SELECT ts, last(d) d FROM g SAMPLE BY 1h FILL(LINEAR)")
+                    .timestamp("ts")
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("""
+                            ts\td
+                            2024-01-01T00:00:00.000000Z\t-1.0E300
+                            2024-01-01T01:00:00.000000Z\t-2.0E300
+                            2024-01-01T02:00:00.000000Z\t-3.0E300
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleFillLinearLargeValues() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE g (d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO g VALUES
+                    (1.0E300, '2024-01-01T00:00:00.000000Z'),
+                    (1.0E300, '2024-01-01T02:00:00.000000Z')
+                    """);
+            // the bucket between two equal values interpolates to that value; the product of
+            // the value and the bucket width in micros does not fit a double
+            assertQuery("SELECT ts, last(d) d FROM g SAMPLE BY 1h FILL(LINEAR)")
+                    .timestamp("ts")
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("""
+                            ts\td
+                            2024-01-01T00:00:00.000000Z\t1.0E300
+                            2024-01-01T01:00:00.000000Z\t1.0E300
+                            2024-01-01T02:00:00.000000Z\t1.0E300
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleFillLinearLargeValuesExtrapolated() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE g (s SYMBOL, d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO g VALUES
+                    ('a', 1.0, '2024-01-01T00:00:00.000000Z'),
+                    ('b', 2.0E300, '2024-01-01T01:00:00.000000Z'),
+                    ('b', 3.0E300, '2024-01-01T02:00:00.000000Z'),
+                    ('a', 1.0, '2024-01-01T03:00:00.000000Z')
+                    """);
+            // key b has no row in the first and the last bucket, so FILL(LINEAR) extrapolates its
+            // two values backward and forward, with one weight above 1 and the other negative
+            assertQuery("SELECT ts, s, last(d) d FROM g SAMPLE BY 1h FILL(LINEAR)")
+                    .timestamp("ts")
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("""
+                            ts\ts\td
+                            2024-01-01T00:00:00.000000Z\ta\t1.0
+                            2024-01-01T00:00:00.000000Z\tb\t1.0E300
+                            2024-01-01T01:00:00.000000Z\ta\t1.0
+                            2024-01-01T01:00:00.000000Z\tb\t2.0E300
+                            2024-01-01T02:00:00.000000Z\ta\t1.0
+                            2024-01-01T02:00:00.000000Z\tb\t3.0E300
+                            2024-01-01T03:00:00.000000Z\ta\t1.0
+                            2024-01-01T03:00:00.000000Z\tb\t4.0E300
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleFillLinearLargeValuesMixedFillList() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE g (d DOUBLE, e DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO g VALUES
+                    (1.0E300, 1.0, '2024-01-01T00:00:00.000000Z'),
+                    (4.0E300, 2.0, '2024-01-01T03:00:00.000000Z')
+                    """);
+            // a fill list with LINEAR interpolates through InterpolationGroupByFunction; the two
+            // buckets of the gap get unequal weights, which pins the weight of each value
+            assertQuery("SELECT ts, last(d) d, last(e) e FROM g SAMPLE BY 1h FILL(LINEAR, NULL)")
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("""
+                            ts\td\te
+                            2024-01-01T00:00:00.000000Z\t1.0E300\t1.0
+                            2024-01-01T01:00:00.000000Z\t2.0E300\tnull
+                            2024-01-01T02:00:00.000000Z\t3.0E300\tnull
+                            2024-01-01T03:00:00.000000Z\t4.0E300\t2.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleFillLinearLargeValuesNanoTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE g (d DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO g VALUES
+                    (1.0E300, '2024-01-01T00:00:00.000000000Z'),
+                    (3.0E300, '2024-01-01T02:00:00.000000000Z')
+                    """);
+            // the bucket width in nanos is a thousand times larger than in micros
+            assertQuery("SELECT ts, last(d) d FROM g SAMPLE BY 1h FILL(LINEAR)")
+                    .timestamp("ts")
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("""
+                            ts\td
+                            2024-01-01T00:00:00.000000000Z\t1.0E300
+                            2024-01-01T01:00:00.000000000Z\t2.0E300
+                            2024-01-01T02:00:00.000000000Z\t3.0E300
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleFillLinearNullNeighbour() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL, x INT, d DOUBLE, c CHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('B', 1, 1.0, 'b', '2024-01-01'), ('A', 10, 10.0, 'a', '2024-01-01'), ('C', NULL, NULL, NULL, '2024-01-01'),
+                        ('B', 1, 1.0, 'b', '2024-01-02'), ('D', NULL, NULL, NULL, '2024-01-02'),
+                        ('B', 1, 1.0, 'b', '2024-01-03'), ('A', NULL, NULL, NULL, '2024-01-03'), ('C', NULL, NULL, NULL, '2024-01-03'),
+                        ('D', 20, 20.0, 'd', '2024-01-03'),
+                        ('B', 1, 1.0, 'b', '2024-01-04'),
+                        ('B', 1, 1.0, 'b', '2024-01-05'), ('A', 30, 30.0, 'f', '2024-01-05'), ('D', 40, 40.0, 'h', '2024-01-05'),
+                        ('B', 1, 1.0, 'b', '2024-01-06')
+                    """);
+            assertQuery("SELECT ts, sym, min(x) i, sum(x) s, min(d) d FROM t SAMPLE BY 1d FILL(LINEAR) ORDER BY ts, sym")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("fill: linear")
+                    .returns("""
+                            ts\tsym\ti\ts\td
+                            2024-01-01T00:00:00.000000Z\tA\t10\t10\t10.0
+                            2024-01-01T00:00:00.000000Z\tB\t1\t1\t1.0
+                            2024-01-01T00:00:00.000000Z\tC\tnull\tnull\tnull
+                            2024-01-01T00:00:00.000000Z\tD\tnull\tnull\tnull
+                            2024-01-02T00:00:00.000000Z\tA\tnull\tnull\tnull
+                            2024-01-02T00:00:00.000000Z\tB\t1\t1\t1.0
+                            2024-01-02T00:00:00.000000Z\tC\tnull\tnull\tnull
+                            2024-01-02T00:00:00.000000Z\tD\tnull\tnull\tnull
+                            2024-01-03T00:00:00.000000Z\tA\tnull\tnull\tnull
+                            2024-01-03T00:00:00.000000Z\tB\t1\t1\t1.0
+                            2024-01-03T00:00:00.000000Z\tC\tnull\tnull\tnull
+                            2024-01-03T00:00:00.000000Z\tD\t20\t20\t20.0
+                            2024-01-04T00:00:00.000000Z\tA\tnull\tnull\tnull
+                            2024-01-04T00:00:00.000000Z\tB\t1\t1\t1.0
+                            2024-01-04T00:00:00.000000Z\tC\tnull\tnull\tnull
+                            2024-01-04T00:00:00.000000Z\tD\t30\t30\t30.0
+                            2024-01-05T00:00:00.000000Z\tA\t30\t30\t30.0
+                            2024-01-05T00:00:00.000000Z\tB\t1\t1\t1.0
+                            2024-01-05T00:00:00.000000Z\tC\tnull\tnull\tnull
+                            2024-01-05T00:00:00.000000Z\tD\t40\t40\t40.0
+                            2024-01-06T00:00:00.000000Z\tA\tnull\tnull\tnull
+                            2024-01-06T00:00:00.000000Z\tB\t1\t1\t1.0
+                            2024-01-06T00:00:00.000000Z\tC\tnull\tnull\tnull
+                            2024-01-06T00:00:00.000000Z\tD\t50\t50\t50.0
+                            """);
+            assertQuery("SELECT ts, min(x) i, sum(x) s, min(d) d FROM t WHERE sym = 'A' SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-06' FILL(LINEAR)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("fill: linear")
+                    .returns("""
+                            ts\ti\ts\td
+                            2024-01-01T00:00:00.000000Z\t10\t10\t10.0
+                            2024-01-02T00:00:00.000000Z\tnull\tnull\tnull
+                            2024-01-03T00:00:00.000000Z\tnull\tnull\tnull
+                            2024-01-04T00:00:00.000000Z\tnull\tnull\tnull
+                            2024-01-05T00:00:00.000000Z\t30\t30\t30.0
+                            """);
+            assertQuery("""
+                    SELECT ts, min(x) i, sum(x) s, min(d) d, first(c) c, count() n FROM t WHERE sym = 'A'
+                    SAMPLE BY 1d FROM '2023-12-31' TO '2024-01-08' FILL(LINEAR, LINEAR, LINEAR, LINEAR, NULL)
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("fill: value")
+                    .returns("""
+                            ts\ti\ts\td\tc\tn
+                            2023-12-31T00:00:00.000000Z\tnull\tnull\tnull\t\tnull
+                            2024-01-01T00:00:00.000000Z\t10\t10\t10.0\ta\t1
+                            2024-01-02T00:00:00.000000Z\tnull\tnull\tnull\t\tnull
+                            2024-01-03T00:00:00.000000Z\tnull\tnull\tnull\t\t1
+                            2024-01-04T00:00:00.000000Z\tnull\tnull\tnull\t\tnull
+                            2024-01-05T00:00:00.000000Z\t30\t30\t30.0\tf\t1
+                            2024-01-06T00:00:00.000000Z\t30\t30\t30.0\tf\tnull
+                            2024-01-07T00:00:00.000000Z\t30\t30\t30.0\tf\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleFillLinearOppositeExtremes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE g (d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO g VALUES
+                    (-1.7976931348623157E308, '2024-01-01T00:00:00.000000Z'),
+                    (1.7976931348623157E308, '2024-01-01T00:00:02.000000Z')
+                    """);
+            // the endpoints differ by more than Double.MAX_VALUE; the midpoint is still finite
+            assertQuery("SELECT ts, last(d) d, avg(d) a FROM g SAMPLE BY 1s FILL(LINEAR)")
+                    .timestamp("ts")
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("""
+                            ts\td\ta
+                            2024-01-01T00:00:00.000000Z\t-1.7976931348623157E308\t-1.7976931348623157E308
+                            2024-01-01T00:00:01.000000Z\t0.0\t0.0
+                            2024-01-01T00:00:02.000000Z\t1.7976931348623157E308\t1.7976931348623157E308
+                            """);
         });
     }
 
@@ -17993,7 +20185,7 @@ public class SampleByTest extends AbstractCairoTest {
 
             assertQuery("select ts, count() from x sample by 5m align to calendar\n")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\tcount
@@ -18426,7 +20618,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .mutateWith("insert into x select * from (" +
                         "select" +
                         " rnd_double(0)*100 a," +
@@ -18502,7 +20694,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         b\ts\tk
                         \t11.427984775756228\t2021-03-28T01:00:00.000000Z
@@ -18627,7 +20819,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         b\ts\tk
                         \t11.427984775756228\t2021-03-28T00:20:00.000000Z
@@ -18690,7 +20882,7 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
-        assertQuery("select b, sum(a), k from x sample by 3h fill(null)")
+        assertQuery("select b, sum(a), k from x sample by 3h fill(null) order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -18701,7 +20893,6 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .noRandomAccess()
                 .mutateWith("insert into x select * from (" +
                         "select" +
                         " rnd_double(0)*100 a," +
@@ -18713,126 +20904,126 @@ public class SampleByTest extends AbstractCairoTest {
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
-                        PEHN\tnull\t1970-01-03T00:00:00.000000Z
                         HYRX\tnull\t1970-01-03T00:00:00.000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        PEHN\tnull\t1970-01-03T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000Z
-                        VTJW\tnull\t1970-01-03T03:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T03:00:00.000000Z
                         HYRX\tnull\t1970-01-03T03:00:00.000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T03:00:00.000000Z
+                        VTJW\tnull\t1970-01-03T03:00:00.000000Z
+                        \t57.93466326862211\t1970-01-03T06:00:00.000000Z
                         HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
                         PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
-                        \t57.93466326862211\t1970-01-03T06:00:00.000000Z
-                        VTJW\tnull\t1970-01-03T06:00:00.000000Z
                         RXGZ\tnull\t1970-01-03T06:00:00.000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
+                        VTJW\tnull\t1970-01-03T06:00:00.000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T09:00:00.000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
                         PEHN\tnull\t1970-01-03T09:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T09:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
-                        VTJW\tnull\t1970-01-03T12:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T12:00:00.000000Z
                         HYRX\tnull\t1970-01-03T12:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T12:00:00.000000Z
+                        VTJW\tnull\t1970-01-03T12:00:00.000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000Z
-                        VTJW\tnull\t1970-01-03T15:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T15:00:00.000000Z
                         HYRX\tnull\t1970-01-03T15:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T15:00:00.000000Z
+                        VTJW\tnull\t1970-01-03T15:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000Z
-                        VTJW\tnull\t1970-01-03T18:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T18:00:00.000000Z
-                        PEHN\tnull\t1970-01-03T18:00:00.000000Z
                         HYRX\tnull\t1970-01-03T18:00:00.000000Z
+                        PEHN\tnull\t1970-01-03T18:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T18:00:00.000000Z
+                        VTJW\tnull\t1970-01-03T18:00:00.000000Z
                         """, """
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
-                        PEHN\tnull\t1970-01-03T00:00:00.000000Z
                         HYRX\tnull\t1970-01-03T00:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T00:00:00.000000Z
                         KGHV\tnull\t1970-01-03T00:00:00.000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        PEHN\tnull\t1970-01-03T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T00:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000Z
-                        VTJW\tnull\t1970-01-03T03:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T03:00:00.000000Z
                         HYRX\tnull\t1970-01-03T03:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T03:00:00.000000Z
                         KGHV\tnull\t1970-01-03T03:00:00.000000Z
-                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T03:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T03:00:00.000000Z
+                        VTJW\tnull\t1970-01-03T03:00:00.000000Z
                         \t57.93466326862211\t1970-01-03T06:00:00.000000Z
-                        VTJW\tnull\t1970-01-03T06:00:00.000000Z
+                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
+                        KGHV\tnull\t1970-01-03T06:00:00.000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
                         RXGZ\tnull\t1970-01-03T06:00:00.000000Z
                         UVSD\tnull\t1970-01-03T06:00:00.000000Z
-                        KGHV\tnull\t1970-01-03T06:00:00.000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
+                        VTJW\tnull\t1970-01-03T06:00:00.000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T09:00:00.000000Z
-                        PEHN\tnull\t1970-01-03T09:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T09:00:00.000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
                         KGHV\tnull\t1970-01-03T09:00:00.000000Z
+                        PEHN\tnull\t1970-01-03T09:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T09:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T09:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
-                        VTJW\tnull\t1970-01-03T12:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T12:00:00.000000Z
                         HYRX\tnull\t1970-01-03T12:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T12:00:00.000000Z
                         KGHV\tnull\t1970-01-03T12:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T12:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T12:00:00.000000Z
+                        VTJW\tnull\t1970-01-03T12:00:00.000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000Z
-                        VTJW\tnull\t1970-01-03T15:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T15:00:00.000000Z
                         HYRX\tnull\t1970-01-03T15:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T15:00:00.000000Z
                         KGHV\tnull\t1970-01-03T15:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T15:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T15:00:00.000000Z
+                        VTJW\tnull\t1970-01-03T15:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000Z
-                        VTJW\tnull\t1970-01-03T18:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T18:00:00.000000Z
-                        PEHN\tnull\t1970-01-03T18:00:00.000000Z
                         HYRX\tnull\t1970-01-03T18:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T18:00:00.000000Z
                         KGHV\tnull\t1970-01-03T18:00:00.000000Z
+                        PEHN\tnull\t1970-01-03T18:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T18:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T18:00:00.000000Z
+                        VTJW\tnull\t1970-01-03T18:00:00.000000Z
                         \tnull\t1970-01-03T21:00:00.000000Z
-                        VTJW\tnull\t1970-01-03T21:00:00.000000Z
-                        RXGZ\tnull\t1970-01-03T21:00:00.000000Z
-                        PEHN\tnull\t1970-01-03T21:00:00.000000Z
                         HYRX\tnull\t1970-01-03T21:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T21:00:00.000000Z
                         KGHV\tnull\t1970-01-03T21:00:00.000000Z
+                        PEHN\tnull\t1970-01-03T21:00:00.000000Z
+                        RXGZ\tnull\t1970-01-03T21:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T21:00:00.000000Z
+                        VTJW\tnull\t1970-01-03T21:00:00.000000Z
                         \tnull\t1970-01-04T00:00:00.000000Z
-                        VTJW\tnull\t1970-01-04T00:00:00.000000Z
-                        RXGZ\tnull\t1970-01-04T00:00:00.000000Z
-                        PEHN\tnull\t1970-01-04T00:00:00.000000Z
                         HYRX\tnull\t1970-01-04T00:00:00.000000Z
-                        UVSD\tnull\t1970-01-04T00:00:00.000000Z
                         KGHV\tnull\t1970-01-04T00:00:00.000000Z
+                        PEHN\tnull\t1970-01-04T00:00:00.000000Z
+                        RXGZ\tnull\t1970-01-04T00:00:00.000000Z
+                        UVSD\tnull\t1970-01-04T00:00:00.000000Z
+                        VTJW\tnull\t1970-01-04T00:00:00.000000Z
                         \t54.49155021518948\t1970-01-04T03:00:00.000000Z
-                        VTJW\tnull\t1970-01-04T03:00:00.000000Z
-                        RXGZ\tnull\t1970-01-04T03:00:00.000000Z
-                        PEHN\tnull\t1970-01-04T03:00:00.000000Z
                         HYRX\tnull\t1970-01-04T03:00:00.000000Z
-                        UVSD\tnull\t1970-01-04T03:00:00.000000Z
                         KGHV\tnull\t1970-01-04T03:00:00.000000Z
+                        PEHN\tnull\t1970-01-04T03:00:00.000000Z
+                        RXGZ\tnull\t1970-01-04T03:00:00.000000Z
+                        UVSD\tnull\t1970-01-04T03:00:00.000000Z
+                        VTJW\tnull\t1970-01-04T03:00:00.000000Z
                         \t135.835983782176\t1970-01-04T06:00:00.000000Z
-                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000Z
-                        VTJW\tnull\t1970-01-04T06:00:00.000000Z
-                        RXGZ\tnull\t1970-01-04T06:00:00.000000Z
-                        PEHN\tnull\t1970-01-04T06:00:00.000000Z
                         HYRX\tnull\t1970-01-04T06:00:00.000000Z
                         KGHV\tnull\t1970-01-04T06:00:00.000000Z
-                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000Z
+                        PEHN\tnull\t1970-01-04T06:00:00.000000Z
+                        RXGZ\tnull\t1970-01-04T06:00:00.000000Z
+                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000Z
+                        VTJW\tnull\t1970-01-04T06:00:00.000000Z
                         \tnull\t1970-01-04T09:00:00.000000Z
-                        VTJW\tnull\t1970-01-04T09:00:00.000000Z
-                        RXGZ\tnull\t1970-01-04T09:00:00.000000Z
-                        PEHN\tnull\t1970-01-04T09:00:00.000000Z
                         HYRX\tnull\t1970-01-04T09:00:00.000000Z
+                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000Z
+                        PEHN\tnull\t1970-01-04T09:00:00.000000Z
+                        RXGZ\tnull\t1970-01-04T09:00:00.000000Z
                         UVSD\tnull\t1970-01-04T09:00:00.000000Z
+                        VTJW\tnull\t1970-01-04T09:00:00.000000Z
                         """);
     }
 
@@ -18841,7 +21032,7 @@ public class SampleByTest extends AbstractCairoTest {
         // EST timezone has clock go back on 7 Nov. From -4 UTC to -5 UTC
         // at 6am UTC EST time is 2am (DTS), when clock goes back 7am also becomes 2am UTC
         // hence 6am UTC is duplicate timestamp and is expected to be compounded
-        assertQuery("select b, s, to_timezone(k, 'EST') k from (select b, sum(a) s, k from x sample by 1h fill(null) align to calendar time zone 'EST')")
+        assertQuery("select b, s, to_timezone(k, 'EST') k from (select b, sum(a) s, k from x sample by 1h fill(null) align to calendar time zone 'EST' order by k, b)")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -18851,94 +21042,93 @@ public class SampleByTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
-                .noRandomAccess()
                 .returns("""
                         b\ts\tk
                         \t11.427984775756228\t2021-11-06T18:00:00.000000Z
-                        VTJW\tnull\t2021-11-06T18:00:00.000000Z
-                        RXGZ\tnull\t2021-11-06T18:00:00.000000Z
-                        PEHN\tnull\t2021-11-06T18:00:00.000000Z
                         HYRX\tnull\t2021-11-06T18:00:00.000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T19:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T19:00:00.000000Z
+                        PEHN\tnull\t2021-11-06T18:00:00.000000Z
+                        RXGZ\tnull\t2021-11-06T18:00:00.000000Z
+                        VTJW\tnull\t2021-11-06T18:00:00.000000Z
                         \tnull\t2021-11-06T19:00:00.000000Z
-                        PEHN\tnull\t2021-11-06T19:00:00.000000Z
                         HYRX\tnull\t2021-11-06T19:00:00.000000Z
-                        PEHN\t70.94360487171201\t2021-11-06T20:00:00.000000Z
+                        PEHN\tnull\t2021-11-06T19:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T19:00:00.000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T19:00:00.000000Z
                         \tnull\t2021-11-06T20:00:00.000000Z
-                        VTJW\tnull\t2021-11-06T20:00:00.000000Z
-                        RXGZ\tnull\t2021-11-06T20:00:00.000000Z
                         HYRX\tnull\t2021-11-06T20:00:00.000000Z
+                        PEHN\t70.94360487171201\t2021-11-06T20:00:00.000000Z
+                        RXGZ\tnull\t2021-11-06T20:00:00.000000Z
+                        VTJW\tnull\t2021-11-06T20:00:00.000000Z
                         \t87.99634725391621\t2021-11-06T21:00:00.000000Z
-                        VTJW\tnull\t2021-11-06T21:00:00.000000Z
-                        RXGZ\tnull\t2021-11-06T21:00:00.000000Z
-                        PEHN\tnull\t2021-11-06T21:00:00.000000Z
                         HYRX\tnull\t2021-11-06T21:00:00.000000Z
+                        PEHN\tnull\t2021-11-06T21:00:00.000000Z
+                        RXGZ\tnull\t2021-11-06T21:00:00.000000Z
+                        VTJW\tnull\t2021-11-06T21:00:00.000000Z
                         \t32.881769076795045\t2021-11-06T22:00:00.000000Z
-                        VTJW\tnull\t2021-11-06T22:00:00.000000Z
-                        RXGZ\tnull\t2021-11-06T22:00:00.000000Z
-                        PEHN\tnull\t2021-11-06T22:00:00.000000Z
                         HYRX\tnull\t2021-11-06T22:00:00.000000Z
-                        HYRX\t97.71103146051203\t2021-11-06T23:00:00.000000Z
+                        PEHN\tnull\t2021-11-06T22:00:00.000000Z
+                        RXGZ\tnull\t2021-11-06T22:00:00.000000Z
+                        VTJW\tnull\t2021-11-06T22:00:00.000000Z
                         \tnull\t2021-11-06T23:00:00.000000Z
-                        VTJW\tnull\t2021-11-06T23:00:00.000000Z
-                        RXGZ\tnull\t2021-11-06T23:00:00.000000Z
+                        HYRX\t97.71103146051203\t2021-11-06T23:00:00.000000Z
                         PEHN\tnull\t2021-11-06T23:00:00.000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T00:00:00.000000Z
+                        RXGZ\tnull\t2021-11-06T23:00:00.000000Z
+                        VTJW\tnull\t2021-11-06T23:00:00.000000Z
                         \tnull\t2021-11-07T00:00:00.000000Z
-                        VTJW\tnull\t2021-11-07T00:00:00.000000Z
-                        RXGZ\tnull\t2021-11-07T00:00:00.000000Z
                         HYRX\tnull\t2021-11-07T00:00:00.000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T00:00:00.000000Z
+                        RXGZ\tnull\t2021-11-07T00:00:00.000000Z
+                        VTJW\tnull\t2021-11-07T00:00:00.000000Z
                         \t57.93466326862211\t2021-11-07T01:00:00.000000Z
                         HYRX\t12.026122412833129\t2021-11-07T01:00:00.000000Z
+                        PEHN\tnull\t2021-11-07T01:00:00.000000Z
+                        RXGZ\tnull\t2021-11-07T01:00:00.000000Z
                         VTJW\tnull\t2021-11-07T01:00:00.000000Z
-                        RXGZ\tnull\t2021-11-07T01:00:00.000000Z
-                        PEHN\tnull\t2021-11-07T01:00:00.000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T01:00:00.000000Z
                         \tnull\t2021-11-07T01:00:00.000000Z
-                        RXGZ\tnull\t2021-11-07T01:00:00.000000Z
-                        PEHN\tnull\t2021-11-07T01:00:00.000000Z
                         HYRX\tnull\t2021-11-07T01:00:00.000000Z
+                        PEHN\tnull\t2021-11-07T01:00:00.000000Z
+                        RXGZ\tnull\t2021-11-07T01:00:00.000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T01:00:00.000000Z
                         \t26.922103479744898\t2021-11-07T02:00:00.000000Z
-                        VTJW\tnull\t2021-11-07T02:00:00.000000Z
-                        RXGZ\tnull\t2021-11-07T02:00:00.000000Z
-                        PEHN\tnull\t2021-11-07T02:00:00.000000Z
                         HYRX\tnull\t2021-11-07T02:00:00.000000Z
+                        PEHN\tnull\t2021-11-07T02:00:00.000000Z
+                        RXGZ\tnull\t2021-11-07T02:00:00.000000Z
+                        VTJW\tnull\t2021-11-07T02:00:00.000000Z
                         \t52.98405941762054\t2021-11-07T03:00:00.000000Z
-                        VTJW\tnull\t2021-11-07T03:00:00.000000Z
-                        RXGZ\tnull\t2021-11-07T03:00:00.000000Z
-                        PEHN\tnull\t2021-11-07T03:00:00.000000Z
                         HYRX\tnull\t2021-11-07T03:00:00.000000Z
-                        PEHN\t84.45258177211063\t2021-11-07T04:00:00.000000Z
+                        PEHN\tnull\t2021-11-07T03:00:00.000000Z
+                        RXGZ\tnull\t2021-11-07T03:00:00.000000Z
+                        VTJW\tnull\t2021-11-07T03:00:00.000000Z
                         \tnull\t2021-11-07T04:00:00.000000Z
-                        VTJW\tnull\t2021-11-07T04:00:00.000000Z
-                        RXGZ\tnull\t2021-11-07T04:00:00.000000Z
                         HYRX\tnull\t2021-11-07T04:00:00.000000Z
+                        PEHN\t84.45258177211063\t2021-11-07T04:00:00.000000Z
+                        RXGZ\tnull\t2021-11-07T04:00:00.000000Z
+                        VTJW\tnull\t2021-11-07T04:00:00.000000Z
                         \t97.5019885372507\t2021-11-07T05:00:00.000000Z
-                        VTJW\tnull\t2021-11-07T05:00:00.000000Z
-                        RXGZ\tnull\t2021-11-07T05:00:00.000000Z
-                        PEHN\tnull\t2021-11-07T05:00:00.000000Z
                         HYRX\tnull\t2021-11-07T05:00:00.000000Z
-                        PEHN\t49.00510449885239\t2021-11-07T06:00:00.000000Z
+                        PEHN\tnull\t2021-11-07T05:00:00.000000Z
+                        RXGZ\tnull\t2021-11-07T05:00:00.000000Z
+                        VTJW\tnull\t2021-11-07T05:00:00.000000Z
                         \t80.01121139739173\t2021-11-07T06:00:00.000000Z
-                        VTJW\tnull\t2021-11-07T06:00:00.000000Z
-                        RXGZ\tnull\t2021-11-07T06:00:00.000000Z
                         HYRX\tnull\t2021-11-07T06:00:00.000000Z
+                        PEHN\t49.00510449885239\t2021-11-07T06:00:00.000000Z
+                        RXGZ\tnull\t2021-11-07T06:00:00.000000Z
+                        VTJW\tnull\t2021-11-07T06:00:00.000000Z
                         \t92.050039469858\t2021-11-07T07:00:00.000000Z
-                        VTJW\tnull\t2021-11-07T07:00:00.000000Z
-                        RXGZ\tnull\t2021-11-07T07:00:00.000000Z
-                        PEHN\tnull\t2021-11-07T07:00:00.000000Z
                         HYRX\tnull\t2021-11-07T07:00:00.000000Z
+                        PEHN\tnull\t2021-11-07T07:00:00.000000Z
+                        RXGZ\tnull\t2021-11-07T07:00:00.000000Z
+                        VTJW\tnull\t2021-11-07T07:00:00.000000Z
                         \t45.6344569609078\t2021-11-07T08:00:00.000000Z
-                        VTJW\tnull\t2021-11-07T08:00:00.000000Z
-                        RXGZ\tnull\t2021-11-07T08:00:00.000000Z
-                        PEHN\tnull\t2021-11-07T08:00:00.000000Z
                         HYRX\tnull\t2021-11-07T08:00:00.000000Z
+                        PEHN\tnull\t2021-11-07T08:00:00.000000Z
+                        RXGZ\tnull\t2021-11-07T08:00:00.000000Z
+                        VTJW\tnull\t2021-11-07T08:00:00.000000Z
                         \t40.455469747939254\t2021-11-07T09:00:00.000000Z
-                        VTJW\tnull\t2021-11-07T09:00:00.000000Z
-                        RXGZ\tnull\t2021-11-07T09:00:00.000000Z
-                        PEHN\tnull\t2021-11-07T09:00:00.000000Z
                         HYRX\tnull\t2021-11-07T09:00:00.000000Z
+                        PEHN\tnull\t2021-11-07T09:00:00.000000Z
+                        RXGZ\tnull\t2021-11-07T09:00:00.000000Z
+                        VTJW\tnull\t2021-11-07T09:00:00.000000Z
                         """);
     }
 
@@ -19630,7 +21820,7 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
-        assertQuery("select b, sum(a), k from x sample by 1M fill(null) align to calendar")
+        assertQuery("select b, sum(a), k from x sample by 1M fill(null) align to calendar order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -19641,33 +21831,32 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(2200)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .noRandomAccess()
                 .returns("""
                         b\tsum\tk
                         \t752.2523117908589\t2020-01-01T00:00:00.000000Z
-                        VTJW\t177.84974249247676\t2020-01-01T00:00:00.000000Z
-                        RXGZ\t80.49958150707765\t2020-01-01T00:00:00.000000Z
-                        PEHN\t297.9750008612368\t2020-01-01T00:00:00.000000Z
-                        HYRX\t159.16605899292972\t2020-01-01T00:00:00.000000Z
                         CPSW\t12.02416087573498\t2020-01-01T00:00:00.000000Z
-                        CPSW\t3857.95047972562\t2020-02-01T00:00:00.000000Z
+                        HYRX\t159.16605899292972\t2020-01-01T00:00:00.000000Z
+                        PEHN\t297.9750008612368\t2020-01-01T00:00:00.000000Z
+                        RXGZ\t80.49958150707765\t2020-01-01T00:00:00.000000Z
+                        VTJW\t177.84974249247676\t2020-01-01T00:00:00.000000Z
                         \t20982.992943772188\t2020-02-01T00:00:00.000000Z
-                        VTJW\t4052.7570641301963\t2020-02-01T00:00:00.000000Z
+                        CPSW\t3857.95047972562\t2020-02-01T00:00:00.000000Z
                         HYRX\t4024.0173141255395\t2020-02-01T00:00:00.000000Z
-                        RXGZ\t4063.6346983106814\t2020-02-01T00:00:00.000000Z
                         PEHN\t3822.787218703387\t2020-02-01T00:00:00.000000Z
-                        PEHN\t4978.97740950064\t2020-03-01T00:00:00.000000Z
+                        RXGZ\t4063.6346983106814\t2020-02-01T00:00:00.000000Z
+                        VTJW\t4052.7570641301963\t2020-02-01T00:00:00.000000Z
                         \t22044.41664067389\t2020-03-01T00:00:00.000000Z
-                        RXGZ\t3810.211911971742\t2020-03-01T00:00:00.000000Z
                         CPSW\t3600.963491125638\t2020-03-01T00:00:00.000000Z
-                        VTJW\t4217.430402136565\t2020-03-01T00:00:00.000000Z
                         HYRX\t4829.549935728278\t2020-03-01T00:00:00.000000Z
+                        PEHN\t4978.97740950064\t2020-03-01T00:00:00.000000Z
+                        RXGZ\t3810.211911971742\t2020-03-01T00:00:00.000000Z
+                        VTJW\t4217.430402136565\t2020-03-01T00:00:00.000000Z
                         \t12362.897601301143\t2020-04-01T00:00:00.000000Z
-                        PEHN\t2303.0347534138255\t2020-04-01T00:00:00.000000Z
-                        VTJW\t3442.2595700377174\t2020-04-01T00:00:00.000000Z
                         CPSW\t2284.4297223007393\t2020-04-01T00:00:00.000000Z
                         HYRX\t2554.8026818426815\t2020-04-01T00:00:00.000000Z
+                        PEHN\t2303.0347534138255\t2020-04-01T00:00:00.000000Z
                         RXGZ\t2519.8254806241976\t2020-04-01T00:00:00.000000Z
+                        VTJW\t3442.2595700377174\t2020-04-01T00:00:00.000000Z
                         """);
     }
 
@@ -20193,7 +22382,7 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
-        assertQuery("select b, sum(a), k from x sample by 1y fill(null) align to calendar")
+        assertQuery("select b, sum(a), k from x sample by 1y fill(null) align to calendar order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -20204,33 +22393,32 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(30000)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .noRandomAccess()
                 .returns("""
                         b\tsum\tk
                         \t192977.39674906916\t2020-01-01T00:00:00.000000Z
-                        VTJW\t38819.17900889909\t2020-01-01T00:00:00.000000Z
-                        RXGZ\t41231.89396856814\t2020-01-01T00:00:00.000000Z
-                        PEHN\t41154.26693020971\t2020-01-01T00:00:00.000000Z
-                        HYRX\t38585.79005800996\t2020-01-01T00:00:00.000000Z
                         CPSW\t39995.23576507835\t2020-01-01T00:00:00.000000Z
-                        VTJW\t46031.90714575466\t2021-01-01T00:00:00.000000Z
+                        HYRX\t38585.79005800996\t2020-01-01T00:00:00.000000Z
+                        PEHN\t41154.26693020971\t2020-01-01T00:00:00.000000Z
+                        RXGZ\t41231.89396856814\t2020-01-01T00:00:00.000000Z
+                        VTJW\t38819.17900889909\t2020-01-01T00:00:00.000000Z
                         \t230201.98037264214\t2021-01-01T00:00:00.000000Z
-                        HYRX\t45639.52581429897\t2021-01-01T00:00:00.000000Z
                         CPSW\t46157.93033664501\t2021-01-01T00:00:00.000000Z
+                        HYRX\t45639.52581429897\t2021-01-01T00:00:00.000000Z
                         PEHN\t48339.24529983588\t2021-01-01T00:00:00.000000Z
                         RXGZ\t45630.841778811395\t2021-01-01T00:00:00.000000Z
-                        VTJW\t47672.22031275194\t2022-01-01T00:00:00.000000Z
-                        RXGZ\t46381.871992904176\t2022-01-01T00:00:00.000000Z
+                        VTJW\t46031.90714575466\t2021-01-01T00:00:00.000000Z
                         \t232716.0885252789\t2022-01-01T00:00:00.000000Z
+                        CPSW\t44254.55436645622\t2022-01-01T00:00:00.000000Z
                         HYRX\t47593.89994935438\t2022-01-01T00:00:00.000000Z
                         PEHN\t47004.12204168089\t2022-01-01T00:00:00.000000Z
-                        CPSW\t44254.55436645622\t2022-01-01T00:00:00.000000Z
+                        RXGZ\t46381.871992904176\t2022-01-01T00:00:00.000000Z
+                        VTJW\t47672.22031275194\t2022-01-01T00:00:00.000000Z
                         \t92574.9318100312\t2023-01-01T00:00:00.000000Z
+                        CPSW\t18169.52371202805\t2023-01-01T00:00:00.000000Z
                         HYRX\t19887.875742375127\t2023-01-01T00:00:00.000000Z
-                        VTJW\t15913.049745259726\t2023-01-01T00:00:00.000000Z
                         PEHN\t19107.977604407188\t2023-01-01T00:00:00.000000Z
                         RXGZ\t19292.04735492167\t2023-01-01T00:00:00.000000Z
-                        CPSW\t18169.52371202805\t2023-01-01T00:00:00.000000Z
+                        VTJW\t15913.049745259726\t2023-01-01T00:00:00.000000Z
                         """);
     }
 
@@ -20239,7 +22427,7 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
-        assertQuery("select b, sum(a), k from x sample by 3h fill(prev)")
+        assertQuery("select b, sum(a), k from x sample by 3h fill(prev) order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -20250,7 +22438,6 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .noRandomAccess()
                 .mutateWith("insert into x select * from (" +
                         "select" +
                         " rnd_double(0)*100 a," +
@@ -20262,126 +22449,126 @@ public class SampleByTest extends AbstractCairoTest {
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
-                        PEHN\tnull\t1970-01-03T00:00:00.000000Z
                         HYRX\tnull\t1970-01-03T00:00:00.000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        PEHN\tnull\t1970-01-03T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000Z
                         HYRX\tnull\t1970-01-03T03:00:00.000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000Z
+                        \t57.93466326862211\t1970-01-03T06:00:00.000000Z
                         HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
                         PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
-                        \t57.93466326862211\t1970-01-03T06:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T06:00:00.000000Z
                         RXGZ\t23.90529010846525\t1970-01-03T06:00:00.000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T06:00:00.000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
                         PEHN\t81.46807944500559\t1970-01-03T09:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T12:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T15:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T18:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T18:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T18:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T18:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T18:00:00.000000Z
                         """, """
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
-                        PEHN\tnull\t1970-01-03T00:00:00.000000Z
                         HYRX\tnull\t1970-01-03T00:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T00:00:00.000000Z
                         KGHV\tnull\t1970-01-03T00:00:00.000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        PEHN\tnull\t1970-01-03T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T00:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000Z
                         HYRX\tnull\t1970-01-03T03:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T03:00:00.000000Z
                         KGHV\tnull\t1970-01-03T03:00:00.000000Z
-                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T03:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000Z
                         \t57.93466326862211\t1970-01-03T06:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T06:00:00.000000Z
+                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
+                        KGHV\tnull\t1970-01-03T06:00:00.000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
                         RXGZ\t23.90529010846525\t1970-01-03T06:00:00.000000Z
                         UVSD\tnull\t1970-01-03T06:00:00.000000Z
-                        KGHV\tnull\t1970-01-03T06:00:00.000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T06:00:00.000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T09:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T09:00:00.000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
                         KGHV\tnull\t1970-01-03T09:00:00.000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T09:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T09:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T12:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T12:00:00.000000Z
                         KGHV\tnull\t1970-01-03T12:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T12:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T15:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T15:00:00.000000Z
                         KGHV\tnull\t1970-01-03T15:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T15:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T18:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T18:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T18:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T18:00:00.000000Z
                         KGHV\tnull\t1970-01-03T18:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T18:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T18:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T18:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T21:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T21:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T21:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T21:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T21:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T21:00:00.000000Z
                         KGHV\tnull\t1970-01-03T21:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T21:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T21:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T21:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T21:00:00.000000Z
                         \t86.08992670884706\t1970-01-04T00:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T00:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T00:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-04T00:00:00.000000Z
-                        UVSD\tnull\t1970-01-04T00:00:00.000000Z
                         KGHV\tnull\t1970-01-04T00:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T00:00:00.000000Z
+                        UVSD\tnull\t1970-01-04T00:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T00:00:00.000000Z
                         \t54.49155021518948\t1970-01-04T03:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T03:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T03:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T03:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-04T03:00:00.000000Z
-                        UVSD\tnull\t1970-01-04T03:00:00.000000Z
                         KGHV\tnull\t1970-01-04T03:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T03:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T03:00:00.000000Z
+                        UVSD\tnull\t1970-01-04T03:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T03:00:00.000000Z
                         \t135.835983782176\t1970-01-04T06:00:00.000000Z
-                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T06:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T06:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T06:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-04T06:00:00.000000Z
                         KGHV\tnull\t1970-01-04T06:00:00.000000Z
-                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T06:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T06:00:00.000000Z
+                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T06:00:00.000000Z
                         \t135.835983782176\t1970-01-04T09:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T09:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T09:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T09:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-04T09:00:00.000000Z
+                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T09:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T09:00:00.000000Z
                         UVSD\t49.42890511958454\t1970-01-04T09:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T09:00:00.000000Z
                         """);
     }
 
@@ -20390,7 +22577,7 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
-        assertQuery("select b, sum(a), k from x sample by 3h fill(prev) align to calendar")
+        assertQuery("select b, sum(a), k from x sample by 3h fill(prev) align to calendar order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -20401,7 +22588,6 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .noRandomAccess()
                 .mutateWith("insert into x select * from (" +
                         "select" +
                         " rnd_double(0)*100 a," +
@@ -20413,114 +22599,114 @@ public class SampleByTest extends AbstractCairoTest {
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T00:00:00.000000Z
                         HYRX\tnull\t1970-01-03T00:00:00.000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000Z
                         HYRX\t97.71103146051203\t1970-01-03T03:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000Z
                         PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000Z
                         \t57.93466326862211\t1970-01-03T06:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T06:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T06:00:00.000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
                         RXGZ\t23.90529010846525\t1970-01-03T06:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T06:00:00.000000Z
                         \t79.90616289736545\t1970-01-03T09:00:00.000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T09:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T09:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
                         \t269.56323940450045\t1970-01-03T12:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T12:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T12:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T12:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T15:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T15:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000Z
                         """, """
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T00:00:00.000000Z
                         HYRX\tnull\t1970-01-03T00:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T00:00:00.000000Z
                         KGHV\tnull\t1970-01-03T00:00:00.000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T00:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000Z
                         HYRX\t97.71103146051203\t1970-01-03T03:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T03:00:00.000000Z
                         KGHV\tnull\t1970-01-03T03:00:00.000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T03:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T03:00:00.000000Z
                         \t57.93466326862211\t1970-01-03T06:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T06:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T06:00:00.000000Z
+                        KGHV\tnull\t1970-01-03T06:00:00.000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
                         RXGZ\t23.90529010846525\t1970-01-03T06:00:00.000000Z
                         UVSD\tnull\t1970-01-03T06:00:00.000000Z
-                        KGHV\tnull\t1970-01-03T06:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T06:00:00.000000Z
                         \t79.90616289736545\t1970-01-03T09:00:00.000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T09:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T09:00:00.000000Z
                         KGHV\tnull\t1970-01-03T09:00:00.000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T09:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T09:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
                         \t269.56323940450045\t1970-01-03T12:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T12:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T12:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T12:00:00.000000Z
                         KGHV\tnull\t1970-01-03T12:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T12:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T12:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T12:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T15:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T15:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T15:00:00.000000Z
                         KGHV\tnull\t1970-01-03T15:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T15:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T15:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T18:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T18:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T18:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T18:00:00.000000Z
                         KGHV\tnull\t1970-01-03T18:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T18:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T18:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T18:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T21:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T21:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T21:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T21:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-03T21:00:00.000000Z
-                        UVSD\tnull\t1970-01-03T21:00:00.000000Z
                         KGHV\tnull\t1970-01-03T21:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T21:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T21:00:00.000000Z
+                        UVSD\tnull\t1970-01-03T21:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T21:00:00.000000Z
                         \t86.08992670884706\t1970-01-04T00:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T00:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T00:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-04T00:00:00.000000Z
-                        UVSD\tnull\t1970-01-04T00:00:00.000000Z
                         KGHV\tnull\t1970-01-04T00:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T00:00:00.000000Z
+                        UVSD\tnull\t1970-01-04T00:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T00:00:00.000000Z
                         \t131.41536915856756\t1970-01-04T03:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T03:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T03:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T03:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-04T03:00:00.000000Z
-                        UVSD\tnull\t1970-01-04T03:00:00.000000Z
                         KGHV\tnull\t1970-01-04T03:00:00.000000Z
-                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T03:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T03:00:00.000000Z
+                        UVSD\tnull\t1970-01-04T03:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T03:00:00.000000Z
                         \t58.912164838797885\t1970-01-04T06:00:00.000000Z
-                        KGHV\t67.52509547112409\t1970-01-04T06:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-04T06:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-04T06:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-04T06:00:00.000000Z
                         HYRX\t12.026122412833129\t1970-01-04T06:00:00.000000Z
+                        KGHV\t67.52509547112409\t1970-01-04T06:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-04T06:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-04T06:00:00.000000Z
+                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-04T06:00:00.000000Z
                         """);
     }
 
@@ -20529,7 +22715,7 @@ public class SampleByTest extends AbstractCairoTest {
         // EST timezone has clock go back on 7 Nov. From -4 UTC to -5 UTC
         // at 6am UTC EST time is 2am (DTS), when clock goes back 7am also becomes 2am UTC
         // hence 6am UTC is duplicate timestamp and is expected to be compounded
-        assertQuery("select b, s, to_timezone(k, 'EST') k from (select b, sum(a) s, k from x sample by 1h fill(prev) align to calendar time zone 'EST')")
+        assertQuery("select b, s, to_timezone(k, 'EST') k from (select b, sum(a) s, k from x sample by 1h fill(prev) align to calendar time zone 'EST' order by k, b)")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -20539,94 +22725,93 @@ public class SampleByTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
-                .noRandomAccess()
                 .returns("""
                         b\ts\tk
                         \t11.427984775756228\t2021-11-06T18:00:00.000000Z
-                        VTJW\tnull\t2021-11-06T18:00:00.000000Z
-                        RXGZ\tnull\t2021-11-06T18:00:00.000000Z
-                        PEHN\tnull\t2021-11-06T18:00:00.000000Z
                         HYRX\tnull\t2021-11-06T18:00:00.000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T19:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T19:00:00.000000Z
+                        PEHN\tnull\t2021-11-06T18:00:00.000000Z
+                        RXGZ\tnull\t2021-11-06T18:00:00.000000Z
+                        VTJW\tnull\t2021-11-06T18:00:00.000000Z
                         \t11.427984775756228\t2021-11-06T19:00:00.000000Z
-                        PEHN\tnull\t2021-11-06T19:00:00.000000Z
                         HYRX\tnull\t2021-11-06T19:00:00.000000Z
-                        PEHN\t70.94360487171201\t2021-11-06T20:00:00.000000Z
+                        PEHN\tnull\t2021-11-06T19:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T19:00:00.000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T19:00:00.000000Z
                         \t11.427984775756228\t2021-11-06T20:00:00.000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T20:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T20:00:00.000000Z
                         HYRX\tnull\t2021-11-06T20:00:00.000000Z
+                        PEHN\t70.94360487171201\t2021-11-06T20:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T20:00:00.000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T20:00:00.000000Z
                         \t87.99634725391621\t2021-11-06T21:00:00.000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T21:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T21:00:00.000000Z
-                        PEHN\t70.94360487171201\t2021-11-06T21:00:00.000000Z
                         HYRX\tnull\t2021-11-06T21:00:00.000000Z
+                        PEHN\t70.94360487171201\t2021-11-06T21:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T21:00:00.000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T21:00:00.000000Z
                         \t32.881769076795045\t2021-11-06T22:00:00.000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T22:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T22:00:00.000000Z
-                        PEHN\t70.94360487171201\t2021-11-06T22:00:00.000000Z
                         HYRX\tnull\t2021-11-06T22:00:00.000000Z
-                        HYRX\t97.71103146051203\t2021-11-06T23:00:00.000000Z
+                        PEHN\t70.94360487171201\t2021-11-06T22:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T22:00:00.000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T22:00:00.000000Z
                         \t32.881769076795045\t2021-11-06T23:00:00.000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T23:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T23:00:00.000000Z
+                        HYRX\t97.71103146051203\t2021-11-06T23:00:00.000000Z
                         PEHN\t70.94360487171201\t2021-11-06T23:00:00.000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T23:00:00.000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T23:00:00.000000Z
                         \t32.881769076795045\t2021-11-07T00:00:00.000000Z
-                        VTJW\t42.17768841969397\t2021-11-07T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T00:00:00.000000Z
                         HYRX\t97.71103146051203\t2021-11-07T00:00:00.000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T00:00:00.000000Z
+                        VTJW\t42.17768841969397\t2021-11-07T00:00:00.000000Z
                         \t57.93466326862211\t2021-11-07T01:00:00.000000Z
                         HYRX\t12.026122412833129\t2021-11-07T01:00:00.000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T01:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T01:00:00.000000Z
                         VTJW\t42.17768841969397\t2021-11-07T01:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T01:00:00.000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T01:00:00.000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T01:00:00.000000Z
                         \t57.93466326862211\t2021-11-07T01:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T01:00:00.000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T01:00:00.000000Z
                         HYRX\t12.026122412833129\t2021-11-07T01:00:00.000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T01:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T01:00:00.000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T01:00:00.000000Z
                         \t26.922103479744898\t2021-11-07T02:00:00.000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T02:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T02:00:00.000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T02:00:00.000000Z
                         HYRX\t12.026122412833129\t2021-11-07T02:00:00.000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T02:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T02:00:00.000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T02:00:00.000000Z
                         \t52.98405941762054\t2021-11-07T03:00:00.000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T03:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T03:00:00.000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T03:00:00.000000Z
                         HYRX\t12.026122412833129\t2021-11-07T03:00:00.000000Z
-                        PEHN\t84.45258177211063\t2021-11-07T04:00:00.000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T03:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T03:00:00.000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T03:00:00.000000Z
                         \t52.98405941762054\t2021-11-07T04:00:00.000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T04:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T04:00:00.000000Z
                         HYRX\t12.026122412833129\t2021-11-07T04:00:00.000000Z
+                        PEHN\t84.45258177211063\t2021-11-07T04:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T04:00:00.000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T04:00:00.000000Z
                         \t97.5019885372507\t2021-11-07T05:00:00.000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T05:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T05:00:00.000000Z
-                        PEHN\t84.45258177211063\t2021-11-07T05:00:00.000000Z
                         HYRX\t12.026122412833129\t2021-11-07T05:00:00.000000Z
-                        PEHN\t49.00510449885239\t2021-11-07T06:00:00.000000Z
+                        PEHN\t84.45258177211063\t2021-11-07T05:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T05:00:00.000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T05:00:00.000000Z
                         \t80.01121139739173\t2021-11-07T06:00:00.000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T06:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T06:00:00.000000Z
                         HYRX\t12.026122412833129\t2021-11-07T06:00:00.000000Z
+                        PEHN\t49.00510449885239\t2021-11-07T06:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T06:00:00.000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T06:00:00.000000Z
                         \t92.050039469858\t2021-11-07T07:00:00.000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T07:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T07:00:00.000000Z
-                        PEHN\t49.00510449885239\t2021-11-07T07:00:00.000000Z
                         HYRX\t12.026122412833129\t2021-11-07T07:00:00.000000Z
+                        PEHN\t49.00510449885239\t2021-11-07T07:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T07:00:00.000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T07:00:00.000000Z
                         \t45.6344569609078\t2021-11-07T08:00:00.000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T08:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T08:00:00.000000Z
-                        PEHN\t49.00510449885239\t2021-11-07T08:00:00.000000Z
                         HYRX\t12.026122412833129\t2021-11-07T08:00:00.000000Z
+                        PEHN\t49.00510449885239\t2021-11-07T08:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T08:00:00.000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T08:00:00.000000Z
                         \t40.455469747939254\t2021-11-07T09:00:00.000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T09:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-07T09:00:00.000000Z
-                        PEHN\t49.00510449885239\t2021-11-07T09:00:00.000000Z
                         HYRX\t12.026122412833129\t2021-11-07T09:00:00.000000Z
+                        PEHN\t49.00510449885239\t2021-11-07T09:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-07T09:00:00.000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T09:00:00.000000Z
                         """);
     }
 
@@ -20687,7 +22872,7 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
-        assertQuery("select b, b, b, sum(a), k from x sample by 3h fill(prev)")
+        assertQuery("select b, b, b, sum(a), k from x sample by 3h fill(prev) order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -20698,7 +22883,6 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .noRandomAccess()
                 .mutateWith("insert into x select * from (" +
                         "select" +
                         " rnd_double(0)*100 a," +
@@ -20710,126 +22894,126 @@ public class SampleByTest extends AbstractCairoTest {
                 .returns("""
                         b\tb1\tb2\tsum\tk
                         \t\t\t11.427984775756228\t1970-01-03T00:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\tnull\t1970-01-03T00:00:00.000000Z
                         HYRX\tHYRX\tHYRX\tnull\t1970-01-03T00:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\tnull\t1970-01-03T00:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
                         \t\t\t120.87811633071126\t1970-01-03T03:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T03:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000Z
                         HYRX\tHYRX\tHYRX\tnull\t1970-01-03T03:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T03:00:00.000000Z
+                        \t\t\t57.93466326862211\t1970-01-03T06:00:00.000000Z
                         HYRX\tHYRX\tHYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
                         PEHN\tPEHN\tPEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
-                        \t\t\t57.93466326862211\t1970-01-03T06:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T06:00:00.000000Z
                         RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T06:00:00.000000Z
-                        HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T06:00:00.000000Z
                         \t\t\t26.922103479744898\t1970-01-03T09:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000Z
+                        HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
                         PEHN\tPEHN\tPEHN\t81.46807944500559\t1970-01-03T09:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
                         \t\t\t150.48604795487125\t1970-01-03T12:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T12:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T12:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T12:00:00.000000Z
                         \t\t\t172.06125086724973\t1970-01-03T15:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T15:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T15:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T15:00:00.000000Z
                         \t\t\t86.08992670884706\t1970-01-03T18:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T18:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T18:00:00.000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T18:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T18:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T18:00:00.000000Z
                         """, """
                         b\tb1\tb2\tsum\tk
                         \t\t\t11.427984775756228\t1970-01-03T00:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\tnull\t1970-01-03T00:00:00.000000Z
                         HYRX\tHYRX\tHYRX\tnull\t1970-01-03T00:00:00.000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T00:00:00.000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T00:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\tnull\t1970-01-03T00:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T00:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
                         \t\t\t120.87811633071126\t1970-01-03T03:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T03:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000Z
                         HYRX\tHYRX\tHYRX\tnull\t1970-01-03T03:00:00.000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T03:00:00.000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T03:00:00.000000Z
-                        HYRX\tHYRX\tHYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T03:00:00.000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T03:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T03:00:00.000000Z
                         \t\t\t57.93466326862211\t1970-01-03T06:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T06:00:00.000000Z
+                        HYRX\tHYRX\tHYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
+                        KGHV\tKGHV\tKGHV\tnull\t1970-01-03T06:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
                         RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T06:00:00.000000Z
                         UVSD\tUVSD\tUVSD\tnull\t1970-01-03T06:00:00.000000Z
-                        KGHV\tKGHV\tKGHV\tnull\t1970-01-03T06:00:00.000000Z
-                        HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t42.17768841969397\t1970-01-03T06:00:00.000000Z
                         \t\t\t26.922103479744898\t1970-01-03T09:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t81.46807944500559\t1970-01-03T09:00:00.000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T09:00:00.000000Z
+                        HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T09:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t81.46807944500559\t1970-01-03T09:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T09:00:00.000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T09:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
                         \t\t\t150.48604795487125\t1970-01-03T12:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T12:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T12:00:00.000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T12:00:00.000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T12:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T12:00:00.000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T12:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T12:00:00.000000Z
                         \t\t\t172.06125086724973\t1970-01-03T15:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T15:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T15:00:00.000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T15:00:00.000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T15:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T15:00:00.000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T15:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T15:00:00.000000Z
                         \t\t\t86.08992670884706\t1970-01-03T18:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T18:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T18:00:00.000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T18:00:00.000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T18:00:00.000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T18:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T18:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T18:00:00.000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T18:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T18:00:00.000000Z
                         \t\t\t86.08992670884706\t1970-01-03T21:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T21:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T21:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T21:00:00.000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-03T21:00:00.000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T21:00:00.000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-03T21:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-03T21:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-03T21:00:00.000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-03T21:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-03T21:00:00.000000Z
                         \t\t\t86.08992670884706\t1970-01-04T00:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T00:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T00:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T00:00:00.000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-04T00:00:00.000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-04T00:00:00.000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-04T00:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T00:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T00:00:00.000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-04T00:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T00:00:00.000000Z
                         \t\t\t54.49155021518948\t1970-01-04T03:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T03:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T03:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T03:00:00.000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-04T03:00:00.000000Z
-                        UVSD\tUVSD\tUVSD\tnull\t1970-01-04T03:00:00.000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-04T03:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T03:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T03:00:00.000000Z
+                        UVSD\tUVSD\tUVSD\tnull\t1970-01-04T03:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T03:00:00.000000Z
                         \t\t\t135.835983782176\t1970-01-04T06:00:00.000000Z
-                        UVSD\tUVSD\tUVSD\t49.42890511958454\t1970-01-04T06:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T06:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T06:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T06:00:00.000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-04T06:00:00.000000Z
                         KGHV\tKGHV\tKGHV\tnull\t1970-01-04T06:00:00.000000Z
-                        KGHV\tKGHV\tKGHV\t67.52509547112409\t1970-01-04T09:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T06:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T06:00:00.000000Z
+                        UVSD\tUVSD\tUVSD\t49.42890511958454\t1970-01-04T06:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T06:00:00.000000Z
                         \t\t\t135.835983782176\t1970-01-04T09:00:00.000000Z
-                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T09:00:00.000000Z
-                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T09:00:00.000000Z
-                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T09:00:00.000000Z
                         HYRX\tHYRX\tHYRX\t12.026122412833129\t1970-01-04T09:00:00.000000Z
+                        KGHV\tKGHV\tKGHV\t67.52509547112409\t1970-01-04T09:00:00.000000Z
+                        PEHN\tPEHN\tPEHN\t49.00510449885239\t1970-01-04T09:00:00.000000Z
+                        RXGZ\tRXGZ\tRXGZ\t23.90529010846525\t1970-01-04T09:00:00.000000Z
                         UVSD\tUVSD\tUVSD\t49.42890511958454\t1970-01-04T09:00:00.000000Z
+                        VTJW\tVTJW\tVTJW\t48.820511018586934\t1970-01-04T09:00:00.000000Z
                         """);
     }
 
@@ -21194,7 +23378,7 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
-        assertQuery("select b, sum(a) from x sample by 3h fill(prev)")
+        assertQuery("select b, sum(a) from x sample by 3h fill(prev) order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -21204,7 +23388,6 @@ public class SampleByTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
-                .noRandomAccess()
                 .mutateWith("insert into x select * from (" +
                         "select" +
                         " rnd_double(0)*100 a," +
@@ -21216,126 +23399,126 @@ public class SampleByTest extends AbstractCairoTest {
                 .returns("""
                         b\tsum
                         \t11.427984775756228
-                        VTJW\t42.17768841969397
-                        RXGZ\t23.90529010846525
+                        HYRX\tnull
                         PEHN\tnull
+                        RXGZ\t23.90529010846525
+                        VTJW\t42.17768841969397
+                        \t120.87811633071126
                         HYRX\tnull
                         PEHN\t70.94360487171201
-                        \t120.87811633071126
-                        VTJW\t42.17768841969397
                         RXGZ\t23.90529010846525
-                        HYRX\tnull
+                        VTJW\t42.17768841969397
+                        \t57.93466326862211
                         HYRX\t97.71103146051203
                         PEHN\t81.46807944500559
-                        \t57.93466326862211
+                        RXGZ\t23.90529010846525
                         VTJW\t42.17768841969397
-                        RXGZ\t23.90529010846525
-                        HYRX\t12.026122412833129
-                        VTJW\t48.820511018586934
                         \t26.922103479744898
-                        RXGZ\t23.90529010846525
+                        HYRX\t12.026122412833129
                         PEHN\t81.46807944500559
+                        RXGZ\t23.90529010846525
+                        VTJW\t48.820511018586934
                         \t150.48604795487125
+                        HYRX\t12.026122412833129
                         PEHN\t84.45258177211063
-                        VTJW\t48.820511018586934
                         RXGZ\t23.90529010846525
-                        HYRX\t12.026122412833129
-                        PEHN\t49.00510449885239
+                        VTJW\t48.820511018586934
                         \t172.06125086724973
-                        VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
                         HYRX\t12.026122412833129
-                        \t86.08992670884706
-                        VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
                         PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
+                        VTJW\t48.820511018586934
+                        \t86.08992670884706
                         HYRX\t12.026122412833129
+                        PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
+                        VTJW\t48.820511018586934
                         """, """
                         b\tsum
                         \t11.427984775756228
-                        VTJW\t42.17768841969397
-                        RXGZ\t23.90529010846525
-                        PEHN\tnull
                         HYRX\tnull
+                        KGHV\tnull
+                        PEHN\tnull
+                        RXGZ\t23.90529010846525
                         UVSD\tnull
+                        VTJW\t42.17768841969397
+                        \t120.87811633071126
+                        HYRX\tnull
                         KGHV\tnull
                         PEHN\t70.94360487171201
-                        \t120.87811633071126
-                        VTJW\t42.17768841969397
                         RXGZ\t23.90529010846525
-                        HYRX\tnull
                         UVSD\tnull
-                        KGHV\tnull
-                        HYRX\t97.71103146051203
-                        PEHN\t81.46807944500559
+                        VTJW\t42.17768841969397
                         \t57.93466326862211
-                        VTJW\t42.17768841969397
-                        RXGZ\t23.90529010846525
-                        UVSD\tnull
+                        HYRX\t97.71103146051203
                         KGHV\tnull
-                        HYRX\t12.026122412833129
-                        VTJW\t48.820511018586934
-                        \t26.922103479744898
-                        RXGZ\t23.90529010846525
                         PEHN\t81.46807944500559
+                        RXGZ\t23.90529010846525
                         UVSD\tnull
+                        VTJW\t42.17768841969397
+                        \t26.922103479744898
+                        HYRX\t12.026122412833129
                         KGHV\tnull
+                        PEHN\t81.46807944500559
+                        RXGZ\t23.90529010846525
+                        UVSD\tnull
+                        VTJW\t48.820511018586934
                         \t150.48604795487125
+                        HYRX\t12.026122412833129
+                        KGHV\tnull
                         PEHN\t84.45258177211063
-                        VTJW\t48.820511018586934
                         RXGZ\t23.90529010846525
-                        HYRX\t12.026122412833129
                         UVSD\tnull
-                        KGHV\tnull
-                        PEHN\t49.00510449885239
+                        VTJW\t48.820511018586934
                         \t172.06125086724973
-                        VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
                         HYRX\t12.026122412833129
-                        UVSD\tnull
                         KGHV\tnull
-                        \t86.08992670884706
-                        VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
                         PEHN\t49.00510449885239
-                        HYRX\t12.026122412833129
-                        UVSD\tnull
-                        KGHV\tnull
-                        \t86.08992670884706
-                        VTJW\t48.820511018586934
                         RXGZ\t23.90529010846525
-                        PEHN\t49.00510449885239
-                        HYRX\t12.026122412833129
                         UVSD\tnull
-                        KGHV\tnull
-                        \t86.08992670884706
                         VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
-                        PEHN\t49.00510449885239
+                        \t86.08992670884706
                         HYRX\t12.026122412833129
-                        UVSD\tnull
                         KGHV\tnull
+                        PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
+                        UVSD\tnull
+                        VTJW\t48.820511018586934
+                        \t86.08992670884706
+                        HYRX\t12.026122412833129
+                        KGHV\tnull
+                        PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
+                        UVSD\tnull
+                        VTJW\t48.820511018586934
+                        \t86.08992670884706
+                        HYRX\t12.026122412833129
+                        KGHV\tnull
+                        PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
+                        UVSD\tnull
+                        VTJW\t48.820511018586934
                         \t54.49155021518948
-                        VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
-                        PEHN\t49.00510449885239
                         HYRX\t12.026122412833129
+                        KGHV\tnull
+                        PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
                         UVSD\tnull
-                        KGHV\tnull
-                        \t135.835983782176
-                        UVSD\t49.42890511958454
                         VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
-                        PEHN\t49.00510449885239
+                        \t135.835983782176
                         HYRX\t12.026122412833129
                         KGHV\tnull
+                        PEHN\t49.00510449885239
+                        RXGZ\t23.90529010846525
+                        UVSD\t49.42890511958454
+                        VTJW\t48.820511018586934
+                        \t135.835983782176
+                        HYRX\t12.026122412833129
                         KGHV\t67.52509547112409
-                        \t135.835983782176
-                        VTJW\t48.820511018586934
-                        RXGZ\t23.90529010846525
                         PEHN\t49.00510449885239
-                        HYRX\t12.026122412833129
+                        RXGZ\t23.90529010846525
                         UVSD\t49.42890511958454
+                        VTJW\t48.820511018586934
                         """);
     }
 
@@ -22331,7 +24514,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .ddl(FILL_PREV_FROM_DDL, FILL_PREV_FROM_INSERT)
                 .timestamp("ts")
                 .noRandomAccess()
-                .withPlanContaining("Sample By\n  fill: prev\n")
+                .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n")
                 .returns("""
                         ts\tc\tsp\tfq\tll\tcd
                         2021-10-30T19:45:00.000000Z\tnull\tnull\tnull\tnull\tnull
@@ -22395,6 +24578,38 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleFillPrevNotKeyedFromBeforeFirstRowLinear() throws Exception {
+        // A fill list with LINEAR runs on the FILL(value) cursor. Before the first row, its PREV columns show NULL,
+        // as the PREV columns of the other fill cursors do; the LINEAR column has no bucket to interpolate from and
+        // shows NULL too.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v DOUBLE, l LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2021-01-01T02:10:00.000000Z', 1.0, 10),
+                        ('2021-01-01T04:20:00.000000Z', 3.0, 30)
+                    """);
+            assertQuery("""
+                    SELECT ts, first(v) fv, last(l) ll, max(v) mv, count() c, sum(l) sl
+                    FROM (SELECT * FROM t WHERE v > 0)
+                    SAMPLE BY 1h FROM '2021-01-01' FILL(PREV, PREV, LINEAR, NULL, 0)
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("Sample By\n", "fill: value\n")
+                    .returns("""
+                            ts\tfv\tll\tmv\tc\tsl
+                            2021-01-01T00:00:00.000000Z\tnull\tnull\tnull\tnull\t0
+                            2021-01-01T01:00:00.000000Z\tnull\tnull\tnull\tnull\t0
+                            2021-01-01T02:00:00.000000Z\t1.0\t10\t1.0\t1\t10
+                            2021-01-01T03:00:00.000000Z\t1.0\t10\t2.0\tnull\t0
+                            2021-01-01T04:00:00.000000Z\t3.0\t30\t3.0\t1\t30
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleFillPrevNotKeyedFromBeforeFirstRowVarchar() throws Exception {
         // The statement from GitHub issue #7742, over the rows of
         // testSampleFillPrevNotKeyedFromBeforeFirstRow. For the bucket at 20:30, last(s) used to read a
@@ -22411,7 +24626,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .ddl(FILL_PREV_FROM_DDL, FILL_PREV_FROM_INSERT)
                 .timestamp("ts")
                 .noRandomAccess()
-                .withPlanContaining("Sample By\n  fill: prev\n")
+                .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n")
                 .returns("""
                         ts\tls\tc
                         2021-10-30T19:45:00.000000Z\t\tnull
@@ -22534,7 +24749,7 @@ public class SampleByTest extends AbstractCairoTest {
                 )
                 .timestamp("ts")
                 .noRandomAccess()
-                .withPlanContaining("Sample By\n  fill: prev\n")
+                .withPlanContaining("Sample By Fill\n", "fill: prev\n", "Sample By\n")
                 .returns("""
                         ts\ts
                         2024-01-01T05:00:00.000000Z\t1.0
@@ -22610,7 +24825,7 @@ public class SampleByTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
 
-        assertQuery("select b, sum(a), k from x sample by 3h fill(20.56)")
+        assertQuery("select b, sum(a), k from x sample by 3h fill(20.56) order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -22621,7 +24836,6 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .noRandomAccess()
                 .mutateWith("insert into x select * from (" +
                         "select" +
                         " rnd_double(0)*100 a," +
@@ -22633,126 +24847,126 @@ public class SampleByTest extends AbstractCairoTest {
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
-                        PEHN\t20.56\t1970-01-03T00:00:00.000000Z
                         HYRX\t20.56\t1970-01-03T00:00:00.000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        PEHN\t20.56\t1970-01-03T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000Z
-                        VTJW\t20.56\t1970-01-03T03:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-03T03:00:00.000000Z
                         HYRX\t20.56\t1970-01-03T03:00:00.000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-03T03:00:00.000000Z
+                        VTJW\t20.56\t1970-01-03T03:00:00.000000Z
+                        \t57.93466326862211\t1970-01-03T06:00:00.000000Z
                         HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
                         PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
-                        \t57.93466326862211\t1970-01-03T06:00:00.000000Z
-                        VTJW\t20.56\t1970-01-03T06:00:00.000000Z
                         RXGZ\t20.56\t1970-01-03T06:00:00.000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
+                        VTJW\t20.56\t1970-01-03T06:00:00.000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-03T09:00:00.000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
                         PEHN\t20.56\t1970-01-03T09:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-03T09:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
-                        VTJW\t20.56\t1970-01-03T12:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-03T12:00:00.000000Z
                         HYRX\t20.56\t1970-01-03T12:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-03T12:00:00.000000Z
+                        VTJW\t20.56\t1970-01-03T12:00:00.000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000Z
-                        VTJW\t20.56\t1970-01-03T15:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-03T15:00:00.000000Z
                         HYRX\t20.56\t1970-01-03T15:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-03T15:00:00.000000Z
+                        VTJW\t20.56\t1970-01-03T15:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000Z
-                        VTJW\t20.56\t1970-01-03T18:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-03T18:00:00.000000Z
-                        PEHN\t20.56\t1970-01-03T18:00:00.000000Z
                         HYRX\t20.56\t1970-01-03T18:00:00.000000Z
+                        PEHN\t20.56\t1970-01-03T18:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-03T18:00:00.000000Z
+                        VTJW\t20.56\t1970-01-03T18:00:00.000000Z
                         """, """
                         b\tsum\tk
                         \t11.427984775756228\t1970-01-03T00:00:00.000000Z
-                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
-                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
-                        PEHN\t20.56\t1970-01-03T00:00:00.000000Z
                         HYRX\t20.56\t1970-01-03T00:00:00.000000Z
-                        UVSD\t20.56\t1970-01-03T00:00:00.000000Z
                         KGHV\t20.56\t1970-01-03T00:00:00.000000Z
-                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        PEHN\t20.56\t1970-01-03T00:00:00.000000Z
+                        RXGZ\t23.90529010846525\t1970-01-03T00:00:00.000000Z
+                        UVSD\t20.56\t1970-01-03T00:00:00.000000Z
+                        VTJW\t42.17768841969397\t1970-01-03T00:00:00.000000Z
                         \t120.87811633071126\t1970-01-03T03:00:00.000000Z
-                        VTJW\t20.56\t1970-01-03T03:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-03T03:00:00.000000Z
                         HYRX\t20.56\t1970-01-03T03:00:00.000000Z
-                        UVSD\t20.56\t1970-01-03T03:00:00.000000Z
                         KGHV\t20.56\t1970-01-03T03:00:00.000000Z
-                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
-                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
+                        PEHN\t70.94360487171201\t1970-01-03T03:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-03T03:00:00.000000Z
+                        UVSD\t20.56\t1970-01-03T03:00:00.000000Z
+                        VTJW\t20.56\t1970-01-03T03:00:00.000000Z
                         \t57.93466326862211\t1970-01-03T06:00:00.000000Z
-                        VTJW\t20.56\t1970-01-03T06:00:00.000000Z
+                        HYRX\t97.71103146051203\t1970-01-03T06:00:00.000000Z
+                        KGHV\t20.56\t1970-01-03T06:00:00.000000Z
+                        PEHN\t81.46807944500559\t1970-01-03T06:00:00.000000Z
                         RXGZ\t20.56\t1970-01-03T06:00:00.000000Z
                         UVSD\t20.56\t1970-01-03T06:00:00.000000Z
-                        KGHV\t20.56\t1970-01-03T06:00:00.000000Z
-                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
-                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
+                        VTJW\t20.56\t1970-01-03T06:00:00.000000Z
                         \t26.922103479744898\t1970-01-03T09:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-03T09:00:00.000000Z
-                        PEHN\t20.56\t1970-01-03T09:00:00.000000Z
-                        UVSD\t20.56\t1970-01-03T09:00:00.000000Z
+                        HYRX\t12.026122412833129\t1970-01-03T09:00:00.000000Z
                         KGHV\t20.56\t1970-01-03T09:00:00.000000Z
+                        PEHN\t20.56\t1970-01-03T09:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-03T09:00:00.000000Z
+                        UVSD\t20.56\t1970-01-03T09:00:00.000000Z
+                        VTJW\t48.820511018586934\t1970-01-03T09:00:00.000000Z
                         \t150.48604795487125\t1970-01-03T12:00:00.000000Z
-                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
-                        VTJW\t20.56\t1970-01-03T12:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-03T12:00:00.000000Z
                         HYRX\t20.56\t1970-01-03T12:00:00.000000Z
-                        UVSD\t20.56\t1970-01-03T12:00:00.000000Z
                         KGHV\t20.56\t1970-01-03T12:00:00.000000Z
-                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        PEHN\t84.45258177211063\t1970-01-03T12:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-03T12:00:00.000000Z
+                        UVSD\t20.56\t1970-01-03T12:00:00.000000Z
+                        VTJW\t20.56\t1970-01-03T12:00:00.000000Z
                         \t172.06125086724973\t1970-01-03T15:00:00.000000Z
-                        VTJW\t20.56\t1970-01-03T15:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-03T15:00:00.000000Z
                         HYRX\t20.56\t1970-01-03T15:00:00.000000Z
-                        UVSD\t20.56\t1970-01-03T15:00:00.000000Z
                         KGHV\t20.56\t1970-01-03T15:00:00.000000Z
+                        PEHN\t49.00510449885239\t1970-01-03T15:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-03T15:00:00.000000Z
+                        UVSD\t20.56\t1970-01-03T15:00:00.000000Z
+                        VTJW\t20.56\t1970-01-03T15:00:00.000000Z
                         \t86.08992670884706\t1970-01-03T18:00:00.000000Z
-                        VTJW\t20.56\t1970-01-03T18:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-03T18:00:00.000000Z
-                        PEHN\t20.56\t1970-01-03T18:00:00.000000Z
                         HYRX\t20.56\t1970-01-03T18:00:00.000000Z
-                        UVSD\t20.56\t1970-01-03T18:00:00.000000Z
                         KGHV\t20.56\t1970-01-03T18:00:00.000000Z
+                        PEHN\t20.56\t1970-01-03T18:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-03T18:00:00.000000Z
+                        UVSD\t20.56\t1970-01-03T18:00:00.000000Z
+                        VTJW\t20.56\t1970-01-03T18:00:00.000000Z
                         \t20.56\t1970-01-03T21:00:00.000000Z
-                        VTJW\t20.56\t1970-01-03T21:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-03T21:00:00.000000Z
-                        PEHN\t20.56\t1970-01-03T21:00:00.000000Z
                         HYRX\t20.56\t1970-01-03T21:00:00.000000Z
-                        UVSD\t20.56\t1970-01-03T21:00:00.000000Z
                         KGHV\t20.56\t1970-01-03T21:00:00.000000Z
+                        PEHN\t20.56\t1970-01-03T21:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-03T21:00:00.000000Z
+                        UVSD\t20.56\t1970-01-03T21:00:00.000000Z
+                        VTJW\t20.56\t1970-01-03T21:00:00.000000Z
                         \t20.56\t1970-01-04T00:00:00.000000Z
-                        VTJW\t20.56\t1970-01-04T00:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-04T00:00:00.000000Z
-                        PEHN\t20.56\t1970-01-04T00:00:00.000000Z
                         HYRX\t20.56\t1970-01-04T00:00:00.000000Z
-                        UVSD\t20.56\t1970-01-04T00:00:00.000000Z
                         KGHV\t20.56\t1970-01-04T00:00:00.000000Z
+                        PEHN\t20.56\t1970-01-04T00:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-04T00:00:00.000000Z
+                        UVSD\t20.56\t1970-01-04T00:00:00.000000Z
+                        VTJW\t20.56\t1970-01-04T00:00:00.000000Z
                         \t54.49155021518948\t1970-01-04T03:00:00.000000Z
-                        VTJW\t20.56\t1970-01-04T03:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-04T03:00:00.000000Z
-                        PEHN\t20.56\t1970-01-04T03:00:00.000000Z
                         HYRX\t20.56\t1970-01-04T03:00:00.000000Z
-                        UVSD\t20.56\t1970-01-04T03:00:00.000000Z
                         KGHV\t20.56\t1970-01-04T03:00:00.000000Z
+                        PEHN\t20.56\t1970-01-04T03:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-04T03:00:00.000000Z
+                        UVSD\t20.56\t1970-01-04T03:00:00.000000Z
+                        VTJW\t20.56\t1970-01-04T03:00:00.000000Z
                         \t135.835983782176\t1970-01-04T06:00:00.000000Z
-                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000Z
-                        VTJW\t20.56\t1970-01-04T06:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-04T06:00:00.000000Z
-                        PEHN\t20.56\t1970-01-04T06:00:00.000000Z
                         HYRX\t20.56\t1970-01-04T06:00:00.000000Z
                         KGHV\t20.56\t1970-01-04T06:00:00.000000Z
-                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000Z
+                        PEHN\t20.56\t1970-01-04T06:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-04T06:00:00.000000Z
+                        UVSD\t49.42890511958454\t1970-01-04T06:00:00.000000Z
+                        VTJW\t20.56\t1970-01-04T06:00:00.000000Z
                         \t20.56\t1970-01-04T09:00:00.000000Z
-                        VTJW\t20.56\t1970-01-04T09:00:00.000000Z
-                        RXGZ\t20.56\t1970-01-04T09:00:00.000000Z
-                        PEHN\t20.56\t1970-01-04T09:00:00.000000Z
                         HYRX\t20.56\t1970-01-04T09:00:00.000000Z
+                        KGHV\t67.52509547112409\t1970-01-04T09:00:00.000000Z
+                        PEHN\t20.56\t1970-01-04T09:00:00.000000Z
+                        RXGZ\t20.56\t1970-01-04T09:00:00.000000Z
                         UVSD\t20.56\t1970-01-04T09:00:00.000000Z
+                        VTJW\t20.56\t1970-01-04T09:00:00.000000Z
                         """);
     }
 
@@ -22761,7 +24975,7 @@ public class SampleByTest extends AbstractCairoTest {
         // EST timezone has clock go back on 7 Nov. From -4 UTC to -5 UTC
         // at 6am UTC EST time is 2am (DTS), when clock goes back 7am also becomes 2am UTC
         // hence 6am UTC is duplicate timestamp and is expected to be compounded
-        assertQuery("select b, sum(a), k from x sample by 1h fill(101.2) align to calendar time zone 'EST'")
+        assertQuery("select b, sum(a), k from x sample by 1h fill(101.2) align to calendar time zone 'EST' order by k, b")
                 .ddl("create table x as " +
                         "(" +
                         "select" +
@@ -22772,94 +24986,93 @@ public class SampleByTest extends AbstractCairoTest {
                         " long_sequence(20)" +
                         ") timestamp(k) partition by NONE")
                 .timestamp("k")
-                .noRandomAccess()
                 .returns("""
                         b\tsum\tk
                         \t11.427984775756228\t2021-11-06T22:00:00.000000Z
-                        VTJW\t101.2\t2021-11-06T22:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-06T22:00:00.000000Z
-                        PEHN\t101.2\t2021-11-06T22:00:00.000000Z
                         HYRX\t101.2\t2021-11-06T22:00:00.000000Z
-                        VTJW\t42.17768841969397\t2021-11-06T23:00:00.000000Z
-                        RXGZ\t23.90529010846525\t2021-11-06T23:00:00.000000Z
+                        PEHN\t101.2\t2021-11-06T22:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-06T22:00:00.000000Z
+                        VTJW\t101.2\t2021-11-06T22:00:00.000000Z
                         \t101.2\t2021-11-06T23:00:00.000000Z
-                        PEHN\t101.2\t2021-11-06T23:00:00.000000Z
                         HYRX\t101.2\t2021-11-06T23:00:00.000000Z
-                        PEHN\t70.94360487171201\t2021-11-07T00:00:00.000000Z
+                        PEHN\t101.2\t2021-11-06T23:00:00.000000Z
+                        RXGZ\t23.90529010846525\t2021-11-06T23:00:00.000000Z
+                        VTJW\t42.17768841969397\t2021-11-06T23:00:00.000000Z
                         \t101.2\t2021-11-07T00:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T00:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T00:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T00:00:00.000000Z
+                        PEHN\t70.94360487171201\t2021-11-07T00:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T00:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T00:00:00.000000Z
                         \t87.99634725391621\t2021-11-07T01:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T01:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T01:00:00.000000Z
-                        PEHN\t101.2\t2021-11-07T01:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T01:00:00.000000Z
+                        PEHN\t101.2\t2021-11-07T01:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T01:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T01:00:00.000000Z
                         \t32.881769076795045\t2021-11-07T02:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T02:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T02:00:00.000000Z
-                        PEHN\t101.2\t2021-11-07T02:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T02:00:00.000000Z
-                        HYRX\t97.71103146051203\t2021-11-07T03:00:00.000000Z
+                        PEHN\t101.2\t2021-11-07T02:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T02:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T02:00:00.000000Z
                         \t101.2\t2021-11-07T03:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T03:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T03:00:00.000000Z
+                        HYRX\t97.71103146051203\t2021-11-07T03:00:00.000000Z
                         PEHN\t101.2\t2021-11-07T03:00:00.000000Z
-                        PEHN\t81.46807944500559\t2021-11-07T04:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T03:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T03:00:00.000000Z
                         \t101.2\t2021-11-07T04:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T04:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T04:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T04:00:00.000000Z
+                        PEHN\t81.46807944500559\t2021-11-07T04:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T04:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T04:00:00.000000Z
                         \t57.93466326862211\t2021-11-07T05:00:00.000000Z
                         HYRX\t12.026122412833129\t2021-11-07T05:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T05:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T05:00:00.000000Z
                         PEHN\t101.2\t2021-11-07T05:00:00.000000Z
-                        VTJW\t48.820511018586934\t2021-11-07T06:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T05:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T05:00:00.000000Z
                         \t101.2\t2021-11-07T06:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T06:00:00.000000Z
-                        PEHN\t101.2\t2021-11-07T06:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T06:00:00.000000Z
+                        PEHN\t101.2\t2021-11-07T06:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T06:00:00.000000Z
+                        VTJW\t48.820511018586934\t2021-11-07T06:00:00.000000Z
                         \t26.922103479744898\t2021-11-07T07:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T07:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T07:00:00.000000Z
-                        PEHN\t101.2\t2021-11-07T07:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T07:00:00.000000Z
+                        PEHN\t101.2\t2021-11-07T07:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T07:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T07:00:00.000000Z
                         \t52.98405941762054\t2021-11-07T08:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T08:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T08:00:00.000000Z
-                        PEHN\t101.2\t2021-11-07T08:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T08:00:00.000000Z
-                        PEHN\t84.45258177211063\t2021-11-07T09:00:00.000000Z
+                        PEHN\t101.2\t2021-11-07T08:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T08:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T08:00:00.000000Z
                         \t101.2\t2021-11-07T09:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T09:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T09:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T09:00:00.000000Z
+                        PEHN\t84.45258177211063\t2021-11-07T09:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T09:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T09:00:00.000000Z
                         \t97.5019885372507\t2021-11-07T10:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T10:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T10:00:00.000000Z
-                        PEHN\t101.2\t2021-11-07T10:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T10:00:00.000000Z
-                        PEHN\t49.00510449885239\t2021-11-07T11:00:00.000000Z
+                        PEHN\t101.2\t2021-11-07T10:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T10:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T10:00:00.000000Z
                         \t80.01121139739173\t2021-11-07T11:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T11:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T11:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T11:00:00.000000Z
+                        PEHN\t49.00510449885239\t2021-11-07T11:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T11:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T11:00:00.000000Z
                         \t92.050039469858\t2021-11-07T12:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T12:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T12:00:00.000000Z
-                        PEHN\t101.2\t2021-11-07T12:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T12:00:00.000000Z
+                        PEHN\t101.2\t2021-11-07T12:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T12:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T12:00:00.000000Z
                         \t45.6344569609078\t2021-11-07T13:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T13:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T13:00:00.000000Z
-                        PEHN\t101.2\t2021-11-07T13:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T13:00:00.000000Z
+                        PEHN\t101.2\t2021-11-07T13:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T13:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T13:00:00.000000Z
                         \t40.455469747939254\t2021-11-07T14:00:00.000000Z
-                        VTJW\t101.2\t2021-11-07T14:00:00.000000Z
-                        RXGZ\t101.2\t2021-11-07T14:00:00.000000Z
-                        PEHN\t101.2\t2021-11-07T14:00:00.000000Z
                         HYRX\t101.2\t2021-11-07T14:00:00.000000Z
+                        PEHN\t101.2\t2021-11-07T14:00:00.000000Z
+                        RXGZ\t101.2\t2021-11-07T14:00:00.000000Z
+                        VTJW\t101.2\t2021-11-07T14:00:00.000000Z
                         """);
     }
 
@@ -23687,6 +25900,41 @@ public class SampleByTest extends AbstractCairoTest {
                             2024-01-01T03:00:00.000000Z\t3.25
                             """
             );
+            assertSampleByFillNegative(
+                    "SELECT ts, avg(d) a",
+                    " SAMPLE BY 1h FILL(-.5)",
+                    """
+                            ts\ta
+                            2024-01-01T00:00:00.000000Z\t1.75
+                            2024-01-01T01:00:00.000000Z\t-0.5
+                            2024-01-01T02:00:00.000000Z\t-0.5
+                            2024-01-01T03:00:00.000000Z\t3.25
+                            """
+            );
+            for (String fill : new String[]{"3-4", "~0"}) {
+                assertSampleByFillNegative(
+                        "SELECT ts, sum(i) s",
+                        " SAMPLE BY 1h FILL(" + fill + ")",
+                        """
+                                ts\ts
+                                2024-01-01T00:00:00.000000Z\t30
+                                2024-01-01T01:00:00.000000Z\t-1
+                                2024-01-01T02:00:00.000000Z\t-1
+                                2024-01-01T03:00:00.000000Z\t30
+                                """
+                );
+            }
+            assertSampleByFillNegative(
+                    "SELECT ts, first(i) i, first(l) l",
+                    " SAMPLE BY 1h FILL(-1)",
+                    """
+                            ts\ti\tl
+                            2024-01-01T00:00:00.000000Z\t10\t100
+                            2024-01-01T01:00:00.000000Z\t-1\t-1
+                            2024-01-01T02:00:00.000000Z\t-1\t-1
+                            2024-01-01T03:00:00.000000Z\t30\t300
+                            """
+            );
             final String notKeyed = "SELECT ts, first(i) i, first(l) l, first(d) d, first(f) f, first(s) s, first(b) b";
             assertSampleByFillNegative(
                     notKeyed,
@@ -23752,19 +26000,18 @@ public class SampleByTest extends AbstractCairoTest {
                             2024-01-01T03:00:00.000000Z\t30\t300
                             """
             );
-            // The lowest INT and LONG literals are the NULL sentinels of their types, so they fill NULL.
-            assertSampleByCursorFrom(
+            // A minus sign over a numeric literal binds as INSERT binds it: -2_147_483_648 is the LONG the minus sign
+            // over 2_147_483_648 gives, which fills an INT aggregate with NULL, the INT sentinel, and a LONG aggregate
+            // with the value. A fraction truncates on an integer aggregate.
+            assertSampleByFillNegative(
+                    "SELECT ts, first(i) i, first(l) l, first(i) ti",
+                    " SAMPLE BY 1h FILL(-2_147_483_648, -2_147_483_648, -1.5)",
                     """
-                            SELECT ts, first(i) i, first(l) l FROM (SELECT * FROM t WHERE i > 0)
-                            SAMPLE BY 1h FILL(-2_147_483_648, -9_223_372_036_854_775_808)
-                            """,
-                    "fill: value\n",
-                    """
-                            ts\ti\tl
-                            2024-01-01T00:00:00.000000Z\t10\t100
-                            2024-01-01T01:00:00.000000Z\tnull\tnull
-                            2024-01-01T02:00:00.000000Z\tnull\tnull
-                            2024-01-01T03:00:00.000000Z\t30\t300
+                            ts\ti\tl\tti
+                            2024-01-01T00:00:00.000000Z\t10\t100\t10
+                            2024-01-01T01:00:00.000000Z\tnull\t-2147483648\t-1
+                            2024-01-01T02:00:00.000000Z\tnull\t-2147483648\t-1
+                            2024-01-01T03:00:00.000000Z\t30\t300\t30
                             """
             );
         });
@@ -23772,26 +26019,48 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testSampleFillValueNegativeInvalid() throws Exception {
-        // The SAMPLE BY cursor accepts a minus sign only over a literal and parses the signed literal, so
-        // a value that the column type's parser rejects, such as a fraction or a value outside the int
-        // range for an INT column, or a minus sign over anything else, keeps failing at the minus sign.
-        // SHORT and BYTE get only the int range check: createPlaceHolderFunction() narrows their fill
-        // value with a plain cast, so FILL(-129) for an aggregate of type BYTE, such as first() over a
-        // BYTE column, fills 127 instead of failing.
+        // A minus sign over a numeric literal binds as INSERT binds it, so a value that the column type cannot hold,
+        // such as a value outside the int range for an INT column, fails at the minus sign with INSERT's message, and
+        // a literal no number type holds fails as it does in SELECT. A minus sign over anything else binds as an
+        // expression.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, i INT) TIMESTAMP(ts) PARTITION BY DAY");
             assertQuery("SELECT ts, sum(i) s FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-abc)")
                     .noLeakCheck()
-                    .fails(73, "invalid fill value: -");
-            assertQuery("SELECT ts, first(i) i FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-1.5)")
+                    .fails(74, "Invalid column: abc");
+            assertQuery("SELECT ts, first(i) i FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-1e300)")
                     .noLeakCheck()
-                    .fails(75, "invalid fill value: -1.5");
+                    .fails(75, "inconvertible value: -1.0E300 [DOUBLE -> INT]");
             assertQuery("SELECT ts, first(i) i FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-2_147_483_649)")
                     .noLeakCheck()
-                    .fails(75, "invalid fill value: -2_147_483_649");
+                    .fails(75, "inconvertible value: -2147483649 [LONG -> INT]");
+            final String lowestLong = "SELECT ts, first(i) i FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-9_223_372_036_854_775_808)";
+            assertQuery(lowestLong)
+                    .noLeakCheck()
+                    .fails(lowestLong.indexOf("9_223"), "invalid constant: 9_223_372_036_854_775_808");
             assertQuery("SELECT ts, first(ts) fts FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(-'2019-01-01')")
                     .noLeakCheck()
-                    .fails(78, "Invalid fill value: '-'. Timestamp fill value must be in quotes.");
+                    .failsWith("inconvertible value: `2019-01-01` [STRING -> DOUBLE]");
+        });
+    }
+
+    @Test
+    public void testSampleFillValueNotBroadcast() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, i INT, l LONG, d DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            assertQuery("SELECT ts, first(i) i, first(l) l FROM t SAMPLE BY 1h FILL(1+1)")
+                    .noLeakCheck()
+                    .fails(60, "not enough fill values");
+            assertQuery("SELECT ts, first(i) i, first(l) l FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(1+1)")
+                    .noLeakCheck()
+                    .fails(88, "not enough fill values");
+            setProperty(PropertyKey.CAIRO_SQL_SAMPLEBY_VALIDATE_FILL_TYPE, "false");
+            assertQuery("SELECT ts, first(i) i, first(l) l, first(d) d FROM t SAMPLE BY 1h FILL(1, 2)")
+                    .noLeakCheck()
+                    .fails(71, "not enough fill values");
+            assertQuery("SELECT ts, first(i) i, first(l) l, first(d) d FROM (SELECT * FROM t WHERE i > 0) SAMPLE BY 1h FILL(1, 2)")
+                    .noLeakCheck()
+                    .fails(99, "not enough fill values");
         });
     }
 
@@ -24251,16 +26520,14 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By Fill
-                              stride: '30m'
-                              fill: value
-                                Encode sort light
-                                  keys: [k]
-                                    Async Group By workers: 1
+                            SelectedRecord
+                                Sample By Fill
+                                  stride: '30m'
+                                  fill: value
+                                    Async Stream Group By workers: 1
                                       keys: [k]
                                       keyFunctions: [timestamp_floor_utc('30m',k,null,'00:00','Europe/Berlin')]
                                       values: [sum(a)]
-                                      filter: null
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: x
@@ -24374,19 +26641,20 @@ public class SampleByTest extends AbstractCairoTest {
                     .assertsPlan("""
                             VirtualRecord
                               functions: [s,k,to_timezone(k)]
-                                Sample By Fill
-                                  stride: '30m'
-                                  fill: value
-                                    Encode sort light
-                                      keys: [k]
-                                        Async Group By workers: 1
+                                SelectedRecord
+                                    Sample By Fill
+                                      stride: '30m'
+                                      fill: value
+                                        Encode sort light
                                           keys: [k]
-                                          keyFunctions: [timestamp_floor_utc('30m',k,null,'00:40','Europe/Riga')]
-                                          values: [count(*)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                                            Async Group By workers: 1
+                                              keys: [k]
+                                              keyFunctions: [timestamp_floor_utc('30m',k,null,'00:40','Europe/Riga')]
+                                              values: [count(*)]
+                                              filter: null
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: x
                             """);
         });
     }
@@ -24412,19 +26680,20 @@ public class SampleByTest extends AbstractCairoTest {
                     .assertsPlan("""
                             VirtualRecord
                               functions: [s,k,to_timezone(k)]
-                                Sample By Fill
-                                  stride: '30m'
-                                  fill: value
-                                    Encode sort light
-                                      keys: [k]
-                                        Async Group By workers: 1
+                                SelectedRecord
+                                    Sample By Fill
+                                      stride: '30m'
+                                      fill: value
+                                        Encode sort light
                                           keys: [k]
-                                          keyFunctions: [timestamp_floor_utc('30m',k,null,'00:40','Asia/Kathmandu')]
-                                          values: [count(*)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                                            Async Group By workers: 1
+                                              keys: [k]
+                                              keyFunctions: [timestamp_floor_utc('30m',k,null,'00:40','Asia/Kathmandu')]
+                                              values: [count(*)]
+                                              filter: null
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: x
                             """);
             assertQuery(query)
                     .timestamp("k")
@@ -24603,7 +26872,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM long_sequence(2) CROSS JOIN (" + cursorSql + ")")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n", "fill: value\n")
+                    .withPlanContaining("Sample By Fill\n", "Sample By\n")
                     .returns("""
                             x\tts\tsv\tlv\tml\tls\tlvc\tpv\tmnl\tc
                             1\t2020-12-31T22:00:00.000000Z\tnull\tnull\tnull\t\t\tnull\t7\tnull
@@ -24725,7 +26994,7 @@ public class SampleByTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(40)" +
                         ") timestamp(k) partition by NONE")
-                .fails(43, "Invalid column: zz");
+                .fails(43, "invalid fill value: zz");
     }
 
     @Test
@@ -24740,7 +27009,111 @@ public class SampleByTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(40)" +
                         ") timestamp(k) partition by NONE")
-                .fails(43, "Invalid column: zz");
+                .fails(43, "invalid fill value: zz");
+    }
+
+    @Test
+    public void testSampleFillValueOutOfRangeByteShort() throws Exception {
+        // A fill value outside the SHORT or BYTE range fails at the literal with the message INSERT
+        // gives, on the GROUP BY path and on every shape that keeps the SAMPLE BY cursor: a filtered
+        // sub-query, ALIGN TO FIRST OBSERVATION (not keyed and keyed) and a LINEAR fill next to the
+        // values. The cursor used to narrow the value with a plain cast: FILL(300) filled 44 for BYTE.
+        // The ends of each range fill exactly.
+        // {head of the statement up to the fill values, tail after them, expected rows with {s} and {b}
+        // in the gap row}
+        final String[][] shapes = {
+                {
+                        "SELECT ts, first(s) s, first(b) b FROM t SAMPLE BY 1h FILL(",
+                        ")",
+                        """
+                        ts\ts\tb
+                        2024-01-01T00:00:00.000000Z\t3\t4
+                        2024-01-01T01:00:00.000000Z\t{s}\t{b}
+                        2024-01-01T02:00:00.000000Z\t7\t8
+                        """
+                },
+                {
+                        "SELECT ts, first(s) s, first(b) b FROM (SELECT * FROM t WHERE b > 0) SAMPLE BY 1h FILL(",
+                        ")",
+                        """
+                        ts\ts\tb
+                        2024-01-01T00:00:00.000000Z\t3\t4
+                        2024-01-01T01:00:00.000000Z\t{s}\t{b}
+                        2024-01-01T02:00:00.000000Z\t7\t8
+                        """
+                },
+                {
+                        "SELECT ts, first(s) s, first(b) b FROM t SAMPLE BY 1h FILL(",
+                        ") ALIGN TO FIRST OBSERVATION",
+                        """
+                        ts\ts\tb
+                        2024-01-01T00:00:00.000000Z\t3\t4
+                        2024-01-01T01:00:00.000000Z\t{s}\t{b}
+                        2024-01-01T02:00:00.000000Z\t7\t8
+                        """
+                },
+                {
+                        "SELECT ts, k, first(s) s, first(b) b FROM t SAMPLE BY 1h FILL(",
+                        ") ALIGN TO FIRST OBSERVATION",
+                        """
+                        ts\tk\ts\tb
+                        2024-01-01T00:00:00.000000Z\ta\t3\t4
+                        2024-01-01T01:00:00.000000Z\ta\t{s}\t{b}
+                        2024-01-01T02:00:00.000000Z\ta\t7\t8
+                        """
+                },
+                {
+                        "SELECT ts, avg(s) a, first(s) s, first(b) b FROM t SAMPLE BY 1h FILL(LINEAR, ",
+                        ")",
+                        """
+                        ts\ta\ts\tb
+                        2024-01-01T00:00:00.000000Z\t3.0\t3\t4
+                        2024-01-01T01:00:00.000000Z\t5.0\t{s}\t{b}
+                        2024-01-01T02:00:00.000000Z\t7.0\t7\t8
+                        """
+                }
+        };
+        // {fill values, offending literal, message}
+        final String[][] failures = {
+                {"32_768, 1", "32_768", "inconvertible value: 32768 [INT -> SHORT]"},
+                {"-32_769, 1", "-32_769", "inconvertible value: -32769 [INT -> SHORT]"},
+                {"1, 128", "128", "inconvertible value: 128 [INT -> BYTE]"},
+                {"1, -129", "-129", "inconvertible value: -129 [INT -> BYTE]"},
+                {"1, 300", "300", "inconvertible value: 300 [INT -> BYTE]"}
+        };
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL, s SHORT, b BYTE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2024-01-01T00:00:00.000000Z', 'a', 3, 4),
+                    ('2024-01-01T02:00:00.000000Z', 'a', 7, 8)
+                    """);
+            for (String[] shape : shapes) {
+                for (String[] failure : failures) {
+                    final String sql = shape[0] + failure[0] + shape[1];
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .fails(sql.indexOf(failure[1], shape[0].length()), failure[2]);
+                }
+                assertQuery(shape[0] + "32_767, 127" + shape[1])
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(shape[2].replace("{s}", "32767").replace("{b}", "127"));
+                assertQuery(shape[0] + "-32_768, -128" + shape[1])
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(shape[2].replace("{s}", "-32768").replace("{b}", "-128"));
+            }
+            // the shapes reach the paths they are meant to
+            assertQuery(shapes[0][0] + "1, 1" + shapes[0][1]).noLeakCheck().assertsPlanContaining("Sample By Fill\n");
+            for (int i = 1; i < shapes.length; i++) {
+                assertQuery(shapes[i][0] + "1, 1" + shapes[i][1]).noLeakCheck().assertsPlanContaining("Sample By\n");
+            }
+        });
     }
 
     @Test
@@ -24826,6 +27199,45 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSamplePeriodBucketBeyondLong() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x VALUES (1.0, '2024-03-15T00:00:00.000000Z'), (2.0, '2024-12-15T00:00:00.000000Z')");
+            final String[][] strides = {
+                    {"(106_751_992 + 0::LONG) d", "+", "invalid sample value [value=106751992]"},
+                    {"(106_751_992 + 0::LONG) d FILL(NULL)", "+", "invalid sample value [value=106751992]"},
+                    {"(9_000_000 * 1_000_000_000L) s", "*", "invalid sample value [value=9000000000000000]"},
+                    {"(9_000_000 * 1_000_000_000L) s FILL(PREV)", "*", "invalid sample value [value=9000000000000000]"},
+                    {"(15_250_285 + 0) w FILL(0)", "+", "invalid sample value [value=15250285]"},
+                    {"106751992d", "d", "invalid sample value [value=106751992]"},
+                    {"106751992d FILL(NULL)", "d", "invalid sample value [value=106751992]"},
+                    {"106751992d ALIGN TO FIRST OBSERVATION", "d", "invalid sample value [value=106751992]"},
+                    {"15250285w", "w", "invalid sample value [value=15250285]"}
+            };
+            for (String[] stride : strides) {
+                final String query = "SELECT ts, sum(v) FROM x SAMPLE BY " + stride[0];
+                assertException(query, query.indexOf(stride[1], query.indexOf("SAMPLE BY")), stride[2]);
+            }
+            assertQuery("SELECT ts, sum(v) FROM x SAMPLE BY (106_751_991 + 0::LONG) d FILL(NULL)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsum
+                            1970-01-01T00:00:00.000000Z\t3.0
+                            """);
+            assertQuery("SELECT ts, sum(v) FROM x SAMPLE BY 15250284w")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsum
+                            1969-12-29T00:00:00.000000Z\t3.0
+                            """);
+        });
+    }
+
+    @Test
     public void testSamplePeriodInvalidWithNoUnits() throws Exception {
         testSampleByPeriodFails(
                 "select sum(a), k from x sample by 300/10 align to calendar",
@@ -24859,6 +27271,168 @@ public class SampleByTest extends AbstractCairoTest {
                 "select sum(a), k from x sample by 300/10 L".length() - 1,
                 "one letter sample by period unit expected"
         );
+    }
+
+    @Test
+    public void testSamplePeriodLongStrideFill() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                    ('a', 1.0, '2024-01-01T10:00:00.000000Z'),
+                    ('b', 2.0, '2024-01-01T11:00:00.000000Z'),
+                    ('a', 3.0, '2024-01-03T10:00:00.000000Z'),
+                    ('b', 4.0, '2024-01-05T10:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE y (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO y VALUES (1.0, '2024-01-01T10:00:00.000000Z'), (2.0, '2024-01-01T12:00:00.000000Z')");
+            final String nullFill = """
+                    ts\tsum
+                    2024-01-01T00:00:00.000000Z\t3.0
+                    2024-01-02T00:00:00.000000Z\tnull
+                    2024-01-03T00:00:00.000000Z\t3.0
+                    2024-01-04T00:00:00.000000Z\tnull
+                    2024-01-05T00:00:00.000000Z\t4.0
+                    """;
+            final String[][] queries = {
+                    {"SELECT ts, sum(v) FROM x SAMPLE BY %s FILL(NULL)", nullFill},
+                    {"SELECT ts, sum(v) FROM x SAMPLE BY %s FILL(PREV)", """
+                            ts\tsum
+                            2024-01-01T00:00:00.000000Z\t3.0
+                            2024-01-02T00:00:00.000000Z\t3.0
+                            2024-01-03T00:00:00.000000Z\t3.0
+                            2024-01-04T00:00:00.000000Z\t3.0
+                            2024-01-05T00:00:00.000000Z\t4.0
+                            """},
+                    {"SELECT ts, sum(v) FROM x SAMPLE BY %s FILL(0)", """
+                            ts\tsum
+                            2024-01-01T00:00:00.000000Z\t3.0
+                            2024-01-02T00:00:00.000000Z\t0.0
+                            2024-01-03T00:00:00.000000Z\t3.0
+                            2024-01-04T00:00:00.000000Z\t0.0
+                            2024-01-05T00:00:00.000000Z\t4.0
+                            """},
+                    {"SELECT ts, sum(v) FROM x SAMPLE BY %s FROM '2024-01-01' TO '2024-01-07' FILL(NULL)", nullFill + """
+                            2024-01-06T00:00:00.000000Z\tnull
+                            """},
+                    {"WITH c AS (SELECT * FROM x) SELECT ts, sum(v) FROM c SAMPLE BY %s FILL(NULL)", nullFill},
+                    {"SELECT ts, sum(v) FROM (SELECT * FROM x) SAMPLE BY %s FILL(NULL)", nullFill}
+            };
+            for (String[] query : queries) {
+                for (String stride : new String[]{"(86_400 * 1_000_000L) U", "1d"}) {
+                    assertQuery(String.format(query[0], stride))
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .noRandomAccess()
+                            .returns(query[1]);
+                }
+            }
+            assertQuery("SELECT ts, sum(v) FROM x SAMPLE BY (86_400 * 1_000_000L) U")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsum
+                            2024-01-01T00:00:00.000000Z\t3.0
+                            2024-01-03T00:00:00.000000Z\t3.0
+                            2024-01-05T00:00:00.000000Z\t4.0
+                            """);
+            assertQuery("SELECT ts, k, sum(v) FROM x SAMPLE BY (86_400 * 1_000_000L) U FILL(NULL)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tk\tsum
+                            2024-01-01T00:00:00.000000Z\ta\t1.0
+                            2024-01-01T00:00:00.000000Z\tb\t2.0
+                            2024-01-02T00:00:00.000000Z\ta\tnull
+                            2024-01-02T00:00:00.000000Z\tb\tnull
+                            2024-01-03T00:00:00.000000Z\ta\t3.0
+                            2024-01-03T00:00:00.000000Z\tb\tnull
+                            2024-01-04T00:00:00.000000Z\ta\tnull
+                            2024-01-04T00:00:00.000000Z\tb\tnull
+                            2024-01-05T00:00:00.000000Z\ta\tnull
+                            2024-01-05T00:00:00.000000Z\tb\t4.0
+                            """);
+            for (String stride : new String[]{"(2_148_000_000 + 0L) U", "2148s"}) {
+                assertQuery("SELECT ts, sum(v) FROM y SAMPLE BY " + stride + " FILL(NULL)")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns("""
+                                ts\tsum
+                                2024-01-01T09:55:12.000000Z\t1.0
+                                2024-01-01T10:31:00.000000Z\tnull
+                                2024-01-01T11:06:48.000000Z\tnull
+                                2024-01-01T11:42:36.000000Z\t2.0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testSamplePeriodNotPositiveIntInExpression() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x VALUES (1.0, '2024-03-15T00:00:00.000000Z'), (2.0, '2024-12-15T00:00:00.000000Z')");
+            execute("CREATE TABLE e (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String negative = "negative interval is not allowed";
+            final String zero = "zero is not a valid sample value";
+            final String[][] strides = {
+                    {"(0-2) d FILL(NULL)", "-", negative},
+                    {"(0-2) M FILL(NULL)", "-", negative},
+                    {"(0-3) M FILL(LINEAR)", "-", negative},
+                    {"(0-2) d FILL(PREV)", "-", negative},
+                    {"(0-2) M", "-", negative},
+                    {"(0-2) d", "-", negative},
+                    {"(1-1) h", "-", zero},
+                    {"(1-1) M", "-", zero},
+                    {"(1-1) d FILL(NULL) ALIGN TO FIRST OBSERVATION", "-", zero},
+                    {"(null::int) d", "::", "invalid sample value [value=null]"},
+                    {"(null::long) d", "::", "invalid sample value [value=null]"},
+                    {"(3_000_000_000 + 0) w", "+", "invalid sample value [value=3000000000]"},
+                    {"(3_000_000_000 + 0) M", "+", "invalid sample value [value=3000000000]"},
+                    {"(3_000_000_000 + 0) y FILL(LINEAR)", "+", "invalid sample value [value=3000000000]"}
+            };
+            for (String[] stride : strides) {
+                final String query = "SELECT ts, sum(v) FROM x SAMPLE BY " + stride[0];
+                final int position = query.indexOf(stride[1], query.indexOf("SAMPLE BY"));
+                final String message = stride[2];
+                assertException(query, position, message);
+                assertException("EXPLAIN " + query, position + "EXPLAIN ".length(), message);
+                assertException(query.replace(" FROM x ", " FROM e "), position, message);
+            }
+            // a LONG stride beyond INT is valid for units whose samplers count in LONG
+            assertQuery("SELECT ts, sum(v) FROM x SAMPLE BY (3_000_000_000 + 0) s")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsum
+                            1970-01-01T00:00:00.000000Z\t3.0
+                            """);
+            assertQuery("SELECT ts, sum(v) FROM x SAMPLE BY (2_147_483_646 + 1) M")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tsum
+                            1970-01-01T00:00:00.000000Z\t3.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testSamplePeriodZeroLiteral() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            for (String source : new String[]{"x", "(SELECT * FROM x)"}) {
+                for (String fill : new String[]{"", " FILL(NONE)", " FILL(NULL)", " FILL(PREV)", " FILL(0)"}) {
+                    final String query = "SELECT ts, sum(v) FROM " + source + " SAMPLE BY 0h" + fill;
+                    assertExceptionNoLeakCheck(query, query.indexOf("0h"), "positive number expected: 0h");
+                }
+            }
+        });
     }
 
     @Test
@@ -24955,7 +27529,7 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testSumMinusConstantStillRewritesWithoutFill() throws Exception {
-        // Sanity check: the FILL guard added in rewriteSelectClause0 only kicks in when FILL is
+        // Sanity check: the FILL guard in SampleByBinder only kicks in when FILL is
         // present. Without FILL, sum(x - K) -> sum(x) - count(*) * K rewrite must still apply.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t_fv_no_fill (c SHORT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -24963,18 +27537,15 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("SELECT sum(c - 1000) AS s, ts FROM t_fv_no_fill SAMPLE BY 1h ALIGN TO CALENDAR")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts]
-                                VirtualRecord
-                                  functions: [sum-COUNT*1000,ts]
-                                    Async Group By workers: 1
-                                      keys: [ts]
-                                      keyFunctions: [timestamp_floor_utc('1h',ts)]
-                                      values: [sum(c),count(*)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t_fv_no_fill
+                            VirtualRecord
+                              functions: [sum-COUNT*1000,ts]
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [sum(c),count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t_fv_no_fill
                             """);
         });
     }
@@ -25624,16 +28195,36 @@ public class SampleByTest extends AbstractCairoTest {
                 """);
     }
 
+    // The fill label of the legacy Sample By node: this planner puts a fill in a Sample By Fill node over Sample By,
+    // except LINEAR, and labels a fill list by its kinds, so only the Sample By node is checked
+    private static boolean isSampleByNodeOnly(String planFill) {
+        return planFill == null || (planFill.startsWith("fill: ") && !"fill: none\n".equals(planFill));
+    }
+
     private static String keyedSampleByReusePlan(String planFill) {
-        return "Sample By\n" +
-                (planFill != null ? "  fill: " + planFill + "\n" : "") +
+        if (planFill == null) {
+            return """
+                    Sample By
+                      keys: [sym]
+                      values: [sum(price)]
+                        SelectedRecord
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: trades
+                    """;
+        }
+        return "SelectedRecord\n" +
+                "    Sample By Fill\n" +
+                "      stride: '1h'\n" +
+                "      fill: " + planFill + "\n" +
                 """
-                          keys: [sym]
-                          values: [sum(price)]
-                            SelectedRecord
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: trades
+                                Sample By
+                                  keys: [sym,]
+                                  values: [sum(price)]
+                                    SelectedRecord
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trades
                         """;
     }
 
@@ -25641,44 +28232,92 @@ public class SampleByTest extends AbstractCairoTest {
         return "SELECT sym, sum(price) FROM (SELECT sym, price FROM trades) SAMPLE BY 1h" + fill;
     }
 
-    private static String sampleByPushdownPlan(String fill, String align) {
+    private static String sampleByPushdownPlan(String fill, String align, boolean hasDesignatedTimestamp) {
         // The unified fill cursor (SampleByFillRecordCursorFactory) handles null/prev fills
-        // on the GROUP BY fast path, except when using "align to first observation" which
-        // takes a different code path through the old Sample By node.
-        boolean isFastPath = (fill.equals("null") || fill.equals("prev"))
-                && !"align to first observation".equals(align);
+        // of both SAMPLE BY shapes: over the GROUP BY fast path, or over the Sample By node
+        // with "align to first observation".
+        final boolean isFilled = fill.equals("null") || fill.equals("prev");
+        boolean isFastPath = isFilled && !"align to first observation".equals(align);
         boolean isNoneFill = fill.isEmpty() || "none".equals(fill);
         if (isFastPath) {
             return "Filter filter: (tstmp>=2022-12-01T00:00:00.000000Z and 0<length(sym)*tstmp::long)\n" +
                     "    Sample By Fill\n" +
                     "      stride: '1m'\n" +
                     "      fill: " + fill + "\n" +
-                    "        Encode sort light\n" +
-                    "          keys: [tstmp]\n" +
-                    "            Async JIT Group By workers: 1\n" +
-                    "              keys: [tstmp,sym]\n" +
-                    "              keyFunctions: [timestamp_floor_utc('1m',ts)]\n" +
-                    "              values: [first(val),avg(val),last(val),max(val)]\n" +
-                    "              filter: sym='B'\n" +
-                    "                PageFrame\n" +
-                    "                    Row forward scan\n" +
-                    "                    Frame forward scan on: #TABLE#\n";
+                    (hasDesignatedTimestamp ?
+                            "      cached: true\n" +
+                            "        Async JIT Stream Group By workers: 1\n" +
+                            "          segmentKey: timestamp_floor_utc('1m',ts)\n" +
+                            "          keys: [tstmp,sym]\n" +
+                            "          keyFunctions: [timestamp_floor_utc('1m',ts)]\n" +
+                            "          values: [first(val),avg(val),last(val),max(val)]\n" +
+                            "          filter: sym='B'\n" +
+                            "            PageFrame\n" +
+                            "                Row forward scan\n" +
+                            "                Frame forward scan on: #TABLE#\n" :
+                            "        Encode sort light\n" +
+                            "          keys: [tstmp]\n" +
+                            "            Async JIT Group By workers: 1\n" +
+                            "              keys: [tstmp,sym]\n" +
+                            "              keyFunctions: [timestamp_floor_utc('1m',ts)]\n" +
+                            "              values: [first(val),avg(val),last(val),max(val)]\n" +
+                            "              filter: sym='B'\n" +
+                            "                PageFrame\n" +
+                            "                    Row forward scan\n" +
+                            "                    Frame forward scan on: #TABLE#\n");
+        }
+        if (hasDesignatedTimestamp && "linear".equals(fill) && !"align to first observation".equals(align)) {
+            return "Filter filter: (tstmp>=2022-12-01T00:00:00.000000Z and sym='B' and 0<length(sym)*tstmp::long)\n" +
+                    "    Sample By\n" +
+                    "      fill: linear\n" +
+                    "      keys: [tstmp,sym]\n" +
+                    "        Async Stream Group By workers: 1\n" +
+                    "          segmentKey: timestamp_floor('minute',ts)\n" +
+                    "          keys: [sym,__sample_by_bucket]\n" +
+                    "          keyFunctions: [timestamp_floor('minute',ts)]\n" +
+                    "          values: [first(val),avg(val),last(val),max(val)]\n" +
+                    "            PageFrame\n" +
+                    "                Row forward scan\n" +
+                    "                Frame forward scan on: #TABLE#\n";
+        }
+        if (isFilled) {
+            return "Filter filter: (tstmp>=2022-12-01T00:00:00.000000Z and sym='B' and 0<length(sym)*tstmp::long)\n" +
+                    "    Sample By Fill\n" +
+                    "      stride: '1m'\n" +
+                    "      fill: " + fill + "\n" +
+                    "        Sample By\n" +
+                    "          keys: [tstmp,sym]\n" +
+                    "          values: [first(val),avg(val),last(val),max(val)]\n" +
+                    "            PageFrame\n" +
+                    "                Row forward scan\n" +
+                    "                Frame forward scan on: #TABLE#\n";
         }
         return "Filter filter: (tstmp>=2022-12-01T00:00:00.000000Z and sym='B' and 0<length(sym)*tstmp::long)\n" +
                 "    Sample By\n" +
                 (isNoneFill ? "" : "      fill: " + fill + "\n") +
                 "      keys: [tstmp,sym]\n" +
                 "      values: [first(val),avg(val),last(val),max(val)]\n" +
-                "        SelectedRecord\n" +
-                "            PageFrame\n" +
-                "                Row forward scan\n" +
-                "                Frame forward scan on: #TABLE#\n";
+                "        PageFrame\n" +
+                "            Row forward scan\n" +
+                "            Frame forward scan on: #TABLE#\n";
     }
 
     // A TO that reads NULL during code generation, before execution initializes now(), and the timestamp in local time
     // otherwise
     private static String toOverNow(String to) {
         return " TO CASE WHEN now() > '1971-01-01' THEN '" + to + "'::timestamp END";
+    }
+
+    // A bind variable in TIME ZONE, FROM or TO returns the rows of the statement with the bound value as a literal
+    private void assertBindMatchesLiteral(String sql, String bindVariable, String literal) throws Exception {
+        printSql(sql.replace(bindVariable, literal));
+        final String expected = sink.toString();
+        assertQuery(sql)
+                .noLeakCheck()
+                .timestamp("ts")
+                .inferRandomAccess()
+                .sizeMayVary()
+                .returns(expected);
     }
 
     private void assertKeyedSampleByLimit(String fill, String planFill, String expected) throws Exception {
@@ -25761,7 +28400,7 @@ public class SampleByTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .timestamp("ts")
                 .noRandomAccess()
-                .withPlanContaining("Sample By\n", planFill)
+                .withPlanContaining(isSampleByNodeOnly(planFill) ? new String[]{"Sample By\n"} : new String[]{"Sample By\n", planFill})
                 .returns(expected);
     }
 
@@ -25812,6 +28451,21 @@ public class SampleByTest extends AbstractCairoTest {
                 .withPlanContaining("Sample By Fill\n")
                 .returns(expected);
         assertSampleByCursorFrom(select + " FROM (SELECT * FROM t WHERE i > 0)" + sampleBy, "fill: value\n", expected);
+    }
+
+    private void assertScalarSubQueryBound(String sql, String expected) throws Exception {
+        assertQuery(sql).noLeakCheck().timestamp("ts").inferRandomAccess().sizeMayVary().returns(expected);
+    }
+
+    // Asserts first(v) and last(v) per bucket of a SAMPLE BY over the table and clauses in sampleBy, on the
+    // SampleByFirstLast index search when isIndexed is set.
+    private void assertSampleByFirstLast(String sampleBy, boolean isIndexed, String expected) throws Exception {
+        final QueryAssertion assertion = assertQuery("SELECT ts, first(v), last(v) FROM " + sampleBy)
+                .noLeakCheck()
+                .timestamp("ts")
+                .inferRandomAccess()
+                .sizeMayVary();
+        (isIndexed ? assertion.withPlanContaining("SampleByFirstLast") : assertion).returns(expected);
     }
 
     private void assertSampleByFlavours(String expected, String sql) throws Exception {
@@ -26263,8 +28917,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery(forceNoIndexQuery)
                     .noLeakCheck()
                     .timestamp("k")
-                    .supportsRandomAccess(supportsRandomAccess)
-                    .expectSize(expectSize)
+                    .noRandomAccess()
                     .returns(expected);
 
             assertQuery(query)
@@ -26401,9 +29054,269 @@ public class SampleByTest extends AbstractCairoTest {
         });
     }
 
-    private void testSampleByPushdown(String fill, String alignTo, String plan) throws Exception {
-        testSampleByPushdownWithDesignatedTs(fill, alignTo, plan);
-        testSampleByPushdownWithoutDesignatedTs(fill, alignTo, plan);
+    @Test
+    public void testRuntimeNullFromPreservesOffsetForNonFillAndInterpolate() throws Exception {
+        // When FROM is a non-constant expression that evaluates to NULL at runtime (Numbers.LONG_NULL),
+        // AbstractSampleByCursor.anchorCalendarGrid() and SampleByInterpolateRecordCursorFactory must
+        // fall through to setOffset(offset) instead of dropping OFFSET to :00.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL INDEX, k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('a', 1, 10, '2026-01-01T00:20:00.000000Z'),
+                    ('a', 1, 20, '2026-01-01T00:50:00.000000Z'),
+                    ('a', 1, 30, '2026-01-01T02:20:00.000000Z')
+                    """);
+
+            final Function nullTs = MicrosTimestampDriver.INSTANCE.getTimestampConstantNull();
+            final String expectedNotKeyed = """
+                    ts\ts
+                    2026-01-01T00:15:00.000000Z\t30
+                    2026-01-01T02:15:00.000000Z\t30
+                    """;
+            final String expectedKeyed = """
+                    ts\tk\ts
+                    2026-01-01T00:15:00.000000Z\t1\t30
+                    2026-01-01T02:15:00.000000Z\t1\t30
+                    """;
+            final String expectedFirstLast = """
+                    ts\tf\tl
+                    2026-01-01T00:15:00.000000Z\t10\t20
+                    2026-01-01T02:15:00.000000Z\t30\t30
+                    """;
+            final String expectedInterpolate = """
+                    ts\tk\ts
+                    2026-01-01T00:15:00.000000Z\t1\t30
+                    2026-01-01T01:15:00.000000Z\t1\t30
+                    2026-01-01T02:15:00.000000Z\t1\t30
+                    """;
+
+            // 1. SampleByFillNoneNotKeyedRecordCursorFactory
+            {
+                final GenericRecordMetadata meta = new GenericRecordMetadata();
+                meta.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                meta.add(new TableColumnMetadata("s", ColumnType.LONG));
+                meta.setTimestampIndex(0);
+                final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+                final SumLongGroupByFunction sumFn = new SumLongGroupByFunction(LongColumn.newInstance(2));
+                sumFn.initValueTypes(valueTypes);
+                final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+                groupByFunctions.add(sumFn);
+                final ObjList<Function> recordFunctions = new ObjList<>();
+                recordFunctions.add(null);
+                recordFunctions.add(sumFn);
+                try (RecordCursorFactory factory = new SampleByFillNoneNotKeyedRecordCursorFactory(
+                        new BytecodeAssembler(),
+                        configuration,
+                        unwrapBaseFactory("t"),
+                        TimestampSamplerFactory.getInstance(MicrosTimestampDriver.INSTANCE, "1h", 0),
+                        meta,
+                        groupByFunctions,
+                        recordFunctions,
+                        valueTypes.getColumnCount(),
+                        3,
+                        ColumnType.TIMESTAMP,
+                        StrConstant.NULL,
+                        0,
+                        new StrConstant("00:15"),
+                        0,
+                        runtimeNullFromFunction(),
+                        0,
+                        nullTs,
+                        0,
+                        'h'
+                )) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursorTwoPass(expectedNotKeyed, cursor, factory.getMetadata());
+                    }
+                }
+            }
+
+            // 2. SampleByFillNoneRecordCursorFactory (keyed)
+            {
+                final GenericRecordMetadata meta = new GenericRecordMetadata();
+                meta.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                meta.add(new TableColumnMetadata("k", ColumnType.INT));
+                meta.add(new TableColumnMetadata("s", ColumnType.LONG));
+                meta.setTimestampIndex(0);
+                final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+                valueTypes.add(ColumnType.LONG); // BUCKET_SLOT
+                final SumLongGroupByFunction sumFn = new SumLongGroupByFunction(LongColumn.newInstance(2));
+                sumFn.initValueTypes(valueTypes);
+                final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+                groupByFunctions.add(sumFn);
+                final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+                keyTypes.add(ColumnType.INT);
+                final ListColumnFilter listColumnFilter = new ListColumnFilter();
+                listColumnFilter.add(2); // 1-based index of column k (index 1)
+                final ObjList<Function> recordFunctions = new ObjList<>();
+                recordFunctions.add(null);
+                recordFunctions.add(IntColumn.newInstance(valueTypes.getColumnCount()));
+                recordFunctions.add(sumFn);
+                try (RecordCursorFactory factory = new SampleByFillNoneRecordCursorFactory(
+                        new BytecodeAssembler(),
+                        configuration,
+                        unwrapBaseFactory("t"),
+                        meta,
+                        groupByFunctions,
+                        recordFunctions,
+                        TimestampSamplerFactory.getInstance(MicrosTimestampDriver.INSTANCE, "1h", 0),
+                        listColumnFilter,
+                        keyTypes,
+                        valueTypes,
+                        3,
+                        ColumnType.TIMESTAMP,
+                        StrConstant.NULL,
+                        0,
+                        new StrConstant("00:15"),
+                        0,
+                        runtimeNullFromFunction(),
+                        0,
+                        nullTs,
+                        0,
+                        'h'
+                )) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursorTwoPass(expectedKeyed, cursor, factory.getMetadata());
+                    }
+                }
+            }
+
+            // 3. SampleByFirstLastRecordCursorFactory
+            {
+                final RecordCursorFactory base = unwrapBaseFactory("t");
+                final GenericRecordMetadata meta = new GenericRecordMetadata();
+                meta.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                meta.add(new TableColumnMetadata("f", ColumnType.LONG));
+                meta.add(new TableColumnMetadata("l", ColumnType.LONG));
+                meta.setTimestampIndex(0);
+                final IntList inputIndexes = new IntList();
+                inputIndexes.add(3);
+                inputIndexes.add(2);
+                inputIndexes.add(2);
+                final IntList kinds = new IntList();
+                kinds.add(SampleByFirstLastRecordCursorFactory.KEY);
+                kinds.add(SampleByFirstLastRecordCursorFactory.FIRST);
+                kinds.add(SampleByFirstLastRecordCursorFactory.LAST);
+                final IntList positions = new IntList();
+                positions.add(0);
+                positions.add(0);
+                positions.add(0);
+                final SingleSymbolFilter symbolFilter = new SingleSymbolFilter() {
+                    @Override
+                    public int getColumnIndex() {
+                        return 0;
+                    }
+
+                    @Override
+                    public int getSymbolFilterKey() {
+                        return TableUtils.toIndexKey(0);
+                    }
+                };
+                try (RecordCursorFactory factory = new SampleByFirstLastRecordCursorFactory(
+                        configuration,
+                        base,
+                        TimestampSamplerFactory.getInstance(MicrosTimestampDriver.INSTANCE, "1h", 0),
+                        meta,
+                        inputIndexes,
+                        kinds,
+                        positions,
+                        base.getMetadata(),
+                        StrConstant.NULL,
+                        0,
+                        new StrConstant("00:15"),
+                        0,
+                        3,
+                        symbolFilter,
+                        16,
+                        runtimeNullFromFunction(),
+                        0,
+                        nullTs,
+                        0,
+                        'h'
+                )) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursorTwoPass(expectedFirstLast, cursor, factory.getMetadata());
+                    }
+                }
+            }
+
+            // 4. SampleByInterpolateRecordCursorFactory (FILL(LINEAR))
+            {
+                final GenericRecordMetadata meta = new GenericRecordMetadata();
+                meta.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                meta.add(new TableColumnMetadata("k", ColumnType.INT));
+                meta.add(new TableColumnMetadata("s", ColumnType.LONG));
+                meta.setTimestampIndex(0);
+                final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+                valueTypes.add(ColumnType.BYTE);
+                final SumLongGroupByFunction sumFn = new SumLongGroupByFunction(LongColumn.newInstance(2));
+                sumFn.initValueTypes(valueTypes);
+                final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+                groupByFunctions.add(sumFn);
+                final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+                keyTypes.add(ColumnType.INT);
+                final ListColumnFilter listColumnFilter = new ListColumnFilter();
+                listColumnFilter.add(2); // 1-based index of column k (index 1)
+                final IntList groupByFunctionPositions = new IntList();
+                groupByFunctionPositions.add(0);
+                final ObjList<Function> recordFunctions = new ObjList<>();
+                recordFunctions.add(null);
+                recordFunctions.add(IntColumn.newInstance(valueTypes.getColumnCount()));
+                recordFunctions.add(sumFn);
+                try (RecordCursorFactory factory = new SampleByInterpolateRecordCursorFactory(
+                        new BytecodeAssembler(),
+                        configuration,
+                        unwrapBaseFactory("t"),
+                        meta,
+                        groupByFunctions,
+                        recordFunctions,
+                        TimestampSamplerFactory.getInstance(MicrosTimestampDriver.INSTANCE, "1h", 0),
+                        'h',
+                        listColumnFilter,
+                        keyTypes,
+                        valueTypes,
+                        new EntityColumnFilter(),
+                        groupByFunctionPositions,
+                        3,
+                        ColumnType.TIMESTAMP,
+                        StrConstant.NULL,
+                        0,
+                        new StrConstant("00:15"),
+                        0,
+                        runtimeNullFromFunction(),
+                        nullTs
+                )) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursorTwoPass(expectedInterpolate, cursor, factory.getMetadata());
+                    }
+                }
+            }
+        });
+    }
+
+    private static Function runtimeNullFromFunction() {
+        return new TimestampFunction(ColumnType.TIMESTAMP) {
+            @Override
+            public long getTimestamp(Record rec) {
+                return Numbers.LONG_NULL;
+            }
+
+            @Override
+            public boolean isRuntimeConstant() {
+                return true;
+            }
+        };
+    }
+
+    private static RecordCursorFactory unwrapBaseFactory(String tableName) throws Exception {
+        final RecordCursorFactory factory = select("SELECT * FROM " + tableName);
+        return factory instanceof QueryProgress ? ((QueryProgress) factory).getBaseFactory() : factory;
+    }
+
+    private void testSampleByPushdown(String fill, String alignTo) throws Exception {
+        testSampleByPushdownWithDesignatedTs(fill, alignTo, sampleByPushdownPlan(fill, alignTo, true));
+        testSampleByPushdownWithoutDesignatedTs(fill, alignTo, sampleByPushdownPlan(fill, alignTo, false));
     }
 
     private void testSampleByPushdownWithDesignatedTs(String fill, String alignTo, String plan) throws Exception {
@@ -26455,4 +29368,5 @@ public class SampleByTest extends AbstractCairoTest {
             remainingMmaps = mmapCount;
         }
     }
+
 }

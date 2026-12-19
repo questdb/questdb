@@ -267,12 +267,12 @@ public class VarcharFunctionsTest extends AbstractCairoTest {
 
     @Test
     public void testReplaceConstantFirstArgNull() throws Exception {
-        assertQuery("select replace(NULL, 't'::varchar, 's'::varchar) from x")
+        assertQuery("select replace(NULL, 't'::varchar, 's'::varchar), typeOf(replace(NULL, 't'::varchar, 's'::varchar)) from x")
                 .ddl("create table x as (select x from long_sequence(1))")
                 .expectSize()
                 .returns("""
-                        replace
-                        null
+                        replace\ttypeOf
+                        \tVARCHAR
                         """);
     }
 

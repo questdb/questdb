@@ -25,6 +25,7 @@
 package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.PropertyKey;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.std.str.Path;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -251,6 +252,16 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                         42\t1
                         """
         );
+    }
+
+    @Test
+    public void testInsertSelectInTransactionAfterTouchTableAltered_nonWal() throws Exception {
+        testInsertSelectInTransactionAfterTouchTableAltered(false);
+    }
+
+    @Test
+    public void testInsertSelectInTransactionAfterTouchTableAltered_wal() throws Exception {
+        testInsertSelectInTransactionAfterTouchTableAltered(true);
     }
 
     @Test
@@ -549,6 +560,126 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
             final Exception ex = exception.get();
             if (ex != null) {
                 throw ex;
+            }
+        });
+    }
+
+    @Test
+    public void testSelectFirstLastTimestampAfterColDropped() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE tab (a LONG, ts TIMESTAMP, b LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                statement.execute("INSERT INTO tab SELECT x, timestamp_sequence('2022-02-24', 1_000_000L), x * 1_000 FROM long_sequence(10)");
+            }
+            mayDrainWalQueue();
+
+            final String maxTs = "max[TIMESTAMP]\n2022-02-24 00:00:09.0\n";
+            final String firstTs = "first[TIMESTAMP]\n2022-02-24 00:00:00.0\n";
+            final String lastTs = "last[TIMESTAMP]\n2022-02-24 00:00:09.0\n";
+            try (
+                    PreparedStatement max = connection.prepareStatement("SELECT max(ts) FROM tab");
+                    PreparedStatement first = connection.prepareStatement("SELECT first(ts) FROM tab");
+                    Statement statement = connection.createStatement()
+            ) {
+                for (int i = 0; i < 2; i++) {
+                    assertFirstLastTimestamp(maxTs, max.executeQuery());
+                    assertFirstLastTimestamp(firstTs, first.executeQuery());
+                    assertFirstLastTimestamp(lastTs, statement.executeQuery("SELECT last(ts) FROM tab"));
+                }
+
+                statement.executeUpdate("ALTER TABLE tab DROP COLUMN a");
+                mayDrainWalQueue();
+
+                for (int i = 0; i < 2; i++) {
+                    assertFirstLastTimestamp(maxTs, max.executeQuery());
+                    assertFirstLastTimestamp(firstTs, first.executeQuery());
+                    assertFirstLastTimestamp(lastTs, statement.executeQuery("SELECT last(ts) FROM tab"));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSelectJoinPreparedThenTableSizesReverse() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE m AS (SELECT x::INT id, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(3)) TIMESTAMP(ts) PARTITION BY DAY");
+                statement.execute("CREATE TABLE s AS (SELECT x::INT id, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(9)) TIMESTAMP(ts) PARTITION BY DAY");
+            }
+            mayDrainWalQueue();
+            // the join hashes the smaller of m and s, which the inserts below reverse and reverse again
+            try (
+                    PreparedStatement select = connection.prepareStatement("SELECT m.id, s.id FROM m JOIN s ON m.id = s.id");
+                    Statement statement = connection.createStatement()
+            ) {
+                for (int i = 0; i < 2; i++) {
+                    assertJoinedIds(select, 3);
+                }
+                statement.executeUpdate("INSERT INTO m SELECT (x + 3)::INT, timestamp_sequence(10_000_000, 1_000_000) FROM long_sequence(20)");
+                mayDrainWalQueue();
+                for (int i = 0; i < 2; i++) {
+                    assertJoinedIds(select, 9);
+                }
+                statement.executeUpdate("INSERT INTO s SELECT (x + 9)::INT, timestamp_sequence(10_000_000, 1_000_000) FROM long_sequence(100)");
+                mayDrainWalQueue();
+                for (int i = 0; i < 2; i++) {
+                    assertJoinedIds(select, 23);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSelectPreparedStatementAfterCoveringIndexReAddedWithoutInclude() throws Exception {
+        // The statement compiles to a covering index scan. After DROP INDEX and ADD INDEX of the same
+        // type without INCLUDE, the server recompiles it over the reloaded pooled reader, which must
+        // not plan a covering scan over sidecars the new index never wrote.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("CREATE TABLE t (c2 SYMBOL, ts TIMESTAMP, sym2 SYMBOL) TIMESTAMP(ts) PARTITION BY DAY " + walMode);
+                    statement.execute("""
+                            INSERT INTO t SELECT
+                                CASE WHEN x % 3 = 0 THEN NULL ELSE 'k' || (x % 5) END,
+                                dateadd('m', x::INT * 7, '2022-02-26T00:00:00Z'::TIMESTAMP),
+                                'S' || (x % 11)
+                            FROM long_sequence(400)
+                            """);
+                    statement.execute("ALTER TABLE t ALTER COLUMN c2 ADD INDEX TYPE POSTING INCLUDE (sym2)");
+                }
+                drainWalQueue();
+                // c2 = 'k1' holds the rows x % 5 = 1 and x % 3 != 0: sym2 = 'S' || (x % 11), ts = 7 min * x
+                final String expected = """
+                        c2[VARCHAR],sym2[VARCHAR],ts[TIMESTAMP]
+                        k1,S1,2022-02-26 00:07:00.0
+                        k1,S0,2022-02-26 01:17:00.0
+                        k1,S5,2022-02-26 01:52:00.0
+                        k1,S4,2022-02-26 03:02:00.0
+                        """;
+                try (PreparedStatement ps = connection.prepareStatement("SELECT c2, sym2, ts FROM t WHERE c2 = 'k1' LIMIT 4")) {
+                    for (int i = 0; i < 2; i++) {
+                        try (ResultSet rs = ps.executeQuery()) {
+                            sink.clear();
+                            assertResultSet(expected, sink, rs);
+                        }
+                    }
+
+                    try (Statement statement = connection.createStatement()) {
+                        statement.execute("ALTER TABLE t ALTER COLUMN c2 DROP INDEX");
+                        statement.execute("ALTER TABLE t ALTER COLUMN c2 ADD INDEX TYPE POSTING");
+                    }
+                    drainWalQueue();
+
+                    for (int i = 0; i < 2; i++) {
+                        try (ResultSet rs = ps.executeQuery()) {
+                            sink.clear();
+                            assertResultSet(expected, sink, rs);
+                        }
+                    }
+                }
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("DROP TABLE t");
+                }
             }
         });
     }
@@ -1390,6 +1521,24 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                                 }));
     }
 
+    private static void assertJoinedIds(PreparedStatement select, int rowCount) throws SQLException {
+        final StringBuilder expected = new StringBuilder("id[INTEGER],id1[INTEGER]\n");
+        for (int id = 1; id <= rowCount; id++) {
+            expected.append(id).append(',').append(id).append('\n');
+        }
+        try (ResultSet rs = select.executeQuery()) {
+            sink.clear();
+            assertResultSet(expected.toString(), sink, rs);
+        }
+    }
+
+    private void assertFirstLastTimestamp(String expected, ResultSet rs) throws SQLException {
+        try (rs) {
+            sink.clear();
+            assertResultSet(expected, sink, rs);
+        }
+    }
+
     private void assertMessageMatches(Exception e, String expectedRegex) {
         String exceptionMessage = e.getMessage();
         if (!Pattern.compile(expectedRegex).matcher(exceptionMessage).find()) {
@@ -1536,13 +1685,87 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
         // extended modes hold a plan that can go stale.
         assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             final String walClause = isWal ? "WAL" : "BYPASS WAL";
+            execute("CREATE TABLE dst (ts TIMESTAMP, x INT, ok BOOLEAN) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
+            drainWalQueue();
+
+            // test_fault() throws TableReferenceOutOfDateException when the copy evaluates the
+            // first row, after copyOrderedBatched() has already started a row in the writer.
+            try (
+                    PreparedStatement insertSelect = connection.prepareStatement("""
+                            INSERT INTO dst
+                            SELECT '2026-01-03T00:00:00.000000Z'::TIMESTAMP, 7, test_fault()
+                            FROM long_sequence(1)
+                            """);
+                    Statement statement = connection.createStatement()
+            ) {
+                // Run more than once, so that the server caches the plan, by its text or in the
+                // named statement.
+                Assert.assertEquals(1, insertSelect.executeUpdate());
+                Assert.assertEquals(1, insertSelect.executeUpdate());
+
+                connection.setAutoCommit(false);
+                Assert.assertEquals(1, statement.executeUpdate("INSERT INTO dst (ts, x) VALUES ('2026-01-03T00:00:00.000000Z', 42)"));
+                TestFaultFunctionFactory.armToFailWithTableReferenceOutOfDateAfter(0, "src");
+                try {
+                    if (isWal) {
+                        // The failed copy rolls back the WAL writer, and with it the row the earlier
+                        // INSERT parked there. A retry cannot bring that row back, so the statement
+                        // has to fail instead of reporting success.
+                        try {
+                            insertSelect.executeUpdate();
+                            Assert.fail("the stale plan rolled the transaction's earlier row back, the INSERT should have failed");
+                        } catch (SQLException e) {
+                            assertMessageMatches(e, "cached query plan cannot be used because table schema has changed \\[table=src\\]");
+                        }
+                    } else {
+                        // The failed row leaves the non-WAL writer distressed, with the earlier row
+                        // still counted as uncommitted. The statement retries on that writer and
+                        // reports success, and the writer then refuses to commit. The contract is that
+                        // the client sees a failure and the transaction does not commit without its
+                        // earlier row: the statement reporting success before the COMMIT fails is what
+                        // the server does today, not a requirement, and a server that failed the
+                        // statement itself would meet the contract too.
+                        Assert.assertEquals(1, insertSelect.executeUpdate());
+                        try {
+                            connection.commit();
+                            Assert.fail("the writer is distressed, the COMMIT should have failed");
+                        } catch (SQLException e) {
+                            assertMessageMatches(e, "Table 'dst' is distressed");
+                        }
+                    }
+                    Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+                } finally {
+                    TestFaultFunctionFactory.disarm();
+                }
+                connection.rollback();
+                connection.setAutoCommit(true);
+            }
+            drainWalQueue();
+
+            // The client saw a failure for either table kind, and the transaction left none of
+            // its rows behind: dst holds the two rows committed before it began.
+            assertQuery("SELECT x, count() FROM dst ORDER BY x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tcount
+                            7\t2
+                            """);
+        });
+    }
+
+    private void testInsertSelectInTransactionAfterTouchTableAltered(boolean isWal) throws Exception {
+        // The simple protocol compiles an INSERT from its text on every execution, so only the
+        // extended modes hold a plan that can go stale.
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
+            final String walClause = isWal ? "WAL" : "BYPASS WAL";
             execute("CREATE TABLE src (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
             execute("CREATE TABLE dst (ts TIMESTAMP, x INT, pages STRING) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
             execute("INSERT INTO src VALUES ('2026-01-01T00:00:00.000000Z', 1), ('2026-01-02T00:00:00.000000Z', 2)");
             drainWalQueue();
 
-            // touch() opens the cursor of its sub-query when the copy reads the first row, so this
-            // plan finds out that src changed only after the copy started a row in the writer.
+            // touch() opens its sub-query lazily when the copy reads the first row, so this
+            // plan detects the schema change on src only after the copy starts a row in the writer.
             try (
                     PreparedStatement insertSelect = connection.prepareStatement("""
                             INSERT INTO dst
@@ -1562,9 +1785,6 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                 connection.setAutoCommit(false);
                 Assert.assertEquals(1, statement.executeUpdate("INSERT INTO dst (ts, x) VALUES ('2026-01-03T00:00:00.000000Z', 42)"));
                 if (isWal) {
-                    // The failed copy rolls back the WAL writer, and with it the row the earlier
-                    // INSERT parked there. A retry cannot bring that row back, so the statement
-                    // has to fail instead of reporting success.
                     try {
                         insertSelect.executeUpdate();
                         Assert.fail("the stale plan rolled the transaction's earlier row back, the INSERT should have failed");
@@ -1572,13 +1792,6 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                         assertMessageMatches(e, "cached query plan cannot be used because table schema has changed \\[table=src");
                     }
                 } else {
-                    // The failed row leaves the non-WAL writer distressed, with the earlier row
-                    // still counted as uncommitted. The statement retries on that writer and
-                    // reports success, and the writer then refuses to commit. The contract is that
-                    // the client sees a failure and the transaction does not commit without its
-                    // earlier row: the statement reporting success before the COMMIT fails is what
-                    // the server does today, not a requirement, and a server that failed the
-                    // statement itself would meet the contract too.
                     Assert.assertEquals(1, insertSelect.executeUpdate());
                     try {
                         connection.commit();
@@ -1592,8 +1805,6 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
             }
             drainWalQueue();
 
-            // The client saw a failure for either table kind, and the transaction left none of
-            // its rows behind: dst holds the two rows committed before it began.
             assertQuery("SELECT x, count() FROM dst ORDER BY x")
                     .noLeakCheck()
                     .expectSize()

@@ -27,9 +27,11 @@ package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -42,8 +44,12 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByLongLongHashMap;
+import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
+
+import java.io.Closeable;
 
 import static io.questdb.std.Numbers.LONG_NULL;
 
@@ -51,10 +57,16 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     private final SymbolFunction arg;
     private final GroupByLongLongHashMap mapA;
     private final GroupByLongLongHashMap mapB;
+    private final NullIncludingSymbolTable.Slot staticSymbolTable = new NullIncludingSymbolTable.Slot();
+    // The argument that minted the keys: this function's own, or the primary's for a shared instance, see initSharedFrom().
+    private SymbolFunction effectiveArg;
+    private @Nullable SymbolTable symbolTable;
+    private @Nullable SymbolTable symbolTableOwner;
     private int valueIndex;
 
     public ModeSymbolGroupByFunction(@NotNull CairoConfiguration configuration, @NotNull SymbolFunction arg) {
         this.arg = arg;
+        this.effectiveArg = arg;
         int initialCapacity = 4;
         double loadFactor = configuration.getSqlFastMapLoadFactor();
         mapA = new GroupByLongLongHashMap(initialCapacity, loadFactor, LONG_NULL, LONG_NULL);
@@ -65,6 +77,19 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     public void clear() {
         mapA.resetPtr();
         mapB.resetPtr();
+    }
+
+    @Override
+    public void close() {
+        final SymbolTable prev = symbolTable;
+        symbolTable = null;
+        symbolTableOwner = null;
+        staticSymbolTable.clear();
+        Throwable failure = Misc.freeBestEffort(null, arg);
+        if (prev instanceof Closeable closeable) {
+            failure = Misc.freeBestEffort(failure, closeable);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -113,12 +138,19 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
                 }
             }
         }
-        return (int) modeKey;
+        // An empty map has no mode. A map exists only once a value is counted; this check
+        // keeps any path that builds an empty one from returning key 0, a real symbol, for it.
+        return modeCount < 0 ? SymbolTable.VALUE_IS_NULL : (int) modeKey;
     }
 
     @Override
     public String getName() {
         return "mode";
+    }
+
+    @TestOnly
+    public @Nullable SymbolTable getOwnSymbolTable() {
+        return symbolTable;
     }
 
     @Override
@@ -128,17 +160,18 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
 
     @Override
     public @Nullable StaticSymbolTable getStaticSymbolTable() {
-        return arg.getStaticSymbolTable();
+        // Empty windows, empty aggregates and SAMPLE BY FILL(NULL) synthesize NULL even when the source has none.
+        return staticSymbolTable.getOrWrap(effectiveArg.getStaticSymbolTable());
     }
 
     @Override
     public CharSequence getSymbol(Record rec) {
-        return arg.valueOf(getInt(rec));
+        return valueOf(getInt(rec));
     }
 
     @Override
     public CharSequence getSymbolB(Record rec) {
-        return arg.valueBOf(getInt(rec));
+        return valueBOf(getInt(rec));
     }
 
     @Override
@@ -149,6 +182,33 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         arg.init(symbolTableSource, executionContext);
+    }
+
+    @Override
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) {
+        if (FirstSymbolGroupByFunction.isReusableSharedSymbolTable(symbolTable, symbolTableOwner, effectiveArg)) {
+            return;
+        }
+        final SymbolTable prev = symbolTable;
+        symbolTable = null;
+        symbolTableOwner = null;
+        Misc.freeIfCloseable(prev);
+        final SymbolTable view = effectiveArg.newSymbolTable();
+        final SymbolTable owner = FirstSymbolGroupByFunction.sharedSymbolTableOwner(effectiveArg);
+        if (view != null && view != effectiveArg && view != owner) {
+            symbolTable = view;
+            symbolTableOwner = owner;
+        }
+    }
+
+    @Override
+    public void initSharedFrom(GroupByFunction primary) {
+        this.valueIndex = primary.getValueIndex();
+        this.effectiveArg = ((ModeSymbolGroupByFunction) primary).arg;
     }
 
     @Override
@@ -169,7 +229,7 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
 
     @Override
     public boolean isSymbolTableStatic() {
-        return arg.isSymbolTableStatic();
+        return effectiveArg.isSymbolTableStatic();
     }
 
     @Override
@@ -179,14 +239,20 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
 
     @Override
     public void merge(MapValue destValue, MapValue srcValue) {
-        final long destPtr = destValue.getLong(valueIndex);
-        mapA.of(destPtr);
-
         final long srcPtr = srcValue.getLong(valueIndex);
+        if (srcPtr <= 0) {
+            // src saw only NULLs and adds nothing
+            return;
+        }
+        final long destPtr = destValue.getLong(valueIndex);
+        if (destPtr <= 0) {
+            // dest saw only NULLs and takes over src's map; the caller discards src after the merge
+            destValue.putLong(valueIndex, srcPtr);
+            return;
+        }
+        mapA.of(destPtr);
         mapB.of(srcPtr);
-
         final long outPtr = mapA.size() > mapB.size() ? mapA.mergeAdd(mapB) : mapB.mergeAdd(mapA);
-
         destValue.putLong(valueIndex, outPtr);
     }
 
@@ -195,13 +261,19 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
         // Delegate, the way valueOf() below does - the values are the argument's, not this
         // function's. Returning "this" handed the caller something it can free, and freeing it
         // closed the argument this function is still reading through.
-        return arg.newSymbolTable();
+        final SymbolTable table = effectiveArg.newSymbolTable();
+        return effectiveArg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
     }
 
     @Override
     public void setAllocator(GroupByAllocator allocator) {
         mapA.setAllocator(allocator);
         mapB.setAllocator(allocator);
+    }
+
+    @Override
+    public void setEmpty(MapValue mapValue) {
+        mapValue.putLong(valueIndex, 0L);
     }
 
     @Override
@@ -228,17 +300,16 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     }
 
     @Override
-    public void toTop() {
-        UnaryFunction.super.toTop();
-    }
-
-    @Override
     public CharSequence valueBOf(int key) {
-        return arg.valueBOf(key);
+        return symbolTable != null ? symbolTable.valueBOf(key) : effectiveArg.valueBOf(key);
     }
 
     @Override
     public CharSequence valueOf(int key) {
-        return arg.valueOf(key);
+        return symbolTable != null ? symbolTable.valueOf(key) : effectiveArg.valueOf(key);
+    }
+
+    SymbolFunction getEffectiveArg() {
+        return effectiveArg;
     }
 }

@@ -184,6 +184,26 @@ public class TxnTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIsOpenFollowsMapping() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableModel model = new TableModel(configuration, "isOpen", PartitionBy.DAY);
+            model.timestamp();
+            AbstractCairoTest.create(model);
+            final TxReader txReader = new TxReader(TestFilesFacadeImpl.INSTANCE);
+            try (Path path = new Path()) {
+                // nothing is mapped before ofRO()
+                Assert.assertFalse(txReader.isOpen());
+                path.of(configuration.getDbRoot()).concat(engine.verifyTableName("isOpen")).concat(TableUtils.TXN_FILE_NAME);
+                txReader.ofRO(path.$(), TableUtils.getTimestampType(model), PartitionBy.DAY);
+                Assert.assertTrue(txReader.isOpen());
+            } finally {
+                txReader.close();
+            }
+            Assert.assertFalse(txReader.isOpen());
+        });
+    }
+
+    @Test
     public void testNoFalsePositiveUnderConcurrentSymbolWrites() throws Throwable {
         // A writer mutates the live committed record in place, bumping transient symbol counts
         // (collectValueCount -> writeTransientSymbolCount) and resetting lag without a version bump, while
@@ -1476,7 +1496,7 @@ public class TxnTest extends AbstractCairoTest {
                         Assert.assertEquals("seqTxn survives setting REMOTE", 7L, tw.getNativePartitionSeqTxn(0));
                         // Invariant: REMOTE lives in bit 63 (the sign bit) of offset 3, so the raw
                         // word is negative -- but every value reader masks it off. Consumers that treat
-                        // "version < 0" as "no version" (e.g. markPartitionParquetReady) must never
+                        // "version < 0" as "no version" (e.g. installGeneratedParquet) must never
                         // misread a remote partition as unstamped.
                         Assert.assertTrue("a remote partition's seqTxn must read non-negative",
                                 tw.getNativePartitionSeqTxn(0) >= 0);

@@ -28,9 +28,11 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
+import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.TestTimestampType;
 import io.questdb.test.tools.TestUtils;
@@ -58,30 +60,92 @@ public class TimestampSamplerFactoryTest {
     }
 
     @Test
+    public void testBucketBeyondLong() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        for (char unit : new char[]{'U', 'T', 's', 'm', 'h', 'd', 'w'}) {
+            final long unitSize = driver.from(1, unit);
+            if (unitSize == 1) {
+                continue;
+            }
+            final long maxInterval = Long.MAX_VALUE / unitSize;
+            Assert.assertNotNull(TimestampSamplerFactory.getInstance(driver, maxInterval, unit, 7));
+            try {
+                TimestampSamplerFactory.getInstance(driver, maxInterval + 1, unit, 7);
+                Assert.fail();
+            } catch (SqlException e) {
+                Assert.assertEquals(7, e.getPosition());
+                TestUtils.assertEquals("invalid sample value [value=" + (maxInterval + 1) + "]", e.getFlyweightMessage());
+            }
+        }
+    }
+
+    @Test
+    public void testValidationMatchesSamplerConstruction() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TimestampDriver driver = timestampType.getDriver();
+            final LongList strides = new LongList();
+            for (long stride : new long[]{Numbers.LONG_NULL, Long.MIN_VALUE + 1, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, -1_000, -1, 0, 1,
+                    2, 3, 7, 12, 999, 1_000, 1_001, Integer.MAX_VALUE - 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L, Long.MAX_VALUE - 1, Long.MAX_VALUE}) {
+                strides.add(stride);
+            }
+            for (char unit : new char[]{'U', 'T', 's', 'm', 'h', 'd', 'w'}) {
+                final long maxInterval = Long.MAX_VALUE / driver.from(1, unit);
+                strides.add(maxInterval, maxInterval + 1, -maxInterval, -maxInterval - 1);
+            }
+            int validCount = 0;
+            int invalidCount = 0;
+            for (char unit : new char[]{'n', 'U', 'T', 's', 'm', 'h', 'd', 'w', 'M', 'y', 'x', 'D', 'Y', 'N', 'u', ' '}) {
+                for (int i = 0, n = strides.size(); i < n; i++) {
+                    final long stride = strides.getQuick(i);
+                    final String label = "unit=" + unit + ", stride=" + stride;
+                    final String expected = samplerError(() -> TimestampSamplerFactory.getSampleByInstance(driver, stride, unit, 7));
+                    Assert.assertEquals(label, expected, samplerError(() -> {
+                        TimestampSamplerFactory.validateSampleByInstance(driver, stride, unit, 7);
+                        return null;
+                    }));
+                    if (stride > 0) {
+                        Assert.assertEquals(label, samplerError(() -> TimestampSamplerFactory.getInstance(driver, stride, unit, 11)), samplerError(() -> {
+                            driver.validateTimestampSampler(stride, unit, 11);
+                            return null;
+                        }));
+                    }
+                    if (expected == null) {
+                        validCount++;
+                    } else {
+                        invalidCount++;
+                    }
+                }
+            }
+            Assert.assertTrue(validCount > 100);
+            Assert.assertTrue(invalidCount > 100);
+        });
+    }
+
+    @Test
     public void testFindIntervalEndIndex() throws SqlException {
         // Valid cases - positive values
-        Assert.assertEquals(1, TimestampSamplerFactory.findIntervalEndIndex("5s", 0));
-        Assert.assertEquals(2, TimestampSamplerFactory.findIntervalEndIndex("10m", 0));
-        Assert.assertEquals(3, TimestampSamplerFactory.findIntervalEndIndex("100h", 0));
+        Assert.assertEquals(1, CommonUtils.findIntervalEndIndex("5s", 0));
+        Assert.assertEquals(2, CommonUtils.findIntervalEndIndex("10m", 0));
+        Assert.assertEquals(3, CommonUtils.findIntervalEndIndex("100h", 0));
 
         // Valid cases - zero values with unit
-        Assert.assertEquals(1, TimestampSamplerFactory.findIntervalEndIndex("0s", 0));
-        Assert.assertEquals(2, TimestampSamplerFactory.findIntervalEndIndex("00m", 0));
+        Assert.assertEquals(1, CommonUtils.findIntervalEndIndex("0s", 0));
+        Assert.assertEquals(2, CommonUtils.findIntervalEndIndex("00m", 0));
 
         // Valid cases - unitless zero (returns -1 sentinel)
-        Assert.assertEquals(-1, TimestampSamplerFactory.findIntervalEndIndex("0", 0));
-        Assert.assertEquals(-1, TimestampSamplerFactory.findIntervalEndIndex("+0", 0));
-        Assert.assertEquals(-1, TimestampSamplerFactory.findIntervalEndIndex("-0", 0));
+        Assert.assertEquals(-1, CommonUtils.findIntervalEndIndex("0", 0));
+        Assert.assertEquals(-1, CommonUtils.findIntervalEndIndex("+0", 0));
+        Assert.assertEquals(-1, CommonUtils.findIntervalEndIndex("-0", 0));
 
         // Valid cases - negative values
-        Assert.assertEquals(2, TimestampSamplerFactory.findIntervalEndIndex("-5s", 0));
-        Assert.assertEquals(3, TimestampSamplerFactory.findIntervalEndIndex("-10m", 0));
-        Assert.assertEquals(4, TimestampSamplerFactory.findIntervalEndIndex("-100h", 0));
-        Assert.assertEquals(2, TimestampSamplerFactory.findIntervalEndIndex("-0s", 0));
+        Assert.assertEquals(2, CommonUtils.findIntervalEndIndex("-5s", 0));
+        Assert.assertEquals(3, CommonUtils.findIntervalEndIndex("-10m", 0));
+        Assert.assertEquals(4, CommonUtils.findIntervalEndIndex("-100h", 0));
+        Assert.assertEquals(2, CommonUtils.findIntervalEndIndex("-0s", 0));
 
         // Valid cases - explicit positive sign
-        Assert.assertEquals(2, TimestampSamplerFactory.findIntervalEndIndex("+5s", 0));
-        Assert.assertEquals(3, TimestampSamplerFactory.findIntervalEndIndex("+10m", 0));
+        Assert.assertEquals(2, CommonUtils.findIntervalEndIndex("+5s", 0));
+        Assert.assertEquals(3, CommonUtils.findIntervalEndIndex("+10m", 0));
 
         // Error cases - missing units on non-zero values
         assertFindIntervalEndIndexFailure(1, "missing interval", null, 1);
@@ -111,7 +175,23 @@ public class TimestampSamplerFactoryTest {
         assertFindPositiveIntervalEndIndexFailure(50, "expected single letter qualifier", "1bar", 49);
         assertFindPositiveIntervalEndIndexFailure(100, "negative interval is not allowed", "-", 100);
 
-        Assert.assertEquals(0, TimestampSamplerFactory.findPositiveIntervalEndIndex("m", 11, "sample"));
+        Assert.assertEquals(0, CommonUtils.findPositiveIntervalEndIndex("m", 11, "sample"));
+    }
+
+    @Test
+    public void testIntervalBeyondIntForIntSamplers() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        for (char unit : new char[]{'M', 'y'}) {
+            Assert.assertNotNull(TimestampSamplerFactory.getInstance(driver, Integer.MAX_VALUE, unit, 7));
+            try {
+                TimestampSamplerFactory.getInstance(driver, Integer.MAX_VALUE + 1L, unit, 7);
+                Assert.fail();
+            } catch (SqlException e) {
+                Assert.assertEquals(7, e.getPosition());
+                TestUtils.assertEquals("invalid sample value [value=2147483648]", e.getFlyweightMessage());
+            }
+        }
+        Assert.assertNotNull(TimestampSamplerFactory.getInstance(driver, Integer.MAX_VALUE + 1L, 's', 7));
     }
 
     @Test
@@ -211,27 +291,27 @@ public class TimestampSamplerFactoryTest {
     @Test
     public void testParseInterval() throws SqlException {
         // Positive values
-        Assert.assertEquals(1, TimestampSamplerFactory.parseInterval("1m", 1, 0));
-        Assert.assertEquals(10, TimestampSamplerFactory.parseInterval("10s", 2, 0));
-        Assert.assertEquals(100, TimestampSamplerFactory.parseInterval("100h", 3, 0));
+        Assert.assertEquals(1, CommonUtils.parseInterval("1m", 1, 0));
+        Assert.assertEquals(10, CommonUtils.parseInterval("10s", 2, 0));
+        Assert.assertEquals(100, CommonUtils.parseInterval("100h", 3, 0));
 
         // Zero values
-        Assert.assertEquals(0, TimestampSamplerFactory.parseInterval("0s", 1, 0));
-        Assert.assertEquals(0, TimestampSamplerFactory.parseInterval("00m", 2, 0));
+        Assert.assertEquals(0, CommonUtils.parseInterval("0s", 1, 0));
+        Assert.assertEquals(0, CommonUtils.parseInterval("00m", 2, 0));
 
         // Negative values
-        Assert.assertEquals(-5, TimestampSamplerFactory.parseInterval("-5s", 2, 0));
-        Assert.assertEquals(-10, TimestampSamplerFactory.parseInterval("-10m", 3, 0));
-        Assert.assertEquals(-100, TimestampSamplerFactory.parseInterval("-100h", 4, 0));
-        Assert.assertEquals(0, TimestampSamplerFactory.parseInterval("-0s", 2, 0));
+        Assert.assertEquals(-5, CommonUtils.parseInterval("-5s", 2, 0));
+        Assert.assertEquals(-10, CommonUtils.parseInterval("-10m", 3, 0));
+        Assert.assertEquals(-100, CommonUtils.parseInterval("-100h", 4, 0));
+        Assert.assertEquals(0, CommonUtils.parseInterval("-0s", 2, 0));
 
         // Explicit positive sign
-        Assert.assertEquals(5, TimestampSamplerFactory.parseInterval("+5s", 2, 0));
-        Assert.assertEquals(10, TimestampSamplerFactory.parseInterval("+10m", 3, 0));
+        Assert.assertEquals(5, CommonUtils.parseInterval("+5s", 2, 0));
+        Assert.assertEquals(10, CommonUtils.parseInterval("+10m", 3, 0));
 
         // Error case - invalid numeric
         try {
-            TimestampSamplerFactory.parseInterval("xm", 1, 0);
+            CommonUtils.parseInterval("xm", 1, 0);
             Assert.fail();
         } catch (SqlException e) {
             Assert.assertEquals(0, e.getPosition());
@@ -241,17 +321,17 @@ public class TimestampSamplerFactoryTest {
 
     @Test
     public void testParsePositiveInterval() throws SqlException {
-        Assert.assertEquals(1, TimestampSamplerFactory.parsePositiveInterval("1m", 1, 0, "sample", Numbers.INT_NULL, ' '));
+        Assert.assertEquals(1, CommonUtils.parsePositiveInterval("1m", 1, 0, "sample", Numbers.INT_NULL, ' '));
 
         try {
-            TimestampSamplerFactory.parsePositiveInterval("0m", 1, 0, "sample", Numbers.INT_NULL, ' ');
+            CommonUtils.parsePositiveInterval("0m", 1, 0, "sample", Numbers.INT_NULL, ' ');
         } catch (SqlException e) {
             Assert.assertEquals(0, e.getPosition());
             TestUtils.assertContains(e.getFlyweightMessage(), "zero is not a valid sample value");
         }
 
         try {
-            TimestampSamplerFactory.parsePositiveInterval("fm", 1, 0, "sample", Numbers.INT_NULL, ' ');
+            CommonUtils.parsePositiveInterval("fm", 1, 0, "sample", Numbers.INT_NULL, ' ');
         } catch (SqlException e) {
             Assert.assertEquals(0, e.getPosition());
             TestUtils.assertContains(e.getFlyweightMessage(), "invalid sample value");
@@ -285,6 +365,22 @@ public class TimestampSamplerFactoryTest {
     }
 
     @Test
+    public void testUnderscoreSeparatedInterval() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        Assert.assertEquals(5, CommonUtils.findPositiveIntervalEndIndex("1_200s", 0, "sample"));
+        Assert.assertEquals(6, CommonUtils.findIntervalEndIndex("-1_200s", 0));
+        Assert.assertEquals(-1_200, CommonUtils.parseInterval("-1_200s", 6, 0));
+        final TimestampSampler underscored = TimestampSamplerFactory.getInstance(driver, "1_200s", 0);
+        final TimestampSampler plain = TimestampSamplerFactory.getInstance(driver, "1200s", 0);
+        final long ts = driver.fromSeconds(86_400 + 3_601);
+        Assert.assertEquals(plain.round(ts), underscored.round(ts));
+        Assert.assertEquals(plain.nextTimestamp(ts), underscored.nextTimestamp(ts));
+        assertFailure(10, "invalid sample value", "5_s", 10);
+        assertFailure(10, "invalid sample value", "1__0s", 10);
+        assertFailure(10, "expected single letter qualifier", "_5s", 10);
+    }
+
+    @Test
     public void testUnsupportedQualifier() {
         assertFailure(130, "unsupported interval qualifier", "K", 130);
     }
@@ -296,7 +392,7 @@ public class TimestampSamplerFactoryTest {
 
     private static void assertFindIntervalEndIndexFailure(int expectedPosition, CharSequence expectedMessage, CharSequence interval, int position) {
         try {
-            TimestampSamplerFactory.findIntervalEndIndex(interval, position);
+            CommonUtils.findIntervalEndIndex(interval, position);
             Assert.fail();
         } catch (SqlException e) {
             Assert.assertEquals(expectedPosition, e.getPosition());
@@ -306,7 +402,7 @@ public class TimestampSamplerFactoryTest {
 
     private static void assertFindPositiveIntervalEndIndexFailure(int expectedPosition, CharSequence expectedMessage, CharSequence sampleBy, int position) {
         try {
-            TimestampSamplerFactory.findPositiveIntervalEndIndex(sampleBy, position, "sample");
+            CommonUtils.findPositiveIntervalEndIndex(sampleBy, position, "sample");
             Assert.fail();
         } catch (SqlException e) {
             Assert.assertEquals(expectedPosition, e.getPosition());
@@ -335,5 +431,19 @@ public class TimestampSamplerFactoryTest {
         final TimestampSampler sampler = TimestampSamplerFactory.getInstance(driver, sink, 120);
         Assert.assertNotNull(sampler);
         return sampler;
+    }
+
+    private static String samplerError(SamplerSupplier supplier) {
+        try {
+            supplier.get();
+            return null;
+        } catch (SqlException e) {
+            return e.getPosition() + ": " + e.getFlyweightMessage();
+        }
+    }
+
+    @FunctionalInterface
+    private interface SamplerSupplier {
+        TimestampSampler get() throws SqlException;
     }
 }

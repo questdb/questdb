@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.window;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
@@ -45,6 +46,7 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -53,6 +55,7 @@ import io.questdb.griffin.engine.window.WindowAccumulatorProjection;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -70,6 +73,23 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
     static final ArrayColumnTypes STDDEV_COLUMN_TYPES_LV;
     private static final ArrayColumnTypes STDDEV_OVER_PARTITION_RANGE_COLUMN_TYPES;
     private static final ArrayColumnTypes STDDEV_OVER_PARTITION_ROWS_COLUMN_TYPES;
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindStandardFrameWindow(position, windowContext, supportNullsDesc());
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
 
     // Naive sum-of-squares formula, used by sliding-window (removable) frames.
     static double computeResult(double sum, double sumSq, long count, boolean isSample, boolean isSqrt) {
@@ -105,6 +125,11 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
     protected abstract String name();
 
     @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,
@@ -135,11 +160,12 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                     partitionByRecord
             );
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 // whole partition (no order by, default frame) or (order by, unbounded preceding to unbounded following)
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -242,9 +268,10 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                     );
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new StdDevOverCurrentRowFunction(args.get(0), isSample, name);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -298,8 +325,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // if there's no order by then all elements are equal in range mode, thus calculation is done on whole result set
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new StdDevOverWholeResultSetFunction(args.get(0), isSample, isSqrt, name);
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -331,7 +357,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                 else if (rowsLo == 0 && rowsHi == 0) {
                     return new StdDevOverCurrentRowFunction(args.get(0), isSample, name);
                 } // whole result set
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     return new StdDevOverWholeResultSetFunction(args.get(0), isSample, isSqrt, name);
                 } // between [unbounded | x] preceding and [x preceding | current row]
                 else {
@@ -598,12 +624,10 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                 capacity = mapValue.getLong(5);
                 firstIdx = mapValue.getLong(6);
 
-                long newFirstIdx = firstIdx;
-
                 if (frameLoBounded) {
                     // find new lower bound and evict outdated values
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (count > 0) {
@@ -612,14 +636,14 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                                 sumSq -= val * val;
                                 count--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 // append current finite value to buffer
                 if (Numbers.isFinite(d)) {
@@ -631,15 +655,16 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                         firstIdx = memoryDesc.firstIdx;
                     }
 
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putDouble(slotOffset + Long.BYTES, d);
                     size++;
                 }
 
                 // include newly entered upper-bound values
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + count, capacity);
                     for (long i = count; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
@@ -648,28 +673,27 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                             sum += value;
                             sumSq += value * value;
                             count++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             double val = memory.getDouble(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             sum += val;
                             sumSq += val * val;
                             count++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
 
                 stddev = computeResult(sum, sumSq, count, isSample, isSqrt);
@@ -852,7 +876,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                 loIdx = value.getLong(3);
                 startOffset = value.getLong(4);
 
-                double hiValue = frameIncludesCurrentValue ? d : memory.getDouble(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Double.BYTES);
+                double hiValue = frameIncludesCurrentValue ? d : memory.getDouble(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Double.BYTES);
                 if (Numbers.isFinite(hiValue)) {
                     count++;
                     sum += hiValue;
@@ -874,7 +898,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             value.putDouble(0, sum);
             value.putDouble(1, sumSq);
             value.putLong(2, count);
-            value.putLong(3, (loIdx + 1) % bufferSize);
+            value.putLong(3, advanceRingIndex(loIdx, bufferSize));
             value.putLong(4, startOffset);
             memory.putDouble(startOffset + loIdx * Double.BYTES, d);
         }
@@ -1039,12 +1063,10 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             long timestamp = record.getTimestamp(timestampIndex);
             double d = arg.getDouble(record);
 
-            long newFirstIdx = firstIdx;
-
             if (frameLoBounded) {
                 // find new lower bound and evict outdated values
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (count > 0) {
@@ -1053,14 +1075,14 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                             sumSq -= val * val;
                             count--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (Numbers.isFinite(d)) {
                 if (size == capacity) {
@@ -1081,15 +1103,16 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                     capacity <<= 1;
                 }
 
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDouble(slotOffset + Long.BYTES, d);
                 size++;
             }
 
             // include newly entered upper-bound values
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + count, capacity);
                 for (long i = count, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
@@ -1098,27 +1121,27 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                         sum += value;
                         sumSq += value * value;
                         count++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         double val = memory.getDouble(startOffset + idx * RECORD_SIZE + Long.BYTES);
                         sum += val;
                         sumSq += val * val;
                         count++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
 
             stddev = computeResult(sum, sumSq, count, isSample, isSqrt);
@@ -1253,9 +1276,9 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
 
             double hiValue = d;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getDouble((long) ((loIdx + frameSize - 1) % bufferSize) * Double.BYTES);
+                hiValue = buffer.getDouble(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Double.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getDouble((long) (loIdx % bufferSize) * Double.BYTES);
+                hiValue = buffer.getDouble((long) loIdx * Double.BYTES);
             }
 
             if (Numbers.isFinite(hiValue)) {
@@ -1276,7 +1299,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             }
 
             buffer.putDouble((long) loIdx * Double.BYTES, d);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -1372,8 +1395,8 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
         private final ArrayColumnTypes mapValueTypes;
         private final String name;
         private double stddev = Double.NaN;
-        // Welford's other two slots in LiveViewWindow's fused map value. The base class
-        // caches the counter, which every family has; these two are this family's own.
+        // Welford's other two slots in the fused map value WindowMapState owns. The base
+        // class caches the counter, which every family has; these two are this family's own.
         private int windowStateM2Slot = -1;
         private int windowStateMeanSlot = -1;
 
@@ -1481,6 +1504,14 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             return isSample
                     ? WindowAccumulatorProjection.PROJECTION_VAR_SAMP
                     : WindowAccumulatorProjection.PROJECTION_VAR_POP;
+        }
+
+        /**
+         * The image is {@code (mean, m2, nonNullCount)}; an unbounded frame start retains no rows.
+         */
+        @Override
+        public int checkpointStateFixedLength() {
+            return 2 * Double.BYTES + Long.BYTES;
         }
 
         @Override

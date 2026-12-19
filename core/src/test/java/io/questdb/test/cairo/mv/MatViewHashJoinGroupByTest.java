@@ -148,16 +148,25 @@ public class MatViewHashJoinGroupByTest extends AbstractCairoTest {
         });
     }
 
-    // The base table is the input before RIGHT JOIN, the one that the fused plan builds, and a
-    // refresh step narrows its scan, which only shrinks the build. The dimension, which the join
-    // preserves, holds at least as many rows as the base table, so the view takes the fused plan.
-    // The filter on the trade's timestamp, after the join, drops the plants that no trade of the
-    // step matches, which would carry no timestamp.
+    // The base table is the input before RIGHT JOIN. The filter on the trade's timestamp drops the
+    // plants that no trade of the step matches, which would carry no timestamp, so the join is INNER,
+    // and the fused plan builds the base table, which a refresh step narrows to fewer rows than the
+    // dimension.
     @Test
     public void testRightJoinBuildingBaseTableKeepsFusedPlan() throws Exception {
         assertMemoryLeak(() -> {
             final String expected = rightJoinBuildingBaseTable(false);
             Assert.assertEquals(expected, rightJoinBuildingBaseTable(true));
+        });
+    }
+
+    // As above, with the WHERE clause on an indexed SYMBOL of the base table. The fused plan filters
+    // the page frames of the refresh step's interval in place of reading the rows from the index.
+    @Test
+    public void testRightJoinBuildingBaseTableWithIndexedSymbolKeepsFusedPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            final String expected = rightJoinBuildingBaseTableWithIndexedSymbol(false);
+            Assert.assertEquals(expected, rightJoinBuildingBaseTableWithIndexedSymbol(true));
         });
     }
 
@@ -512,7 +521,40 @@ public class MatViewHashJoinGroupByTest extends AbstractCairoTest {
                 2024-01-01T01:00:00.000000Z\tES\t30.0\t1\t0
                 2024-01-01T02:00:00.000000Z\tFR\t50.0\t1\t1
                 """);
-        Assert.assertEquals(isFused ? FUSED : ORDINARY, cachedFactory());
+        Assert.assertEquals(isFused ? PRIMARY : ORDINARY, cachedFactory());
+        dropTables();
+        return snapshot.toString();
+    }
+
+    private String rightJoinBuildingBaseTableWithIndexedSymbol(boolean isFused) throws Exception {
+        setFused(isFused);
+        final StringBuilder snapshot = new StringBuilder();
+        execute("CREATE TABLE trades (plant_id INT, qty DOUBLE, venue SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE plants (plant_id INT, country SYMBOL, kwp DOUBLE)");
+        execute("INSERT INTO plants VALUES (1, 'ES', 5), (2, 'IT', 7), (3, 'ES', null), (null, 'FR', 9)");
+        execute("""
+                CREATE MATERIALIZED VIEW mv WITH BASE trades AS (
+                SELECT timestamp_floor('1h', t.ts) ts, p.country, sum(t.qty) total, count() n, count(p.kwp) kwp_count
+                FROM trades t RIGHT JOIN plants p ON p.plant_id = t.plant_id WHERE t.venue = 'x' ORDER BY ts
+                ) PARTITION BY DAY
+                """);
+        // Three trades against four plants, so the base table holds fewer rows than the dimension. The
+        // trade on venue y drops, and with it the IT plant, which no other trade matches.
+        execute("""
+                INSERT INTO trades VALUES
+                (1, 10, 'x', '2024-01-01T00:10'), (2, 20, 'y', '2024-01-01T00:20'), (3, 30, 'x', '2024-01-01T01:10')
+                """);
+        snapshot(snapshot);
+        // The next refresh step scans the one new trade, whose NULL key joins the FR plant.
+        execute("INSERT INTO trades VALUES (null, 50, 'x', '2024-01-01T02:20')");
+        snapshot(snapshot);
+        assertView("""
+                ts\tcountry\ttotal\tn\tkwp_count
+                2024-01-01T00:00:00.000000Z\tES\t10.0\t1\t1
+                2024-01-01T01:00:00.000000Z\tES\t30.0\t1\t0
+                2024-01-01T02:00:00.000000Z\tFR\t50.0\t1\t1
+                """);
+        Assert.assertEquals(isFused ? PRIMARY : ORDINARY, cachedFactory());
         dropTables();
         return snapshot.toString();
     }

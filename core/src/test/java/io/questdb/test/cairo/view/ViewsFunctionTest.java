@@ -31,6 +31,61 @@ import org.junit.Test;
 public class ViewsFunctionTest extends AbstractViewTest {
 
     @Test
+    public void testMaterializedViewsExpireRowsBeforeStartupHydration() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (sym SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalAndMatViewQueues();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) " +
+                    "EXPIRE ROWS WHEN v < 2.0 CLEANUP EVERY 30m");
+            drainWalAndMatViewQueues();
+
+            // Simulate the startup window: the registry and materialized-view graph are populated, but the
+            // asynchronous metadata-cache hydrator has not run yet.
+            try (MetadataCacheWriter w = engine.getMetadataCache().writeLock()) {
+                w.clearCache();
+            }
+
+            assertQuery("SELECT expire_clause, expire_cleanup_every FROM materialized_views() WHERE view_name = 'mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            expire_clause\texpire_cleanup_every
+                            v < 2.0\t30m
+                            """);
+        });
+    }
+
+    @Test
+    public void testMaterializedViewsExpireRowsColumns() throws Exception {
+        // Mat views are gated behind dev mode, exactly as MatViewTest enables them.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("create table base (sym symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
+            drainWalAndMatViewQueues();
+
+            // Mat view with a row-expiry policy: the predicate and cleanup cadence must be surfaced.
+            execute("create materialized view mv as (select * from base) EXPIRE ROWS WHEN v < 2.0 CLEANUP EVERY 30m");
+            // Mat view with no policy: both columns must be null.
+            execute("create materialized view mv_no_policy as (select * from base)");
+            drainWalAndMatViewQueues();
+
+            // A clock-free scalar predicate is monotonic, so the cleanup job frees disk for this policy.
+            assertQuery("select expire_clause, expire_cleanup_every, expire_enforcement from materialized_views() where view_name = 'mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("expire_clause\texpire_cleanup_every\texpire_enforcement\n" +
+                            "v < 2.0\t30m\tFILTER_AND_RECLAIM\n");
+
+            assertQuery("select expire_clause, expire_cleanup_every, expire_enforcement from materialized_views() where view_name = 'mv_no_policy'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("expire_clause\texpire_cleanup_every\texpire_enforcement\n" +
+                            "\t\t\n");
+        });
+    }
+
+    @Test
     public void testShowColumnsView() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
@@ -139,7 +194,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
     public void testShowCreateViewFailMatView() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            createMatView("test_mv", "select ts, k, avg(v) from " + TABLE1 + " sample by 30s");
+            createMatView("test_mv", "select ts, k, avg(v) as avg from " + TABLE1 + " sample by 30s");
             assertExceptionNoLeakCheck(
                     "show create view test_mv",
                     17,
@@ -244,6 +299,8 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             """
             );
 
+            // each materialized view's first refresh writes the view state event that persists its base table id
+            // and the data commit
             assertQueryAndPlan(
                     """
                             name\tsuspended\twriterTxn\tbufferedTxnSize\tsequencerTxn\terrorTag\terrorMessage\tmemoryPressure\tdurableEpochSeqTxn\trecoveryIncarnation\tlocalDurableSeqTxn\tlastEpochTs
@@ -251,8 +308,8 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             table2\tfalse\t9\t0\t9\t\t\t0\t0\t0\t-1\t
                             view1\tfalse\t0\t0\t0\t\t\t0\t0\t0\t-1\t
                             view2\tfalse\t0\t0\t0\t\t\t0\t0\t0\t-1\t
-                            view3\tfalse\t1\t0\t1\t\t\t0\t0\t0\t-1\t
-                            view4\tfalse\t1\t0\t1\t\t\t0\t0\t0\t-1\t
+                            view3\tfalse\t2\t0\t2\t\t\t0\t0\t0\t-1\t
+                            view4\tfalse\t2\t0\t2\t\t\t0\t0\t0\t-1\t
                             """,
                     "wal_tables() order by 1",
                     null,

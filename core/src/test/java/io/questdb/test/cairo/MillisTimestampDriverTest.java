@@ -597,7 +597,7 @@ public class MillisTimestampDriverTest extends AbstractCairoTest {
         }
 
         try {
-            driver.getTimestampFloorWithOffsetMethod('d');
+            driver.getTimestampFloorWithOriginMethod('d');
             Assert.fail("Expected UnsupportedOperationException");
         } catch (UnsupportedOperationException expected) {
         }

@@ -58,7 +58,12 @@ public class LongTopKRecordCursorFactory extends AbstractRecordCursorFactory {
         this.columnIndex = columnIndex;
         this.lo = lo;
         this.ascending = ascending;
-        this.cursor = new LongTopKRecordCursor(columnIndex, lo, ascending);
+        try {
+            this.cursor = new LongTopKRecordCursor(columnIndex, lo, ascending);
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override
@@ -73,8 +78,13 @@ public class LongTopKRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
-    public boolean isStableWithinExecution() {
-        return base.isStableWithinExecution();
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
+    public boolean isLegacyStableWithinExecution() {
+        return base.isLegacyStableWithinExecution();
     }
 
     @Override
@@ -92,6 +102,16 @@ public class LongTopKRecordCursorFactory extends AbstractRecordCursorFactory {
     @Override
     public int getScanDirection() {
         return ascending ? SCAN_DIRECTION_FORWARD : SCAN_DIRECTION_BACKWARD;
+    }
+
+    // A top K orders its rows by its one key itself, in the direction it reports.
+    @Override
+    public boolean hasTableScanTimestamp() {
+        final int timestampIndex = getMetadata().getTimestampIndex();
+        return timestampIndex > -1
+                && columnIndex == timestampIndex
+                && timestampIndex == base.getMetadata().getTimestampIndex()
+                && base.hasTableScanTimestamp();
     }
 
     @Override

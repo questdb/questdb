@@ -24,245 +24,407 @@
 
 package io.questdb.test.griffin.engine;
 
-import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.SqlCodeGenerator;
+import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
-import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
-import io.questdb.griffin.model.QueryModel;
-import io.questdb.griffin.model.QueryModelWrapper;
-import io.questdb.std.ObjList;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
+import io.questdb.legacy.griffin.LegacyPlannerImpl;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
-
+import io.questdb.test.griffin.GenerationStepContext;
+import io.questdb.test.tools.FaultInjectedException;
+import io.questdb.test.tools.FaultInjectingConfiguration;
+import io.questdb.test.tools.FaultInjectingConfiguration.FaultMethod;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
-import java.util.IdentityHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
 
-    @Test
-    public void testCapturePreparationFailureClosesUntransferredFactories() throws Exception {
-        assertPreparationFailure(0);
+    @Override
+    @Before
+    public void setUp() {
+        // enables the test_fault() instrumentation
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        super.setUp();
     }
 
     @Test
-    public void testFreeTableNameFunctionsTraversesSharedGraphAndPreservesPrimaryError() {
-        final AtomicInteger closeCount = new AtomicInteger();
-        final QueryModel root = QueryModel.FACTORY.newInstance();
-        final QueryModel expressionModel = QueryModel.FACTORY.newInstance();
-        final QueryModel joinModel = QueryModel.FACTORY.newInstance();
-        final QueryModel sharedModel = QueryModel.FACTORY.newInstance();
-        final QueryModel unionModel = QueryModel.FACTORY.newInstance();
-        final QueryModelWrapper sharedWrapper = new QueryModelWrapper().of(sharedModel, 1);
-
-        root.setTableNameFunction(newFactory(closeCount, false));
-        expressionModel.setTableNameFunction(newFactory(closeCount, false));
-        joinModel.setTableNameFunction(newFactory(closeCount, false));
-        sharedModel.setTableNameFunction(newFactory(closeCount, true));
-        unionModel.setTableNameFunction(newFactory(closeCount, false));
-
-        final ExpressionNode expressionNode = ExpressionNode.FACTORY.newInstance();
-        expressionNode.queryModel = expressionModel;
-        root.addExpressionModel(expressionNode);
-        final ExpressionNode sharedExpressionNode = ExpressionNode.FACTORY.newInstance();
-        sharedExpressionNode.queryModel = sharedWrapper;
-        root.addExpressionModel(sharedExpressionNode);
-        root.setNestedModel(sharedWrapper);
-        root.addJoinModel(root);
-        root.addJoinModel(joinModel);
-        root.setUnionModel(unionModel);
-
-        final RuntimeException primaryError = new RuntimeException("primary");
-        SqlCodeGenerator.freeTableNameFunctionsForTesting(root, primaryError);
-
-        Assert.assertEquals(5, closeCount.get());
-        Assert.assertNull(root.getTableNameFunction());
-        Assert.assertNull(expressionModel.getTableNameFunction());
-        Assert.assertNull(joinModel.getTableNameFunction());
-        Assert.assertNull(sharedModel.getTableNameFunction());
-        Assert.assertNull(unionModel.getTableNameFunction());
-        Assert.assertEquals(1, primaryError.getSuppressed().length);
-        Assert.assertEquals("cleanup", primaryError.getSuppressed()[0].getMessage());
-    }
-
-    @Test
-    public void testRegeneratedBranchPreparationFailureClosesPrimaryExactlyOnce() throws Exception {
-        assertPreparationFailure(1);
-    }
-
-    @Test
-    public void testUnionTailPreparationFailureClosesGroupedHeadExactlyOnce() throws Exception {
-        assertPreparationFailure(2);
-    }
-
-    private void assertPreparationFailure(int failureMode) throws Exception {
+    public void testCompilerReturnKeepsTheCompiledQueryReadable() throws Exception {
+        // Returning a compiler to the pool resets the flyweight CompiledQuery, so that an idle pooled
+        // compiler does not pin factories. Ownership of the extracted RecordCursorFactory has already
+        // transferred to the caller, so the factory must stay open and readable after the return.
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE u AS (SELECT x::TIMESTAMP ts FROM long_sequence(50)) TIMESTAMP(ts)");
-            String source = failureMode == 2
-                    ? "SELECT x::TIMESTAMP ts, max(x) x FROM long_sequence(200) WHERE x IN (1, 101) GROUP BY ts UNION ALL SELECT x::TIMESTAMP ts, x FROM long_sequence(200) WHERE x = 200"
-                    : "SELECT x::TIMESTAMP ts, x FROM long_sequence(200) WHERE x IN (101, 200) LIMIT 1";
-            String query = "SELECT o.ts, o.x, l.c FROM (" + source + ") o "
-                    + "JOIN LATERAL (SELECT count() c FROM u WHERE u.ts <= o.ts) l ON true ORDER BY o.x";
-            try (PreparationFailureCompiler compiler = new PreparationFailureCompiler(failureMode)) {
-                try (RecordCursorFactory ignored = select(compiler, query, sqlExecutionContext)) {
-                    Assert.fail("preparation must fail");
-                } catch (OutOfMemoryError e) {
-                    Assert.assertSame(compiler.failure, e);
-                }
-                Assert.assertTrue("hook must reach the requested seam", compiler.hasInjected);
-                Assert.assertTrue("must observe an optimizer-owned table function", compiler.factories.size() > 0);
-                for (int i = 0; i < compiler.factories.size(); i++) {
-                    Assert.assertEquals("each attached factory closes exactly once", 1, compiler.factories.getQuick(i).closeCount);
-                }
-                Assert.assertEquals(0, compiler.retainedNodes());
-                compiler.disarm();
-                assertQuery("SELECT x FROM long_sequence(2) WHERE x = 2").withCompiler(compiler).returns("x\n2\n");
-                Assert.assertEquals(0, compiler.retainedNodes());
+            createPartitionedTable("x");
+            final CompiledQuery compiledQuery;
+            final RecordCursorFactory factory;
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiledQuery = compiler.compile("SELECT name FROM table_partitions('x')", sqlExecutionContext);
+                Assert.assertEquals(CompiledQuery.SELECT, compiledQuery.getType());
+                factory = compiledQuery.getRecordCursorFactory();
+                Assert.assertNotNull(factory);
+            }
+            try (RecordCursorFactory f = factory) {
+                Assert.assertEquals(CompiledQuery.NONE, compiledQuery.getType());
+                Assert.assertNull(compiledQuery.getRecordCursorFactory());
+                assertHasRows(f);
             }
         });
     }
 
-    private static class CountingFactory implements RecordCursorFactory {
-        private final RecordCursorFactory delegate;
-        private int closeCount;
-
-        private CountingFactory(RecordCursorFactory delegate) {
-            this.delegate = delegate;
-        }
-
-        @Override
-        public void close() {
-            closeCount++;
-            delegate.close();
-        }
-
-        @Override
-        public RecordCursor getCursor(SqlExecutionContext context) throws SqlException {
-            return delegate.getCursor(context);
-        }
-
-        @Override
-        public RecordMetadata getMetadata() {
-            return delegate.getMetadata();
-        }
-
-        @Override
-        public boolean recordCursorSupportsRandomAccess() {
-            return delegate.recordCursorSupportsRandomAccess();
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            delegate.toPlan(sink);
-        }
-    }
-
-    private static class PreparationFailureCompiler extends SqlCompilerImpl {
-        private final ObjList<CountingFactory> factories = new ObjList<>();
-        private final OutOfMemoryError failure = new OutOfMemoryError("injected generation preparation");
-        private final int failureMode;
-        private final ObjList<IQueryModel> functionModels = new ObjList<>();
-        private final IdentityHashMap<IQueryModel, Boolean> tails = new IdentityHashMap<>();
-        private boolean hasInjected;
-        private boolean isArmed = true;
-
-        private PreparationFailureCompiler(int failureMode) {
-            super(AbstractCairoTest.engine);
-            this.failureMode = failureMode;
-            codeGenerator.getGenerationStateForTesting().setPreparationHook(model -> {
-                if (!isArmed || hasInjected) {
-                    return;
-                }
-                boolean hasTransferred = false;
-                for (int i = 0; i < functionModels.size(); i++) {
-                    hasTransferred |= functionModels.getQuick(i).getTableNameFunction() == null;
-                }
-                if (failureMode == 0 || (hasTransferred && (failureMode == 1 || tails.containsKey(model)))) {
-                    hasInjected = true;
-                    throw failure;
+    @Test
+    public void testDiscardedRetryAttemptReleasesItsFactory() throws Exception {
+        // Advance the row-expiry policy epoch while the first insert-select attempt is in flight.
+        // The compiler discards that attempt and re-parses through the shared reset, which closes
+        // the discarded attempt's factory. The statement still lands its rows.
+        assertMemoryLeak(() -> {
+            createPartitionedTable("x");
+            execute("CREATE TABLE dst (name VARCHAR)");
+            final AtomicInteger attempts = new AtomicInteger();
+            SqlCompilerImpl.setInsertSelectFactoryGenerationBarrier(() -> {
+                if (attempts.getAndIncrement() == 0) {
+                    engine.getMetadataCache().publishExpiryPolicyUpdate();
                 }
             });
-        }
+            try {
+                execute("INSERT INTO dst SELECT name FROM table_partitions('x')");
+            } finally {
+                SqlCompilerImpl.setInsertSelectFactoryGenerationBarrier(null);
+            }
+            Assert.assertEquals("the first attempt must have been discarded", 2, attempts.get());
+            assertQuery("SELECT count() FROM dst").noRandomAccess().expectSize().returns("count\n1\n");
+        });
+    }
 
-        @Override
-        protected RecordCursorFactory generateSelectOneShot(IQueryModel model, SqlExecutionContext context, boolean isProgressLogger) throws SqlException {
-            if (isArmed) {
-                ObjList<IQueryModel> pending = new ObjList<>();
-                IdentityHashMap<IQueryModel, Boolean> visited = new IdentityHashMap<>();
-                pending.add(model);
-                while (pending.size() > 0) {
-                    IQueryModel current = pending.popLast();
-                    if (current instanceof QueryModelWrapper wrapper) {
-                        current = wrapper.getDelegate();
+    @Test
+    public void testGenerationFailureBelowALatestByHoistReleasesItsFactory() throws Exception {
+        // The latest-by hoist relocates the WHERE clause across query shapes; when generation fails
+        // mid-flight, compiler cleanup must still close the table function factory without leaking.
+        assertMemoryLeak(() -> {
+            createPartitionedTable("x");
+            execute("CREATE TABLE y (ts TIMESTAMP, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO y VALUES ('2024-01-01T00:00:00.000000Z', '2024-01-01')");
+            execute("CREATE TABLE dst (s SYMBOL)");
+            SqlCompilerImpl.setInsertSelectFactoryGenerationBarrier(() -> {
+                throw new RuntimeException("generation failed");
+            });
+            try {
+                execute("""
+                        INSERT INTO dst
+                        SELECT s FROM y
+                        WHERE s IN (SELECT name FROM table_partitions('x'))
+                        LATEST ON ts PARTITION BY s""");
+                Assert.fail("expected the forced generation failure");
+            } catch (RuntimeException e) {
+                TestUtils.assertContains(e.getMessage(), "generation failed");
+            } finally {
+                SqlCompilerImpl.setInsertSelectFactoryGenerationBarrier(null);
+            }
+        });
+    }
+
+    @Test
+    public void testLegacyAsyncGroupByConstructorFailureClosesAdoptedResourcesOnce() throws Exception {
+        assertLegacyConstructorFailuresCloseOnce(
+                FaultMethod.CIRCUIT_BREAKER_CONFIGURATION,
+                4,
+                true,
+                "SELECT sym, sum(CASE WHEN " + TestFaultFunctionFactory.CALL + " THEN price ELSE 0 END) FROM trades GROUP BY sym"
+        );
+    }
+
+    @Test
+    public void testLegacyAsyncWindowJoinConstructorFailureClosesAdoptedResourcesOnce() throws Exception {
+        assertLegacyConstructorFailuresCloseOnce(
+                FaultMethod.SQL_AS_OF_JOIN_LOOK_AHEAD,
+                4,
+                true,
+                "SELECT t.ts, t.price, sum(p.px) FROM (SELECT * FROM trades WHERE price > 10 AND "
+                        + TestFaultFunctionFactory.CALL + ") t WINDOW JOIN prices p ON (t.sym = p.sym AND "
+                        + TestFaultFunctionFactory.CALL + ") RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING",
+                "SELECT t.ts, t.price, sum(p.px) FROM (SELECT * FROM trades WHERE price > 10 AND "
+                        + TestFaultFunctionFactory.CALL + ") t WINDOW JOIN prices p ON (t.price > p.px AND "
+                        + TestFaultFunctionFactory.CALL + ") RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING"
+        );
+    }
+
+    @Test
+    public void testLegacyCachedWindowConstructorFailureClosesAdoptedResourcesOnce() throws Exception {
+        assertLegacyConstructorFailuresCloseOnce(
+                FaultMethod.SQL_WINDOW_STORE_PAGE_SIZE,
+                1,
+                false,
+                // Random-access base -> CachedWindowLightRecordCursorFactory
+                "SELECT sym, ts, sum(CASE WHEN " + TestFaultFunctionFactory.CALL
+                        + " THEN price ELSE 0 END) OVER (PARTITION BY sym ORDER BY price) FROM trades",
+                // Non-random-access UNION ALL base -> CachedWindowRecordCursorFactory
+                "SELECT sym, ts, sum(CASE WHEN " + TestFaultFunctionFactory.CALL
+                        + " THEN price ELSE 0 END) OVER (PARTITION BY sym ORDER BY price) FROM "
+                        + "(SELECT sym, price, ts FROM trades UNION ALL SELECT sym, price, ts FROM trades)"
+        );
+    }
+
+    @Test
+    public void testLegacyHashJoinGroupByFilterContextFailuresCloseStolenFiltersOnce() throws Exception {
+        // Fails each read of the getter that AsyncFilterContext and every other page frame reducer
+        // allocate from, in turn. The build filter context adopts the filter stolen from the build input
+        // and frees it when its constructor fails, so the generator must not free it again.
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        final FaultInjectingConfiguration config = new FaultInjectingConfiguration(
+                configuration,
+                FaultMethod.PAGE_FRAME_REDUCE_ROW_ID_LIST_CAPACITY,
+                null,
+                false
+        );
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    CairoEngine faultEngine = new CairoEngine(config);
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(faultEngine, 4)
+                            .with(faultEngine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null);
+                    SqlCompiler compiler = faultEngine.getSqlCompiler()
+            ) {
+                context.setParallelGroupByEnabled(true);
+                context.setParallelHashJoinGroupByEnabled(true);
+                faultEngine.execute("CREATE TABLE r (plant_id INT, energy DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+                faultEngine.execute("CREATE TABLE p (plant_id INT, country SYMBOL, capacity DOUBLE)", context);
+                faultEngine.execute("""
+                        INSERT INTO r SELECT (x % 4)::INT, x::DOUBLE, timestamp_sequence('2024-01-01', 3_600_000_000L)
+                        FROM long_sequence(100)""", context);
+                faultEngine.execute("INSERT INTO p VALUES (1, 'ES', 5.0), (2, 'IT', 7.0), (3, 'DE', 0.5)", context);
+                final String query = "SELECT p.country, count(*) n, sum(r.energy) energy FROM r JOIN p ON r.plant_id = p.plant_id"
+                        + " WHERE p.capacity > 1 AND (" + TestFaultFunctionFactory.CALL + " OR p.capacity < 0)"
+                        + " AND r.energy > 2 AND (" + TestFaultFunctionFactory.CALL + " OR r.energy < 0) ORDER BY country";
+                final String expected = """
+                        country\tn\tenergy
+                        ES\t24\t1224.0
+                        IT\t24\t1248.0
+                        """;
+                final StringSink planSink = new StringSink();
+                TestUtils.printSql(compiler, context, "EXPLAIN " + query, planSink);
+                TestUtils.assertContains(planSink, "Async Hash Join Group By");
+                TestUtils.assertContains(planSink, "buildFilter: (1<capacity and (test_fault() or capacity<0))");
+                int faultCount = 0;
+                for (int skippedReads = 0; ; skippedReads++) {
+                    TestFaultFunctionFactory.armCloseFailures(Integer.MAX_VALUE);
+                    config.setArmed(true, skippedReads);
+                    boolean isCompiled = false;
+                    try {
+                        try (RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory()) {
+                            isCompiled = true;
+                            config.setArmed(false);
+                            final StringSink resultSink = new StringSink();
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, resultSink);
+                            }
+                        } catch (FaultInjectedException e) {
+                            faultCount++;
+                        }
+                        Assert.assertTrue("query must instantiate test_fault()", TestFaultFunctionFactory.created() > 0);
+                        Assert.assertEquals(
+                                "each test_fault() must be closed exactly once, skipped reads: " + skippedReads,
+                                TestFaultFunctionFactory.created(),
+                                TestFaultFunctionFactory.closeCalls()
+                        );
+                    } finally {
+                        config.setArmed(false);
+                        TestFaultFunctionFactory.disarm();
                     }
-                    if (visited.put(current, Boolean.TRUE) != null) {
-                        continue;
-                    }
-                    if (current.getTableNameFunction() != null) {
-                        CountingFactory factory = new CountingFactory(current.getTableNameFunction());
-                        factories.add(factory);
-                        functionModels.add(current);
-                        current.setTableNameFunction(factory);
-                    }
-                    if (current.getNestedModel() != null) {
-                        pending.add(current.getNestedModel());
-                    }
-                    if (current.getUnionModel() != null) {
-                        IQueryModel tail = current.getUnionModel();
-                        tails.put(tail instanceof QueryModelWrapper wrapper ? wrapper.getDelegate() : tail, Boolean.TRUE);
-                        pending.add(tail);
-                    }
-                    for (int i = 1; i < current.getJoinModels().size(); i++) {
-                        pending.add(current.getJoinModels().getQuick(i));
+                    if (isCompiled) {
+                        break;
                     }
                 }
+                Assert.assertTrue("the sweep must fail the build and probe filter contexts", faultCount >= 2);
             }
-            return super.generateSelectOneShot(model, context, isProgressLogger);
-        }
+        });
+    }
 
-        private void disarm() {
-            isArmed = false;
-            codeGenerator.getGenerationStateForTesting().setPreparationHook(null);
-        }
+    @Test
+    public void testLegacySerialWindowJoinConstructorFailureClosesAdoptedResourcesOnce() throws Exception {
+        assertLegacyConstructorFailuresCloseOnce(
+                FaultMethod.SQL_AS_OF_JOIN_LOOK_AHEAD,
+                1,
+                false,
+                "SELECT t.ts, t.price, sum(p.px) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym AND "
+                        + TestFaultFunctionFactory.CALL + ") RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING",
+                "SELECT t.ts, t.price, sum(p.px) FROM trades t WINDOW JOIN prices p ON (t.price > p.px AND "
+                        + TestFaultFunctionFactory.CALL + ") RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING"
+        );
+    }
 
-        private int retainedNodes() {
-            return codeGenerator.getGenerationStateForTesting().getRetainedNodeCount();
+    @Test
+    public void testRegeneratedBranchFailureClosesAdoptedFunctionsOnce() throws Exception {
+        assertEveryGenerationFailure("SELECT x::TIMESTAMP ts, x FROM long_sequence(200) WHERE x IN (101, 200) AND "
+                + TestFaultFunctionFactory.CALL + " LIMIT 1");
+    }
+
+    @Test
+    public void testShowFactorySurvivesCompilerReset() throws Exception {
+        // Code generation transfers ownership of the SHOW cursor factory to the caller, so
+        // resetting the compiler must leave the caller's factory open and readable.
+        assertMemoryLeak(() -> {
+            createPartitionedTable("x");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final RecordCursorFactory factory = compiler
+                        .compile("SHOW PARTITIONS FROM x", sqlExecutionContext)
+                        .getRecordCursorFactory();
+                try (RecordCursorFactory f = factory) {
+                    compiler.clear();
+                    assertHasRows(f);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testTableFunctionFactorySurvivesCompilerReset() throws Exception {
+        assertMemoryLeak(() -> {
+            createPartitionedTable("x");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final RecordCursorFactory factory = compiler
+                        .compile("SELECT name FROM table_partitions('x')", sqlExecutionContext)
+                        .getRecordCursorFactory();
+                try (RecordCursorFactory f = factory) {
+                    compiler.clear();
+                    assertHasRows(f);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testUnionTailFailureClosesGroupedHeadFunctionsOnce() throws Exception {
+        assertEveryGenerationFailure("SELECT x::TIMESTAMP ts, max(x) x FROM long_sequence(200) WHERE x IN (1, 101) AND "
+                + TestFaultFunctionFactory.CALL + " GROUP BY ts "
+                + "UNION ALL SELECT x::TIMESTAMP ts, x FROM long_sequence(200) WHERE x = 200 AND " + TestFaultFunctionFactory.CALL);
+    }
+
+    private static void assertHasRows(RecordCursorFactory factory) throws Exception {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            Assert.assertTrue("the factory must still be usable", cursor.hasNext());
         }
     }
 
-    private static RecordCursorFactory newFactory(AtomicInteger closeCount, boolean isThrowing) {
-        return new RecordCursorFactory() {
-            private final RecordMetadata metadata = new GenericRecordMetadata();
+    private static void createPartitionedTable(CharSequence tableName) throws Exception {
+        execute("CREATE TABLE " + tableName + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO " + tableName + " VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+        final TableToken tableToken = engine.verifyTableName(tableName);
+        Assert.assertNotNull(tableToken);
+    }
 
-            @Override
-            public void close() {
-                closeCount.incrementAndGet();
-                if (isThrowing) {
-                    throw new RuntimeException("cleanup");
+    private static boolean isSuppressedBy(Throwable primary, Throwable failure) {
+        for (Throwable suppressed : primary.getSuppressed()) {
+            if (suppressed == failure || isSuppressedBy(suppressed, failure)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void assertLegacyConstructorFailuresCloseOnce(
+            FaultMethod faultMethod,
+            int workerCount,
+            boolean parallelWindowJoinEnabled,
+            String... queries
+    ) throws Exception {
+        final FaultInjectingConfiguration config =
+                new FaultInjectingConfiguration(configuration, faultMethod, null, false);
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    CairoEngine faultEngine = new CairoEngine(config);
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(faultEngine, workerCount)
+                            .with(faultEngine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null);
+                    io.questdb.legacy.griffin.SqlCompiler compiler = LegacyPlannerImpl.getSqlCompiler(faultEngine)
+            ) {
+                context.setParallelWindowJoinEnabled(parallelWindowJoinEnabled);
+                faultEngine.execute("CREATE TABLE trades (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+                faultEngine.execute("CREATE TABLE prices (sym SYMBOL, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+                faultEngine.execute("INSERT INTO trades VALUES ('a', 100.0, '2022-01-01T00:00:00.000000Z'), ('b', 200.0, '2022-01-01T00:01:00.000000Z')", context);
+                faultEngine.execute("INSERT INTO prices VALUES ('a', 1.0, '2022-01-01T00:00:00.000000Z'), ('b', 2.0, '2022-01-01T00:01:00.000000Z')", context);
+
+                for (String query : queries) {
+                    TestFaultFunctionFactory.armCloseFailures(Integer.MAX_VALUE);
+                    config.setArmed(true);
+                    try {
+                        try (RecordCursorFactory ignored = compiler.compile(query, context).getRecordCursorFactory()) {
+                            Assert.fail("expected the injected " + faultMethod + " fault for query: " + query);
+                        } catch (FaultInjectedException expected) {
+                            // The failing shared factory constructor owns every adopted handle and
+                            // must close each exactly once while legacy SqlCodeGenerator frees nothing.
+                        }
+                        Assert.assertTrue("query must instantiate test_fault(): " + query, TestFaultFunctionFactory.created() > 0);
+                        Assert.assertEquals(
+                                "each test_fault() must be closed exactly once for query: " + query,
+                                TestFaultFunctionFactory.created(),
+                                TestFaultFunctionFactory.closeCalls()
+                        );
+                    } finally {
+                        config.setArmed(false);
+                        TestFaultFunctionFactory.disarm();
+                    }
                 }
             }
+        });
+    }
 
-            @Override
-            public RecordMetadata getMetadata() {
-                return metadata;
+    /**
+     * Fails generation at each of its steps in turn, after binding prepared the counted functions,
+     * while every created instance fails to close.
+     */
+    private void assertEveryGenerationFailure(String source) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE u AS (SELECT x::TIMESTAMP ts FROM long_sequence(50)) TIMESTAMP(ts)");
+            final String query = "SELECT o.ts, o.x, l.c FROM (" + source + ") o "
+                    + "JOIN LATERAL (SELECT count() c FROM u WHERE u.ts <= o.ts AND " + TestFaultFunctionFactory.CALL + ") l ON true ORDER BY o.x";
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    GenerationStepContext context = new GenerationStepContext(engine)
+            ) {
+                final int[] steps = {0};
+                context.setStep(() -> steps[0]++);
+                compiler.compile(query, context).getRecordCursorFactory().close();
+                final int stepCount = steps[0];
+                Assert.assertTrue("generation must have steps", stepCount > 1);
+                int totalCreated = 0;
+                for (int i = 0; i < stepCount; i++) {
+                    final int failingStep = i;
+                    final OutOfMemoryError failure = new OutOfMemoryError("injected logical generation");
+                    steps[0] = 0;
+                    context.setStep(() -> {
+                        if (steps[0]++ == failingStep) {
+                            throw failure;
+                        }
+                    });
+                    TestFaultFunctionFactory.armCloseFailures();
+                    try {
+                        try (RecordCursorFactory ignored = compiler.compile(query, context).getRecordCursorFactory()) {
+                            Assert.fail("generation must fail");
+                        } catch (OutOfMemoryError e) {
+                            Assert.assertSame(failure, e);
+                        }
+                        totalCreated += TestFaultFunctionFactory.created();
+                        Assert.assertEquals("each prepared function closes exactly once",
+                                TestFaultFunctionFactory.created(), TestFaultFunctionFactory.closeCalls());
+                        for (int j = 0, n = TestFaultFunctionFactory.closeFailureCount(); j < n; j++) {
+                            Assert.assertTrue("close failures must not replace the primary error",
+                                    isSuppressedBy(failure, TestFaultFunctionFactory.closeFailure(j)));
+                        }
+                    } finally {
+                        TestFaultFunctionFactory.disarm();
+                    }
+                }
+                Assert.assertTrue("must instantiate counted functions during generation", totalCreated > 0);
+                context.setStep(null);
+                assertQuery("SELECT x FROM long_sequence(2) WHERE x = 2").withCompiler(compiler).returns("x\n2\n");
             }
-
-            @Override
-            public boolean recordCursorSupportsRandomAccess() {
-                return false;
-            }
-
-            @Override
-            public void toPlan(PlanSink sink) {
-            }
-        };
+        });
     }
 }

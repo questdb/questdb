@@ -31,6 +31,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DurableEpochManifest;
 import io.questdb.cairo.O3PartitionPurgeJob;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.PartitionDeltaWriter;
 import io.questdb.cairo.RecoveryCoordinator;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -38,30 +39,38 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
+import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.log.Log;
+import io.questdb.mp.MCSequence;
 import io.questdb.mp.MPSequence;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestTimestampType;
+import io.questdb.test.cairo.CairoTestConfiguration;
 import io.questdb.test.cairo.Overrides;
 import io.questdb.test.cairo.TableModel;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
-import org.junit.AfterClass;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Assume;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -72,27 +81,21 @@ import java.util.Collection;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
 
 @RunWith(Parameterized.class)
 public class O3PartitionPurgeTest extends AbstractCairoTest {
-    private static O3PartitionPurgeJob purgeJob;
+    private static final int DELTA_PURGE_DONE = 2;
+    private static final int DELTA_PURGE_PENDING = 0;
+    private static final int DELTA_PURGE_THROWS = 1;
+    private static volatile PartitionDeltaWriter injectedDeltaWriter;
     private final TestTimestampType timestampType;
+    private O3PartitionPurgeJob purgeJob;
 
     public O3PartitionPurgeTest(TestTimestampType timestampType) {
         this.timestampType = timestampType;
-    }
-
-    @AfterClass
-    public static void end() {
-        purgeJob = Misc.free(purgeJob);
-    }
-
-    @BeforeClass
-    public static void setUpStatic() throws Exception {
-        AbstractCairoTest.setUpStatic();
-        purgeJob = new O3PartitionPurgeJob(engine, 1);
     }
 
     @Parameterized.Parameters(name = "timestamp={0}")
@@ -100,6 +103,56 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
         return Arrays.asList(new Object[][]{
                 {TestTimestampType.MICRO},
                 {TestTimestampType.NANO},
+        });
+    }
+
+    @BeforeClass
+    public static void setUpStatic() throws Exception {
+        // Only a purge job built while a writer is injected gets it; table writers get none.
+        configurationFactory = (root, telemetry, overrides) -> new CairoTestConfiguration(root, telemetry, overrides) {
+            @Override
+            public PartitionDeltaWriter newPartitionDeltaWriter() {
+                return injectedDeltaWriter;
+            }
+        };
+        AbstractCairoTest.setUpStatic();
+    }
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        // Keep timed retries within the test that scheduled them.
+        purgeJob = new O3PartitionPurgeJob(engine, 1);
+    }
+
+    @After
+    @Override
+    public void tearDown() throws Exception {
+        try {
+            purgeJob = Misc.free(purgeJob);
+        } finally {
+            super.tearDown();
+        }
+    }
+
+    @Test
+    public void testActiveReaderReloadMovesPartitionUsage() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table tbl as (select x, cast('1970-01-10T10' as " + timestampType.getTypeName() + ") ts from long_sequence(1)) timestamp(ts) partition by DAY");
+            execute("insert into tbl select 4, '1970-01-10T09'");
+
+            try (TableReader rdr = getReader("tbl")) {
+                execute("insert into tbl select 5, '1970-01-10T08'");
+                Assert.assertTrue(rdr.reload());
+                runPartitionPurgeJobs();
+                execute("insert into tbl select 6, '1970-01-10T07'");
+                runPartitionPurgeJobs();
+                rdr.openPartition(0);
+                Assert.assertEquals(3, rdr.size());
+            }
+            runPartitionPurgeJobs();
+            Assert.assertEquals("0 partition purge errors expected", 0, engine.getPartitionOverwriteControl().getErrorCount());
         });
     }
 
@@ -405,6 +458,52 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
             checkOnDisk(failures, "the purge task ran, the save point names it", tt, left, true);
             Assert.assertEquals("", failures.toString());
             assertQuery("SELECT count() FROM t").expectSize().noRandomAccess().returns("count\n6\n");
+        });
+    }
+
+    @Test
+    public void testAdaptivePurgeKeepsSavePointCopiesOutOfQueryMemory() throws Exception {
+        // The purge job tags the save point copies it reads NATIVE_O3, as it does its other memory, so that memory
+        // metrics count them as O3 work. NATIVE_DEFAULT would count them with query memory, and so would the test
+        // harness, whose factory memory (FACTORY_TAGS) a test checks while a purge task may run beside its query.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+        setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_INTERVAL, 0);
+        final AtomicLong queryMemoryBefore = new AtomicLong(-1);
+        final AtomicLong o3MemoryBefore = new AtomicLong();
+        // per section read: its length, then the query and O3 memory the purge task holds while it reads
+        final LongList sectionReads = new LongList();
+        final FilesFacade probeFf = new TestFilesFacadeImpl() {
+            @Override
+            public long read(long fd, long address, long len, long offset) {
+                if (offset == DurableEpochManifest.FILE_SIZE && queryMemoryBefore.get() > -1) {
+                    sectionReads.add(len);
+                    sectionReads.add(getMemUsedByFactories() - queryMemoryBefore.get());
+                    sectionReads.add(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_O3) - o3MemoryBefore.get());
+                }
+                return super.read(fd, address, len, offset);
+            }
+        };
+        assertMemoryLeak(probeFf, () -> {
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName() + ", v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t SELECT timestamp_sequence('2020-01-01', 86_400_000_000L)::" + timestampType.getTypeName() + ", x FROM long_sequence(10)");
+            drainWalQueue();
+            // a second save point that names the same partitions
+            execute("INSERT INTO t VALUES ('2020-10-26T01:00:00.000000Z', 0)");
+            drainWalQueue();
+            purgeJob.drain(0);
+            execute("ALTER TABLE t DROP PARTITION WHERE ts < '2020-01-05'");
+            drainWalQueue();
+            queryMemoryBefore.set(getMemUsedByFactories());
+            o3MemoryBefore.set(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_O3));
+            purgeJob.drain(0);
+            queryMemoryBefore.set(-1);
+            Assert.assertTrue("the purge task read no save point", sectionReads.size() > 0);
+            for (int i = 0, n = sectionReads.size(); i < n; i += 3) {
+                final long len = sectionReads.getQuick(i);
+                Assert.assertEquals("query memory the purge task holds with a " + len + "-byte _txn copy", 0, sectionReads.getQuick(i + 1));
+                Assert.assertTrue("O3 memory the purge task holds with a " + len + "-byte _txn copy", sectionReads.getQuick(i + 2) >= len);
+            }
+            assertQuery("SELECT count() FROM t").expectSize().noRandomAccess().returns("count\n7\n");
         });
     }
 
@@ -1296,6 +1395,402 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                 Assert.assertFalse(Utf8s.toString(path), Files.exists(path.$()));
             }
             Assert.assertEquals("0 partition purge errors expected", 0, engine.getPartitionOverwriteControl().getErrorCount());
+        });
+    }
+
+    @Test
+    public void testPurgeRetriesUntilSuccess() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicInteger deleteAttempts = new AtomicInteger();
+            AtomicBoolean hasDeleteFailure = new AtomicBoolean(true);
+            AtomicBoolean hasScanFailure = new AtomicBoolean();
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long findFirst(LPSZ path) {
+                    if (hasScanFailure.get()) {
+                        throw CairoException.critical(CairoException.ERRNO_EACCES_LINUX).put("test: table directory is inaccessible");
+                    }
+                    return super.findFirst(path);
+                }
+
+                @Override
+                public boolean rmdir(Path name, boolean lazy) {
+                    if (Utf8s.endsWithAscii(name, "1970-01-10")) {
+                        deleteAttempts.incrementAndGet();
+                        if (hasDeleteFailure.get()) {
+                            return false;
+                        }
+                    }
+                    return super.rmdir(name, lazy);
+                }
+            };
+            setCurrentMicros(0);
+            execute("CREATE TABLE tbl (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tbl VALUES (1, '1970-01-10'), (2, '1970-01-11')");
+            TableToken tableToken = engine.verifyTableName("tbl");
+
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine); Path path = new Path()) {
+                execute("ALTER TABLE tbl DROP PARTITION LIST '1970-01-10'");
+                // Duplicate notifications must not multiply periodic retries.
+                Assert.assertTrue(TableUtils.schedulePurgeO3Partitions(engine.getMessageBus(), tableToken, timestampType.getTimestampType(), PartitionBy.DAY));
+                purge.drain(0);
+                int attempts = deleteAttempts.get();
+                Assert.assertTrue(attempts > 0);
+                path.of(configuration.getDbRoot()).concat(tableToken).concat("1970-01-10").$();
+                Assert.assertTrue(Files.exists(path.$()));
+
+                Assert.assertFalse(purge.run());
+                Assert.assertEquals(attempts, deleteAttempts.get());
+                currentMicros += 60_000_000L;
+                purge.drain(0);
+                Assert.assertEquals(++attempts, deleteAttempts.get());
+                Assert.assertTrue(Files.exists(path.$()));
+
+                // A failed directory scan must also keep the retry pending.
+                hasScanFailure.set(true);
+                currentMicros += 60_000_000L;
+                Assert.assertTrue(purge.run());
+                Assert.assertFalse(purge.run());
+                Assert.assertEquals(attempts, deleteAttempts.get());
+                hasScanFailure.set(false);
+
+                hasDeleteFailure.set(false);
+                Assert.assertFalse(purge.run());
+                currentMicros += 60_000_000L;
+                purge.drain(0);
+                Assert.assertEquals(++attempts, deleteAttempts.get());
+                Assert.assertFalse(Files.exists(path.$()));
+
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+                Assert.assertEquals(attempts, deleteAttempts.get());
+            }
+            assertQuery("SELECT x FROM tbl").noLeakCheck().expectSize().returns("x\n2\n");
+        });
+    }
+
+    @Test
+    public void testPurgeRetryAfterNonCairoFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicInteger mode = new AtomicInteger(DELTA_PURGE_PENDING);
+            final AtomicInteger purges = new AtomicInteger();
+            final AtomicBoolean hasDeleteFailure = new AtomicBoolean(true);
+            // The failed removal on the drop leaves the directory to the purge job.
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public boolean rmdir(Path name, boolean lazy) {
+                    if (hasDeleteFailure.get() && Utf8s.endsWithAscii(name, "1970-01-10")) {
+                        return false;
+                    }
+                    return super.rmdir(name, lazy);
+                }
+            };
+            setCurrentMicros(0);
+            execute("CREATE TABLE tbl (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tbl VALUES (1, '1970-01-10'), (2, '1970-01-11')");
+            TableToken tableToken = engine.verifyTableName("tbl");
+
+            injectedDeltaWriter = new PartitionDeltaWriter() {
+                @Override
+                public void initialize(TableWriter writer, int partitionIndex) {
+                }
+
+                @Override
+                public boolean purge(Path partitionDir) {
+                    purges.incrementAndGet();
+                    return switch (mode.get()) {
+                        case DELTA_PURGE_PENDING -> false;
+                        case DELTA_PURGE_THROWS -> throw new RuntimeException("test delta purge failure");
+                        default -> true;
+                    };
+                }
+
+                @Override
+                public void readTimestampBounds(TableWriter writer, int partitionIndex, long boundsAddr) {
+                }
+
+                @Override
+                public boolean rollback(TableWriter writer, int partitionIndex, long seqTxn) {
+                    return false;
+                }
+
+                @Override
+                public long writeCommit(
+                        TableWriter writer,
+                        long partitionTimestamp,
+                        long partitionNameTxn,
+                        ReadOnlyObjList<? extends MemoryCR> o3Columns,
+                        long sortedTimestampsAddr,
+                        long srcOooLo,
+                        long srcOooHi,
+                        long seqTxn,
+                        long firstSeqTxn,
+                        long rowTxnOffsetsAddr,
+                        long commitTimestamp
+                ) {
+                    return -1;
+                }
+            };
+            final O3PartitionPurgeJob purge;
+            try {
+                purge = new O3PartitionPurgeJob(engine);
+            } finally {
+                injectedDeltaWriter = null;
+            }
+            try (purge; Path path = new Path()) {
+                execute("ALTER TABLE tbl DROP PARTITION LIST '1970-01-10'");
+                hasDeleteFailure.set(false);
+                purge.drain(0);
+                path.of(configuration.getDbRoot()).concat(tableToken).concat("1970-01-10").$();
+                Assert.assertEquals(1, purges.get());
+                Assert.assertTrue(Files.exists(path.$()));
+
+                // The retry throws out of the Delta purge: the table must stay queued for another retry.
+                mode.set(DELTA_PURGE_THROWS);
+                currentMicros += 60_000_000L;
+                try {
+                    purge.run();
+                    Assert.fail();
+                } catch (RuntimeException e) {
+                    TestUtils.assertContains(e.getMessage(), "test delta purge failure");
+                }
+                Assert.assertEquals(2, purges.get());
+                Assert.assertTrue(Files.exists(path.$()));
+
+                // Queued with a delay, not hot looping.
+                Assert.assertFalse(purge.run());
+                Assert.assertEquals(2, purges.get());
+
+                mode.set(DELTA_PURGE_DONE);
+                currentMicros += 60_000_000L;
+                Assert.assertTrue(purge.run());
+                Assert.assertEquals(3, purges.get());
+                Assert.assertFalse(Files.exists(path.$()));
+
+                // The entry is gone with the finished retry: nothing is left to run.
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+                Assert.assertEquals(3, purges.get());
+            }
+            assertQuery("SELECT x FROM tbl").noLeakCheck().expectSize().returns("x\n2\n");
+        });
+    }
+
+    @Test
+    public void testPurgeRetryAfterTableDrop() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicBoolean hasDeleteFailure = new AtomicBoolean(true);
+            AtomicInteger scans = new AtomicInteger();
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long findFirst(LPSZ path) {
+                    scans.incrementAndGet();
+                    return super.findFirst(path);
+                }
+
+                @Override
+                public boolean rmdir(Path name, boolean lazy) {
+                    if (hasDeleteFailure.get() && Utf8s.endsWithAscii(name, "1970-01-10")) {
+                        return false;
+                    }
+                    return super.rmdir(name, lazy);
+                }
+            };
+            setCurrentMicros(0);
+            execute("CREATE TABLE tbl (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tbl VALUES (1, '1970-01-10'), (2, '1970-01-11')");
+            TableToken oldToken = engine.verifyTableName("tbl");
+
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine)) {
+                execute("ALTER TABLE tbl DROP PARTITION LIST '1970-01-10'");
+                purge.drain(0);
+                hasDeleteFailure.set(false);
+                engine.releaseInactive();
+                execute("DROP TABLE tbl");
+                execute("CREATE TABLE tbl (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY MONTH");
+                execute("INSERT INTO tbl VALUES (3, '1970-01-10')");
+                TableToken newToken = engine.verifyTableName("tbl");
+                Assert.assertEquals(oldToken.getDirName(), newToken.getDirName());
+                Assert.assertNotEquals(oldToken.getTableId(), newToken.getTableId());
+
+                int scansBeforeRetry = scans.get();
+                Assert.assertTrue(scansBeforeRetry > 0);
+                currentMicros += 60_000_000L;
+                Assert.assertTrue(purge.run());
+                Assert.assertEquals(scansBeforeRetry, scans.get());
+                Assert.assertFalse(purge.run());
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+            }
+            assertQuery("SELECT x FROM tbl").noLeakCheck().expectSize().returns("x\n3\n");
+        });
+    }
+
+    @Test
+    public void testPurgeRetryBacksOffWhilePinned() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicInteger scans = new AtomicInteger();
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long findFirst(LPSZ path) {
+                    // The table directory only: a purge also lists the partition it removes.
+                    if (Utf8s.containsAscii(path, "tbl~") && !Utf8s.containsAscii(path, "1970-01-10")) {
+                        scans.incrementAndGet();
+                    }
+                    return super.findFirst(path);
+                }
+            };
+            setCurrentMicros(0);
+            execute("CREATE TABLE tbl AS (SELECT x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tbl SELECT 4, '1970-01-10T09'");
+            final TableToken tableToken = engine.verifyTableName("tbl");
+
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine); Path path = new Path()) {
+                purge.drain(0);
+                final int scansBeforeRetries;
+                path.of(configuration.getDbRoot()).concat(tableToken).concat("1970-01-10.1").$();
+                Assert.assertTrue("fixture: the version the reader pins", Files.exists(path.$()));
+
+                try (TableReader rdr = getReader("tbl")) {
+                    // The rewrite leaves the reader's version to the purge job.
+                    execute("INSERT INTO tbl SELECT 5, '1970-01-10T08'");
+                    purge.drain(0);
+                    Assert.assertTrue(rdr.size() > 0);
+                    scansBeforeRetries = scans.get();
+
+                    // An hour pinned, in 5 s clock ticks: 5 s, then doubling to the 5 min cap.
+                    for (int i = 0; i < 720; i++) {
+                        currentMicros += 5_000_000L;
+                        purge.run();
+                    }
+                    Assert.assertEquals("scans in the pinned hour", 16, scans.get() - scansBeforeRetries);
+                    Assert.assertTrue("the pin keeps the version", Files.exists(path.$()));
+                }
+
+                // Drop the reader's notification, as a full queue would: the retry alone must free the version.
+                final MCSequence subSeq = engine.getMessageBus().getO3PurgeDiscoverySubSeq();
+                long cursor;
+                while ((cursor = subSeq.next()) > -1) {
+                    subSeq.done(cursor);
+                }
+
+                // The next retry after the release frees the version and ends the retries.
+                currentMicros += 300_000_000L;
+                Assert.assertTrue(purge.run());
+                Assert.assertEquals(17, scans.get() - scansBeforeRetries);
+                Assert.assertFalse("the release frees the version", Files.exists(path.$()));
+
+                currentMicros += 300_000_000L;
+                Assert.assertFalse(purge.run());
+                Assert.assertEquals(17, scans.get() - scansBeforeRetries);
+            }
+            assertQuery("SELECT x FROM tbl ORDER BY x").noLeakCheck().expectSize().returns("x\n1\n4\n5\n");
+        });
+    }
+
+    @Test
+    public void testPurgeRetryIsolation() throws Exception {
+        setCurrentMicros(0);
+        testPurgeFailed();
+
+        // A failed purge must not leave a timed retry in the next test.
+        tearDown();
+        setUp();
+        setCurrentMicros(60_000_000L);
+        testPurgeFailed();
+    }
+
+    @Test
+    public void testPurgeRetryRecreatedTable() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicBoolean hasDeleteFailure = new AtomicBoolean(true);
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public boolean rmdir(Path name, boolean lazy) {
+                    if (hasDeleteFailure.get() && Utf8s.endsWithAscii(name, "1970-01-10")) {
+                        return false;
+                    }
+                    return super.rmdir(name, lazy);
+                }
+            };
+            setCurrentMicros(0);
+            String ddl = "CREATE TABLE tbl (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY";
+            execute(ddl);
+            execute("INSERT INTO tbl VALUES (1, '1970-01-10'), (2, '1970-01-11')");
+            TableToken oldToken = engine.verifyTableName("tbl");
+
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine); Path path = new Path()) {
+                execute("ALTER TABLE tbl DROP PARTITION LIST '1970-01-10'");
+                purge.drain(0);
+                hasDeleteFailure.set(false);
+                engine.releaseInactive();
+                execute("DROP TABLE tbl");
+                execute(ddl);
+                execute("INSERT INTO tbl VALUES (3, '1970-01-10'), (4, '1970-01-11')");
+                TableToken newToken = engine.verifyTableName("tbl");
+                Assert.assertEquals(oldToken.getDirName(), newToken.getDirName());
+
+                // The old retry is still pending when the replacement table needs cleanup.
+                hasDeleteFailure.set(true);
+                execute("ALTER TABLE tbl DROP PARTITION LIST '1970-01-10'");
+                purge.drain(0);
+                path.of(configuration.getDbRoot()).concat(newToken).concat("1970-01-10").$();
+                Assert.assertTrue(Files.exists(path.$()));
+
+                hasDeleteFailure.set(false);
+                currentMicros += 60_000_000L;
+                purge.drain(0);
+                Assert.assertFalse(Files.exists(path.$()));
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+            }
+            assertQuery("SELECT x FROM tbl").noLeakCheck().expectSize().returns("x\n4\n");
+        });
+    }
+
+    @Test
+    public void testPurgeRetryWithSharedId() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicBoolean hasDeleteFailure = new AtomicBoolean(true);
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public boolean rmdir(Path name, boolean lazy) {
+                    if (hasDeleteFailure.get() && Utf8s.endsWithAscii(name, "1970-01-10")) {
+                        return false;
+                    }
+                    return super.rmdir(name, lazy);
+                }
+            };
+            setCurrentMicros(0);
+            execute("CREATE TABLE tbl_a (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+            TableToken tokenA = engine.verifyTableName("tbl_a");
+            TableModel model = new TableModel(configuration, "tbl_b", PartitionBy.DAY)
+                    .col("x", ColumnType.LONG)
+                    .timestamp("ts", timestampType.getTimestampType());
+            TableToken tokenB = TestUtils.createTable(engine, model, tokenA.getTableId());
+            Assert.assertEquals(tokenA.getTableId(), tokenB.getTableId());
+            Assert.assertNotEquals(tokenA.getDirName(), tokenB.getDirName());
+            execute("INSERT INTO tbl_a VALUES (1, '1970-01-10'), (2, '1970-01-11')");
+            execute("INSERT INTO tbl_b VALUES (3, '1970-01-10'), (4, '1970-01-11')");
+
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine); Path path = new Path()) {
+                execute("ALTER TABLE tbl_a DROP PARTITION LIST '1970-01-10'");
+                execute("ALTER TABLE tbl_b DROP PARTITION LIST '1970-01-10'");
+                purge.drain(0);
+                Assert.assertTrue(Files.exists(path.of(configuration.getDbRoot()).concat(tokenA).concat("1970-01-10").$()));
+                Assert.assertTrue(Files.exists(path.of(configuration.getDbRoot()).concat(tokenB).concat("1970-01-10").$()));
+
+                hasDeleteFailure.set(false);
+                currentMicros += 60_000_000L;
+                purge.drain(0);
+                Assert.assertFalse(Files.exists(path.of(configuration.getDbRoot()).concat(tokenA).concat("1970-01-10").$()));
+                Assert.assertFalse(Files.exists(path.of(configuration.getDbRoot()).concat(tokenB).concat("1970-01-10").$()));
+
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+            }
+            assertQuery("SELECT x FROM tbl_a").noLeakCheck().expectSize().returns("x\n2\n");
+            assertQuery("SELECT x FROM tbl_b").noLeakCheck().expectSize().returns("x\n4\n");
         });
     }
 

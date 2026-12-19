@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -60,18 +61,19 @@ public abstract class AbstractPageFrameRecordCursor implements PageFrameRecordCu
             frameAddressCache = new PageFrameAddressCache();
             frameMemoryPool = new PageFrameMemoryPool(configuration);
         } catch (Throwable th) {
-            close();
+            closeFrameResources();
             throw th;
         }
     }
 
     @Override
     public void close() {
-        Misc.free(frameMemoryPool);
-        Misc.free(recordA);
-        Misc.free(recordB);
-        Misc.free(frameAddressCache);
-        frameCursor = Misc.free(frameCursor);
+        closeFrameResources();
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        out.add(frameMemoryPool);
     }
 
     @TestOnly
@@ -121,12 +123,11 @@ public abstract class AbstractPageFrameRecordCursor implements PageFrameRecordCu
 
     @Override
     public void toTop() {
-        frameCount = 0;
-        frameCursor.toTop();
+        toTopFrames();
     }
 
     protected void init(@Nullable MemoryTracker memoryTracker) {
-        frameAddressCache.of(metadata, frameCursor.getColumnMapping(), frameCursor.isExternal());
+        frameAddressCache.of(metadata, frameCursor);
         frameMemoryPool.setMemoryTracker(memoryTracker);
         frameMemoryPool.of(frameAddressCache);
         frameCount = 0;
@@ -147,16 +148,37 @@ public abstract class AbstractPageFrameRecordCursor implements PageFrameRecordCu
      * must call this first, and only from the top of the cursor: it renumbers frames from zero.
      */
     protected void resetFrameCache() {
-        frameAddressCache.of(metadata, frameCursor.getColumnMapping(), frameCursor.isExternal());
         // A decoded Parquet frame is keyed by frame ordinal, and so is the pool's bound frame memory;
-        // both describe the numbering being dropped here. releaseParquetBuffers() ignores the pool's pin
+        // both describe the numbering being dropped here. releaseDecodedFrameBuffers() ignores the pool's pin
         // bits and closes the DirectLongLists a bound record reads its addresses through, so abandon both
         // records first, as that method's contract demands. The pool's bindGeneration bump only guards the
         // NEXT navigateTo(); a read through a record still bound from an earlier recordAt() goes straight
         // to the freed lists.
         recordA.clear();
         recordB.clear();
-        frameMemoryPool.releaseParquetBuffers();
+        // A custom partition-frame window borrows native mappings recorded in the address cache and uses
+        // the decoded frame's query-memory tracker. Close it before either owner is reset. Otherwise a skip
+        // walk can replace the cache while the native decoder still reads the previous walk's VARCHAR views.
+        frameMemoryPool.releasePartitionFrameWindow();
+        frameMemoryPool.releaseDecodedFrameBuffers();
+        frameAddressCache.of(metadata, frameCursor);
         frameCount = 0;
+    }
+
+    /**
+     * Moves the page frame cursor back to its first page frame and numbers the frames from zero again, keeping the
+     * state of the rows the cursor read.
+     */
+    protected final void toTopFrames() {
+        frameCount = 0;
+        frameCursor.toTop();
+    }
+
+    private void closeFrameResources() {
+        Misc.free(frameMemoryPool);
+        Misc.free(recordA);
+        Misc.free(recordB);
+        Misc.free(frameAddressCache);
+        frameCursor = Misc.free(frameCursor);
     }
 }

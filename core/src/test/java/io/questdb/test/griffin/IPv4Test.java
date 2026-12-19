@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -1136,6 +1137,42 @@ public class IPv4Test extends AbstractCairoTest {
     }
 
     @Test
+    public void testIPv4AsVarcharOnlyArgument() throws Exception {
+        // each call resolves to a VARCHAR overload for the IPv4 argument: length_bytes, json_extract and
+        // arg_max have no STRING overload, the others win on total distance thanks to the VARCHAR column
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ip IPv4, v VARCHAR, d DOUBLE)");
+            execute("INSERT INTO t VALUES ('1.2.3.4', '1.2', 1.0), ('10.0.0.1', '10', 2.0), (NULL, NULL, 0.5)");
+            assertQuery("SELECT length_bytes(ip) lb, starts_with(ip, v) sw, strpos(ip, v) sp, nullif(v, ip) ni, replace(ip, v, v) r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            lb\tsw\tsp\tni\tr
+                            7\ttrue\t1\t1.2\t1.2.3.4
+                            8\ttrue\t1\t10\t10.0.0.1
+                            -1\tfalse\tnull\t\t
+                            """);
+            assertQuery("SELECT json_extract(ip, '$.a') je FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            je
+                            1.2.3.4
+                            10.0.0.1
+                            
+                            """);
+            assertQuery("SELECT arg_max(ip, d) am FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            am
+                            10.0.0.1
+                            """);
+        });
+    }
+
+    @Test
     public void testIPv4BitOr() throws Exception {
         assertQuery("select ipv4 '1.1.1.1' | '255.0.0.0'")
                 .expectSize()
@@ -1848,6 +1885,26 @@ public class IPv4Test extends AbstractCairoTest {
     }
 
     @Test
+    public void testIPv4ComparedWithChar() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ip IPV4)");
+            execute("INSERT INTO t VALUES ('1.2.3.4'), ('200.1.1.1'), (null)");
+            assertSqlCursors(
+                    """
+                            SELECT ip::string <> 'a' c0, 'a' <> ip::string c1, ip::string != '2' c2, 'a' < ip::string c3,
+                                ip::string < '2' c4, ip::string >= 'a' c5, 'a' >= ip::string c6, ip::string > '2' c7, ip::string <= 'a' c8
+                            FROM t
+                            """,
+                    """
+                            SELECT ip <> 'a' c0, 'a' <> ip c1, ip != '2' c2, 'a' < ip c3,
+                                ip < '2' c4, ip >= 'a' c5, 'a' >= ip c6, ip > '2' c7, ip <= 'a' c8
+                            FROM t
+                            """
+            );
+        });
+    }
+
+    @Test
     public void testIPv4ContainsEqSubnet() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table test (col ipv4)");
@@ -2284,6 +2341,83 @@ public class IPv4Test extends AbstractCairoTest {
     }
 
     @Test
+    public void testIPv4ContainsSubnetSpellingsAgree() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ips (id INT, ip IPv4)");
+            execute("""
+                    INSERT INTO ips VALUES
+                    (1, NULL),
+                    (2, '0.1.2.3'),
+                    (3, '10.0.0.0'),
+                    (4, '10.0.0.1'),
+                    (5, '200.0.0.1'),
+                    (6, '255.255.255.255')
+                    """);
+            // the text of a subnet, and the ids of the addresses a non-strict and a strict containment in it holds:
+            // the NULL address reads as 0.0.0.0, and no address is strictly in a single host
+            final String[][] subnets = {
+                    {"0.0.0.0/0", "1,2,3,4,5,6", "1,2,3,4,5,6"},
+                    {"255.255.255.255/0", "1,2,3,4,5,6", "1,2,3,4,5,6"},
+                    {"0.0.0.0/1", "1,2,3,4", "1,2,3,4"},
+                    {"0.0.0.0/8", "1,2", "1,2"},
+                    {"0.0.0.0", "1", ""},
+                    {"0.0.0.0/32", "1", ""},
+                    {"10.0.0.0/8", "3,4", "3,4"},
+                    {"10.0.0.1/8", "3,4", "3,4"},
+                    {"10.0.0.0", "3", ""},
+                    {"128.0.0.0/1", "5,6", "5,6"},
+                    {"255.255.255.254/31", "6", "6"},
+                    {"255.255.255.255", "6", ""},
+                    {null, "", ""},
+                    {"0.0.0.0/33", null, null}
+            };
+            execute("CREATE TABLE subnets (n INT, s STRING, v VARCHAR)");
+            for (int i = 0; i < subnets.length; i++) {
+                final String text = subnets[i][0];
+                final String literal = text == null ? "NULL" : "'" + text + "'";
+                execute("INSERT INTO subnets VALUES (" + i + ", " + literal + ", " + literal + ")");
+            }
+            final String[] operators = {"<<", "<<=", ">>", ">>="};
+            for (int i = 0; i < subnets.length; i++) {
+                final String text = subnets[i][0];
+                for (String operator : operators) {
+                    final String ids = subnets[i][operator.endsWith("=") ? 1 : 2];
+                    final String expected = ids == null || ids.isEmpty()
+                            ? "id\n"
+                            : "id\n" + ids.replace(',', '\n') + '\n';
+                    for (boolean isVarchar : new boolean[]{false, true}) {
+                        final String type = isVarchar ? "VARCHAR" : "STRING";
+                        if (ids != null) {
+                            final String constant = (text == null ? "NULL" : "'" + text + "'") + "::" + type;
+                            assertQuery("SELECT id FROM ips WHERE " + containment(operator, constant))
+                                    .noLeakCheck()
+                                    .returns(expected);
+                        }
+                        bindVariableService.clear();
+                        if (isVarchar) {
+                            bindVariableService.setVarchar(0, text == null ? null : new Utf8String(text));
+                        } else {
+                            bindVariableService.setStr(0, text);
+                        }
+                        final String bound = "SELECT id FROM ips WHERE " + containment(operator, "$1");
+                        if (ids != null) {
+                            assertQuery(bound).noLeakCheck().returns(expected);
+                        } else {
+                            assertQuery(bound).noLeakCheck().fails(bound.indexOf("$1"), "invalid argument: " + text);
+                        }
+                        bindVariableService.clear();
+                        assertQuery("SELECT id FROM ips CROSS JOIN subnets WHERE n = " + i + " AND "
+                                + containment(operator, isVarchar ? "v" : "s"))
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .returns(expected);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testIPv4ContainsVarcharSubnet1() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table test as (select rnd_int(1,2,0)::ipv4 ip from long_sequence(10))");
@@ -2471,6 +2605,23 @@ public class IPv4Test extends AbstractCairoTest {
                             
                             
                             """);
+        });
+    }
+
+    @Test
+    public void testIPv4EqSymbolConstant() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT '1.2.3.4'::ipv4 ip FROM long_sequence(1))");
+            assertQuery("SELECT ip = '1.2.3.4'::symbol eq, ip = '1.2.3.5'::symbol ne, ip & '255.0.0.0'::symbol masked FROM x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            eq\tne\tmasked
+                            true\tfalse\t1.0.0.0
+                            """);
+            assertQuery("SELECT ip = 'abc'::symbol FROM x")
+                    .noLeakCheck()
+                    .fails(0, "invalid IPv4 format: abc");
         });
     }
 
@@ -6147,6 +6298,29 @@ public class IPv4Test extends AbstractCairoTest {
     }
 
     @Test
+    public void testRndIPv4Arguments() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("SELECT rnd_ipv4('1.1.1.1/32', 0) a, rnd_ipv4('1.1.1.1/32'::varchar, 0) b, rnd_ipv4('1.1.1.1/32'::symbol, 0) c")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc
+                            1.1.1.1\t1.1.1.1\t1.1.1.1
+                            """);
+            assertQuery("SELECT rnd_ipv4(1, 1)")
+                    .noLeakCheck()
+                    .fails(7, "there is no matching function `rnd_ipv4` with the argument types: (INT, INT)");
+            assertQuery("SELECT rnd_ipv4(null, 0)")
+                    .noLeakCheck()
+                    .fails(16, "subnet cannot be NULL");
+            assertQuery("SELECT rnd_ipv4(null::string, 0)")
+                    .noLeakCheck()
+                    .fails(20, "subnet cannot be NULL");
+        });
+    }
+
+    @Test
     public void testRndIPv42() throws Exception {
         assertMemoryLeak(() -> assertQuery("select rnd_ipv4('12.6.8/16', 0) from long_sequence(10)")
                 .noLeakCheck()
@@ -6236,7 +6410,6 @@ public class IPv4Test extends AbstractCairoTest {
             assertQuery("select ip, ts, sum(bytes) from test sample by 1y align to calendar order by 2,1")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .expectSize()
                     .returns("""
                             ip\tts\tsum
                             12.214.12.100\t1970-01-01T00:00:00.000000Z\t598
@@ -6507,6 +6680,26 @@ public class IPv4Test extends AbstractCairoTest {
     }
 
     @Test
+    public void testVarcharFunctionsOverIPv4() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x, CASE WHEN x = 1 THEN '12.1.0.7'::IPv4 END ip, '1.0'::VARCHAR vc, '12.'::VARCHAR p FROM long_sequence(2)
+                    )""");
+            final String expected = """
+                    pos\tsp\tsw\tlb\tni\tlen\tleft\tup
+                    4\t0\ttrue\t8\t1.0\t8\t12.1\t12.1.0.7
+                    null\tnull\tfalse\t-1\t1.0\t-1\t\t
+                    """;
+            final String select = """
+                    SELECT position(ip, vc) pos, strpos(vc, ip) sp, starts_with(ip, p) sw, length_bytes(ip) lb, nullif(vc, ip) ni,
+                    length(ip) len, left(ip, 4) left, upper(ip) up FROM\s""";
+            assertQuery(select + "t ORDER BY x").noLeakCheck().expectSize().returns(expected);
+            assertQuery(select + "(SELECT * FROM t) ORDER BY x").noLeakCheck().expectSize().returns(expected);
+        });
+    }
+
+    @Test
     public void testWalIPv4() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table test as (" +
@@ -6609,5 +6802,13 @@ public class IPv4Test extends AbstractCairoTest {
                     .noLeakCheck()
                     .fails(0, "invalid IPv4 format");
         });
+    }
+
+    /**
+     * The containment of the column ip in the subnet the text spells, with ip on the side the operator puts the
+     * address on.
+     */
+    private static String containment(String operator, String text) {
+        return operator.startsWith(">>") ? text + " " + operator + " ip" : "ip " + operator + " " + text;
     }
 }

@@ -25,11 +25,14 @@
 package io.questdb.std.str;
 
 import io.questdb.std.Chars;
+import io.questdb.std.Trimmable;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMutable, Utf16Sink {
+public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMutable, Utf16Sink, Trimmable {
+    private final int initialCapacity;
     private char[] buffer;
+    private int peakSize;
     private int pos;
     private int[] ryuE10;
 
@@ -38,8 +41,14 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
     }
 
     public StringSink(int initialCapacity) {
+        this.initialCapacity = initialCapacity;
         this.buffer = new char[initialCapacity];
         this.pos = 0;
+    }
+
+    @Override
+    public int capacity() {
+        return buffer.length;
     }
 
     @Override
@@ -48,6 +57,9 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
     }
 
     public void clear(int pos) {
+        if (this.pos > peakSize) {
+            peakSize = this.pos;
+        }
         this.pos = pos;
     }
 
@@ -169,6 +181,15 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
     }
 
     @Override
+    public void restoreInitialCapacity() {
+        buffer = new char[initialCapacity];
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
+        pos = 0;
+    }
+
+    @Override
     public int[] ryuScratch() {
         if (ryuE10 == null) {
             ryuE10 = new int[1];
@@ -183,6 +204,13 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
     @Override
     public @NotNull CharSequence subSequence(int lo, int hi) {
         return new String(buffer, lo, hi - lo);
+    }
+
+    @Override
+    public int takePeakSize() {
+        final int peak = Math.max(peakSize, pos);
+        peakSize = 0;
+        return peak;
     }
 
     /* Either IDEA or FireBug complain, annotation galore */

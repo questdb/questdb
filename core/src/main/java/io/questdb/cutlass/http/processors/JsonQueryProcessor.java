@@ -27,7 +27,6 @@ package io.questdb.cutlass.http.processors;
 import io.questdb.Metrics;
 import io.questdb.TelemetryOrigin;
 import io.questdb.cairo.CairoEngine;
-import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ImplicitCastException;
@@ -122,6 +121,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             this.queryExecutors.extendAndSet(CompiledQuery.REPAIR, sendConfirmation);
             this.queryExecutors.extendAndSet(CompiledQuery.UPDATE, this::executeUpdate);
             this.queryExecutors.extendAndSet(CompiledQuery.VACUUM, sendConfirmation);
+            this.queryExecutors.extendAndSet(CompiledQuery.COMPACT, sendConfirmation);
             this.queryExecutors.extendAndSet(CompiledQuery.BEGIN, sendConfirmation);
             this.queryExecutors.extendAndSet(CompiledQuery.COMMIT, sendConfirmation);
             this.queryExecutors.extendAndSet(CompiledQuery.ROLLBACK, sendConfirmation);
@@ -195,7 +195,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 return;
             }
 
-            final RecordCursorFactory factory = context.getSelectCache().poll(state.getSelectCacheKey(sqlExecutionContext.getSecurityContext()));
+            final RecordCursorFactory factory = context.getSelectCache().poll(state.getSelectCacheKey(sqlExecutionContext));
             if (factory != null) {
                 // queries with sensitive info are not cached, doLog = true
                 if (!state.isSqlExecutionOwnerStarted()) {
@@ -238,9 +238,6 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             throw RetryOperationException.INSTANCE;
         } catch (CairoException e) {
             internalError(
-                    context.getChunkedResponse(),
-                    context.getLastRequestBytesSent(),
-                    e.getFlyweightMessage(),
                     getStatusCode(e),
                     e,
                     state,
@@ -252,9 +249,6 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             throw e;
         } catch (Throwable e) {
             internalError(
-                    context.getChunkedResponse(),
-                    context.getLastRequestBytesSent(),
-                    e.getMessage(),
                     HTTP_INTERNAL_ERROR,
                     e,
                     state,
@@ -357,22 +351,18 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             try {
                 state.resumeSqlExecutionOwner();
                 doResumeSend(state, context);
-            } catch (CairoError e) {
+            } catch (CairoException e) {
                 internalError(
-                        context.getChunkedResponse(),
-                        context.getLastRequestBytesSent(),
-                        e.getFlyweightMessage(),
-                        HTTP_INTERNAL_ERROR,
+                        getStatusCode(e),
                         e,
                         state,
                         context.getMetrics()
                 );
-            } catch (CairoException e) {
+            } catch (PeerIsSlowToReadException | PeerDisconnectedException e) {
+                throw e;
+            } catch (Throwable e) {
                 internalError(
-                        context.getChunkedResponse(),
-                        context.getLastRequestBytesSent(),
-                        e.getFlyweightMessage(),
-                        HTTP_BAD_REQUEST,
+                        HTTP_INTERNAL_ERROR,
                         e,
                         state,
                         context.getMetrics()
@@ -509,7 +499,16 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             for (int retries = 0; ; retries++) {
                 final long compilationStart = nanosecondClock.getTicks();
-                final CompiledQuery cc = compiler.compile(state.getQuery(), sqlExecutionContext);
+                final CompiledQuery cc;
+                // The variables reach this statement's compile and nothing else: an operation
+                // that parses SQL when it executes, such as CREATE TABLE AS, reads the text alone.
+                sqlExecutionContext.setQueryVariables(state.getQueryVariables(), state.getQuery());
+                try {
+                    cc = compiler.compile(state.getQuery(), sqlExecutionContext);
+                } finally {
+                    sqlExecutionContext.setQueryVariables(null, null);
+                }
+                state.ofCompiled(cc);
                 state.setQueryType(cc.getType());
                 if (!state.isSqlExecutionOwnerStarted()) {
                     try {
@@ -841,33 +840,16 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
     }
 
     private void internalError(
-            HttpChunkedResponse response,
-            long bytesSent,
-            CharSequence message,
             int code,
             Throwable e,
             JsonQueryProcessorState state,
             Metrics metrics
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         logInternalError(e, state, metrics);
-        final int errorMessagePosition;
-        final CharSequence errorMessage;
         if (e instanceof FlyweightMessageContainer ex) {
-            errorMessagePosition = ex.getPosition();
-            errorMessage = ex.getFlyweightMessage();
+            sendException(state, ex.getPosition(), ex.getFlyweightMessage(), code);
         } else {
-            errorMessagePosition = 0;
-            errorMessage = e.getMessage();
-        }
-        if (bytesSent > 0) {
-            state.querySuffixWithError(response, code, message, errorMessagePosition);
-        } else {
-            sendException(
-                    state,
-                    errorMessagePosition,
-                    errorMessage,
-                    code
-            );
+            sendException(state, 0, Misc.getMessageOrClassName(e), code);
         }
     }
 
@@ -933,6 +915,18 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             state.onResumeBadUtf8(response);
             return false;
         }
+
+        try {
+            state.parseQueryVariables(header);
+        } catch (SqlException e) {
+            state.info().$("invalid variables [msg=").$safe(e.getFlyweightMessage()).I$();
+            state.storeVariablesError(e.getPosition(), e.getFlyweightMessage());
+            header(context.getChunkedResponse(), context, keepAliveHeader, HTTP_BAD_REQUEST);
+            state.onResumeError(context.getChunkedResponse());
+            return false;
+        }
+        // for the log lines of the statements the request runs; the connection clears them
+        context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount).setRequestVariables(state.getQueryVariables());
         return true;
     }
 
@@ -1009,7 +1003,11 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         final HttpConnectionContext context = state.getHttpConnectionContext();
         final HttpChunkedResponse response = context.getChunkedResponse();
-
+        if (context.getLastRequestBytesSent() > 0) {
+            state.storeQuerySuffixError(position, message);
+            doResumeSend(state, context);
+            return;
+        }
         state.storeError(position, message);
         header(response, context, configuration.getKeepAliveHeader(), code);
         state.onResumeError(response);

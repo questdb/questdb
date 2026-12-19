@@ -24,8 +24,10 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.MetadataCacheWriter;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.vm.Vm;
@@ -35,6 +37,7 @@ import io.questdb.std.Os;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
 
@@ -92,6 +95,38 @@ public class ShowCreateTableTest extends AbstractCairoTest {
                             ) timestamp(ts) PARTITION BY DAY
                             DEDUP UPSERT KEYS(ts,s,i);
                             """);
+        });
+    }
+
+    @Test
+    public void testDedupSkip() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table foo ( ts timestamp, s symbol, i int ) timestamp(ts) partition by day wal dedup skip keys(ts, s)");
+            assertQuery("show create table foo")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            ddl
+                            CREATE TABLE 'foo' (\s
+                            \tts TIMESTAMP,
+                            \ts SYMBOL,
+                            \ti INT
+                            ) timestamp(ts) PARTITION BY DAY
+                            DEDUP SKIP KEYS(ts,s);
+                            """);
+
+            // The printed DDL re-creates the table with the same dedup mode. It omits WAL, the default
+            // in production but not in the test configuration.
+            node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
+            printSql("SHOW CREATE TABLE foo");
+            String printedSql = sink.toString().replace("ddl\n", "");
+            execute("drop table foo");
+            execute(printedSql);
+            try (TableReader reader = getReader("foo")) {
+                Assert.assertEquals(TableUtils.DEDUP_MODE_SKIP, reader.getMetadata().getDedupMode());
+            }
+            printSql("SHOW CREATE TABLE foo");
+            TestUtils.assertEquals(printedSql, sink.toString().replace("ddl\n", ""));
         });
     }
 
@@ -229,7 +264,7 @@ public class ShowCreateTableTest extends AbstractCairoTest {
     public void testMatViewRejected() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table base (ts timestamp, v double) timestamp(ts) partition by day wal");
-            execute("create materialized view base_1h as (select ts, max(v) from base sample by 1h) partition by week");
+            execute("create materialized view base_1h as (select ts, max(v) as max from base sample by 1h) partition by week");
             drainWalAndViewQueues();
             assertExceptionNoLeakCheck(
                     "show create table base_1h",
@@ -243,7 +278,7 @@ public class ShowCreateTableTest extends AbstractCairoTest {
     public void testMatViewRejectedCaseInsensitive() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table base (ts timestamp, v double) timestamp(ts) partition by day wal");
-            execute("create materialized view base_1h as (select ts, max(v) from base sample by 1h) partition by week");
+            execute("create materialized view base_1h as (select ts, max(v) as max from base sample by 1h) partition by week");
             drainWalAndViewQueues();
             // the keyword casing must not change the outcome - the position still points at the name
             assertExceptionNoLeakCheck(
@@ -258,7 +293,7 @@ public class ShowCreateTableTest extends AbstractCairoTest {
     public void testMatViewRejectedQuotedName() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table base (ts timestamp, v double) timestamp(ts) partition by day wal");
-            execute("create materialized view 'base 1h' as (select ts, max(v) from base sample by 1h) partition by week");
+            execute("create materialized view 'base 1h' as (select ts, max(v) as max from base sample by 1h) partition by week");
             drainWalAndViewQueues();
             // the position points at the opening quote of the quoted identifier
             assertExceptionNoLeakCheck(
@@ -274,7 +309,7 @@ public class ShowCreateTableTest extends AbstractCairoTest {
         // a materialized view rejected by SHOW CREATE TABLE must remain reachable via the dedicated statement
         assertMemoryLeak(() -> {
             execute("create table base (ts timestamp, v double) timestamp(ts) partition by day wal");
-            execute("create materialized view base_1h as (select ts, max(v) from base sample by 1h) partition by week");
+            execute("create materialized view base_1h as (select ts, max(v) as max from base sample by 1h) partition by week");
             drainWalAndViewQueues();
             printSql("show create materialized view base_1h");
             TestUtils.assertContains(sink.toString(), "CREATE MATERIALIZED VIEW 'base_1h'");
@@ -289,7 +324,7 @@ public class ShowCreateTableTest extends AbstractCairoTest {
         // on demand rather than report a registered matview as non-existent.
         assertMemoryLeak(() -> {
             execute("create table base (ts timestamp, v double) timestamp(ts) partition by day wal");
-            execute("create materialized view base_1h as (select ts, max(v) from base sample by 1h) partition by week");
+            execute("create materialized view base_1h as (select ts, max(v) as max from base sample by 1h) partition by week");
             drainWalAndViewQueues();
 
             // Simulate the window: registry knows the matview, metadata cache is empty.

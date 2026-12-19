@@ -24,22 +24,56 @@
 
 package io.questdb.griffin.engine.functions.bind;
 
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.engine.functions.CharFunction;
 import io.questdb.std.Mutable;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8StringSink;
 
 class CharBindVariable extends CharFunction implements Mutable {
-    char value;
+    // setValue() fills the sinks before execution starts. The getters only read them, so
+    // parallel workers can share this instance, which every clone of a query function does:
+    // the bind variable service owns it.
+    private final StringSink utf16Sink = new StringSink();
+    private final Utf8StringSink utf8Sink = new Utf8StringSink();
+    private char value;
 
     @Override
     public void clear() {
-        this.value = 0;
+        setValue((char) 0);
     }
 
     @Override
     public char getChar(Record rec) {
         return value;
+    }
+
+    @Override
+    public CharSequence getStrA(Record rec) {
+        return value != 0 ? utf16Sink : null;
+    }
+
+    @Override
+    public CharSequence getStrB(Record rec) {
+        return value != 0 ? utf16Sink : null;
+    }
+
+    @Override
+    public Utf8Sequence getVarcharA(Record rec) {
+        return value != 0 ? utf8Sink : null;
+    }
+
+    @Override
+    public Utf8Sequence getVarcharB(Record rec) {
+        return value != 0 ? utf8Sink : null;
+    }
+
+    @Override
+    public int getVarcharSize(Record rec) {
+        return value != 0 ? utf8Sink.size() : TableUtils.NULL_LEN;
     }
 
     @Override
@@ -66,5 +100,15 @@ class CharBindVariable extends CharFunction implements Mutable {
     @Override
     public void toPlan(PlanSink sink) {
         sink.val("?::char");
+    }
+
+    void setValue(char value) {
+        this.value = value;
+        utf16Sink.clear();
+        utf8Sink.clear();
+        if (value != 0) {
+            utf16Sink.put(value);
+            utf8Sink.put(value);
+        }
     }
 }

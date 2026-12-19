@@ -40,7 +40,7 @@ public class ModeBooleanGroupByFunctionFactoryTest extends AbstractCairoTest {
     @Test
     public void testIsThreadSafeDelegatesToArg() {
         // Unlike the other mode functions this one keeps no map, so it once hard-coded isThreadSafe()=true.
-        // But it reads the arg per row, and SqlCodeGenerator.compileWorkerGroupByFunctionsConditionally
+        // But it reads the arg per row, and AggregateFactoryGenerator
         // only builds per-worker copies when some group-by function reports false - so a hard-coded true
         // hands the same instance, and the same non-thread-safe arg, to every parallel GROUP BY worker
         // (AsyncGroupByAtom.getGroupByFunctions returns ownerGroupByFunctions when perWorkerGroupByFunctions
@@ -264,7 +264,7 @@ public class ModeBooleanGroupByFunctionFactoryTest extends AbstractCairoTest {
                         "from long_sequence(30)" +
                         ") timestamp(k) partition by HOUR")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tmode
                         1970-01-01T00:00:00.000000Z\ttrue

@@ -25,7 +25,13 @@
 package io.questdb.griffin.engine.functions.rnd;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.CarrierLocal;
+import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import org.jetbrains.annotations.NotNull;
 
@@ -54,5 +60,45 @@ public class SharedRandom {
             );
         }
         return rnd;
+    }
+
+    static long asDate(ConstantExpression expr) {
+        final int type = expr.getDataType();
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            case ColumnType.TIMESTAMP -> ColumnType.getTimestampDriver(type).toDate(expr.getLongValue());
+            default -> expr.getLong();
+        };
+    }
+
+    static long asTimestamp(ConstantExpression expr, TimestampDriver driver) {
+        final int type = expr.getDataType();
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            case ColumnType.DATE -> driver.fromDate(expr.getLongValue());
+            case ColumnType.TIMESTAMP -> driver.from(expr.getLongValue(), type);
+            default -> expr.getLong();
+        };
+    }
+
+    static long asTimestamp(Function arg, TimestampDriver driver) {
+        final int type = arg.getType();
+        if (ColumnType.tagOf(type) == ColumnType.DATE) {
+            return driver.fromDate(arg.getDate(null));
+        }
+        return driver.from(arg.getTimestamp(null), ColumnType.getTimestampType(type));
+    }
+
+    static void validateConvertibleToLong(ConstantExpression expr, int position) throws SqlException {
+        final int type = expr.getDataType();
+        switch (ColumnType.tagOf(type)) {
+            case ColumnType.NULL, ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT,
+                 ColumnType.INT, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP,
+                 ColumnType.IPv4 -> {
+            }
+            case ColumnType.CHAR, ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR -> expr.getLong();
+            default -> throw SqlException.position(position).put("argument type ")
+                    .put(ColumnType.nameOf(type)).put(" is not supported");
+        }
     }
 }

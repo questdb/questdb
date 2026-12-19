@@ -32,6 +32,9 @@ import io.questdb.Metrics;
 import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
 import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.idx.PostingIndexWriter;
+import io.questdb.cairo.sql.PartitionFrameDecoder;
+import io.questdb.cairo.sql.PartitionFrameStateFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.qwp.codec.DefaultQwpServerInfoProvider;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
@@ -57,11 +60,13 @@ import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.datetime.millitime.MillisecondClockImpl;
 import io.questdb.std.datetime.nanotime.NanosecondClockImpl;
 import io.questdb.std.str.CharSink;
+import io.questdb.tasks.ColumnPurgeTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Map;
 import java.util.function.LongSupplier;
+import java.util.function.ObjIntConsumer;
 
 public interface CairoConfiguration {
 
@@ -200,6 +205,19 @@ public interface CairoConfiguration {
     double getColumnPurgeRetryDelayMultiplier();
 
     int getColumnPurgeTaskPoolCapacity();
+
+    /**
+     * Receives the task and the offset in {@link ColumnPurgeTask#getUpdatedColumnInfo()} of each entry
+     * whose files the column purge job leaves in place because DROP PARTITION, ATTACH, DETACH or
+     * TRUNCATE changed the truncate version of the table after the purge was queued. The purge log
+     * marks such an entry completed, as it marks a purged one, so tests read the refusals here.
+     *
+     * @return the listener, or null when nothing listens
+     */
+    @Nullable
+    default ObjIntConsumer<ColumnPurgeTask> getColumnPurgeTruncateRefusalListener() {
+        return null;
+    }
 
     long getCommitLatency();
 
@@ -448,6 +466,24 @@ public interface CairoConfiguration {
     long getLiveViewCheckpointPurgeInterval();
 
     /**
+     * Price, in base rows, a keyed repair scan pays per index open; each per-key, per-frame seek is
+     * charged this divided by {@code LiveViewCheckpointKeyedScanCost.INDEX_SEEKS_PER_INDEX_OPEN}. A
+     * policy price rather than a measurement; see {@code LiveViewCheckpointKeyedScanCost}.
+     */
+    long getLiveViewCheckpointRepairKeyedScanIndexOpenRows();
+
+    /**
+     * Maximum checkpoint boundaries one out-of-order repair may re-version as a chain; past it the
+     * repair truncates the ladder above its floor and seals a single fresh head. A value
+     * {@code <= 0} disables the chain. A repair also stops keeping the chain, at the boundary
+     * where it learns it, once the keys its boundaries image whole would pass the larger of the
+     * base rows it reads and {@link #getLiveViewCheckpointRepairScanMaxKeys()}: an out-of-order
+     * resume, and a head-miss repair that reaches the end of the base table, measured against the
+     * rows its own replay reads.
+     */
+    int getLiveViewCheckpointRepairMaxChainedBoundaries();
+
+    /**
      * Per-turn budget on the base rows one localized out-of-order repair may
      * replay. The repair's convergence boundary makes its work finite, but a
      * dense interval can still hold more rows than one refresh turn should
@@ -471,7 +507,11 @@ public interface CairoConfiguration {
      * the number of index seeks. A discovery that crosses this budget reports
      * an explicit budget status and hands the repair back to the unlocalized
      * rebuild instead of planning a replacement of that width. A value
-     * {@code <= 0} disables the budget.
+     * {@code <= 0} disables the budget. It is also the floor of what an
+     * out-of-order resume's checkpoint chain, and an end-of-table head-miss
+     * repair's, may image whole: a chain whose boundaries would image more keys
+     * whole than the larger of this and the base rows its own replay reads
+     * truncates instead, and {@code <= 0} lifts that floor.
      */
     long getLiveViewCheckpointRepairScanMaxKeys();
 
@@ -486,7 +526,10 @@ public interface CairoConfiguration {
      * arbitrary span, so this is the bound that keeps discovery from costing
      * the view's whole history. Crossing it reports an explicit budget status
      * and leaves the conservative bound in place rather than continuing the
-     * scan. A value {@code <= 0} disables the budget.
+     * scan. It also bounds the open-segment row timestamps the change-set walk
+     * records; past it the open segment's key domain is incomplete and the
+     * repair reads every row above its anchor. A value {@code <= 0} disables
+     * the budget.
      */
     long getLiveViewCheckpointRepairScanMaxRows();
 
@@ -519,14 +562,15 @@ public interface CairoConfiguration {
     long getLiveViewInMemoryMaxMicros();
 
     /**
-     * Reclaimable-partition threshold for the frontier sweep in {@code LiveViewWindow}. The
-     * sweep drops the anchor-map partitions that have fallen behind the previous anchor
-     * bucket, and it runs only once the anchor has advanced past a bucket boundary since the
-     * last sweep and all three of these hold together: the anchor map holds more partitions
-     * than this threshold, at least this many of them are reclaimable, and the reclaimable
-     * ones are at least half the map. A higher value leaves the anchor map larger between
-     * sweeps; a lower one sweeps more often. Neither matters for a view whose anchor is not
-     * provably monotone, or is NULL - such a view never compacts, at any value of this key.
+     * Minimum share of the anchor map, in percent, a frontier sweep must be able to reclaim before
+     * {@code LiveViewWindow} fires one. {@code 0} leaves
+     * {@link #getLiveViewPartitionCompactThreshold()} to decide alone.
+     */
+    int getLiveViewPartitionCompactStalePercent();
+
+    /**
+     * Minimum stale-partition count, and anchor map size, a frontier sweep needs before
+     * {@code LiveViewWindow} fires one; it keeps the sweep off small maps.
      */
     int getLiveViewPartitionCompactThreshold();
 
@@ -611,6 +655,49 @@ public interface CairoConfiguration {
      * attempt. {@code 0} means unlimited; only the global RSS limit applies.
      */
     long getMatViewRefreshMemoryLimitBytes();
+
+    /**
+     * The number of materialized view partitions, across all views, for which the EXPIRE ROWS cleanup job
+     * remembers that the partition is unchanged and holds no expired row, so that its next run skips the
+     * partition instead of counting its rows again.
+     * <p>
+     * The job remembers partitions for a policy that decides each row from that row's own data. The
+     * exception is a policy that is a single comparison putting the designated timestamp below a
+     * TIMESTAMP-typed constant ({@code ts < T}, {@code ts <= T}, {@code T > ts}, {@code T >= ts}); the job
+     * decides those partitions from their bounds instead. A string or numeric threshold such as
+     * {@code ts < '2024-01-03'} binds as STRING or LONG, so it uses the cache.
+     * <p>
+     * Once the job remembers this many partitions, it keeps those and adds no more, so each run counts the
+     * rows of every other unchanged partition again. The job keeps this information in memory only, so its
+     * first run after a restart counts the rows of every partition once. Set 0 to make every run count every
+     * partition.
+     */
+    int getMatViewRowExpiryCleanupMaxCachedPartitions();
+
+    /**
+     * The fraction of a materialized view partition's rows that must be expired before the EXPIRE ROWS
+     * cleanup job compacts that partition. To compact a partition, the job rewrites all of the rows that
+     * are not expired.
+     * <p>
+     * This value doesn't apply to a fully expired partition because deleting it wholesale is a cheap
+     * operation. It concerns a partition that's only partially expired, specifically when the expiration
+     * policy is based on wall clock time, such as {@code ts < now() - 7d}. When the job checks this
+     * partition, it will find more rows that are newly expired due to the passage of time. It will want
+     * to copy all the surviving rows to a new partition file, and this will repeat on every cleanup run.
+     * <p>
+     * To prevent copying the partition data over and over, there's a threshold configured by this value:
+     * what fraction of the partition must be expired to warrant the copying of still-live data.
+     * A value of 0 makes the job compact a partition whenever any row expires. A value of 1 stops
+     * all compaction, and the job then frees the disk only when it reclaims a full partition.
+     * <p>
+     * This value applies to clock-based policies only. A clock-free predicate, such as {@code v < 2.0},
+     * decides each row from that row's own data, so the expired fraction of a partition changes only when
+     * the partition's rows change. One compaction pass clears the partition, and the job leaves it alone
+     * until a later refresh back-fills rows into it. The job therefore copies such a partition once per
+     * back-fill rather than once per cleanup run, and copies nothing at all while nothing writes to the
+     * view.
+     */
+    double getMatViewRowExpiryCleanupMinExpiredFraction();
 
     long getMatViewRowsPerQueryEstimate();
 
@@ -855,6 +942,14 @@ public interface CairoConfiguration {
         return 0.0;
     }
 
+    /**
+     * The symbol ID below which the POSTING index writer indexes a batch by ID. Tests lower it, through
+     * debug.cairo.posting.index.direct.key.floor, so that small symbol tables take compact slots.
+     */
+    default int getPostingIndexDirectKeyFloor() {
+        return PostingIndexWriter.DIRECT_KEY_FLOOR;
+    }
+
     default byte getPostingIndexRowIdEncoding() {
         return PostingIndexUtils.ENCODING_ADAPTIVE;
     }
@@ -1033,6 +1128,13 @@ public interface CairoConfiguration {
 
     double getSqlDistinctTimestampLoadFactor();
 
+    /**
+     * The operators and function calls an expression may nest in one another before the parser rejects it at the
+     * first node past the limit. Compiling and running an expression walks it recursively, so the default leaves the
+     * deepest expression room on the stack of a thread of the JVM's default stack size.
+     */
+    int getSqlExpressionMaxDepth();
+
     int getSqlExpressionPoolCapacity();
 
     double getSqlFastMapLoadFactor();
@@ -1116,6 +1218,8 @@ public interface CairoConfiguration {
 
     int getSqlMapMaxResizes();
 
+    int getSqlMaxGroupingSets();
+
     int getSqlMaxNegativeLimit();
 
     int getSqlModelPoolCapacity();
@@ -1123,6 +1227,14 @@ public interface CairoConfiguration {
     int getSqlPageFrameMaxRows();
 
     int getSqlPageFrameMinRows();
+
+    /**
+     * Returns the rows of the first page frame of a parallel filter that a LIMIT above may stop
+     * early, such as the filter of the rows a join reads first. Its frames ramp up to the regular
+     * size, see {@link io.questdb.cairo.sql.PageFrameCursor#rampUpFrameSizes(int)}; 0 gives every
+     * frame the regular size.
+     */
+    int getSqlPageFrameRampStartRows();
 
     int getSqlParallelFilterDispatchLimit();
 
@@ -1217,6 +1329,13 @@ public interface CairoConfiguration {
 
     int getSqlWindowInitialRangeBufferSize();
 
+    /**
+     * The model levels a statement may nest below its top level before the binder rejects it as too complex. A
+     * sub-query and its query block each add a level, and every further branch of a set operation chain nests one
+     * level below the branch before it, so the default 128 admits 63 nested sub-queries, 62 chained CTEs or 128
+     * UNION branches. A sub-query of an expression nests its levels below its own top level, as the legacy planner
+     * counts them, so sub-queries of expressions nest in one another without this limit.
+     */
     int getSqlWindowMaxRecursion();
 
     long getSqlWindowRowIdMaxBytes();
@@ -1236,6 +1355,12 @@ public interface CairoConfiguration {
     default long getSubsampleMaxRows() {
         return 100_000_000L;
     }
+
+    /**
+     * Native memory that the readers' shared symbol value caches may hold in total. Once the limit
+     * is reached, other values are read from the mapped symbol file. Zero disables the caches.
+     */
+    long getSymbolCacheMaxSize();
 
     int getSymbolPatternIndexThreshold();
 
@@ -1258,6 +1383,13 @@ public interface CairoConfiguration {
 
     int getTableRegistryCompactionThreshold();
 
+    /**
+     * Maximum age, in milliseconds, of a partition size that {@code table_storage()} reuses: the longest a change the
+     * cache cannot see, such as an edit by an external tool, stays unreported. 0 or less disables the cache. Reloadable,
+     * and a new value applies to the sizes cached before it.
+     */
+    long getTableStorageCacheTTL();
+
     @NotNull
     TelemetryConfiguration getTelemetryConfiguration();
 
@@ -1279,6 +1411,12 @@ public interface CairoConfiguration {
     int getUnorderedPageFrameReduceQueueCapacity();
 
     int getVectorAggregateQueueCapacity();
+
+    /**
+     * Returns the delay, in milliseconds, before the view compiler compiles a view again after its
+     * compile found a table locked, for example by a TRUNCATE, DROP or RENAME of a non-WAL table.
+     */
+    long getViewCompileBusyRetryTimeout();
 
     int getViewLexerPoolCapacity();
 
@@ -1467,18 +1605,6 @@ public interface CairoConfiguration {
     boolean isCairoMetadataCacheSnapshotOrdered();
 
     /**
-     * Rollback flag for the by-name column emit to UNION siblings in the SQL optimizer's top-down
-     * column propagation. The optimizer matches UNION columns by position; the legacy by-name emit
-     * could prune one branch inconsistently and crash code generation when branch aliases differed.
-     * When {@code true}, restores the legacy by-name behavior. Defaults to {@code false}.
-     *
-     * @return whether to restore the legacy by-name UNION column propagation
-     */
-    default boolean isCairoSqlLegacyUnionColumnPropagation() {
-        return false;
-    }
-
-    /**
      * A flag to enable/disable checkpoint recovery mechanism. Defaults to {@code true}.
      *
      * @return enable/disable flag for recovering from the checkpoint
@@ -1491,6 +1617,16 @@ public interface CairoConfiguration {
      * @return true if SqlParser should return the expression normalized instead of the default behavior.
      */
     boolean isColumnAliasExpressionEnabled();
+
+    /**
+     * Whether this start prepares the database for an older release
+     * ({@code cairo.commit.mode.adaptive.downgrade}); the server accepts it under {@link CommitMode#NOSYNC} only.
+     * When {@code true}, the start removes the {@code _cv} checksum trailers and the downgrade lock from every
+     * table ({@code RecoveryCoordinator.unlockTablesForDowngrade}), and the instance writes neither while it
+     * runs. When {@code false}, the default, every commit mode stores the trailers and locks the tables it
+     * writes in {@code _meta} ({@link ColumnType#DOWNGRADE_LOCKED_STORAGE_VERSION}).
+     */
+    boolean isCommitModeAdaptiveDowngrade();
 
     boolean isCopierChunkedEnabled();
 
@@ -1506,6 +1642,57 @@ public interface CairoConfiguration {
     boolean isGroupByPresizeEnabled();
 
     boolean isIOURingEnabled();
+
+    /**
+     * Whether a live view may shorten its checkpoint duration cadence from observed out-of-order
+     * depth. Only a view whose seals image incrementally - it has an ANCHOR window and every
+     * stateful window function's seal images only the keys a correction touched - shortens it,
+     * and never below the longer of its {@code FLUSH EVERY} interval and one minute. Every
+     * other view records the correction depth but keeps
+     * {@link #getLiveViewCheckpointMaxDurationMicros()}, so a shallow late row does not make it
+     * seal and retain several times the checkpoint roots.
+     */
+    boolean isLiveViewCheckpointAdaptiveCadenceEnabled();
+
+    /**
+     * Whether a converging out-of-order repair replays through a second compiled runtime of the
+     * view's SELECT instead of copying the primary runtime's window state aside and back.
+     */
+    boolean isLiveViewCheckpointRepairIsolatedRuntimeEnabled();
+
+    /**
+     * Whether a per-segment out-of-order repair may recompute only the keys a correction touched,
+     * via the base's posting index, and copy every other key's row forward from the view's stored
+     * segment.
+     */
+    boolean isLiveViewCheckpointRepairKeyedReplayEnabled();
+
+    /**
+     * Whether a repair of a correction in the open anchor segment may follow only the keys it
+     * touched and publish them as an upsert; it needs a view created under
+     * {@link #isLiveViewCheckpointRepairSparsePublicationEnabled()}.
+     */
+    boolean isLiveViewCheckpointRepairOpenSegmentKeyedReplayEnabled();
+
+    /**
+     * Whether an out-of-order repair repairs each anchor segment it touches over its own range,
+     * instead of one union range from the deepest correction's anchor to the frontier.
+     */
+    boolean isLiveViewCheckpointRepairPerSegmentEnabled();
+
+    /**
+     * Whether one anchor segment's out-of-order repair may park on the refresh turn's budget and
+     * resume on a later turn; {@link io.questdb.cairo.lv.LiveViewCheckpointRepairSession} carries
+     * the parked loop position.
+     */
+    boolean isLiveViewCheckpointRepairSegmentYieldEnabled();
+
+    /**
+     * Whether a live view CREATEd under this configuration marks its designated timestamp and
+     * partition key as dedup keys, so a repair can publish only the rows it recomputed. A
+     * CREATE-time schema decision: the keys stay for the view's lifetime.
+     */
+    boolean isLiveViewCheckpointRepairSparsePublicationEnabled();
 
     boolean isLiveViewEnabled();
 
@@ -1530,11 +1717,37 @@ public interface CairoConfiguration {
         return isLiveViewEnabled() && getLiveViewRefreshWorkerCount() > 0;
     }
 
+    /**
+     * Whether a live view refuses a whole-view rebuild from its base table that would drop output
+     * it already retains, and stops refreshing as invalid instead. A view over a materialized view
+     * never refuses one. See {@code LiveViewRebuildRestatementGuard}.
+     */
+    boolean isLiveViewRebuildRestatementGuardEnabled();
+
     boolean isMatViewCoveringIndexEnabled();
 
     boolean isMatViewEnabled();
 
     boolean isMatViewParallelSqlEnabled();
+
+    /**
+     * When false (the default), the mat-view REFRESH LIMIT boundary uses
+     * {@code min(maxBaseTimestamp, wallClock) - LIMIT}, so a stale-ingestion
+     * gap on the base table does not move the boundary forward and accidentally
+     * push managed-zone rows into the frozen zone.
+     * <p>
+     * When true, the boundary reverts to the pre-frozen-zone formula
+     * {@code wallClock - LIMIT}. The frozen-zone feature (FULL preserving
+     * older rows, backfill via direct INSERT, ILP, QWP and HTTP /imp) then reverts to
+     * pre-feature behaviour as well; the flag is a "revert to pre-feature
+     * behaviour" escape hatch, not a "use a different formula" switch.
+     *
+     * @return true if the boundary should use wall-clock only (pre-feature
+     * behaviour), false otherwise (default)
+     */
+    default boolean isMatViewRefreshLimitWallClockEnabled() {
+        return false;
+    }
 
     /**
      * Returns true if the materialized view with the given name is in the configured refresh block
@@ -1555,6 +1768,14 @@ public interface CairoConfiguration {
     }
 
     boolean isMatViewRefreshMissingWalFilesFatal();
+
+    /**
+     * When this is false, queries against a materialized view that has an EXPIRE ROWS policy stay correct,
+     * because the read-time EXPIRE filter continues to hide the expired rows. But the server does not
+     * schedule the background row-expiry cleanup job, so the job never removes an expired row from disk.
+     * EXPIRE ROWS applies to materialized views only, so this value schedules no work for an ordinary table.
+     */
+    boolean isMatViewRowExpiryCleanupEnabled();
 
     boolean isMultiKeyDedupEnabled();
 
@@ -1580,15 +1801,14 @@ public interface CairoConfiguration {
 
     boolean isReadOnlyInstance();
 
-    // Test-only seam, with no backing production property: always true in a running server, so
-    // the optimiser always rewrites SELECT DISTINCT to GROUP BY. Tests override it to false in a
-    // CairoConfiguration subclass to keep DISTINCT as a Distinct factory and reach
-    // DistinctTimeSeriesRecordCursorFactory.
-    boolean isSqlDistinctGroupByRewriteEnabled();
-
     boolean isSqlJitDebugEnabled();
 
     boolean isSqlLatestByJitEnabled();
+
+    /**
+     * Whether statements compile with the legacy planner rather than the logical-plan one. Reloadable.
+     */
+    boolean isSqlLegacyPlannerEnabled();
 
     boolean isSqlOrderBySortEnabled();
 
@@ -1608,6 +1828,8 @@ public interface CairoConfiguration {
 
     boolean isSqlParquetRowGroupPruningEnabled();
 
+    boolean isSqlStreamGroupByEnabled();
+
     boolean isSqlWindowCachedLightEnabled();
 
     /**
@@ -1618,8 +1840,15 @@ public interface CairoConfiguration {
      * The switch changes no answer - a group co-locates state that stays each member's own - so
      * it is an operational escape hatch for a shape whose Map implementation or key distribution
      * regresses in the field, and the control the differential tests compare against. It gates
-     * the runtime binding only; the group is compiled either way, and nothing user-visible,
-     * {@code EXPLAIN} included, differs between the two settings.
+     * the runtime binding only; the group is compiled either way, and for a plain SQL query
+     * nothing user-visible, {@code EXPLAIN} included, differs between the two settings. The
+     * key is reloadable and read once per compile, so flipping it moves the next compile and
+     * nothing already compiled.
+     * <p>
+     * An anchored live view reads the switch when {@code LiveViewWindow} builds its window. The
+     * checkpoint layout does not depend on it, so a view restarts across a flip from the same
+     * window root. Off, it disables the keyed open-segment repair routes, which hand a
+     * correction's keys back through the fused map value.
      */
     boolean isSqlWindowMapFusionEnabled();
 
@@ -1685,8 +1914,32 @@ public interface CairoConfiguration {
 
     int maxArrayElementCount();
 
+    default DeltaCheckpoint newDeltaCheckpoint() {
+        return new UnsupportedDeltaCheckpoint(this);
+    }
+
     default ParquetPartitionDecoder newParquetPartitionDecoder() {
         return new ParquetPartitionDecoder();
+    }
+
+    @Nullable
+    default PartitionFrameDecoder newPartitionFrameDecoder() {
+        return null;
+    }
+
+    @Nullable
+    default PartitionFrameStateFactory newPartitionFrameStateFactory(TableToken tableToken) {
+        return null;
+    }
+
+    @Nullable
+    default PartitionDeltaWriter newPartitionDeltaWriter() {
+        return null;
+    }
+
+    @Nullable
+    default AbstractTimestampFinder newTimestampFinder() {
+        return null;
     }
 
     boolean useWithinLatestByOptimisation();

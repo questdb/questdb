@@ -80,7 +80,8 @@ public interface CompiledQuery {
     // upgrade for as long as the telemetry retention window holds rows written by both binaries.
     short CREATE_LIVE_VIEW = TABLE_REBASE + 1; // 39
     short EMPTY = CREATE_LIVE_VIEW + 1;
-    short TYPES_COUNT = EMPTY;
+    short COMPACT = EMPTY + 1;
+    short TYPES_COUNT = COMPACT;
 
     void closeAllButSelect();
 
@@ -141,6 +142,14 @@ public interface CompiledQuery {
     UpdateOperation getUpdateOperation();
 
     boolean isCacheable();
+
+    /**
+     * Whether the compiler of the logical-plan planner compiled this query. A compiled query that any other code
+     * creates, such as a compiler of the {@link LegacyPlanner}, reports false. The select and insert caches keep a
+     * statement under the key of the planner that compiled it, so a reload of the planner switch never serves it to
+     * the other planner.
+     */
+    boolean isCompiledByLogicalPlanner();
 
     /**
      * Returns and move ownership of the current insertion operation.

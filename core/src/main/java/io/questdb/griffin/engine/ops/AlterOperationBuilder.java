@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.ops;
 
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
@@ -35,6 +36,9 @@ import static io.questdb.griffin.engine.ops.AlterOperation.*;
 import static io.questdb.tasks.TableWriterTask.CMD_ALTER_TABLE;
 
 public class AlterOperationBuilder implements Mutable {
+    // ADD COLUMN keeps this many values per column in extraInfo, see addColumnToList(); AlterOperation reads them
+    // in the same order.
+    private static final int ADD_COLUMN_INFO_SIZE = 6;
     private final LongList extraInfo = new LongList();
     private final ObjList<CharSequence> extraStrInfo = new ObjList<>();
     private final AlterOperation op;
@@ -92,6 +96,16 @@ public class AlterOperationBuilder implements Mutable {
         tableToken = null;
         tableId = -1;
         tableNamePosition = -1;
+    }
+
+    // Returns where the statement names the column at the given index of an ADD COLUMN list.
+    public int getAddColumnNamePosition(int columnIndex) {
+        return (int) extraInfo.getQuick(columnIndex * ADD_COLUMN_INFO_SIZE + ADD_COLUMN_INFO_SIZE - 1);
+    }
+
+    // Returns the type of the column at the given index of an ADD COLUMN list.
+    public int getAddColumnType(int columnIndex) {
+        return (int) extraInfo.getQuick(columnIndex * ADD_COLUMN_INFO_SIZE);
     }
 
     public ObjList<CharSequence> getExtraStrInfo() {
@@ -175,11 +189,24 @@ public class AlterOperationBuilder implements Mutable {
         return this;
     }
 
-    public AlterOperationBuilder ofDedupEnable(int tableNamePosition, TableToken tableToken) {
-        this.command = SET_DEDUP_ENABLE;
+    /**
+     * Starts building ALTER TABLE DEDUP ENABLE, follow it up with {@link #setDedupKeyFlag(int)} calls.
+     * The UPSERT mode keeps the SET_DEDUP_ENABLE encoding, which versions that predate the dedup mode
+     * can apply. Other modes need SET_DEDUP_ENABLE_WITH_MODE.
+     *
+     * @param dedupMode {@code TableUtils.DEDUP_MODE_UPSERT} or {@code TableUtils.DEDUP_MODE_SKIP}
+     */
+    public AlterOperationBuilder ofDedupEnable(int tableNamePosition, TableToken tableToken, int dedupMode) {
         this.tableNamePosition = tableNamePosition;
         this.tableToken = tableToken;
         this.tableId = tableToken.getTableId();
+        if (dedupMode == TableUtils.DEDUP_MODE_UPSERT) {
+            this.command = SET_DEDUP_ENABLE;
+        } else {
+            this.command = SET_DEDUP_ENABLE_WITH_MODE;
+            // the mode goes first, the dedup key writer indexes follow
+            this.extraInfo.add(dedupMode);
+        }
         return this;
     }
 
@@ -227,6 +254,21 @@ public class AlterOperationBuilder implements Mutable {
         this.tableNamePosition = tableNamePosition;
         this.tableToken = tableToken;
         this.tableId = tableId;
+        return this;
+    }
+
+    /**
+     * {@code ALTER TABLE t FORCE REINDEX PARQUET [COLUMN c] [PARTITION LIST ...]}. The partitions follow through
+     * {@link #addPartitionToList}; no partition means every parquet partition.
+     */
+    public AlterOperationBuilder ofForceReindex(int tableNamePosition, TableToken tableToken, int tableId, @Nullable CharSequence columnName) {
+        this.command = FORCE_REINDEX;
+        this.tableNamePosition = tableNamePosition;
+        this.tableToken = tableToken;
+        this.tableId = tableId;
+        if (columnName != null) {
+            this.extraStrInfo.add(columnName);
+        }
         return this;
     }
 
@@ -316,6 +358,19 @@ public class AlterOperationBuilder implements Mutable {
         this.tableId = tableId;
         this.extraStrInfo.add(columnName);
         this.extraInfo.add(parquetEncodingConfig);
+        return this;
+    }
+
+    public AlterOperationBuilder ofSetExpire(int tableNamePosition, TableToken tableToken, int tableId, CharSequence predicate, long cleanupIntervalMicros) {
+        this.command = SET_EXPIRE;
+        this.tableNamePosition = tableNamePosition;
+        this.tableToken = tableToken;
+        // Predicate rides extraStrInfo so it serializes/deserializes (and replicates via the
+        // metadata-change log) the same way as other string-carrying ALTER ops (RENAME/ADD COLUMN).
+        // An empty string encodes "no policy" (DROP EXPIRE), since extraStrInfo cannot carry null.
+        this.extraStrInfo.add(predicate == null ? "" : predicate);
+        this.extraInfo.add(cleanupIntervalMicros);
+        this.tableId = tableId;
         return this;
     }
 

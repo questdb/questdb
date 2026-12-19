@@ -247,7 +247,7 @@ public class LiveViewCheckpointTimelineReader implements Closeable {
 
     /**
      * Visits every entry with {@code lowTimestampInclusive <= maxTimestamp <
-     * highTimestampExclusive} in ascending key order. This is the {@code [C, H)}
+     * highTimestampExclusive} in ascending key order. This is the {@code [R, H)}
      * interval an O3 repair re-versions; {@code highTimestampExclusive} is a plain
      * timestamp, so an unbounded (EOF) high bound is expressed by the caller as
      * {@code Long.MAX_VALUE} plus a separate tag - it is not this reader's concern.

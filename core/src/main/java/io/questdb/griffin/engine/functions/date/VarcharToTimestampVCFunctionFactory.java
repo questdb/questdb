@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -43,6 +44,11 @@ import io.questdb.std.str.Utf8Sequence;
 
 public final class VarcharToTimestampVCFunctionFactory extends ToTimestampVCFunctionFactory {
     private final static String NAME = "to_timestamp";
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.TIMESTAMP_MICRO;
+    }
 
     @Override
     public String getSignature() {
@@ -64,11 +70,15 @@ public final class VarcharToTimestampVCFunctionFactory extends ToTimestampVCFunc
         }
         DateLocale defaultDateLocale = configuration.getDefaultDateLocale();
         if (arg.isConstant()) {
-            return evaluateConstant(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_MICRO);
+            final Function result = evaluateConstant(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_MICRO);
+            Misc.freeObjList(args);
+            return result;
         } else {
             if (VarcharDateFunctionUtils.isAsciiOnlyPattern(pattern)) {
+                Misc.free(args.getQuick(1));
                 return new ToAsciiTimestampFunc(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_MICRO, NAME);
             }
+            Misc.free(args.getQuick(1));
             return new ToUtf8TimestampFunc(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_MICRO, NAME);
         }
     }
@@ -91,6 +101,11 @@ public final class VarcharToTimestampVCFunctionFactory extends ToTimestampVCFunc
         @Override
         public Function getArg() {
             return arg;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override

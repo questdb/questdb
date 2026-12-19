@@ -811,6 +811,18 @@ public final class PostingIndexChainWriter {
         if (dropped == 0 && !isHeadTrimmed) {
             return 0;
         }
+        // A dropped entry hands its prev pointer on as the new head, and every entry lies after its predecessor. An
+        // entry whose bytes never reached the disk, such as one on a page a power loss lost, reads back as zeros: its
+        // txnAtSeal of 0 takes the visible branch above and hands on offset 0. Publishing that would lose the header
+        // page that still names the older chain, and fail every later open on the header itself.
+        if (newHead != PostingIndexUtils.V2_NO_HEAD && (newHead < regionBase || newHead >= newRegionLimit)) {
+            throw CairoException.critical(0)
+                    .put("posting index chain is corrupt, recovery would publish an out-of-region head [headEntryOffset=")
+                    .put(newHead)
+                    .put(", regionBase=").put(regionBase)
+                    .put(", regionLimit=").put(newRegionLimit)
+                    .put(']');
+        }
         isHeadTrimmedOnLastRecovery = isHeadTrimmed;
         headEntryOffset = newHead;
         entryCount = newEntryCount;
@@ -835,6 +847,25 @@ public final class PostingIndexChainWriter {
                 genCounter
         );
         return dropped;
+    }
+
+    /**
+     * Raises the generation counter to at least {@code sealTxn} and publishes it with the unchanged head, so that no
+     * later entry of the chain takes {@code sealTxn}: {@link #peekNextSealTxn()} returns a larger value, here and after
+     * a reopen. The caller syncs {@code keyMem} when the reservation has to survive a crash.
+     */
+    public void reserveSealTxn(MemoryARW keyMem, long sealTxn) {
+        genCounter = Math.max(genCounter, sealTxn);
+        activePageOffset = PostingIndexChainHeader.publish(
+                keyMem,
+                activePageOffset,
+                formatVersion,
+                headEntryOffset,
+                entryCount,
+                regionBase,
+                regionLimit,
+                genCounter
+        );
     }
 
     /**

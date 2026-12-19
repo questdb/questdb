@@ -24,10 +24,697 @@
 
 package io.questdb.test.griffin.engine.functions.conditional;
 
+import io.questdb.PropertyKey;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.columns.DecimalColumn;
+import io.questdb.griffin.engine.functions.conditional.CaseFunctionFactory;
+import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.BindVarTuple;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.HashSet;
+import java.util.Set;
+import java.util.regex.Pattern;
+
 public class CaseFunctionFactoryTest extends AbstractCairoTest {
+    // NULL, a value with one NULL half, zero, negative, and the extremes of each half
+    private static final String LONG128_ROWS = """
+            INSERT INTO t VALUES
+                (1, 'x', to_long128(1, 2), to_long128(3, 4), '2024-01-01T00:00:01Z'),
+                (2, 'y', to_long128(-1, -2), NULL, '2024-01-01T00:00:02Z'),
+                (3, 'x', NULL, to_long128(9_223_372_036_854_775_807, -9_223_372_036_854_775_807), '2024-01-01T00:00:03Z'),
+                (4, 'y', to_long128(NULL, 5), to_long128(-9_223_372_036_854_775_807, NULL), '2024-01-01T00:00:04Z'),
+                (NULL, 'z', to_long128(0, 0), to_long128(5, 6), '2024-01-01T00:00:05Z')
+            """;
+    private static final String LONG128_TABLE = "CREATE TABLE t (k INT, s SYMBOL, a LONG128, b LONG128, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY";
+    // The all-NULL CASE: every THEN and ELSE value is NULL, so it is NULL on every row. A query
+    // template spells it as a marker, #NC# for (CASE WHEN x > 0 THEN NULL END) and #NC(col)# for the
+    // same CASE over another column. withCase() writes the CASE; withNullLiteral() writes the NULL
+    // literal, the reference spelling that runs no CASE code.
+    private static final Pattern NULL_CASE_MARKER = Pattern.compile("#NC(?:\\(([^)#]+)\\))?#");
+    private static final String NULL_ROWS_OF_T = """
+            x\tv
+            1\tnull
+            -1\tnull
+            null\tnull
+            3\tnull
+            """;
+    // A scalar sub-query whose keyed GROUP BY allocates native memory when its factory is built, so
+    // a CASE condition over it that nothing closes leaks that memory.
+    private static final String SUB_QUERY_HOLDING_MEMORY = "(SELECT k FROM (SELECT x k, count() c FROM t) ORDER BY k LIMIT 1)";
+
+    @Test
+    public void testAllNullCaseBindVariableAsOperand() throws Exception {
+        // The parent's other operand is a bind variable, bound to a value and then to NULL.
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            final String template = "SELECT x, #NC# + $1 a, $1 - #NC# b, #NC# = $1 c FROM t";
+            final String added = withCase("SELECT x, #NC# + $1 v FROM t");
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertAsNullLiteral(template);
+            assertQuery(added).noLeakCheck().expectSize().returns(NULL_ROWS_OF_T);
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            assertAsNullLiteral(template);
+            assertQuery(added).noLeakCheck().expectSize().returns(NULL_ROWS_OF_T);
+        });
+    }
+
+    @Test
+    public void testAllNullCaseBindVariableInCondition() throws Exception {
+        // The CASE frees its condition, the bind variable included, when it folds; a new bind value
+        // for the compiled query still gives NULL rows.
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            final ObjList<BindVarTuple> cases = new ObjList<>();
+            cases.add(BindVarTuple.ok("$1 = 0", NULL_ROWS_OF_T, binds -> binds.setInt(0, 0)));
+            cases.add(BindVarTuple.ok("$1 = 5", NULL_ROWS_OF_T, binds -> binds.setInt(0, 5)));
+            assertQuery("SELECT x, (CASE WHEN x > $1 THEN NULL END)::int v FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(cases);
+        });
+    }
+
+    @Test
+    public void testAllNullCaseCastToEveryType() throws Exception {
+        // (CASE ... END)::T is the follow-up the NULL-column hint suggests. The cast binds the NULL
+        // literal's cast and yields the typed NULL that NULL::T yields, for every T, INTERVAL included.
+        // The typed spelling CASE WHEN ... THEN NULL::T END runs the typed CASE over the typed NULL
+        // constant and gives the same values; no typed CASE of INTERVAL exists.
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            final String[] types = {
+                    "boolean", "byte", "short", "char", "int", "long", "float4", "float", "double", "date",
+                    "timestamp", "timestamp_ns", "string", "varchar", "symbol", "uuid", "ipv4", "long256",
+                    "binary", "interval", "double[]", "double[][]", "decimal(2,0)", "decimal(4,0)",
+                    "decimal(9,0)", "decimal(18,3)", "decimal(38,0)", "decimal(76,0)"
+            };
+            for (String type : types) {
+                final String template = "SELECT x, #NC#::" + type + " v FROM t";
+                assertAsNullLiteral(template);
+                if (!"interval".equals(type)) {
+                    assertSameResult("SELECT x, CASE WHEN x > 0 THEN NULL::" + type + " END v FROM t", withCase(template), false);
+                }
+            }
+            // cast(... AS float) is FLOAT, while ::float is PostgreSQL's double precision
+            final String[] castTypes = {"float", "geohash(1c)", "geohash(2c)", "geohash(5c)", "geohash(8c)"};
+            for (String type : castTypes) {
+                final String template = "SELECT x, cast(#NC# AS " + type + ") v FROM t";
+                assertAsNullLiteral(template);
+                assertSameResult("SELECT x, CASE WHEN x > 0 THEN cast(NULL AS " + type + ") END v FROM t", withCase(template), false);
+            }
+            // BOOLEAN NULL is false, SHORT NULL is 0, CHAR NULL is empty
+            assertQuery(withCase("SELECT x, #NC#::boolean a, #NC#::short b, #NC#::char c, #NC#::int d, #NC#::string e FROM t"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\ta\tb\tc\td\te
+                            1\tfalse\t0\t\tnull\t
+                            -1\tfalse\t0\t\tnull\t
+                            null\tfalse\t0\t\tnull\t
+                            3\tfalse\t0\t\tnull\t
+                            """);
+            assertTypedRows(
+                    withCase("SELECT x, #NC#::interval v FROM t"),
+                    """
+                            x:INT\tv:INTERVAL
+                            1\t
+                            -1\t
+                            null\t
+                            3\t
+                            """
+            );
+        });
+    }
+
+    @Test
+    public void testAllNullCaseComparedWithEveryColumnType() throws Exception {
+        // Each column type resolves = to its own function, each with its own constant-NULL branch.
+        // The CASE takes the literal's branch in each: NULL = NULL is true in QuestDB.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE ct (
+                      k INT, c_char CHAR, c_uuid UUID, c_ipv4 IPv4, c_long256 LONG256, c_geohash GEOHASH(5c),
+                      c_decimal DECIMAL(18,3), c_varchar VARCHAR, c_string STRING, c_long LONG, c_double DOUBLE,
+                      c_float FLOAT, c_date DATE, c_timestamp TIMESTAMP
+                    )""");
+            execute("""
+                    INSERT INTO ct VALUES
+                      (1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+                      (2, 'a', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '1.2.3.4', 0x01, #u33d8, 1.5::decimal(18,3),
+                       'v', 's', 7, 1.5, 2.5, '2026-04-01T00:00:00.000Z', '2026-04-01T00:00:00.000000Z')""");
+            final String[] columns = {
+                    "c_char", "c_uuid", "c_ipv4", "c_long256", "c_geohash", "c_decimal", "c_varchar", "c_string",
+                    "c_long", "c_double", "c_float", "c_date", "c_timestamp"
+            };
+            for (String column : columns) {
+                final String template = "SELECT k, #NC(k)# = " + column + " a, " + column + " = #NC(k)# b, #NC(k)# != " + column + " d FROM ct";
+                assertAsNullLiteral(template);
+                // CHAR has no NULL value distinct from the empty char, so it answers as the literal does
+                if (!"c_char".equals(column)) {
+                    assertQuery(withCase(template))
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    k\ta\tb\td
+                                    1\ttrue\ttrue\tfalse
+                                    2\tfalse\tfalse\ttrue
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAllNullCaseComparedWithNonNullableTypes() throws Exception {
+        // BOOLEAN, BYTE and SHORT have no NULL value, so their = answers false for a NULL operand. The
+        // CASE answers as the NULL literal does, and as the same CASE read through a sub-query column
+        // does. The typed spelling NULL::short = 0::short is true instead: SHORT NULL is 0.
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            final String template = "SELECT x, #NC# = 0::short a, #NC# = 0::byte b, #NC# = false c FROM t";
+            assertAsNullLiteral(template);
+            assertSameResult(
+                    withCase("SELECT x, v = 0::short a, v = 0::byte b, v = false c FROM (SELECT x, #NC# v FROM t)"),
+                    withCase(template),
+                    true
+            );
+            assertQuery(withCase(template))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\ta\tb\tc
+                            1\tfalse\tfalse\tfalse
+                            -1\tfalse\tfalse\tfalse
+                            null\tfalse\tfalse\tfalse
+                            3\tfalse\tfalse\tfalse
+                            """);
+        });
+    }
+
+    @Test
+    public void testAllNullCaseConditionErrors() throws Exception {
+        // The CASE is NULL whatever its conditions say, so it never evaluates them: a scalar sub-query
+        // that returns several rows and a per-row conversion failure raise nothing, as NULL + (CASE
+        // ... END) raises nothing for the operand it never reads. The typed spelling, whose THEN value
+        // is not of the NULL type, evaluates its condition and raises both errors.
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            assertQuery("SELECT x, (CASE WHEN x = (SELECT x FROM t) THEN NULL END)::int v FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(NULL_ROWS_OF_T);
+            assertQuery("SELECT x, (CASE WHEN ts = sym::string THEN NULL END)::int v FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(NULL_ROWS_OF_T);
+            assertQuery("SELECT x, CASE WHEN x = (SELECT x FROM t) THEN NULL::int END v FROM t")
+                    .noLeakCheck()
+                    .fails(25, "scalar sub-query returned more than one row");
+            assertQuery("SELECT x, CASE WHEN ts = sym::string THEN NULL::int END v FROM t")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `A` [STRING -> TIMESTAMP");
+            // A condition that fails to compile fails before the CASE exists, with either spelling.
+            assertQuery("SELECT x, (CASE WHEN ts = 'garbage' THEN NULL END)::int v FROM t")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `garbage` [STRING -> TIMESTAMP");
+            assertQuery("SELECT x, CASE WHEN ts = 'garbage' THEN NULL::int END v FROM t")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `garbage` [STRING -> TIMESTAMP");
+        });
+    }
+
+    @Test
+    public void testAllNullCaseFreesItsArguments() throws Exception {
+        // The CASE frees its conditions when it folds, here a condition holding native memory. Before
+        // the fold, coalesce(), greatest() and a simple CASE value replaced a NULL-typed argument with
+        // a typed NULL and dropped the CASE unclosed. Parents whose constant-NULL branch drops their
+        // OTHER operand (=, substring(), l2price(), IN over a NULL-typed sub-query) leak that operand
+        // with the NULL literal as well, so they stay out of this test: see the pre-existing bug
+        // "Constant-NULL shortcuts in function factories drop an operand without closing it".
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            final String held = "(CASE WHEN x = " + SUB_QUERY_HOLDING_MEMORY + " THEN NULL END)";
+            final String[][] referenceAndActual = {
+                    {"SELECT x, NULL v FROM t", "SELECT x, " + held + " v FROM t"},
+                    {"SELECT x, NULL::int v FROM t", "SELECT x, " + held + "::int v FROM t"},
+                    {"SELECT x, coalesce(NULL, 7) v FROM t", "SELECT x, coalesce(" + held + ", 7) v FROM t"},
+                    {"SELECT x, greatest(NULL) v FROM t", "SELECT x, greatest(" + held + ") v FROM t"},
+                    {"SELECT x, CASE x WHEN 1 THEN NULL ELSE 5 END v FROM t", "SELECT x, CASE x WHEN 1 THEN " + held + " ELSE 5 END v FROM t"},
+                    {"SELECT x, CASE WHEN x > 1 THEN NULL ELSE 5 END v FROM t", "SELECT x, CASE WHEN x > 1 THEN " + held + " ELSE 5 END v FROM t"}
+            };
+            for (String[] pair : referenceAndActual) {
+                // compiled and run twice
+                assertSameResult(pair[0], pair[1], true);
+                assertSameResult(pair[0], pair[1], true);
+            }
+        });
+    }
+
+    @Test
+    public void testAllNullCaseInFilters() throws Exception {
+        // Several page frames, so the parallel filter and GROUP BY split the scan into tasks: that is
+        // where reading the CASE surfaced as "unexpected filter error" and "unexpected reduce error".
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        assertMemoryLeak(() -> {
+            final String[] filters = {"#NC# = 1", "#NC# IS NULL", "#NC# = NULL", "sym = #NC#", "x > 0 AND #NC# IS NULL"};
+            final String[] groupBys = {
+                    "SELECT #NC#::int k, sum(#NC#::double) s, count() c FROM f",
+                    "SELECT sym, #NC#::int k, sum(#NC#::double) s, count() c FROM f ORDER BY sym",
+                    "SELECT ts, #NC#::int k, sum(#NC#::double) s, count() c FROM f SAMPLE BY 1h"
+            };
+            for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                for (String index : new String[]{"", " INDEX"}) {
+                    execute("CREATE TABLE f (ts TIMESTAMP, sym SYMBOL" + index + ", x INT) TIMESTAMP(ts) PARTITION BY HOUR " + walMode);
+                    // 1_000 rows over 3 hours; sym is NULL where x % 3 = 2, x is NULL where x % 7 = 0
+                    execute("""
+                            INSERT INTO f
+                            SELECT (x * 10_000_000)::timestamp, CASE WHEN x % 3 = 0 THEN 'sa' WHEN x % 3 = 1 THEN 'sb' END,
+                              CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::int - 2 END
+                            FROM long_sequence(1_000)""");
+                    drainWalQueue();
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        for (boolean isParallel : new boolean[]{true, false}) {
+                            sqlExecutionContext.setJitMode(jitMode);
+                            sqlExecutionContext.setParallelFilterEnabled(isParallel);
+                            sqlExecutionContext.setParallelGroupByEnabled(isParallel);
+                            for (String filter : filters) {
+                                assertAsNullLiteral("SELECT ts, sym, x FROM f WHERE " + filter);
+                            }
+                            assertCount(0, withCase("SELECT count() FROM f WHERE #NC# = 1"));
+                            assertCount(1_000, withCase("SELECT count() FROM f WHERE #NC# IS NULL"));
+                            assertCount(1_000, withCase("SELECT count() FROM f WHERE #NC# = NULL"));
+                            assertCount(333, withCase("SELECT count() FROM f WHERE sym = #NC#"));
+                            assertSameResult("SELECT count() FROM f WHERE x > 0", withCase("SELECT count() FROM f WHERE x > 0 AND #NC# IS NULL"), true);
+                            for (String groupBy : groupBys) {
+                                assertAsNullLiteral(groupBy);
+                            }
+                        }
+                    }
+                    execute("DROP TABLE f");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAllNullCaseInJoinConditions() throws Exception {
+        // In a join condition the folded CASE is a constant: RIGHT and FULL JOIN take their
+        // constant-filter branches and WINDOW JOIN its no-match branch, which the CASE never reached
+        // before the fold. The ON condition is never true (PostgreSQL and DuckDB agree), so every row
+        // stays unmatched.
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            final String rightJoin = "SELECT * FROM (SELECT a.x, b.x bx FROM t a RIGHT JOIN t b ON a.x = b.x AND #NC(a.x)# = 1) ORDER BY x, bx";
+            assertAsNullLiteral(rightJoin);
+            assertQuery(withCase(rightJoin))
+                    .noLeakCheck()
+                    .returns("""
+                            x\tbx
+                            null\tnull
+                            null\t-1
+                            null\t1
+                            null\t3
+                            """);
+            final String fullJoin = "SELECT * FROM (SELECT a.x, b.x bx FROM t a FULL JOIN t b ON a.x = b.x AND #NC(a.x)# = 1) ORDER BY x, bx";
+            assertAsNullLiteral(fullJoin);
+            assertQuery(withCase(fullJoin))
+                    .noLeakCheck()
+                    .returns("""
+                            x\tbx
+                            null\tnull
+                            null\tnull
+                            null\t-1
+                            null\t1
+                            null\t3
+                            -1\tnull
+                            1\tnull
+                            3\tnull
+                            """);
+            // a condition that is true on every row keeps the rows the join gives without it
+            final String[] joins = {
+                    "SELECT a.x, b.x bx FROM t a CROSS JOIN t b",
+                    "SELECT a.x, b.x bx FROM t a LT JOIN t b ON (sym)",
+                    "SELECT a.x, b.x bx FROM t a SPLICE JOIN t b ON (sym)"
+            };
+            for (String join : joins) {
+                assertAsNullLiteral(join + " WHERE #NC(b.x)# IS NULL");
+                assertSameResult(join, withCase(join + " WHERE #NC(b.x)# IS NULL"), true);
+            }
+            final String horizonJoin = "SELECT a.sym, count() c FROM t a HORIZON JOIN t b ON (sym) LIST (0s) AS h";
+            assertAsNullLiteral(horizonJoin + " WHERE #NC(a.x)# IS NULL ORDER BY a.sym");
+            assertSameResult(horizonJoin + " ORDER BY a.sym", withCase(horizonJoin + " WHERE #NC(a.x)# IS NULL ORDER BY a.sym"), true);
+
+            // WINDOW JOIN over a native and then a parquet master partition
+            execute("CREATE TABLE m (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO m VALUES
+                      ('2026-04-01T00:10:00.000000Z', 'A', 10),
+                      ('2026-04-01T01:10:00.000000Z', 'B', 20),
+                      ('2026-04-02T00:10:00.000000Z', 'A', 30)""");
+            final String windowJoin = "SELECT m.ts, m.sym, sum(p.x) s, count(p.x) c FROM m WINDOW JOIN t p ON (%s) RANGE BETWEEN 1 HOUR PRECEDING AND CURRENT ROW";
+            for (int i = 0; i < 2; i++) {
+                if (i == 1) {
+                    // only a partition that is not the last one converts
+                    execute("ALTER TABLE m CONVERT PARTITION TO PARQUET WHERE ts = '2026-04-01'");
+                }
+                final String template = String.format(windowJoin, "m.sym = p.sym AND #NC(p.x)# = 1");
+                assertAsNullLiteral(template);
+                assertSameResult(String.format(windowJoin, "0 = 1"), withCase(template), true);
+            }
+        });
+    }
+
+    @Test
+    public void testAllNullCaseInQueryContexts() throws Exception {
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            final String[] templates = {
+                    // sub-query and CTE
+                    "SELECT x, v FROM (SELECT x, #NC#::int v FROM t) WHERE x > 0",
+                    "WITH c AS (SELECT x, #NC#::int v FROM t) SELECT x, v FROM c",
+                    // joins
+                    "SELECT a.x, b.x bx FROM t a JOIN t b ON a.x = b.x WHERE #NC(a.x)# = b.x",
+                    "SELECT a.x, b.x bx FROM t a LEFT JOIN t b ON a.x = b.x AND #NC(a.x)# = 1",
+                    "SELECT a.x, b.x bx FROM t a LEFT JOIN t b ON a.x = b.x AND #NC(b.x)# = 1",
+                    "SELECT a.x, b.x bx FROM t a LEFT JOIN t b ON a.x = b.x AND #NC(b.x)# IS NULL",
+                    "SELECT a.x, b.x bx FROM t a ASOF JOIN t b ON (sym) WHERE #NC(b.x)# IS NULL",
+                    // GROUP BY keys and aggregates
+                    "SELECT #NC# k, count() c FROM t",
+                    "SELECT #NC#::int k, count() c FROM t",
+                    "SELECT sym, #NC# k, count() c FROM t ORDER BY sym",
+                    "SELECT count(#NC#) a, sum(#NC#) b, max(#NC#) c, sum(#NC#::double) d FROM t",
+                    // SAMPLE BY
+                    "SELECT ts, #NC#::int k, count() c FROM t SAMPLE BY 1h",
+                    "SELECT ts, #NC#::int k, count() c FROM t SAMPLE BY 30m FILL(NULL)",
+                    // LATEST ON
+                    "SELECT ts, sym, #NC#::int k FROM t LATEST ON ts PARTITION BY sym",
+                    // window functions
+                    "SELECT x, sum(#NC#::double) OVER () s FROM t",
+                    "SELECT x, sum(#NC#::double) OVER (PARTITION BY sym ORDER BY ts) s FROM t",
+                    "SELECT x, sum(x) OVER (PARTITION BY #NC# ORDER BY ts) s FROM t",
+                    // ORDER BY and LIMIT
+                    "SELECT x, #NC#::int v FROM t ORDER BY #NC#::int, x LIMIT 2",
+                    "SELECT x, #NC#::int v FROM t ORDER BY #NC#::int, x LIMIT -2",
+                    // set operations
+                    "SELECT #NC# v FROM t UNION ALL SELECT 1 v FROM t",
+                    "SELECT #NC# v FROM t UNION SELECT 1 v FROM t",
+                    "SELECT #NC#::int v FROM t EXCEPT SELECT 1 v FROM t",
+                    "SELECT #NC#::int v FROM t INTERSECT SELECT NULL::int v FROM t"
+            };
+            for (String template : templates) {
+                assertAsNullLiteral(template);
+            }
+            assertQuery(withCase("SELECT a.x, b.x bx FROM t a LEFT JOIN t b ON a.x = b.x AND #NC(a.x)# = 1"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            x\tbx
+                            1\tnull
+                            -1\tnull
+                            null\tnull
+                            3\tnull
+                            """);
+            // the key reads x, so it stays a key though it folds to NULL: one group of the whole table, no group
+            // over no rows
+            assertQuery(withCase("SELECT #NC#::int k, count() c FROM t"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Async Group By workers: 1
+                              keys: [k]
+                              keyFunctions: [null]
+                              values: [count(*)]
+                              filter: null
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t
+                            """)
+                    .returns("""
+                            k\tc
+                            null\t4
+                            """);
+            assertQuery(withCase("SELECT #NC# v FROM t UNION ALL SELECT 1 v FROM t"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            v
+                            null
+                            null
+                            null
+                            null
+                            1
+                            1
+                            1
+                            1
+                            """);
+        });
+    }
+
+    @Test
+    public void testAllNullCaseInView() throws Exception {
+        // A view stores its SQL and compiles it again on every read.
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            execute(withCase("CREATE VIEW v AS (SELECT ts, #NC#::int c FROM t)"));
+            assertSameResult("SELECT ts, NULL::int c FROM t", "SELECT * FROM v", true);
+            assertTypedRows(
+                    "SELECT * FROM v",
+                    """
+                            ts:TIMESTAMP\tc:INT
+                            2026-04-01T00:00:00.000000Z\tnull
+                            2026-04-01T00:30:00.000000Z\tnull
+                            2026-04-01T01:00:00.000000Z\tnull
+                            2026-04-01T01:30:00.000000Z\tnull
+                            """
+            );
+        });
+    }
+
+    @Test
+    public void testAllNullCaseMisuse() throws Exception {
+        // The CASE keeps the NULL type, so the refusals of an untyped NULL stay, with the literal's
+        // message, at the position of the CASE where the literal's points at the NULL.
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            final String untypedWindowArgument = "window function first_value does not support an untyped NULL argument; cast it to a concrete type, e.g. null::double";
+            assertExceptionNoLeakCheck("SELECT x, first_value(NULL) OVER () v FROM t", 10, untypedWindowArgument);
+            assertExceptionNoLeakCheck(withCase("SELECT x, first_value(#NC#) OVER () v FROM t"), 10, untypedWindowArgument);
+            assertExceptionNoLeakCheck("SELECT x FROM t WHERE NULL", 22, "boolean expression expected");
+            assertExceptionNoLeakCheck(withCase("SELECT x FROM t WHERE #NC#"), 23, "boolean expression expected");
+        });
+    }
+
+    @Test
+    public void testAllNullCaseNextToIndexedSymbol() throws Exception {
+        // Next to an indexed symbol key the folded CASE is a constant residual filter, which the index
+        // scan and LATEST ON either drop or answer with no rows; the CASE never reached those branches
+        // before the fold.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ti (ts TIMESTAMP, sym SYMBOL INDEX, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO ti VALUES
+                      ('2026-04-01T00:00:00.000000Z', 'A', 1),
+                      ('2026-04-01T00:30:00.000000Z', 'B', -1),
+                      ('2026-04-01T01:00:00.000000Z', NULL, NULL),
+                      ('2026-04-01T01:30:00.000000Z', 'A', 3),
+                      ('2026-04-02T00:00:00.000000Z', 'C', 5),
+                      ('2026-04-02T00:30:00.000000Z', 'A', -5)""");
+            drainWalQueue();
+            for (String latestOn : new String[]{"", " LATEST ON ts PARTITION BY sym"}) {
+                final String noRows = "SELECT ts, sym, x FROM ti WHERE sym = 'A' AND #NC# = 1" + latestOn;
+                assertAsNullLiteral(noRows);
+                assertTypedRows(withCase(noRows), "ts:TIMESTAMP\tsym:SYMBOL\tx:INT\n");
+                final String keyed = "SELECT ts, sym, x FROM ti WHERE sym = 'A'" + latestOn;
+                assertAsNullLiteral("SELECT ts, sym, x FROM ti WHERE sym = 'A' AND #NC# IS NULL" + latestOn);
+                assertSameResult(keyed, withCase("SELECT ts, sym, x FROM ti WHERE sym = 'A' AND #NC# IS NULL" + latestOn), true);
+                final String excluded = "SELECT ts, sym, x FROM ti WHERE sym != 'B'" + latestOn;
+                assertAsNullLiteral("SELECT ts, sym, x FROM ti WHERE sym != 'B' AND #NC# IS NULL" + latestOn);
+                assertSameResult(excluded, withCase("SELECT ts, sym, x FROM ti WHERE sym != 'B' AND #NC# IS NULL" + latestOn), true);
+            }
+        });
+    }
+
+    @Test
+    public void testAllNullCasePlan() throws Exception {
+        // The CASE does not survive into execution: the plan is the NULL literal's.
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            final String[] templates = {
+                    "SELECT ts, #NC# v FROM t",
+                    "SELECT ts, #NC#::int v FROM t",
+                    "SELECT x FROM t WHERE #NC# = 1",
+                    "SELECT x FROM t WHERE #NC# IS NULL"
+            };
+            for (String template : templates) {
+                assertSameResult("EXPLAIN " + withNullLiteral(template), "EXPLAIN " + withCase(template), false);
+            }
+            assertQuery(withCase(templates[0])).noLeakCheck().assertsPlanContaining("functions: [ts,null]");
+            assertQuery(withCase(templates[1])).noLeakCheck().assertsPlanContaining("functions: [ts,null]");
+            assertQuery(withCase(templates[2])).noLeakCheck().assertsPlan("Empty table\n");
+            assertQuery(withCase(templates[3])).noLeakCheck().assertsPlanNotContaining("Filter", "case");
+        });
+    }
+
+    @Test
+    public void testAllNullCaseReadByFunctions() throws Exception {
+        // Every parent reads the CASE as it reads the NULL literal. Before the fold each one read a
+        // function whose getters threw UnsupportedOperationException.
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            final String projection = """
+                    SELECT x,
+                      #NC# + 1 a1, 1 - #NC# a2, #NC# * 2.5 a3, #NC# / 2 a4, #NC# % 2 a5, #NC# + x a6, #NC# * x a7,
+                      #NC# + 1.5::decimal(18,3) a8,
+                      #NC# = 1 b1, #NC# != 1 b2, #NC# < 1 b3, #NC# IS NULL b4, #NC# IS NOT NULL b5, #NC# = NULL b6,
+                      #NC# BETWEEN 1 AND 2 b7, #NC# IN ('A', 'B') b8, #NC# IN (SELECT sym FROM t) b9, #NC# = sym b10,
+                      sym = #NC# b11,
+                      length(#NC#) s1, upper(#NC#) s2, substring(#NC#, 1, 2) s3, concat(#NC#, 'a') s4, #NC# || 'a' s5,
+                      coalesce(#NC#, 7) f1, nullif(#NC#, 1) f2, abs(#NC#) f3
+                    FROM""";
+            assertAsNullLiteral(projection + " t");
+            // a CASE nested in the CASE is the same NULL
+            assertSameResult(
+                    "SELECT x, NULL::int v FROM t",
+                    "SELECT x, (CASE WHEN x > 0 THEN CASE WHEN x > 1 THEN NULL END END)::int v FROM t",
+                    true
+            );
+            // NULL + 1 is NULL, length(NULL) is -1, NULL = NULL is true, t has a NULL symbol
+            assertQuery(withCase("""
+                    SELECT x, #NC# + 1 a, length(#NC#) b, #NC# IS NULL c, #NC# = NULL d, coalesce(#NC#, 7) e,
+                      #NC# IN (SELECT sym FROM t) f, #NC# = sym g
+                    FROM t"""))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\ta\tb\tc\td\te\tf\tg
+                            1\tnull\t-1\ttrue\ttrue\t7\ttrue\tfalse
+                            -1\tnull\t-1\ttrue\ttrue\t7\ttrue\tfalse
+                            null\tnull\t-1\ttrue\ttrue\t7\ttrue\ttrue
+                            3\tnull\t-1\ttrue\ttrue\t7\ttrue\tfalse
+                            """);
+
+            // the smallest and the largest INT
+            execute("CREATE TABLE edges (x INT)");
+            execute("INSERT INTO edges VALUES (-2_147_483_647), (2_147_483_647)");
+            assertQuery(withCase("SELECT x, #NC# + x a, #NC# * x b FROM edges"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\ta\tb
+                            -2147483647\tnull\tnull
+                            2147483647\tnull\tnull
+                            """);
+
+            // an empty table
+            execute("CREATE TABLE empty (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            assertAsNullLiteral(projection + " empty");
+            assertTypedRows(withCase("SELECT x, #NC# + 1 a, length(#NC#) b FROM empty"), "x:INT\ta:INT\tb:INT\n");
+        });
+    }
+
+    @Test
+    public void testAllNullCaseWithConstantConditions() throws Exception {
+        // With constant conditions the parent is a constant the compiler folds, so it read the CASE
+        // while compiling the query.
+        assertMemoryLeak(() -> {
+            createAllNullCaseTable();
+            assertQuery("SELECT (CASE WHEN true THEN NULL END) + 1 a, (CASE WHEN true THEN NULL END)::int b, length(CASE WHEN 1 = 1 THEN NULL END) c")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc
+                            null\tnull\t-1
+                            """);
+            final String symbolFilter = "SELECT x FROM t WHERE sym = (CASE WHEN true THEN NULL END)";
+            assertSameResult("SELECT x FROM t WHERE sym = NULL", symbolFilter, true);
+            assertTypedRows(symbolFilter, "x:INT\nnull\n");
+        });
+    }
+
+    @Test
+    public void testAllNullBranchesCast() throws Exception {
+        // a CASE whose every branch is NULL has the NULL type; a cast reads it through a
+        // getter, which must return NULL
+        assertQuery("""
+                SELECT
+                    x,
+                    (CASE WHEN x > 1 THEN null END)::SYMBOL a,
+                    (CASE x WHEN 2 THEN null END)::VARCHAR b,
+                    (CASE WHEN x > 1 THEN null ELSE null END)::STRING c,
+                    (CASE WHEN x > 1 THEN null END)::INT d,
+                    (CASE WHEN x > 1 THEN null END)::LONG e,
+                    (CASE WHEN x > 1 THEN null END)::DOUBLE f,
+                    (CASE WHEN x > 1 THEN null END)::TIMESTAMP g,
+                    (CASE WHEN x > 1 THEN null END)::SYMBOL <= '5' h
+                FROM long_sequence(2)
+                """)
+                .expectSize()
+                .returns("""
+                        x\ta\tb\tc\td\te\tf\tg\th
+                        1\t\t\t\tnull\tnull\tnull\t\tfalse
+                        2\t\t\t\tnull\tnull\tnull\t\tfalse
+                        """);
+    }
+
+    @Test
+    public void testAllNullBranchValueClosedTwiceOnError() throws Exception {
+        // The SYMBOL branch has no cast to IPv4, so the CASE fails after the cast to the common type
+        // closed the all-NULL branch, and FunctionParser closes that branch again.
+        assertQuery("""
+                SELECT CASE
+                    WHEN x > 1 THEN (CASE WHEN trim(v) = 'a' THEN null END)
+                    WHEN x > 2 THEN 'a'::SYMBOL
+                    WHEN x > 3 THEN 'b'::STRING
+                    ELSE '1.1.1.1'::IPv4
+                END FROM tab
+                """)
+                .ddl("CREATE TABLE tab AS (SELECT x, ' a'::VARCHAR v FROM long_sequence(2))")
+                .fails(95, "inconvertible types: SYMBOL -> IPv4 [from=SYMBOL, to=IPv4]");
+    }
+
+    @Test
+    public void testAllNullBranchValueIsClosed() throws Exception {
+        // The cast to the common type replaces a branch whose every value is NULL with a NULL
+        // constant. The replaced CASE still owns trim(), whose buffers are native memory.
+        assertQuery("""
+                SELECT
+                    x,
+                    CASE WHEN x > 1 THEN (CASE WHEN trim(v) = 'a' THEN null END) ELSE 1 END t,
+                    CASE WHEN x > 1 THEN 1 ELSE (CASE WHEN trim(v) = 'a' THEN null END) END e,
+                    CASE x WHEN 2 THEN (CASE WHEN trim(v) = 'a' THEN null END) ELSE 1 END s,
+                    coalesce((CASE WHEN trim(v) = 'a' THEN null END), 1) c
+                FROM tab
+                """)
+                .ddl("CREATE TABLE tab AS (SELECT x, ' a'::VARCHAR v FROM long_sequence(2))")
+                .expectSize()
+                .returns("""
+                        x\tt\te\ts\tc
+                        1\t1\tnull\t1\t1
+                        2\tnull\t1\tnull\t1
+                        """);
+    }
 
     @Test
     public void testBinary() throws Exception {
@@ -373,11 +1060,22 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCaseEmptyOperand() throws Exception {
+        // an empty bracket after CASE is an operand that delivers no value
+        assertQuery("select case () when 1 then 2 end from long_sequence(1)")
+                .fails(15, "missing arguments");
+        assertQuery("select 10 - case () when 1 then 2 end from long_sequence(1)")
+                .fails(20, "missing arguments");
+        assertQuery("select case ( ) when true then 2 end from long_sequence(1)")
+                .fails(16, "missing arguments");
+    }
+
+    @Test
     public void testCaseErrors() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("select case from long_sequence(1)")
                     .noLeakCheck()
-                    .fails(7, "unbalanced 'case'");
+                    .fails(17, "'when' expected");
             assertQuery("select case end from long_sequence(1)")
                     .noLeakCheck()
                     .fails(12, "'when' expected");
@@ -395,7 +1093,7 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                     .fails(16, "'when' expected");
             assertQuery("select case x/2 z end from long_sequence(1)")
                     .noLeakCheck()
-                    .fails(18, "'when' expected");
+                    .fails(16, "'when' expected");
             assertQuery("select case 1+5 end from long_sequence(1)")
                     .noLeakCheck()
                     .fails(16, "'when' expected");
@@ -457,6 +1155,27 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCaseMalformedKeywordOrder() throws Exception {
+        // these ran before: ELSE 2 THEN 'two' as WHEN 2, and WHEN 20 END as ELSE 20
+        assertQuery("select x, case x when 1 then 'one' else 2 then 'two' end from long_sequence(3)")
+                .fails(42, "'end' expected");
+        assertQuery("select x, case when x > 2 then 10 when 20 end from long_sequence(3)")
+                .fails(42, "'then' expected");
+    }
+
+    @Test
+    public void testCaseMissingEnd() throws Exception {
+        assertQuery("select case when x > 1 then 'a' from long_sequence(1)")
+                .fails(32, "'when', 'else' or 'end' expected");
+        assertQuery("select case when x > 1 then 'a' else 'b' from long_sequence(1)")
+                .fails(41, "'end' expected");
+        assertQuery("select case when x > 1 from long_sequence(1)")
+                .fails(23, "'then' expected");
+        assertQuery("select case x when 1 then 'a' end k, case x when 2 then 'b' k from long_sequence(1)")
+                .fails(60, "'when', 'else' or 'end' expected");
+    }
+
+    @Test
     public void testCaseWithNoElseInSelectClause() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("select case x when 1 then 0 end c from long_sequence(3)")
@@ -508,6 +1227,25 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCastWithMultiWordTypeInBranches() throws Exception {
+        assertQuery("""
+                SELECT
+                    x,
+                    CASE WHEN x > 1 THEN cast(x AS double precision) END a,
+                    CASE WHEN cast(x AS double precision) > 1 THEN 'big' ELSE 'small' END b,
+                    CASE WHEN x > 1 THEN cast('2021-12-31T15:15:51.663Z' AS timestamp with time zone) END c,
+                    CASE WHEN x > 1 THEN '2021-12-31T15:15:51.663Z'::timestamp with time zone END d
+                FROM long_sequence(2)
+                """)
+                .expectSize()
+                .returns("""
+                        x\ta\tb\tc\td
+                        1\tnull\tsmall\t\t
+                        2\t2.0\tbig\t2021-12-31T15:15:51.663000Z\t2021-12-31T15:15:51.663000Z
+                        """);
+    }
+
+    @Test
     public void testChar() throws Exception {
         assertQuery("""
                 select\s
@@ -547,6 +1285,27 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                         940\t
                         -54\tJ
                         -393\tJ
+                        """);
+    }
+
+    @Test
+    public void testCharAndSymbolBranchesInEitherOrder() throws Exception {
+        // CHAR and SYMBOL branches give a STRING result in both orders
+        assertQuery("""
+                SELECT k,
+                    CASE WHEN k < 1 THEN ch ELSE sym_ip END a,
+                    CASE WHEN k < 1 THEN sym_ip ELSE ch END b
+                FROM t""")
+                .ddl(
+                        "CREATE TABLE t (k INT, ch CHAR, sym_ip SYMBOL)",
+                        "INSERT INTO t VALUES (0, 'a', '9.9.9.9'), (1, 'b', null), (2, 'c', '8.8.8.8')"
+                )
+                .expectSize()
+                .returns("""
+                        k\ta\tb
+                        0\ta\t9.9.9.9
+                        1\t\tb
+                        2\t8.8.8.8\tc
                         """);
     }
 
@@ -595,6 +1354,69 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCharOrSymbolBeforeUuidOrIPv4() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x, 'a'::char c, 'abc' s, 'abc'::symbol sym, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid u, '1.2.3.4'::ipv4 ip
+                        FROM long_sequence(1)
+                    )""");
+            assertQuery("SELECT CASE WHEN x > 0 THEN c WHEN x > 1 THEN s ELSE u END FROM t")
+                    .noLeakCheck()
+                    .fails(28, "inconvertible types: CHAR -> UUID [from=CHAR, to=UUID]");
+            assertQuery("SELECT CASE WHEN x > 0 THEN sym WHEN x > 1 THEN s ELSE ip END FROM t")
+                    .noLeakCheck()
+                    .fails(28, "inconvertible types: SYMBOL -> IPv4 [from=SYMBOL, to=IPv4]");
+        });
+    }
+
+    @Test
+    public void testCharOrSymbolBranchWithIPv4OrUuidResult() throws Exception {
+        // a STRING branch takes the result type of a CHAR or SYMBOL branch to IPv4 or UUID, which
+        // the CHAR or SYMBOL branch cannot be read as: the query fails to compile in any order,
+        // and an explicit cast of the CHAR or SYMBOL branch makes it work
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, ch CHAR, sym_ip SYMBOL, sym_uid SYMBOL, ip IPv4, uid UUID)");
+            execute("""
+                    INSERT INTO t VALUES
+                        (0, 'a', '9.9.9.9', '11111111-1111-1111-1111-111111111111', '1.2.3.4', '22222222-2222-2222-2222-222222222222'),
+                        (1, 'b', null, null, null, null),
+                        (2, 'c', '8.8.8.8', '33333333-3333-3333-3333-333333333333', '4.3.2.1', '44444444-4444-4444-4444-444444444444')
+                    """);
+            assertQuery("SELECT CASE WHEN k < 1 THEN sym_ip WHEN k < 2 THEN '5.6.7.8' ELSE ip END FROM t")
+                    .noLeakCheck()
+                    .fails(28, "inconvertible types: SYMBOL -> IPv4 [from=SYMBOL, to=IPv4]");
+            assertQuery("SELECT CASE WHEN k < 1 THEN ch WHEN k < 2 THEN sym_ip ELSE ip END FROM t")
+                    .noLeakCheck()
+                    .fails(28, "inconvertible types: CHAR -> IPv4 [from=CHAR, to=IPv4]");
+            assertQuery("SELECT CASE WHEN k < 1 THEN sym_ip WHEN k < 2 THEN ch ELSE ip END FROM t")
+                    .noLeakCheck()
+                    .fails(28, "inconvertible types: SYMBOL -> IPv4 [from=SYMBOL, to=IPv4]");
+            assertQuery("SELECT CASE WHEN k < 1 THEN ch WHEN k < 2 THEN '55555555-5555-5555-5555-555555555555' ELSE uid END FROM t")
+                    .noLeakCheck()
+                    .fails(28, "inconvertible types: CHAR -> UUID [from=CHAR, to=UUID]");
+            assertQuery("SELECT CASE WHEN k < 1 THEN sym_uid WHEN k < 2 THEN '55555555-5555-5555-5555-555555555555' ELSE uid END FROM t")
+                    .noLeakCheck()
+                    .fails(28, "inconvertible types: SYMBOL -> UUID [from=SYMBOL, to=UUID]");
+            assertQuery("""
+                    SELECT k,
+                        CASE WHEN k < 1 THEN sym_ip::IPv4 WHEN k < 2 THEN '5.6.7.8' ELSE ip END a,
+                        CASE WHEN k < 1 THEN ch::IPv4 WHEN k < 2 THEN '5.6.7.8' ELSE ip END b,
+                        CASE WHEN k < 1 THEN sym_uid::UUID WHEN k < 2 THEN '55555555-5555-5555-5555-555555555555' ELSE uid END c,
+                        CASE WHEN k < 1 THEN ch::UUID WHEN k < 2 THEN '55555555-5555-5555-5555-555555555555' ELSE uid END d
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\ta\tb\tc\td
+                            0\t9.9.9.9\t\t11111111-1111-1111-1111-111111111111\t
+                            1\t5.6.7.8\t5.6.7.8\t55555555-5555-5555-5555-555555555555\t55555555-5555-5555-5555-555555555555
+                            2\t4.3.2.1\t4.3.2.1\t44444444-4444-4444-4444-444444444444\t44444444-4444-4444-4444-444444444444
+                            """);
+        });
+    }
+
+    @Test
     public void testCharToVarcharCast() throws Exception {
         assertQuery("""
                 select\s
@@ -621,6 +1443,46 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                         895\tf
                         -6\t1W씌䒙\uD8F2\uDE8E>
                         """);
+    }
+
+    @Test
+    public void testCommonTypeErrorPointsAtFirstInconvertibleValue() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (b BOOLEAN, c CHAR, s SYMBOL, ip IPv4, u UUID)");
+            execute("""
+                    INSERT INTO t VALUES
+                        (true, 'x', 'sym', '1.2.3.4', '11111111-1111-1111-1111-111111111111'),
+                        (false, 'y', 'abc', '1.2.3.4', '11111111-1111-1111-1111-111111111111')
+                    """);
+            assertQuery("SELECT CASE WHEN b THEN c WHEN NOT b THEN s ELSE ip END r FROM t")
+                    .noLeakCheck()
+                    .fails(24, "inconvertible types: CHAR -> IPv4 [from=CHAR, to=IPv4]");
+            assertQuery("SELECT CASE WHEN b THEN s WHEN NOT b THEN c ELSE ip END r FROM t")
+                    .noLeakCheck()
+                    .fails(24, "inconvertible types: SYMBOL -> IPv4 [from=SYMBOL, to=IPv4]");
+            assertQuery("SELECT CASE WHEN b THEN c WHEN NOT b THEN s ELSE u END r FROM t")
+                    .noLeakCheck()
+                    .fails(24, "inconvertible types: CHAR -> UUID [from=CHAR, to=UUID]");
+            assertQuery("SELECT CASE WHEN b THEN s WHEN NOT b THEN c ELSE u END r FROM t")
+                    .noLeakCheck()
+                    .fails(24, "inconvertible types: SYMBOL -> UUID [from=SYMBOL, to=UUID]");
+            assertQuery("SELECT CASE WHEN b THEN c ELSE s END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            r
+                            x
+                            abc
+                            """);
+            assertQuery("SELECT CASE WHEN b THEN s ELSE c END r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            r
+                            sym
+                            y
+                            """);
+        });
     }
 
     @Test
@@ -1053,6 +1915,43 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDecimalValueCastIsReportedNotThreadSafe() throws Exception {
+        // CASE casts a DECIMAL value of another type to the common type, and a decimal cast keeps
+        // a scratch value. A CASE that claims to be thread-safe over such a cast is shared between
+        // the workers of a parallel GROUP BY, which race on the scratch value and lose groups.
+        // the factory replaces the cast value in args, so the test keeps the values itself
+        final Function value = DecimalColumn.newInstance(0, ColumnType.getDecimalType(30, 2));
+        final Function elseValue = DecimalColumn.newInstance(1, ColumnType.getDecimalType(30, 4));
+        final ObjList<Function> args = new ObjList<>();
+        args.add(BooleanConstant.TRUE);
+        args.add(value);
+        args.add(elseValue);
+        final IntList argPositions = new IntList();
+        argPositions.add(0);
+        argPositions.add(0);
+        argPositions.add(0);
+        try (Function caseFunction = new CaseFunctionFactory().newInstance(0, args, argPositions, configuration, sqlExecutionContext)) {
+            Assert.assertTrue(value.isThreadSafe());
+            Assert.assertTrue(elseValue.isThreadSafe());
+            Assert.assertFalse(caseFunction.isThreadSafe());
+        }
+    }
+
+    @Test
+    public void testDecimalValueOfCommonTypeIsNotCast() throws Exception {
+        // a value that already has the common type needs no cast, so the CASE stays thread-safe
+        final ObjList<Function> args = new ObjList<>();
+        args.add(BooleanConstant.TRUE);
+        args.add(DecimalColumn.newInstance(0, ColumnType.getDecimalType(30, 2)));
+        final IntList argPositions = new IntList();
+        argPositions.add(0);
+        argPositions.add(0);
+        try (Function caseFunction = new CaseFunctionFactory().newInstance(0, args, argPositions, configuration, sqlExecutionContext)) {
+            Assert.assertTrue(caseFunction.isThreadSafe());
+        }
+    }
+
+    @Test
     public void testDouble() throws Exception {
         assertQuery("""
                 select\s
@@ -1173,6 +2072,80 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEverythingIsNullInEveryClause() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullTable();
+            assertQuery("SELECT lo FROM tnull WHERE (CASE WHEN lo IS NULL THEN NULL END) IS NULL")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("lo\n1\nnull\n");
+            assertQuery("SELECT CASE WHEN lo IS NULL THEN NULL END k, count() n FROM tnull")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("k\tn\nnull\t2\n");
+            assertQuery("SELECT (CASE WHEN sum(lo) > 0 THEN NULL END) IS NULL v FROM tnull")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("v\ntrue\n");
+            assertQuery("SELECT (CASE WHEN row_number() OVER () > 1 THEN NULL END) IS NULL v FROM tnull")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\ntrue\ntrue\n");
+            assertQuery("SELECT (CASE WHEN (SELECT count() FROM tnull) > 1 THEN NULL END) IS NULL v FROM tnull")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\ntrue\ntrue\n");
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery("SELECT (CASE WHEN lo = $1 THEN NULL END) = 1 v FROM tnull")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\nfalse\nfalse\n");
+            assertQuery("SELECT (CASE lo WHEN 1 THEN NULL END) = 1 v FROM tnull")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\nfalse\nfalse\n");
+        });
+    }
+
+    @Test
+    public void testEverythingIsNullReadByItsConsumers() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullTable();
+            final String[] values = {
+                    "1", "1::SHORT", "1::BYTE", "1L", "1.5", "1.5::FLOAT", "true", "false", "'a'", "'ab'", "'ab'::VARCHAR",
+                    "'ab'::SYMBOL", "'2020-01-01'::TIMESTAMP", "'2020-01-01'::TIMESTAMP_NS", "'2020-01-01'::DATE",
+                    "'11111111-1111-1111-1111-111111111111'::UUID", "'1.2.3.4'::IPv4", "'0x01'::LONG256", "#sp",
+                    "interval('2020-01-01', '2020-01-02')", "1.5m"
+            };
+            for (String value : values) {
+                assertEverythingIsNull("%1$s = " + value + " eq, %1$s <> " + value + " ne", """
+                        eq\tne
+                        false\ttrue
+                        false\ttrue
+                        """);
+            }
+            final String[] columns = {"i", "l", "d", "s", "v", "sym", "ts", "dt", "u", "ip", "interval(ts, ts)"};
+            for (String column : columns) {
+                assertEverythingIsNull("%1$s = " + column + " eq, %1$s <> " + column + " ne", """
+                        eq\tne
+                        false\ttrue
+                        true\tfalse
+                        """);
+            }
+            assertEverythingIsNull(
+                    "%1$s IS NULL a, %1$s IS NOT NULL b, coalesce(%1$s, 7) k, %1$s + 1 sum, %1$s::INT i, length(%1$s) len, nullif(%1$s, 1) n",
+                    """
+                            a\tb\tk\tsum\ti\tlen\tn
+                            true\tfalse\t7\tnull\tnull\t-1\tnull
+                            true\tfalse\t7\tnull\tnull\t-1\tnull
+                            """
+            );
+        });
+    }
+
+    @Test
     public void testFloat() throws Exception {
         assertQuery("""
                 select\s
@@ -1281,6 +2254,54 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                     end\s
                 from tanc""")
                 .fails(106, "inconvertible types: DOUBLE -> VARCHAR [from=DOUBLE, to=VARCHAR]");
+    }
+
+    @Test
+    public void testGeoHashValuesOfOneType() throws Exception {
+        assertQuery("""
+                SELECT x,
+                    CASE WHEN x = 1 THEN g1 ELSE h1 END c1,
+                    CASE WHEN x = 1 THEN g2 ELSE h2 END c2,
+                    CASE WHEN x = 1 THEN g5 ELSE h5 END c5,
+                    CASE WHEN x = 1 THEN g10 ELSE h10 END c10
+                FROM geo ORDER BY x
+                """)
+                .ddl("CREATE TABLE geo (x INT, g1 GEOHASH(1c), h1 GEOHASH(1c), g2 GEOHASH(2c), h2 GEOHASH(2c), "
+                                + "g5 GEOHASH(5c), h5 GEOHASH(5c), g10 GEOHASH(10c), h10 GEOHASH(10c))",
+                        """
+                                INSERT INTO geo VALUES
+                                (1, #u, #v, #u3, #v3, #u33d8, #v33d8, #u33d8b1234, #v33d8b1234),
+                                (2, #u, #v, #u3, #v3, #u33d8, #v33d8, #u33d8b1234, #v33d8b1234)
+                                """)
+                .expectSize()
+                .returns("""
+                        x\tc1\tc2\tc5\tc10
+                        1\tu\tu3\tu33d8\tu33d8b1234
+                        2\tv\tv3\tv33d8\tv33d8b1234
+                        """);
+    }
+
+    @Test
+    public void testGeoHashValuesOfTwoWidths() throws Exception {
+        assertQuery("SELECT x, CASE WHEN x = 1 THEN g1 ELSE g2 END c FROM geo")
+                .ddl("CREATE TABLE geo (x INT, g1 GEOHASH(1c), g2 GEOHASH(2c))")
+                .fails(31, "inconvertible types: GEOHASH(1c) -> GEOHASH(2c)");
+    }
+
+    @Test
+    public void testIntervalValues() throws Exception {
+        assertQuery("""
+                SELECT x, CASE WHEN x = 1
+                    THEN interval('2024-01-01'::timestamp, '2024-01-02'::timestamp)
+                    ELSE interval('2024-02-01'::timestamp, '2024-02-02'::timestamp)
+                END c FROM long_sequence(2)
+                """)
+                .expectSize()
+                .returns("""
+                        x\tc
+                        1\t('2024-01-01T00:00:00.000Z', '2024-01-02T00:00:00.000Z')
+                        2\t('2024-02-01T00:00:00.000Z', '2024-02-02T00:00:00.000Z')
+                        """);
     }
 
     @Test
@@ -1646,6 +2667,381 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLong128() throws Exception {
+        assertMemoryLeak(() -> {
+            execute(LONG128_TABLE + " BYPASS WAL");
+            execute(LONG128_ROWS);
+            assertQuery("SELECT k, CASE WHEN k > 2 THEN a END c FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t
+                            2\t
+                            3\t
+                            4\t00000000-0000-0005-8000-000000000000
+                            null\t
+                            """);
+            assertQuery("SELECT k, CASE WHEN k < 2 THEN a ELSE b END c FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t00000000-0000-0002-0000-000000000001
+                            2\t
+                            3\t80000000-0000-0001-7fff-ffffffffffff
+                            4\t80000000-0000-0000-8000-000000000001
+                            null\t00000000-0000-0006-0000-000000000005
+                            """);
+            assertQuery("SELECT k, CASE WHEN k < 2 THEN a WHEN k < 3 THEN b WHEN k < 4 THEN to_long128(7, 8) ELSE NULL END c FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t00000000-0000-0002-0000-000000000001
+                            2\t
+                            3\t00000000-0000-0008-0000-000000000007
+                            4\t
+                            null\t
+                            """);
+            assertQuery("SELECT k, CASE WHEN k < 2 THEN NULL WHEN k < 4 THEN a ELSE b END c FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t
+                            2\tffffffff-ffff-fffe-ffff-ffffffffffff
+                            3\t
+                            4\t80000000-0000-0000-8000-000000000001
+                            null\t00000000-0000-0006-0000-000000000005
+                            """);
+            assertQuery("SELECT k, CASE WHEN k = 1 THEN a WHEN k = 4 THEN b END c FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t00000000-0000-0002-0000-000000000001
+                            2\t
+                            3\t
+                            4\t80000000-0000-0000-8000-000000000001
+                            null\t
+                            """);
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 3);
+            bindVariableService.setLong(1, -7);
+            bindVariableService.setLong(2, Long.MAX_VALUE);
+            assertQuery("SELECT k, CASE WHEN k < $1 THEN a ELSE to_long128($2, $3) END c FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t00000000-0000-0002-0000-000000000001
+                            2\tffffffff-ffff-fffe-ffff-ffffffffffff
+                            3\t7fffffff-ffff-ffff-ffff-fffffffffff9
+                            4\t7fffffff-ffff-ffff-ffff-fffffffffff9
+                            null\t7fffffff-ffff-ffff-ffff-fffffffffff9
+                            """);
+            bindVariableService.setInt(0, 2);
+            bindVariableService.setLong(1, 0);
+            bindVariableService.setLong(2, Numbers.LONG_NULL);
+            assertQuery("SELECT k, CASE WHEN k < $1 THEN a ELSE to_long128($2, $3) END c FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t00000000-0000-0002-0000-000000000001
+                            2\t80000000-0000-0000-0000-000000000000
+                            3\t80000000-0000-0000-0000-000000000000
+                            4\t80000000-0000-0000-0000-000000000000
+                            null\t80000000-0000-0000-0000-000000000000
+                            """);
+        });
+    }
+
+    @Test
+    public void testLong128FoldsConstant() throws Exception {
+        assertQuery("SELECT CASE WHEN true THEN to_long128(1, 2) ELSE to_long128(3, 4) END c FROM long_sequence(1)")
+                .withPlan("""
+                        VirtualRecord
+                          functions: [00000000-0000-0002-0000-000000000001]
+                            long_sequence count: 1
+                        """)
+                .expectSize()
+                .returns("""
+                        c
+                        00000000-0000-0002-0000-000000000001
+                        """);
+    }
+
+    @Test
+    public void testLong128InQueryContexts() throws Exception {
+        assertMemoryLeak(() -> {
+            execute(LONG128_TABLE + " BYPASS WAL");
+            execute(LONG128_ROWS);
+            assertQuery("SELECT k FROM t WHERE CASE WHEN k < 2 THEN a ELSE b END = to_long128(-9_223_372_036_854_775_807, NULL)")
+                    .noLeakCheck()
+                    .returns("""
+                            k
+                            4
+                            """);
+            assertQuery("SELECT k FROM t WHERE CASE WHEN k < 2 THEN a ELSE b END IS NULL")
+                    .noLeakCheck()
+                    .returns("""
+                            k
+                            2
+                            """);
+            assertQuery("SELECT CASE WHEN k % 2 = 0 THEN a ELSE to_long128(1, 2) END g, count() c FROM t ORDER BY g")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            g\tc
+                            ffffffff-ffff-fffe-ffff-ffffffffffff\t1
+                            00000000-0000-0002-0000-000000000001\t3
+                            00000000-0000-0005-8000-000000000000\t1
+                            """);
+            assertQuery("SELECT k FROM t ORDER BY CASE WHEN k < 2 THEN a ELSE b END")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k
+                            2
+                            4
+                            3
+                            1
+                            null
+                            """);
+            assertQuery("SELECT k FROM t ORDER BY CASE WHEN k < 2 THEN a ELSE b END DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k
+                            null
+                            1
+                            3
+                            4
+                            2
+                            """);
+            assertQuery("SELECT k FROM (SELECT k, CASE WHEN k < 2 THEN a ELSE b END c FROM t) WHERE c IS NOT NULL")
+                    .noLeakCheck()
+                    .returns("""
+                            k
+                            1
+                            3
+                            4
+                            null
+                            """);
+            assertQuery("WITH q AS (SELECT k, CASE WHEN k < 2 THEN a ELSE b END c FROM t) SELECT c FROM q WHERE k > 2")
+                    .noLeakCheck()
+                    .returns("""
+                            c
+                            80000000-0000-0001-7fff-ffffffffffff
+                            80000000-0000-0000-8000-000000000001
+                            """);
+            assertQuery("SELECT CASE WHEN k < 2 THEN a ELSE b END c FROM t WHERE k < 3 UNION ALL SELECT a FROM t WHERE k > 3")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            c
+                            00000000-0000-0002-0000-000000000001
+                            
+                            00000000-0000-0005-8000-000000000000
+                            """);
+            assertQuery("SELECT c FROM (SELECT CASE WHEN k < 2 THEN a ELSE b END c FROM t UNION SELECT a FROM t) ORDER BY c")
+                    .noLeakCheck()
+                    .returns("""
+                            c
+                            
+                            80000000-0000-0000-8000-000000000001
+                            80000000-0000-0001-7fff-ffffffffffff
+                            ffffffff-ffff-fffe-ffff-ffffffffffff
+                            00000000-0000-0000-0000-000000000000
+                            00000000-0000-0002-0000-000000000001
+                            00000000-0000-0005-8000-000000000000
+                            00000000-0000-0006-0000-000000000005
+                            """);
+            assertQuery("SELECT t1.k, t2.c FROM t t1 JOIN (SELECT ts, CASE WHEN k < 2 THEN a ELSE b END c FROM t) t2 ON t1.ts = t2.ts")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            k\tc
+                            1\t00000000-0000-0002-0000-000000000001
+                            2\t
+                            3\t80000000-0000-0001-7fff-ffffffffffff
+                            4\t80000000-0000-0000-8000-000000000001
+                            null\t00000000-0000-0006-0000-000000000005
+                            """);
+            assertQuery("SELECT t1.k, CASE WHEN t1.k < 2 THEN t2.a ELSE t1.b END c FROM t t1 JOIN t t2 ON t1.ts = t2.ts")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            k\tc
+                            1\t00000000-0000-0002-0000-000000000001
+                            2\t
+                            3\t80000000-0000-0001-7fff-ffffffffffff
+                            4\t80000000-0000-0000-8000-000000000001
+                            null\t00000000-0000-0006-0000-000000000005
+                            """);
+            assertQuery("SELECT s, CASE WHEN k < 2 THEN a ELSE b END c FROM t LATEST ON ts PARTITION BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tc
+                            x\t80000000-0000-0001-7fff-ffffffffffff
+                            y\t80000000-0000-0000-8000-000000000001
+                            z\t00000000-0000-0006-0000-000000000005
+                            """);
+            assertQuery("SELECT k, row_number() OVER (PARTITION BY CASE WHEN k % 2 = 0 THEN a ELSE to_long128(1, 2) END ORDER BY ts) rn FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            k\trn
+                            1\t1
+                            2\t1
+                            3\t2
+                            4\t1
+                            null\t3
+                            """);
+            assertQuery("SELECT g, c FROM (SELECT ts, CASE WHEN k % 2 = 0 THEN a ELSE to_long128(1, 2) END g, count() c FROM t SAMPLE BY 1d) ORDER BY g")
+                    .noLeakCheck()
+                    .returns("""
+                            g\tc
+                            ffffffff-ffff-fffe-ffff-ffffffffffff\t1
+                            00000000-0000-0002-0000-000000000001\t3
+                            00000000-0000-0005-8000-000000000000\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testLong128OverPageFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE big AS (
+                        SELECT x k, to_long128(x % 5_000, 1) a, to_long128(-(x % 3_000), x % 7) b, (x * 1_000_000)::timestamp ts
+                        FROM long_sequence(200_000)
+                    ) TIMESTAMP(ts) PARTITION BY HOUR""");
+            long matches = 0;
+            final Set<String> keys = new HashSet<>();
+            for (long x = 1; x <= 200_000; x++) {
+                if (x % 3 == 0) {
+                    matches += x % 5_000 == 7 ? 1 : 0;
+                    keys.add((x % 5_000) + ":1");
+                } else {
+                    matches += x % 3_000 == 7 && x % 7 == 0 ? 1 : 0;
+                    keys.add(-(x % 3_000) + ":" + x % 7);
+                }
+            }
+            final String filter = "SELECT k FROM (SELECT k, CASE WHEN k % 3 = 0 THEN a ELSE b END c FROM big) WHERE c = to_long128(7, 1) OR c = to_long128(-7, 0)";
+            assertQuery("SELECT count() FROM (" + filter + ")")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n" + matches + "\n");
+            assertSqlCursors(
+                    "SELECT k FROM big WHERE k % 3 = 0 AND a = to_long128(7, 1) OR k % 3 <> 0 AND b = to_long128(-7, 0)",
+                    filter
+            );
+            final String groups = "SELECT CASE WHEN k % 3 = 0 THEN a ELSE b END g, count() c FROM big ORDER BY g";
+            assertQuery("SELECT count() FROM (" + groups + ")")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n" + keys.size() + "\n");
+            assertSqlCursors(
+                    "SELECT g, count() c FROM (SELECT a g FROM big WHERE k % 3 = 0 UNION ALL SELECT b FROM big WHERE k % 3 <> 0) ORDER BY g",
+                    groups
+            );
+        });
+    }
+
+    @Test
+    public void testLong128WithOtherTypes() throws Exception {
+        // LONG128 converts to no other type, and no other type converts to LONG128: the CASE fails at the
+        // first value that does not convert to the type of the values before it
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, a LONG128, u UUID, l LONG256, v VARCHAR, lg LONG)");
+            final String[][] valueAndType = {
+                    {"'abc'", "STRING"},
+                    {"v", "VARCHAR"},
+                    {"u", "UUID"},
+                    {"l", "LONG256"},
+                    {"1", "INT"},
+                    {"lg", "LONG"},
+                    {"1.5", "DOUBLE"},
+            };
+            for (String[] row : valueAndType) {
+                final String longFirst = "SELECT CASE WHEN k < 2 THEN a ELSE " + row[0] + " END FROM t";
+                assertQuery(longFirst)
+                        .noLeakCheck()
+                        .fails(longFirst.indexOf(row[0] + " END"), "inconvertible types: " + row[1] + " -> LONG128 [from=" + row[1] + ", to=LONG128]");
+                final String longLast = "SELECT CASE WHEN k < 2 THEN " + row[0] + " ELSE a END FROM t";
+                assertQuery(longLast)
+                        .noLeakCheck()
+                        .fails(longLast.indexOf("a END"), "inconvertible types: LONG128 -> " + row[1] + " [from=LONG128, to=" + row[1] + "]");
+            }
+        });
+    }
+
+    @Test
+    public void testLong128Written() throws Exception {
+        assertMemoryLeak(() -> {
+            execute(LONG128_TABLE + " WAL");
+            execute(LONG128_ROWS);
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, CASE WHEN k % 2 = 0 THEN a ELSE to_long128(1, 2) END g, count() c FROM t SAMPLE BY 1d)");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT g, c FROM mv ORDER BY g")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            g\tc
+                            ffffffff-ffff-fffe-ffff-ffffffffffff\t1
+                            00000000-0000-0002-0000-000000000001\t3
+                            00000000-0000-0005-8000-000000000000\t1
+                            """);
+            execute("INSERT INTO t VALUES (6, 'x', to_long128(-1, -2), NULL, '2024-01-01T00:00:06Z')");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT g, c FROM mv ORDER BY g")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            g\tc
+                            ffffffff-ffff-fffe-ffff-ffffffffffff\t2
+                            00000000-0000-0002-0000-000000000001\t3
+                            00000000-0000-0005-8000-000000000000\t1
+                            """);
+
+            execute("CREATE TABLE w AS (SELECT k, CASE WHEN k < 2 THEN a ELSE b END c FROM t WHERE k < 6 OR k IS NULL)");
+            assertQuery("SELECT \"column\", type FROM table_columns('w')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            column\ttype
+                            k\tINT
+                            c\tLONG128
+                            """);
+            execute("INSERT INTO w SELECT k + 10, CASE WHEN k < 4 THEN b ELSE a END FROM t WHERE k < 6 OR k IS NULL");
+            execute("UPDATE w SET c = CASE WHEN k % 10 = 2 THEN to_long128(100, 200) ELSE c END");
+            assertQuery("SELECT * FROM w")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t00000000-0000-0002-0000-000000000001
+                            2\t00000000-0000-00c8-0000-000000000064
+                            3\t80000000-0000-0001-7fff-ffffffffffff
+                            4\t80000000-0000-0000-8000-000000000001
+                            null\t00000000-0000-0006-0000-000000000005
+                            11\t00000000-0000-0004-0000-000000000003
+                            12\t00000000-0000-00c8-0000-000000000064
+                            13\t80000000-0000-0001-7fff-ffffffffffff
+                            14\t00000000-0000-0005-8000-000000000000
+                            null\t00000000-0000-0000-0000-000000000000
+                            """);
+        });
+    }
+
+    @Test
     public void testLong256() throws Exception {
         assertQuery("""
                 select\s
@@ -1829,6 +3225,26 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullTimestampBranchInPlan() throws Exception {
+        // EXPLAIN prints a NULL TIMESTAMP branch as null, as it prints a NULL DATE or INT branch
+        assertQuery("""
+                SELECT
+                    CASE WHEN v < 3 THEN null ELSE ts END a,
+                    CASE WHEN v < 3 THEN ts ELSE null END b,
+                    CASE v WHEN 1 THEN null ELSE tn END c
+                FROM tt
+                """)
+                .ddl("CREATE TABLE tt (v INT, ts TIMESTAMP, tn TIMESTAMP_NS)")
+                .assertsPlan("""
+                        VirtualRecord
+                          functions: [case([v<3,null,ts]),case([v<3,ts,null]),case([null,tn,v])]
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: tt
+                        """);
+    }
+
+    @Test
     public void testShort() throws Exception {
         assertQuery("""
                 select\s
@@ -1936,6 +3352,49 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                     end\s
                 from tanc""")
                 .fails(107, "inconvertible types: SHORT -> VARCHAR [from=SHORT, to=VARCHAR]");
+    }
+
+    @Test
+    public void testSimpleCaseWithFunctionOperand() throws Exception {
+        assertQuery("""
+                SELECT
+                    x,
+                    CASE abs(x - 2) WHEN 1 THEN 'one' WHEN 0 THEN 'zero' ELSE 'other' END a,
+                    CASE (abs(x - 2)) WHEN 1 THEN 'one' ELSE 'other' END b,
+                    CASE cast(x AS int) WHEN 2 THEN 'two' END c,
+                    CASE (x) WHEN 3 THEN 'three' END d,
+                    CASE concat('v', x) WHEN 'v1' THEN 'first' ELSE 'rest' END e,
+                    CASE nullif(x, 2) WHEN 2 THEN 'two' WHEN 1 THEN 'one' ELSE 'none' END f
+                FROM long_sequence(4)
+                """)
+                .expectSize()
+                .returns("""
+                        x\ta\tb\tc\td\te\tf
+                        1\tone\tone\t\t\tfirst\tone
+                        2\tzero\tother\ttwo\t\trest\tnone
+                        3\tone\tone\t\tthree\trest\tnone
+                        4\tother\tother\t\t\trest\tnone
+                        """);
+    }
+
+    @Test
+    public void testSimpleCaseWithUnaryOperand() throws Exception {
+        assertQuery("""
+                SELECT
+                    x,
+                    CASE -x WHEN -1 THEN 'minus one' WHEN -3 THEN 'minus three' ELSE 'other' END a,
+                    10 - CASE -x WHEN -2 THEN 1 ELSE 0 END b,
+                    CASE ~x WHEN -3 THEN 'two' END c
+                FROM long_sequence(4)
+                """)
+                .expectSize()
+                .returns("""
+                        x\ta\tb\tc
+                        1\tminus one\t10\t
+                        2\tother\t9\ttwo
+                        3\tminus three\t10\t
+                        4\tother\t10\t
+                        """);
     }
 
     @Test
@@ -2229,5 +3688,141 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                         940\t
                         841\t
                         """);
+    }
+
+    @Test
+    public void testWhenScalarBooleanSubQuery() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("""
+                    SELECT x FROM long_sequence(3)
+                    WHERE x >= CASE WHEN (SELECT max(x) = 3 FROM long_sequence(3)) THEN 2 ELSE 1 END
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            x
+                            2
+                            3
+                            """);
+            assertQuery("SELECT CASE WHEN (SELECT x > 1 FROM long_sequence(1)) THEN 1 WHEN (SELECT true) THEN 2 ELSE 3 END c")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c
+                            2
+                            """);
+            assertQuery("SELECT x, CASE WHEN (SELECT false) THEN 'a' ELSE 'b' END c FROM long_sequence(2)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tc
+                            1\tb
+                            2\tb
+                            """);
+            assertQuery("SELECT CASE WHEN (SELECT x FROM long_sequence(1)) THEN 1 ELSE 2 END c")
+                    .noLeakCheck()
+                    .fails(18, "BOOLEAN expected, found CURSOR");
+        });
+    }
+
+    private void assertEverythingIsNull(String projection, String expected) throws Exception {
+        assertQuery("SELECT " + String.format(projection, "(CASE WHEN lo IS NULL THEN NULL END)") + " FROM tnull")
+                .noLeakCheck()
+                .expectSize()
+                .returns(expected);
+        assertQuery("SELECT " + String.format(projection, "NULL") + " FROM tnull")
+                .noLeakCheck()
+                .expectSize()
+                .returns(expected);
+    }
+
+    private void createNullTable() throws Exception {
+        execute("""
+                CREATE TABLE tnull (
+                    lo INT, i INT, l LONG, d DOUBLE, s STRING, v VARCHAR, sym SYMBOL,
+                    ts TIMESTAMP, dt DATE, u UUID, ip IPv4
+                )""");
+        execute("""
+                INSERT INTO tnull VALUES
+                    (1, 1, 1, 1.5, 'ab', 'ab', 'ab', '2020-01-01', '2020-01-01', '11111111-1111-1111-1111-111111111111', '1.2.3.4'),
+                    (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                """);
+    }
+
+    // Compares the query with the same query spelling each all-NULL CASE as the NULL literal: the
+    // rows, each column's name and type.
+    private static void assertAsNullLiteral(String template) throws SqlException {
+        assertSameResult(withNullLiteral(template), withCase(template), true);
+    }
+
+    private static void assertCount(long expected, String countSql) throws SqlException {
+        assertTypedRows(countSql, "count:LONG\n" + expected + "\n");
+    }
+
+    private static void assertSameResult(String expectedSql, String actualSql, boolean isTypeCompared) throws SqlException {
+        final StringSink expected = new StringSink();
+        final StringSink actual = new StringSink();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            if (isTypeCompared) {
+                printTypedRows(compiler, expectedSql, expected);
+                printTypedRows(compiler, actualSql, actual);
+            } else {
+                TestUtils.printSql(compiler, sqlExecutionContext, expectedSql, expected);
+                TestUtils.printSql(compiler, sqlExecutionContext, actualSql, actual);
+            }
+        }
+        TestUtils.assertEquals(actualSql, expected, actual);
+    }
+
+    // Asserts rows of types the cursor comparison does not handle (NULL, INTERVAL) and of empty
+    // results, whose column types a printed header alone does not show.
+    private static void assertTypedRows(String sql, String expected) throws SqlException {
+        final StringSink actual = new StringSink();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            printTypedRows(compiler, sql, actual);
+        }
+        TestUtils.assertEquals(sql, expected, actual);
+    }
+
+    private static void createAllNullCaseTable() throws SqlException {
+        // x is positive, negative and NULL, so the CASE condition is TRUE, FALSE and NULL on some row
+        execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("""
+                INSERT INTO t VALUES
+                  ('2026-04-01T00:00:00.000000Z', 'A', 1),
+                  ('2026-04-01T00:30:00.000000Z', 'B', -1),
+                  ('2026-04-01T01:00:00.000000Z', NULL, NULL),
+                  ('2026-04-01T01:30:00.000000Z', 'A', 3)""");
+        drainWalQueue();
+    }
+
+    // Prints the header as name:TYPE and the rows as CursorPrinter prints them.
+    private static void printTypedRows(SqlCompiler compiler, String sql, StringSink sink) throws SqlException {
+        sink.clear();
+        try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+            final RecordMetadata metadata = factory.getMetadata();
+            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                if (i > 0) {
+                    sink.put('\t');
+                }
+                sink.put(metadata.getColumnName(i)).put(':').put(ColumnType.nameOf(metadata.getColumnType(i)));
+            }
+            sink.put('\n');
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final Record record = cursor.getRecord();
+                while (cursor.hasNext()) {
+                    CursorPrinter.println(record, metadata, sink);
+                }
+            }
+        }
+    }
+
+    private static String withCase(String template) {
+        return NULL_CASE_MARKER.matcher(template).replaceAll(
+                match -> "(CASE WHEN " + (match.group(1) != null ? match.group(1) : "x") + " > 0 THEN NULL END)"
+        );
+    }
+
+    private static String withNullLiteral(String template) {
+        return NULL_CASE_MARKER.matcher(template).replaceAll("NULL");
     }
 }

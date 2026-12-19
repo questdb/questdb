@@ -66,6 +66,11 @@ public final class QwpConstants {
     public static final int DEFAULT_MAX_TABLES_PER_CONNECTION = 10_000;
     public static final long DEFAULT_MAX_UNCOMMITTED_ROWS = 1_000_000;
     /**
+     * Default idle time (millis) after the last data frame before a keepalive
+     * PING returns the connection's idle WAL writers to the pool. 0 disables.
+     */
+    public static final long DEFAULT_MIN_IDLE_MS_BEFORE_WRITER_RELEASE = 30_000;
+    /**
      * Flag bit: defer WAL commit. The server appends rows to WAL writers
      * but does not commit them until a subsequent message without this flag.
      * Allows clients to split a logical batch across multiple messages that
@@ -139,7 +144,8 @@ public final class QwpConstants {
      */
     public static final int MAX_COLUMNS_PER_TABLE = 2048;
     /**
-     * Maximum column name length in bytes.
+     * Default maximum column name length in bytes. The server uses
+     * {@code cairo.max.file.name.length} instead.
      */
     public static final int MAX_COLUMN_NAME_LENGTH = 127;
     /**
@@ -147,7 +153,8 @@ public final class QwpConstants {
      */
     public static final int MAX_SYMBOL_DICTIONARY_SIZE = 2_000_000;
     /**
-     * Maximum table name length in bytes.
+     * Default maximum table name length in bytes. The server uses
+     * {@code cairo.max.file.name.length} instead.
      */
     public static final int MAX_TABLE_NAME_LENGTH = 127;
     /**
@@ -233,6 +240,13 @@ public final class QwpConstants {
      * Status: Malformed message.
      */
     public static final byte STATUS_PARSE_ERROR = 0x05;
+    /**
+     * Status: Egress-only. The query ran past the per-query timeout the client
+     * sent with it ({@code QwpEgressMsgKind#QUERY_FLAG_TIMEOUT}). Reported only
+     * to requests that carried a timeout; a timeout of any other request keeps
+     * {@link #STATUS_LIMIT_EXCEEDED}. The connection stays open.
+     */
+    public static final byte STATUS_QUERY_TIMEOUT = 0x0E;
     /**
      * Status: Column type incompatible.
      */

@@ -25,21 +25,32 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
-import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 
 public class CastSymbolToVarcharFunctionFactory implements FunctionFactory {
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.VARCHAR;
+    }
+
+    @Override
     public String getSignature() {
         return "cast(Kø)";
+    }
+
+    @Override
+    public boolean isSymbolText() {
+        return true;
     }
 
     @Override
@@ -52,8 +63,11 @@ public class CastSymbolToVarcharFunctionFactory implements FunctionFactory {
     ) {
         Function func = args.getQuick(0);
         if (func.isConstant()) {
-            return new VarcharConstant(Chars.toString(func.getSymbol(null)));
+            final Function result = VarcharConstant.fromValue(func.getVarcharA(null));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 
@@ -71,11 +85,6 @@ public class CastSymbolToVarcharFunctionFactory implements FunctionFactory {
         @Override
         public Utf8Sequence getVarcharB(Record rec) {
             return arg.getVarcharB(rec);
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return arg.isThreadSafe();
         }
     }
 }

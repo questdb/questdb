@@ -40,7 +40,7 @@ import io.questdb.griffin.engine.table.ShowCreateMatViewRecordCursorFactory;
 import io.questdb.griffin.engine.table.ShowCreateTableRecordCursorFactory;
 import io.questdb.griffin.engine.table.ShowCreateViewRecordCursorFactory;
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.str.Path;
@@ -97,33 +97,53 @@ public interface SqlParserCallback {
         return viewToken;
     }
 
-    default RecordCursorFactory generateShowCreateDatabaseFactory(IQueryModel model, SqlExecutionContext executionContext, Path path) throws SqlException {
+    default RecordCursorFactory generateShowCreateDatabaseFactory(QueryModel model, SqlExecutionContext executionContext, Path path) throws SqlException {
         return new ShowCreateDatabaseRecordCursorFactory(model.getShowCreateDatabaseInclude());
     }
 
-    default RecordCursorFactory generateShowCreateLiveViewFactory(IQueryModel model, SqlExecutionContext executionContext, Path path) throws SqlException {
+    default RecordCursorFactory generateShowCreateLiveViewFactory(QueryModel model, SqlExecutionContext executionContext, Path path) throws SqlException {
         final TableToken viewToken = getLiveViewToken(model.getTableNameExpr(), executionContext, path);
         return new ShowCreateLiveViewRecordCursorFactory(viewToken, model.getTableNameExpr().position, executionContext.getTableFunctionView());
     }
 
-    default RecordCursorFactory generateShowCreateMatViewFactory(IQueryModel model, SqlExecutionContext executionContext, Path path) throws SqlException {
+    default RecordCursorFactory generateShowCreateMatViewFactory(QueryModel model, SqlExecutionContext executionContext, Path path) throws SqlException {
         final TableToken viewToken = getMatViewToken(model.getTableNameExpr(), executionContext, path);
         return new ShowCreateMatViewRecordCursorFactory(viewToken, model.getTableNameExpr().position, executionContext.getTableFunctionView());
     }
 
-    default RecordCursorFactory generateShowCreateTableFactory(IQueryModel model, SqlExecutionContext executionContext, Path path) throws SqlException {
+    default RecordCursorFactory generateShowCreateTableFactory(QueryModel model, SqlExecutionContext executionContext, Path path) throws SqlException {
         final TableToken tableToken = getTableToken(model.getTableNameExpr(), executionContext, path);
         return new ShowCreateTableRecordCursorFactory(tableToken, model.getTableNameExpr().position, executionContext.getTableFunctionView());
     }
 
-    default RecordCursorFactory generateShowCreateViewFactory(IQueryModel model, SqlExecutionContext executionContext, Path path) throws SqlException {
+    default RecordCursorFactory generateShowCreateViewFactory(QueryModel model, SqlExecutionContext executionContext, Path path) throws SqlException {
         final TableToken viewToken = getViewToken(model.getTableNameExpr(), executionContext, path);
         return new ShowCreateViewRecordCursorFactory(viewToken, model.getTableNameExpr().position, executionContext.getTableFunctionView());
     }
 
-    default RecordCursorFactory generateShowSqlFactory(IQueryModel model) {
+    /**
+     * Returns whether {@code tok} starts an edition-specific clause following an {@code EXPIRE ROWS}
+     * body. Implementations that use lookahead must restore every token they read so the trailing-clause
+     * parser can consume it normally.
+     */
+    default boolean isExpireRowsClauseBoundary(GenericLexer lexer, CharSequence tok) throws SqlException {
+        return false;
+    }
+
+    default RecordCursorFactory generateShowSqlFactory(QueryModel model) {
         assert false;
         return null;
+    }
+
+    /**
+     * Returns the {@link SqlExecutionRequirements} that the factory this callback generates for a
+     * SHOW statement that lists objects or reads their metadata has on top of
+     * {@link SqlExecutionRequirements#DISCLOSES_OBJECTS}, e.g. a factory that authorizes the caller
+     * needs the security context of the caller, which the refresh of a materialized or live view does
+     * not have.
+     */
+    default int getShowExecutionRequirements(QueryModel model) {
+        return SqlExecutionRequirements.NONE;
     }
 
     default CreateLiveViewOperationBuilder parseCreateLiveViewExt(
@@ -194,7 +214,7 @@ public interface SqlParserCallback {
 
     default int parseShowSql(
             GenericLexer lexer,
-            IQueryModel model,
+            QueryModel model,
             CharSequence tok,
             ObjectPool<ExpressionNode> expressionNodePool
     ) throws SqlException {

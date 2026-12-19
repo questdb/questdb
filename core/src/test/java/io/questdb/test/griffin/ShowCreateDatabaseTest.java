@@ -29,6 +29,7 @@ import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Record;
@@ -41,18 +42,42 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.table.ShowCreateDatabaseRecordCursorFactory;
-import io.questdb.griffin.model.QueryModel;
-import io.questdb.griffin.model.QueryModelWrapper;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
+import io.questdb.test.tools.LogCapture;
+import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 public class ShowCreateDatabaseTest extends AbstractCairoTest {
+    // the order of the dump of createMatViewReadingViewThroughJoin() when m_mv is ordered by its base table only
+    private static final String BASE_TABLE_ORDER = """
+            a_base
+            m_mv
+            z_dim
+            z_view
+            """;
+    private static final CountingSqlCompilerFactory COMPILER_FACTORY = new CountingSqlCompilerFactory();
+    // the order of the dump of createMatViewReadingViewThroughJoin() when m_mv is ordered after everything it reads
+    private static final String FULL_DEPENDENCY_ORDER = """
+            a_base
+            z_dim
+            z_view
+            m_mv
+            """;
+
+    @BeforeClass
+    public static void setUpStatic() throws Exception {
+        engineFactory = COMPILER_FACTORY.engineFactory();
+        AbstractCairoTest.setUpStatic();
+    }
 
     @Test
     public void testEmptyDatabaseReturnsNoRows() throws Exception {
@@ -242,26 +267,66 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
             execute("drop table z_dim");
             drainWalQueue();
 
-            final String dump = dump("SHOW CREATE DATABASE");
-            Assert.assertTrue(dump, dump.contains("CREATE MATERIALIZED VIEW 'm_mv'"));
-            Assert.assertTrue(dump, dump.contains("CREATE TABLE 'a_base'"));
+            for (String legacyPlannerSwitch : new String[]{"false", "true"}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacyPlannerSwitch);
+                final String dump = dump("SHOW CREATE DATABASE");
+                Assert.assertTrue(dump, dump.contains("CREATE MATERIALIZED VIEW 'm_mv'"));
+                Assert.assertTrue(dump, dump.contains("CREATE TABLE 'a_base'"));
+            }
         });
     }
 
     @Test
-    public void testQueryModelWrapperShowCreateDatabaseInclude() {
-        // the wrapper getter delegates; the setter is unsupported (a SHOW CREATE DATABASE model is never wrapped)
-        final QueryModel delegate = QueryModel.FACTORY.newInstance();
-        delegate.setShowCreateDatabaseInclude(ShowCreateDatabaseRecordCursorFactory.INCLUDE_SCHEMA);
-        final QueryModelWrapper wrapper = new QueryModelWrapper();
-        wrapper.setDelegate(delegate);
-        Assert.assertEquals(ShowCreateDatabaseRecordCursorFactory.INCLUDE_SCHEMA, wrapper.getShowCreateDatabaseInclude());
-        try {
-            wrapper.setShowCreateDatabaseInclude(ShowCreateDatabaseRecordCursorFactory.INCLUDE_ALL);
-            Assert.fail("expected UnsupportedOperationException");
-        } catch (UnsupportedOperationException expected) {
-            // the wrapper forbids mutating the shared delegate
-        }
+    public void testMatViewDependenciesUnderLegacyPlannerRunNoNewPlanner() throws Exception {
+        assertMemoryLeak(() -> {
+            createMatViewReadingViewThroughJoin();
+            final int newPlannerCompiles = COMPILER_FACTORY.getNewPlannerCompiles();
+            Assert.assertEquals(FULL_DEPENDENCY_ORDER, objectNames(dumpDatabase()));
+            Assert.assertTrue(COMPILER_FACTORY.getNewPlannerCompiles() > newPlannerCompiles);
+
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            final int legacyNewPlannerCompiles = COMPILER_FACTORY.getNewPlannerCompiles();
+            final int legacyCompiles = COMPILER_FACTORY.getLegacyCompiles();
+            Assert.assertEquals(FULL_DEPENDENCY_ORDER, objectNames(dumpDatabase()));
+            Assert.assertEquals(legacyNewPlannerCompiles, COMPILER_FACTORY.getNewPlannerCompiles());
+            // the legacy planner compiles SHOW CREATE DATABASE and the SQL of m_mv
+            Assert.assertEquals(legacyCompiles + 2, COMPILER_FACTORY.getLegacyCompiles());
+        });
+    }
+
+    @Test
+    public void testNewPlannerFailureFailsDumpUnlessCompileError() throws Exception {
+        assertMemoryLeak(() -> {
+            createMatViewReadingViewThroughJoin();
+            final ObjList<Throwable> failures = newPlannerFailures();
+            for (int i = 0, n = failures.size(); i < n; i++) {
+                final Throwable failure = failures.getQuick(i);
+                Throwable thrown = null;
+                try {
+                    dumpWhileNewPlannerFails(failure);
+                } catch (Throwable th) {
+                    thrown = th;
+                }
+                Assert.assertSame(failure, thrown);
+                Assert.assertEquals(FULL_DEPENDENCY_ORDER, objectNames(dumpDatabase()));
+            }
+            Assert.assertEquals(BASE_TABLE_ORDER, objectNames(dumpWhileNewPlannerFails(SqlException.$(0, "compile error"))));
+            Assert.assertEquals(BASE_TABLE_ORDER, objectNames(dumpWhileNewPlannerFails(CairoException.nonCritical().put("compile error"))));
+        });
+    }
+
+    @Test
+    public void testNewPlannerFailureLeavesLegacyPlannerDumpWhole() throws Exception {
+        assertMemoryLeak(() -> {
+            createMatViewReadingViewThroughJoin();
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            final ObjList<Throwable> failures = newPlannerFailures();
+            failures.add(SqlException.$(0, "compile error"));
+            failures.add(CairoException.nonCritical().put("compile error"));
+            for (int i = 0, n = failures.size(); i < n; i++) {
+                Assert.assertEquals(FULL_DEPENDENCY_ORDER, objectNames(dumpWhileNewPlannerFails(failures.getQuick(i))));
+            }
+        });
     }
 
     @Test
@@ -702,6 +767,133 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMatViewNamesViewOnlyInUnusedCteWhileViewReadsMatViewDumpReplays() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
+            // a_mv names z_view only in a CTE it never reads, and z_view reads a_mv. Replaying a_mv
+            // needs only t, since nothing resolves an unused CTE, while replaying z_view needs a_mv,
+            // so a_mv must come first even though the parser expanded z_view inside a_mv's text
+            execute("create table t (ts timestamp, s symbol, x long) timestamp(ts) partition by day wal");
+            execute("create view z_view as (select ts, s, x from t)");
+            execute("create materialized view a_mv as (" +
+                    "with u as (select ts, s, x from z_view) select ts, count() c from t sample by 1d" +
+                    ") partition by day");
+            drainWalQueue();
+            execute("create or replace view z_view as (select ts, c from a_mv)");
+            drainWalQueue();
+
+            assertDumpReplays("CREATE MATERIALIZED VIEW 'a_mv'", "CREATE VIEW 'z_view'");
+        });
+    }
+
+    @Test
+    public void testMatViewReadsViewThroughDeepLateralDumpLogsOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
+            // each LATERAL join over a sub-query shares that sub-query between the join and the
+            // decorrelated outer reference, so the model graph reaches z_view by 3^6 routes
+            execute("create table t (ts timestamp, s symbol, x long) timestamp(ts) partition by day wal");
+            execute("create view z_view as (select ts, s, x from t)");
+            execute("create materialized view a_mv with base t as (select o.ts, count() c from ("
+                    + lateralNest(6, "select ts, x from z_view") + ") o sample by 1d) partition by day");
+            drainWalQueue();
+
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                final ObjList<String> dump = dumpDatabase("SHOW CREATE DATABASE EXCLUDE (VIEWS)");
+                Assert.assertEquals(2, dump.size());
+                TestUtils.assertContains(dump.getQuick(0), "CREATE TABLE 't'");
+                TestUtils.assertContains(dump.getQuick(1), "CREATE MATERIALIZED VIEW 'a_mv'");
+                capture.drain();
+                capture.assertOnlyOnce("object depends on an object excluded from the database dump[^\\n]*a_mv[^\\n]*z_view");
+            } finally {
+                capture.stop();
+            }
+            assertDumpReplays("CREATE VIEW 'z_view'", "CREATE MATERIALIZED VIEW 'a_mv'");
+        });
+    }
+
+    @Test
+    public void testMatViewReadsViewThroughSubQueryShapesDumpReplays() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
+            // a_mv reads z_view, which sorts after it, only from a sub-query in its WHERE clause
+            final String[] predicates = {
+                    "s in (select s from z_view)",
+                    "x > (select max(x) from z_view)",
+                    "s in (select s from t union all select s from z_view)",
+                    "s in (select a.s from t a join z_view b on a.s = b.s)",
+                    "x > (select max(o.x) from (" + lateralNest(2, "select ts, x from z_view") + ") o)",
+                    "x > (select count() from t pivot ("
+                            + "sum(x) for s in (select 'a' s from long_sequence(1) union select s from z_view) group by ts))",
+                    "x > (select count() from t sample by 1d from (select min(ts) from z_view) to '2025-01-02')",
+                    "x > (select count() from t sample by 1d from '2025-01-01' to (select max(ts) from z_view))",
+                    "x > (select count() from t sample by 1d from (select min(ts) from z_view) to (select max(ts) from z_view))",
+                    "x > (select count() from t pivot (sum(case when x > (select max(x) from z_view) then x else 0 end) for s in ('a') group by ts))",
+                    "x > (select count() from t pivot (sum(x) for (case when x > (select max(x) from z_view) then s else 'a' end) in ('a') group by ts))",
+            };
+            for (String predicate : predicates) {
+                execute("create table t (ts timestamp, s symbol, x long) timestamp(ts) partition by day wal");
+                execute("create view z_view as (select ts, s, x from t)");
+                execute("create materialized view a_mv as (select ts, count() c from t where " + predicate + " sample by 1d) partition by day");
+                drainWalQueue();
+                assertDumpReplays("CREATE VIEW 'z_view'", "CREATE MATERIALIZED VIEW 'a_mv'");
+                execute("drop materialized view a_mv");
+                execute("drop view z_view");
+                execute("drop table t");
+                drainWalQueue();
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewReadsViewThroughDeepSubQueryDumpReplays() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
+            // a_mv reads z_view, which sorts after it, only through a scalar sub-query nested 16 deep
+            createMatViewReadingViewThroughDeepSubQuery();
+            assertDumpReplays("CREATE VIEW 'z_view'", "CREATE MATERIALIZED VIEW 'a_mv'");
+        });
+    }
+
+    @Test
+    public void testMatViewReadsViewThroughDeepSubQueryExcludedFromDumpLogsOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
+            createMatViewReadingViewThroughDeepSubQuery();
+
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                final ObjList<String> dump = dumpDatabase("SHOW CREATE DATABASE EXCLUDE (VIEWS)");
+                Assert.assertEquals(2, dump.size());
+                TestUtils.assertContains(dump.getQuick(0), "CREATE TABLE 't'");
+                TestUtils.assertContains(dump.getQuick(1), "CREATE MATERIALIZED VIEW 'a_mv'");
+                capture.drain();
+                capture.assertOnlyOnce("object depends on an object excluded from the database dump[^\\n]*a_mv[^\\n]*z_view");
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewReadsViewThroughSelectListSubQueryDumpReplays() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
+            // a_mv reads z_view, which sorts after it, only from a scalar sub-query in its select list
+            execute("create table t (ts timestamp, s symbol, x long) timestamp(ts) partition by day wal");
+            execute("create view z_view as (select ts, s, x from t)");
+            execute("create materialized view a_mv as (" +
+                    "select ts, (select max(x) from z_view) = null m, count() c from t sample by 1d" +
+                    ") partition by day");
+            drainWalQueue();
+            assertDumpReplays("CREATE VIEW 'z_view'", "CREATE MATERIALIZED VIEW 'a_mv'");
+        });
+    }
+
+    @Test
     public void testViewOnMatViewDependencyOrdering() throws Exception {
         assertMemoryLeak(() -> {
             node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
@@ -732,6 +924,64 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
             Assert.assertEquals(before.size(), after.size());
             for (int i = 0, n = before.size(); i < n; i++) {
                 Assert.assertEquals("statement " + i + " differs", before.getQuick(i), after.getQuick(i));
+            }
+        });
+    }
+
+    @Test
+    public void testViewPivotOverDumpKeepsDependencyOrder() throws Exception {
+        // A view's PIVOT IN subquery runs while CREATE VIEW, ALTER VIEW, COMPILE VIEW and the view compiler
+        // job derive the view's columns, and there it may not use an administrative function. The dump it
+        // reads compiles a_mv's SQL to order a_mv after z_src, which a_mv reads and which calls one. That
+        // compile only walks a_mv's plan, so the restriction must not fail it: the dump would order a_mv by
+        // its base table only, and the view would store its columns in an order that its reads do not return.
+        assertMemoryLeak(() -> {
+            final String functionName = "admin_cursor";
+            final ObjList<TableFunctionTestUtils.CloseCountingRecordCursorFactory> factories = new ObjList<>();
+            TableFunctionTestUtils.register(
+                    engine,
+                    functionName,
+                    SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT,
+                    factories
+            );
+            try {
+                execute("CREATE TABLE trades (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("CREATE VIEW z_src AS (SELECT ts, k, v FROM trades)");
+                execute("CREATE MATERIALIZED VIEW a_mv AS (SELECT ts, count() c FROM z_src SAMPLE BY 1h) PARTITION BY DAY");
+                drainWalAndMatViewQueues();
+                execute("ALTER VIEW z_src AS (SELECT trades.ts, trades.k, trades.v FROM trades CROSS JOIN " + functionName + "())");
+                execute("CREATE TABLE data (cat VARCHAR, val INT)");
+                execute("INSERT INTO data VALUES ('tb', 1), ('vw', 2), ('mv', 3)");
+                drainWalAndViewQueues();
+
+                // the dump emits trades, then z_src, then a_mv, whatever its view compile restricts
+                final String viewSql = """
+                        SELECT * FROM data PIVOT (SUM(val) FOR cat IN (
+                            SELECT CASE
+                                WHEN ddl LIKE 'CREATE MATERIALIZED VIEW%' THEN 'mv'
+                                WHEN ddl LIKE 'CREATE VIEW%' THEN 'vw'
+                                ELSE 'tb'
+                            END
+                            FROM (SHOW CREATE DATABASE INCLUDE (SCHEMA))
+                        ))""";
+                execute("CREATE VIEW pv AS (" + viewSql + ")");
+                assertPivotViewColumnOrder();
+
+                execute("ALTER VIEW pv AS (" + viewSql + ")");
+                assertPivotViewColumnOrder();
+
+                execute("COMPILE VIEW pv");
+                drainViewQueue();
+                assertQuery("SELECT view_status, invalidation_reason FROM views() WHERE view_name = 'pv'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                view_status\tinvalidation_reason
+                                valid\t
+                                """);
+                assertPivotViewColumnOrder();
+            } finally {
+                TableFunctionTestUtils.unregister(engine, functionName);
             }
         });
     }
@@ -946,6 +1196,42 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConcurrentRecreateLiveViewUnderSameNameSkipsReplacement() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
+            node1.setProperty(PropertyKey.CAIRO_LIVE_VIEW_ENABLED, true);
+            execute("create table base (ts timestamp, x int) timestamp(ts) partition by day wal");
+            execute("create live view victim_lv flush every 1s start from now as " +
+                    "select ts, x, count(*) over (partition by x order by ts rows between 1 preceding and current row) as rn from base where x > 0");
+            drainWalQueue();
+
+            // The hook runs after appendObjectDdl's token-identity pre-check, but before the live-view
+            // delegate opens its cursor. The replacement was not part of the dump snapshot and must not
+            // be emitted even though standalone SHOW CREATE LIVE VIEW follows same-name replacement.
+            final boolean[] fired = {false};
+            final ObjList<String> statements = drive(new HookedDatabaseFactory(
+                    ShowCreateDatabaseRecordCursorFactory.INCLUDE_SCHEMA,
+                    token -> {
+                        if (!fired[0] && "victim_lv".contentEquals(token.getTableName())) {
+                            fired[0] = true;
+                            executeQuietly("drop live view victim_lv");
+                            executeQuietly("create live view victim_lv flush every 2s start from now as " +
+                                    "select ts, x, count(*) over (partition by x order by ts rows between 2 preceding and current row) as rn from base where x > 1");
+                            drainWalQueue();
+                        }
+                        return null;
+                    }
+            ));
+
+            Assert.assertTrue("live-view recreate hook must have fired", fired[0]);
+            final String dump = statements.toString();
+            Assert.assertEquals(dump, 1, statements.size());
+            Assert.assertTrue(dump, dump.contains("CREATE TABLE 'base'"));
+            Assert.assertFalse("replacement live view must be skipped", dump.contains("victim_lv"));
+        });
+    }
+
+    @Test
     public void testGenuineCairoExceptionForPresentObjectPropagates() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table t1 (ts timestamp, v double) timestamp(ts) partition by day bypass wal");
@@ -1033,6 +1319,77 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
         });
     }
 
+    // checks that the first DDL precedes the second in the dump, then drops every object in reverse
+    // dump order, replays the dump and checks that a re-dump matches it statement for statement
+    private static void assertDumpReplays(String earlierDdl, String laterDdl) throws Exception {
+        final ObjList<String> before = dumpDatabase();
+        Assert.assertEquals(3, before.size());
+        final String dump = before.toString();
+        final int earlierIdx = dump.indexOf(earlierDdl);
+        final int laterIdx = dump.indexOf(laterDdl);
+        Assert.assertTrue(dump, earlierIdx >= 0 && laterIdx >= 0);
+        Assert.assertTrue(dump, earlierIdx < laterIdx);
+
+        for (int i = before.size() - 1; i >= 0; i--) {
+            final String ddl = before.getQuick(i);
+            final String name = ddl.substring(ddl.indexOf('\'') + 1, ddl.indexOf('\'', ddl.indexOf('\'') + 1));
+            if (ddl.startsWith("CREATE MATERIALIZED VIEW")) {
+                execute("drop materialized view " + name);
+            } else if (ddl.startsWith("CREATE VIEW")) {
+                execute("drop view " + name);
+            } else {
+                execute("drop table " + name);
+            }
+        }
+        drainWalQueue();
+        for (int i = 0, n = before.size(); i < n; i++) {
+            execute(before.getQuick(i));
+        }
+        drainWalQueue();
+
+        final ObjList<String> after = dumpDatabase();
+        Assert.assertEquals(before.size(), after.size());
+        for (int i = 0, n = before.size(); i < n; i++) {
+            Assert.assertEquals("statement " + i + " differs", before.getQuick(i), after.getQuick(i));
+        }
+    }
+
+    // m_mv joins z_view, which reads z_dim, and filters on a sub-query over a table function; z_dim and z_view sort
+    // after m_mv
+    private static void createMatViewReadingViewThroughJoin() throws SqlException {
+        node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
+        execute("CREATE TABLE a_base (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE z_dim (ts TIMESTAMP, k SYMBOL, label STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE VIEW z_view AS (SELECT k, label FROM z_dim)");
+        execute("""
+                CREATE MATERIALIZED VIEW m_mv WITH BASE a_base AS (
+                    SELECT a_base.ts, z_view.label, max(a_base.v) v
+                    FROM a_base JOIN z_view ON k
+                    WHERE a_base.v < (SELECT max(x) FROM long_sequence(10))
+                    SAMPLE BY 1h
+                ) PARTITION BY DAY""");
+        drainWalAndMatViewQueues();
+    }
+
+    private static void createMatViewReadingViewThroughDeepSubQuery() throws SqlException {
+        execute("create table t (ts timestamp, s symbol, x long) timestamp(ts) partition by day wal");
+        execute("create view z_view as (select ts, s, x from t)");
+        String q = "SELECT max(x) x FROM z_view";
+        for (int i = 0; i < 16; i++) {
+            q = "SELECT max(x) x FROM t WHERE x > (" + q + ")";
+        }
+        execute("create materialized view a_mv as (select ts, count() c from t where x > (" + q + ") sample by 1d) partition by day");
+        drainWalQueue();
+    }
+
+    private static String lateralNest(int depth, String innermost) {
+        String q = innermost;
+        for (int i = 0; i < depth; i++) {
+            q = "select o.ts, o.x from (" + q + ") o join lateral (select count() c from t where t.ts <= o.ts) l on true";
+        }
+        return q;
+    }
+
     private static String inventory() throws Exception {
         sink.clear();
         printSql("SELECT table_name, table_type FROM tables() ORDER BY table_name, table_type");
@@ -1073,12 +1430,55 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
     }
 
     // runs DDL from inside a per-object hook, where checked exceptions cannot propagate
+    // opens SHOW CREATE DATABASE, compiled beforehand, while the entry points of the new planner fail with failure
+    private static ObjList<String> dumpWhileNewPlannerFails(Throwable failure) throws Exception {
+        final ObjList<String> statements = new ObjList<>();
+        try (RecordCursorFactory factory = select("SHOW CREATE DATABASE")) {
+            COMPILER_FACTORY.setNewPlannerFailure(failure);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final Record record = cursor.getRecord();
+                while (cursor.hasNext()) {
+                    statements.add(record.getVarcharA(0).toString());
+                }
+            } finally {
+                COMPILER_FACTORY.setNewPlannerFailure(null);
+            }
+        }
+        return statements;
+    }
+
     private static void executeQuietly(String sql) {
         try {
             execute(sql);
         } catch (SqlException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    // the failures of the new planner that are neither a SqlException nor a CairoException a compile error raises: its
+    // defects, the interruptions of the dump and the errors of the JVM
+    private static ObjList<Throwable> newPlannerFailures() {
+        final ObjList<Throwable> failures = new ObjList<>();
+        failures.add(ImplicitCastException.instance().put("implicit cast defect"));
+        failures.add(new IllegalStateException("illegal state defect"));
+        failures.add(new NullPointerException("null pointer defect"));
+        failures.add(new AssertionError("assertion defect"));
+        failures.add(CairoException.queryCancelled());
+        failures.add(CairoException.queryTimedOut());
+        failures.add(new OutOfMemoryError("out of memory failure"));
+        failures.add(new StackOverflowError("stack overflow failure"));
+        return failures;
+    }
+
+    // the name of each object of the dump, one per line, in the order the dump emits them
+    private static String objectNames(ObjList<String> dump) {
+        final StringSink names = new StringSink();
+        for (int i = 0, n = dump.size(); i < n; i++) {
+            final String ddl = dump.getQuick(i);
+            final int lo = ddl.indexOf('\'') + 1;
+            names.put(ddl, lo, ddl.indexOf('\'', lo)).put('\n');
+        }
+        return names.toString();
     }
 
     // drives a dump expected to fail, returning the thrown error (or null) while always closing the factory
@@ -1100,6 +1500,27 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
         metadata.add(new TableColumnMetadata("ddl", ColumnType.VARCHAR));
         return metadata;
+    }
+
+    // the columns pv stores, in the order a read of pv returns them
+    private void assertPivotViewColumnOrder() throws Exception {
+        assertQuery("SELECT \"column\", type FROM (SHOW COLUMNS FROM pv)")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("""
+                        column\ttype
+                        tb\tLONG
+                        vw\tLONG
+                        mv\tLONG
+                        """);
+        assertQuery("SELECT * FROM pv")
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        tb\tvw\tmv
+                        1\t2\t3
+                        """);
     }
 
     @FunctionalInterface
@@ -1124,6 +1545,12 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
         protected RecordCursorFactory matViewFactory(TableToken token) {
             final RecordCursorFactory replacement = hook.replace(token);
             return replacement != null ? replacement : super.matViewFactory(token);
+        }
+
+        @Override
+        protected RecordCursorFactory liveViewFactory(TableToken token) {
+            final RecordCursorFactory replacement = hook.replace(token);
+            return replacement != null ? replacement : super.liveViewFactory(token);
         }
 
         @Override

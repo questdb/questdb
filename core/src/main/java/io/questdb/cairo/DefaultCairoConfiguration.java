@@ -527,6 +527,16 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getLiveViewCheckpointRepairKeyedScanIndexOpenRows() {
+        return 256;
+    }
+
+    @Override
+    public int getLiveViewCheckpointRepairMaxChainedBoundaries() {
+        return 256;
+    }
+
+    @Override
     public long getLiveViewCheckpointRepairReplayMaxRows() {
         return 1_000_000L;
     }
@@ -569,6 +579,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public long getLiveViewInMemoryMaxMicros() {
         return 60L * Micros.MINUTE_MICROS;
+    }
+
+    @Override
+    public int getLiveViewPartitionCompactStalePercent() {
+        return 50;
     }
 
     @Override
@@ -672,6 +687,16 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public long getMatViewRefreshMemoryLimitBytes() {
         return 0;
+    }
+
+    @Override
+    public int getMatViewRowExpiryCleanupMaxCachedPartitions() {
+        return 16_384;
+    }
+
+    @Override
+    public double getMatViewRowExpiryCleanupMinExpiredFraction() {
+        return 0.5;
     }
 
     @Override
@@ -1261,6 +1286,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getSqlExpressionMaxDepth() {
+        return 1000;
+    }
+
+    @Override
     public int getSqlExpressionPoolCapacity() {
         return 8192;
     }
@@ -1396,6 +1426,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getSqlMaxGroupingSets() {
+        return 4096;
+    }
+
+    @Override
     public int getSqlMaxNegativeLimit() {
         return 10_000;
     }
@@ -1412,6 +1447,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public int getSqlPageFrameMinRows() {
+        return 1_000;
+    }
+
+    @Override
+    public int getSqlPageFrameRampStartRows() {
         return 1_000;
     }
 
@@ -1602,6 +1642,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getSymbolCacheMaxSize() {
+        return 256 * Numbers.SIZE_1MB;
+    }
+
+    @Override
     public int getSymbolPatternIndexThreshold() {
         return 100;
     }
@@ -1652,6 +1697,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getTableStorageCacheTTL() {
+        return 600_000;
+    }
+
+    @Override
     public @NotNull TelemetryConfiguration getTelemetryConfiguration() {
         return telemetryConfiguration;
     }
@@ -1684,6 +1734,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public int getVectorAggregateQueueCapacity() {
         return 1024;
+    }
+
+    @Override
+    public long getViewCompileBusyRetryTimeout() {
+        return 1000;
     }
 
     @Override
@@ -1881,6 +1936,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isCommitModeAdaptiveDowngrade() {
+        return false;
+    }
+
+    @Override
     public boolean isCopierChunkedEnabled() {
         return true;
     }
@@ -1906,7 +1966,47 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isLiveViewCheckpointAdaptiveCadenceEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairIsolatedRuntimeEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairKeyedReplayEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairOpenSegmentKeyedReplayEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairPerSegmentEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairSegmentYieldEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairSparsePublicationEnabled() {
+        return true;
+    }
+
+    @Override
     public boolean isLiveViewEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewRebuildRestatementGuardEnabled() {
         return true;
     }
 
@@ -1931,13 +2031,18 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isMatViewRowExpiryCleanupEnabled() {
+        return true;
+    }
+
+    @Override
     public boolean isMultiKeyDedupEnabled() {
         return false;
     }
 
     @Override
     public boolean isO3PartitionMergeAppendEnabled() {
-        return false;
+        return true;
     }
 
     @Override
@@ -1991,11 +2096,6 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
-    public boolean isSqlDistinctGroupByRewriteEnabled() {
-        return true;
-    }
-
-    @Override
     public boolean isSqlJitDebugEnabled() {
         return false;
     }
@@ -2003,6 +2103,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public boolean isSqlLatestByJitEnabled() {
         return true;
+    }
+
+    @Override
+    public boolean isSqlLegacyPlannerEnabled() {
+        return false;
     }
 
     @Override
@@ -2047,6 +2152,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public boolean isSqlParquetRowGroupPruningEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isSqlStreamGroupByEnabled() {
         return true;
     }
 

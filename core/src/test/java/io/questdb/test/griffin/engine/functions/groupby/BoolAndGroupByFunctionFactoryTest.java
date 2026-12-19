@@ -152,7 +152,7 @@ public class BoolAndGroupByFunctionFactoryTest extends AbstractCairoTest {
                         "from long_sequence(30)" +
                         ") timestamp(k) partition by HOUR")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tbool_and
                         1970-01-01T00:00:00.000000Z\ttrue
@@ -170,7 +170,7 @@ public class BoolAndGroupByFunctionFactoryTest extends AbstractCairoTest {
                         "from long_sequence(30)" +
                         ") timestamp(k) partition by HOUR")
                 .timestamp("k")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         k\tbool_and
                         1970-01-01T00:00:00.000000Z\tfalse
@@ -181,9 +181,9 @@ public class BoolAndGroupByFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testBoolAndConstantTrue() throws Exception {
-        // Constant folding: bool_and(true) = true
         assertQuery("select bool_and(true) from tab")
                 .ddl("create table tab as (select x from long_sequence(5))")
+                .noRandomAccess()
                 .expectSize()
                 .returns("""
                         bool_and
@@ -192,10 +192,22 @@ public class BoolAndGroupByFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBoolAndConstantEmptyTable() throws Exception {
+        assertQuery("SELECT count() c, bool_and(true) t, bool_and(false) f FROM tab")
+                .ddl("CREATE TABLE tab (x LONG)")
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        c\tt\tf
+                        0\tfalse\tfalse
+                        """);
+    }
+
+    @Test
     public void testBoolAndConstantFalse() throws Exception {
-        // Constant folding: bool_and(false) = false
         assertQuery("select bool_and(false) from tab")
                 .ddl("create table tab as (select x from long_sequence(5))")
+                .noRandomAccess()
                 .expectSize()
                 .returns("""
                         bool_and

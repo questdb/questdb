@@ -56,10 +56,11 @@ import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.context;
 import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.fused;
 import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.plan;
 import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.result;
+import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.rowCountTolerantContext;
 
 public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
-    // The optimiser pushes the interval below dateadd() as and_offset, which the fused analysis cannot
-    // parse, so the analysis falls back to the ordinary plan. The placeholder takes a join.
+    // A consumer that reads the computed column keeps the projection over the scan, so the fused analysis
+    // falls back to the ordinary plan. The placeholder takes a join.
     private static final String INTERVAL_FROM = " FROM (SELECT id, d, s, dateadd('d', -1, t) ts FROM a) r%sb p"
             + " ON r.id = p.id WHERE r.ts IN '2020-01-01'";
     // Aliases denote SQL sides, including RIGHT: r is always the SQL LHS.
@@ -252,7 +253,9 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
     public void testSymbolClonesRebindingAndDictionaryGrowth() throws Exception {
         assertMemoryLeak(() -> {
             createTables(false);
-            try (SqlExecutionContextImpl context = context(engine, 4)) {
+            // Each factory runs over every state, past the row counts its compile kept its choices
+            // for, which the context tolerates, as a holder that never compiles the statement again does.
+            try (SqlExecutionContextImpl context = rowCountTolerantContext(engine, 4)) {
                 context.with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null);
                 context.changePageFrameSizes(1, 2);
                 for (int format = 0; format < 3; format++) {
@@ -334,11 +337,13 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                                     boolean isRight = join.equals(" right join ");
                                     String build = isRight ? "r" : "p";
                                     // With tops on a alone, a holds two rows more than b, so a RIGHT join,
-                                    // which would build a, keeps the ordinary plan.
-                                    boolean isFused = !isRight || tops != 1;
+                                    // which would build a, keeps the ordinary plan, unless r.d>1000
+                                    // makes it INNER.
+                                    boolean isOuterFused = !isRight || tops != 1;
                                     for (String on : KEYS) {
                                         for (String filter : new String[]{"", " where " + build + ".f is null",
                                                 " and " + build + ".f='keep'", " where " + build + ".d>1000"}) {
+                                            boolean isFused = isOuterFused || filter.equals(" where r.d>1000");
                                             for (boolean isKeyed : new boolean[]{false, true}) {
                                                 String group = "r.id,p.id,r.s,p.s,r.i,p.l";
                                                 assertSampledDifferential("select " + (isKeyed ? group + ", " : "") + aggregates(3, false)
@@ -407,12 +412,13 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                         boolean isRight = join.equals(" right join ");
                         String build = isRight ? "r" : "p";
                         // In states 2 and 10, a holds more rows than b, so a RIGHT join, which would
-                        // build a, keeps the ordinary plan.
-                        boolean isFused = !isRight || (state != 2 && state != 10);
+                        // build a, keeps the ordinary plan, unless r.d>1000 makes it INNER.
+                        boolean isOuterFused = !isRight || (state != 2 && state != 10);
                         for (String on : KEYS) {
                             for (String filter : new String[]{"", " where " + build + ".d is null",
                                     " where " + build + ".d>1000", " and " + build + ".d>1000",
                                     " where " + build + ".s is null or " + build + ".s='absent'"}) {
+                                boolean isFused = isOuterFused || filter.equals(" where r.d>1000");
                                 assertSampledDifferential("select " + aggregates(3, false) + from(join, on) + filter, context, isFused);
                                 assertSampledDifferential("select r.id,p.id,r.s,p.s," + aggregates(3, false) + from(join, on)
                                         + filter + " order by r.id,p.id,r.s,p.s", context, isFused);
@@ -508,20 +514,17 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                                 build + ".s is not null", build + ".s!='shared'", build + ".s='absent'",
                                 build + ".s not in ('shared','absent')", build + ".s2='shared'"}) {
                             String from = from(join, on) + " where " + predicate;
-                            // A RIGHT join's equality of its key r.s with a constant gives p, which it
-                            // preserves, the same equality, which reduces the rows that the ordinary
-                            // plan hashes, so the RIGHT join keeps the ordinary plan.
-                            boolean isFused = !join.equals(" right join ") || !on.equals("r.s=p.s")
-                                    || !(predicate.equals("r.s='shared'") || predicate.equals("r.s='absent'"));
-                            if (isFused) {
-                                // An INNER join pushes the predicate into the build input; outer joins filter joined pairs.
-                                try (RecordCursorFactory factory = engine.select("select count(*)" + from, context)) {
-                                    String plan = plan(factory, context);
-                                    Assert.assertEquals(plan, !join.equals(JOINS[0]), plan.contains("postJoinFilter:"));
-                                }
+                            // A predicate that rejects NULL makes the outer joins INNER and filters the
+                            // build; the others stay after an outer join.
+                            final boolean isNullRejecting = !predicate.endsWith(" is null")
+                                    && !predicate.contains("!=")
+                                    && !predicate.contains(" not in ");
+                            try (RecordCursorFactory factory = engine.select("select count(*)" + from, context)) {
+                                String plan = plan(factory, context);
+                                Assert.assertEquals(plan, !join.equals(JOINS[0]) && !isNullRejecting, plan.contains("postJoinFilter:"));
                             }
-                            assertDifferential("select " + aggregates(3, true) + from, context, isFused);
-                            assertDifferential("select r.s,p.s," + aggregates(3, true) + from + " order by r.s,p.s", context, isFused);
+                            assertDifferential("select " + aggregates(3, true) + from, context, true);
+                            assertDifferential("select r.s,p.s," + aggregates(3, true) + from + " order by r.s,p.s", context, true);
                         }
                     }
                 }
@@ -642,9 +645,7 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                         // Only an INNER JOIN merges an ON constant into WHERE; for an outer join,
                         // generateJoins() replaces the build input with an empty table.
                         assertOutcome(select + from(join) + " AND 1 = 0" + order, context, false);
-                        // The analysis rejects the join's constant WHERE clause without evaluating it, so a
-                        // constant-true WHERE also keeps the ordinary plan.
-                        assertOutcome(select + from(join) + " WHERE 1 = 1" + order, context, false);
+                        assertOutcome(select + from(join) + " WHERE 1 = 1" + order, context, true);
                     }
                     assertOutcome("SELECT count(*) n, sum(d) d FROM (SELECT p.d" + from(join) + " WHERE 1 = 0)", context, false);
                 }
@@ -746,6 +747,55 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOuterJoinBuildSymbolTableIncludesNullForAsofJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b (k INT, s SYMBOL)");
+            execute("CREATE TABLE m (ts TIMESTAMP, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a VALUES ('2020-01-01T00:00:00Z', 1), ('2020-01-01T00:01:00Z', 2)");
+            // b.s contains no NULL values of its own; LEFT JOIN synthesizes NULL for k = 2.
+            execute("INSERT INTO b VALUES (1, 'x')");
+            execute("INSERT INTO m VALUES ('2020-01-01T00:02:00Z', 'x'), ('2020-01-01T00:03:00Z', null)");
+            final String sql = """
+                    SELECT m.ts, m.s, g.c
+                    FROM m
+                    ASOF JOIN (
+                        (SELECT a.ts, b.s, count() c
+                         FROM a LEFT JOIN b ON a.k = b.k
+                         GROUP BY a.ts, b.s
+                         ORDER BY a.ts) TIMESTAMP(ts)
+                    ) g ON (s)
+                    """;
+            final String expected = """
+                    ts\ts\tc
+                    2020-01-01T00:02:00.000000Z\tx\t1
+                    2020-01-01T00:03:00.000000Z\t\t1
+                    """;
+            try (SqlExecutionContextImpl context = context(engine, 4)) {
+                for (boolean isFused : new boolean[]{true, false}) {
+                    context.setParallelHashJoinGroupByEnabled(isFused);
+                    try {
+                        final QueryAssertion assertion = assertQuery(sql)
+                                .withEngine(engine)
+                                .withContext(context)
+                                .timestamp("ts")
+                                .expectSize()
+                                .noRandomAccess();
+                        if (isFused) {
+                            assertion.withPlanContaining("Hash Join Group By");
+                        } else {
+                            assertion.withPlanNotContaining("Hash Join Group By");
+                        }
+                        assertion.returns(expected);
+                    } finally {
+                        context.setParallelHashJoinGroupByEnabled(true);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testLatestOnAboveJoinKeepsOrdinaryResults() throws Exception {
         assertMemoryLeak(() -> {
             createTables(false);
@@ -785,13 +835,13 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                         // The ordinary plan fails to compile FROM-TO and TIME ZONE over aliased inputs, so use table names.
                         String select = "SELECT " + (isKeyed ? "a.s, " : "") + "count(*) n, sum(b.d) d, avg(a.d) a"
                                 + " FROM a" + join + "b ON a.id = b.id";
-                        // generateFill() wraps the ordinary GROUP BY in a fill cursor.
+                        // Fill wraps the aggregate and does not prevent join/group-by fusion.
                         for (String fill : new String[]{"FILL(NULL)", "FILL(PREV)", "FILL(0)", "FILL(NULL, 0, PREV)"}) {
-                            assertOutcome(select + " SAMPLE BY 1h " + fill + " ALIGN TO CALENDAR", context, false);
-                            assertOutcome(select + " SAMPLE BY 1h " + fill + " ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'", context, false);
-                            assertOutcome(select + " SAMPLE BY 1h FROM '2019-12-31T22:00:00' TO '2020-01-03T06:00:00' " + fill, context, false);
+                            assertOutcome(select + " SAMPLE BY 1h " + fill + " ALIGN TO CALENDAR", context, true);
+                            assertOutcome(select + " SAMPLE BY 1h " + fill + " ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'", context, true);
+                            assertOutcome(select + " SAMPLE BY 1h FROM '2019-12-31T22:00:00' TO '2020-01-03T06:00:00' " + fill, context, true);
                         }
-                        // Without fill values generateFill() returns the GROUP BY unchanged.
+                        // No fill leaves the aggregate unchanged.
                         for (String fill : new String[]{"", " FILL(NONE)"}) {
                             assertOutcome(select + " SAMPLE BY 1h" + fill + " ALIGN TO CALENDAR", context, true);
                         }
@@ -853,20 +903,21 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                     for (boolean isParallelWindowJoin : new boolean[]{false, true}) {
                         context.setParallelWindowJoinEnabled(isParallelWindowJoin);
                         for (String master : masters) {
+                            final boolean isUnfusedSizeKnown = !master.contains("LEFT JOIN");
                             for (String day : days) {
                                 for (int i = 0; i < prevailing.length; i++) {
                                     assertWindowJoin("SELECT m.ts, m.s, sum(wc.x) sx FROM (" + master.formatted(day) + ") m"
-                                            + window + prevailing[i], context, results[i], "Frame forward scan on: wc", true);
+                                            + window + prevailing[i], context, results[i], "Frame forward scan on: wc", true, isUnfusedSizeKnown);
                                 }
                             }
                         }
                         // The fused GROUP BY opens a chain of joins.
                         assertWindowJoin("SELECT m.ts, m.s, sum(wc.x) sx FROM (" + masters[0].formatted(days[0]) + ") m"
-                                + " JOIN wa t ON m.ts = t.ts" + window + prevailing[0], context, results[0], "Frame forward scan on: wc", false);
+                                + " JOIN wa t ON m.ts = t.ts" + window + prevailing[0], context, results[0], "Frame forward scan on: wc", false, false);
                         // The fused GROUP BY follows the chain's first table, whose interval the slave keeps.
                         assertWindowJoin("SELECT t.ts, g.s, sum(wc.x) sx FROM wa t"
                                 + " JOIN (SELECT wa.k, sum(wa.v) s FROM wa JOIN wb ON wa.k = wb.k WHERE wb.ts IN '2023-06-01') g ON t.k = g.k"
-                                + window + prevailing[0] + " WHERE t.ts IN '2024-01-01'", context, results[0], "Interval forward scan on: wc", false);
+                                + window + prevailing[0] + " WHERE t.ts IN '2024-01-01'", context, results[0], "Interval forward scan on: wc", false, false);
                     }
                 }
             }
@@ -906,18 +957,36 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntervalFilterThroughPrunedProjectionFusesOverItsIntervals() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables(false);
+            try (SqlExecutionContextImpl context = context(engine, 4)) {
+                context.changePageFrameSizes(1, 2);
+                for (String join : JOINS) {
+                    // No consumer reads the computed column, so the projection is a selection of plain columns over the
+                    // table and the interval, shifted by the dateadd(), scans the table under the fused join.
+                    final String from = " FROM (SELECT id, d, s, dateadd('d', -1, t) ts FROM a) r" + join + "b p ON r.id = p.id"
+                            + " WHERE r.ts IN '2020-01-01'";
+                    assertOutcome("SELECT r.s, count(*) n, sum(p.d) d" + from + " ORDER BY 1", context, true);
+                    assertOutcome("SELECT count(*) n, sum(p.d) d" + from, context, true);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testIntervalFilterThroughProjectionKeepsOrdinaryResults() throws Exception {
         assertMemoryLeak(() -> {
             createTables(false);
             try (SqlExecutionContextImpl context = context(engine, 4)) {
                 context.changePageFrameSizes(1, 2);
                 for (String join : JOINS) {
-                    // The optimiser pushes the interval below dateadd() as an and_offset pseudo-function,
-                    // which only interval extraction and generateFilter() can compile.
+                    // The aggregates read the computed column, which keeps the projection over the scan, so the
+                    // fused analysis falls back to the ordinary plan under the interval pushed below dateadd().
                     String from = " FROM (SELECT id, d, s, dateadd('d', -1, t) ts FROM a) r" + join + "b p ON r.id = p.id"
                             + " WHERE r.ts IN '2020-01-01'";
-                    assertOutcome("SELECT r.s, count(*) n, sum(p.d) d" + from + " ORDER BY 1", context, false);
-                    assertOutcome("SELECT count(*) n, sum(p.d) d" + from, context, false);
+                    assertOutcome("SELECT r.s, count(*) n, sum(p.d) d, max(r.ts) m" + from + " ORDER BY 1", context, false);
+                    assertOutcome("SELECT count(*) n, sum(p.d) d, max(r.ts) m" + from, context, false);
                 }
             }
         });
@@ -925,18 +994,18 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
 
     @Test
     public void testScalarSubqueryOnOrLhsKeepsOuterOperand() throws Exception {
-        assertSubqueryOperand("SELECT id, d FROM a", "d > (SELECT sum(p.d) d" + INTERVAL_FROM + ")", "OR", false);
+        assertSubqueryOperand("SELECT id, d FROM a", "d > (SELECT sum(p.d) + count(r.ts) d" + INTERVAL_FROM + ")", "OR", false);
     }
 
     @Test
     public void testInSubqueryOnOrLhsKeepsOuterOperand() throws Exception {
         assertSubqueryOperand("SELECT id, s FROM a",
-                "s IN (SELECT s FROM (SELECT r.s, count(*) n, sum(p.d) d" + INTERVAL_FROM + ") WHERE n > 0)", "OR", false);
+                "s IN (SELECT s FROM (SELECT r.s, count(r.ts) n, sum(p.d) d" + INTERVAL_FROM + ") WHERE n > 0)", "OR", false);
     }
 
     @Test
     public void testScalarSubqueryOnAndLhsKeepsOuterOperand() throws Exception {
-        assertSubqueryOperand("SELECT id, d FROM a", "d > (SELECT sum(p.d) d" + INTERVAL_FROM + ")", "AND", false);
+        assertSubqueryOperand("SELECT id, d FROM a", "d > (SELECT sum(p.d) + count(r.ts) d" + INTERVAL_FROM + ")", "AND", false);
     }
 
     @Test
@@ -990,20 +1059,16 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                 bindVariableService.clear();
                 bindVariableService.setStr(0, "1");
                 assertOutcome("SELECT sum(r.d + $1) FROM a r JOIN b p ON r.id = p.id WHERE r.n = $1", context, true);
-                // So do undefined ones in the inputs' own WHERE clauses, whose types each input's
-                // compile infers, since the fused plan compiles the inputs in the ordinary plan's
-                // order, r first, whichever input it builds. A LEFT join's WHERE clause on p and a
-                // RIGHT join's WHERE clause on r filter the joined rows. A RIGHT join's WHERE clause
-                // on p filters p, which it preserves, so the RIGHT join keeps the ordinary plan.
+                // Binding resolves undefined variables before fusion, including LEFT post-join filters.
+                // RIGHT joins with preserved-side filters retain their ordinary build strategy.
                 for (String join : JOINS) {
                     for (String input : new String[]{"r", "p"}) {
                         bindVariableService.clear();
                         String sql = "SELECT sum(p.d) FROM a r" + join + "b p ON r.id = p.id WHERE "
                                 + input + ".t >= $1 AND " + input + ".d > $2";
-                        boolean isPostJoin = join.equals(input.equals("r") ? " right join " : " left join ");
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
                             String actualPlan = plan(factory, context);
-                            Assert.assertEquals(sql + '\n' + actualPlan, !isPostJoin && !join.equals(" right join "), actualPlan.contains("Hash Join Group By"));
+                            Assert.assertEquals(sql + '\n' + actualPlan, !join.equals(" right join ") || input.equals("r"), actualPlan.contains("Hash Join Group By"));
                         }
                     }
                 }
@@ -1174,13 +1239,16 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
     }
 
     // Checks both plans against the same rows. The fused plan must keep the interval scan of its wb input
-    // and scan the WINDOW JOIN slave as fusedSlaveScan says.
+    // and scan the WINDOW JOIN slave as fusedSlaveScan says. An ordinary SAMPLE BY over a LEFT join streams its
+    // buckets, so its master may lack the size of the fused one; one over an INNER join with an interval does not,
+    // as the join picks its build side at execution.
     private void assertWindowJoin(
             String sql,
             SqlExecutionContextImpl context,
             String expected,
             String fusedSlaveScan,
-            boolean isSizeKnown
+            boolean isFusedSizeKnown,
+            boolean isUnfusedSizeKnown
     ) throws Exception {
         for (boolean isFused : new boolean[]{true, false}) {
             context.setParallelHashJoinGroupByEnabled(isFused);
@@ -1190,7 +1258,7 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .noRandomAccess()
-                        .expectSize(isSizeKnown)
+                        .expectSize(isFused ? isFusedSizeKnown : isUnfusedSizeKnown)
                         .timestamp("ts");
                 if (isFused) {
                     assertion.withPlanContaining("Hash Join Group By", "Interval forward scan on: wb", fusedSlaveScan);

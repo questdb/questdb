@@ -11,7 +11,10 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -28,6 +31,154 @@ import org.junit.Test;
  * do this are tagged // ORDER BY-safe.
  */
 public class SampleByFillPrevTest extends AbstractCairoTest {
+
+    @Test
+    public void testNanosecondStrideOnMicrosTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE fu AS (
+                        SELECT (1_704_067_200_000_000 + x * 7 + (x / 10) * 50)::TIMESTAMP ts, (x % 2)::SYMBOL k, x v
+                        FROM long_sequence(3_000)
+                    ) TIMESTAMP(ts) PARTITION BY HOUR
+                    """);
+            final String[][] strides = {{"1n", "1U"}, {"500n", "1U"}, {"1000n", "1U"}, {"3000n", "3U"}, {"7000n", "7U"}, {"11000n", "11U"}};
+            final String[] fills = {"", " FILL(NONE)", " FILL(NULL)", " FILL(PREV)", " FILL(0)", " FILL(LINEAR)"};
+            final String[][] modifiers = {
+                    {"", ""},
+                    {" FROM '2024-01-01'", ""},
+                    {"", " ALIGN TO CALENDAR WITH OFFSET '00:15'"},
+                    {"", " ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'"}
+            };
+            for (String[] stride : strides) {
+                for (String fill : fills) {
+                    for (String[] modifier : modifiers) {
+                        final String tail = modifier[0] + fill + modifier[1];
+                        final String keyless = "SELECT ts, avg(v), sum(v), count() FROM fu SAMPLE BY $stride" + tail;
+                        assertSqlCursors(keyless.replace("$stride", stride[1]), keyless.replace("$stride", stride[0]));
+                        final String keyed = "SELECT ts, k, avg(v), sum(v), count() FROM fu SAMPLE BY $stride" + tail + " ORDER BY ts, k";
+                        assertSqlCursors(keyed.replace("$stride", stride[1]), keyed.replace("$stride", stride[0]));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNanosecondStrideOnNanosTableFills() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE fn (ts TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO fn VALUES ('1970-01-01T00:00:00.000000000Z', 1), ('1970-01-01T00:00:00.000005000Z', 2)");
+            assertQuery("SELECT ts, sum(v) s FROM fn SAMPLE BY 2500n FILL(NULL)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\ts
+                            1970-01-01T00:00:00.000000000Z\t1
+                            1970-01-01T00:00:00.000002500Z\tnull
+                            1970-01-01T00:00:00.000005000Z\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testUnevenNanosecondStrideOnMicrosTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE fu AS (SELECT (x - 1)::TIMESTAMP ts, (x % 2)::SYMBOL k, x v FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            // 2500n puts the buckets at 0, 2500, 5000 and 7500 nanoseconds, or 0, 2, 5 and 7 whole microseconds.
+            assertQuery("SELECT ts, count() c FROM fu SAMPLE BY 2500n")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tc
+                            1970-01-01T00:00:00.000000Z\t3
+                            1970-01-01T00:00:00.000002Z\t2
+                            1970-01-01T00:00:00.000005Z\t3
+                            1970-01-01T00:00:00.000007Z\t2
+                            """);
+            assertQuery("SELECT ts, count() c FROM fu SAMPLE BY 2500n FILL(NONE)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tc
+                            1970-01-01T00:00:00.000000Z\t3
+                            1970-01-01T00:00:00.000002Z\t2
+                            1970-01-01T00:00:00.000005Z\t3
+                            1970-01-01T00:00:00.000007Z\t2
+                            """);
+            // 1500n puts the buckets at 0, 1500, 3000, 4500, 6000, 7500 and 9000 nanoseconds, or 0, 1, 3, 4, 6, 7 and 9
+            // whole microseconds. They hold the microseconds 0-1, 2, 3-4, 5, 6-7, 8 and 9.
+            assertQuery("SELECT ts, count() c FROM fu SAMPLE BY 1500n")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tc
+                            1970-01-01T00:00:00.000000Z\t2
+                            1970-01-01T00:00:00.000001Z\t1
+                            1970-01-01T00:00:00.000003Z\t2
+                            1970-01-01T00:00:00.000004Z\t1
+                            1970-01-01T00:00:00.000006Z\t2
+                            1970-01-01T00:00:00.000007Z\t1
+                            1970-01-01T00:00:00.000009Z\t1
+                            """);
+            // A sub-query that designates the timestamp, and a FROM-TO range, bucket the rows as the table does.
+            for (String query : new String[]{
+                    "SELECT ts, count() c FROM (SELECT * FROM fu) SAMPLE BY 2500n",
+                    "SELECT ts, count() c FROM (SELECT * FROM fu) SAMPLE BY 2500n FILL(NONE)",
+                    "SELECT ts, count() c FROM (SELECT * FROM fu) SAMPLE BY 2500n FROM '1970-01-01' TO '1970-01-02'"
+            }) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tc
+                                1970-01-01T00:00:00.000000Z\t3
+                                1970-01-01T00:00:00.000002Z\t2
+                                1970-01-01T00:00:00.000005Z\t3
+                                1970-01-01T00:00:00.000007Z\t2
+                                """);
+            }
+            for (String mode : new String[]{" FILL(NULL)", " FILL(PREV)", " FILL(0)", " FILL(LINEAR)", " ALIGN TO FIRST OBSERVATION"}) {
+                assertSqlCursors("SELECT ts, avg(v) a FROM fu SAMPLE BY 1U" + mode, "SELECT ts, avg(v) a FROM fu SAMPLE BY 1000n" + mode);
+                assertSqlCursors("SELECT ts, k, avg(v) a FROM fu SAMPLE BY 2U" + mode, "SELECT ts, k, avg(v) a FROM fu SAMPLE BY 2000n" + mode);
+            }
+            final String message = "SAMPLE BY does not support this stride on a microsecond timestamp, use a whole number of microseconds";
+            for (String stride : new String[]{"3n", "999n", "1001n", "1500n", "1999n", "2001n", "2500n", "7999n"}) {
+                for (String mode : new String[]{" FILL(NULL)", " FILL(PREV)", " FILL(0)", " FILL(LINEAR)", " ALIGN TO FIRST OBSERVATION", " FILL(NULL) ALIGN TO FIRST OBSERVATION"}) {
+                    final String keyless = "SELECT ts, count() c FROM fu SAMPLE BY " + stride + mode;
+                    assertExceptionNoLeakCheck(keyless, keyless.indexOf(stride), message);
+                    final String keyed = "SELECT ts, k, count() c FROM fu SAMPLE BY " + stride + mode;
+                    assertExceptionNoLeakCheck(keyed, keyed.indexOf(stride), message);
+                    final String subquery = "SELECT ts, count() c FROM (SELECT * FROM fu) SAMPLE BY " + stride + mode;
+                    assertExceptionNoLeakCheck(subquery, subquery.indexOf(stride), message);
+                }
+            }
+            assertSqlCursors("SELECT ts, avg(v) a FROM fu SAMPLE BY 2U FILL(LINEAR)", "SELECT ts, avg(v) a FROM fu SAMPLE BY (1999 + 1) n FILL(LINEAR)");
+            execute("CREATE TABLE fn AS (SELECT (x * 1500)::TIMESTAMP_NS ts, x v FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            for (String mode : new String[]{" FILL(NULL)", " FILL(LINEAR)", " ALIGN TO FIRST OBSERVATION"}) {
+                assertSqlCursors("SELECT ts, avg(v) a FROM fn SAMPLE BY 1500n", "SELECT ts, avg(v) a FROM fn SAMPLE BY 1500n" + mode);
+            }
+            final String expressionStride = "SELECT ts, count() c FROM fu SAMPLE BY (1499 + 1) n FILL(LINEAR)";
+            assertExceptionNoLeakCheck(expressionStride, expressionStride.indexOf("+"), message);
+            bindVariableService.setTimestamp(0, 1);
+            for (String stride : new String[]{"999n", "1500n"}) {
+                for (String from : new String[]{"$1", "now"}) {
+                    final String runtimeFrom = "SELECT ts, count() c FROM fu SAMPLE BY " + stride + " FROM " + from;
+                    assertExceptionNoLeakCheck(runtimeFrom, runtimeFrom.indexOf(stride), message);
+                }
+            }
+            // The table still works after the errors.
+            assertQuery("SELECT count() c FROM fu")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("c\n10\n");
+        });
+    }
 
     @Test
     public void testFillPrevAcceptPrevToSelfPrev() throws Exception {
@@ -147,23 +298,23 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
             assertQuery("SELECT avg(val) * 2 AS v, ts AS avg, timestamp_floor_utc('2h', ets, null, '00:00', null) AS avg1 FROM t SAMPLE BY 1h FILL(PREV) ORDER BY v")
                     .noLeakCheck()
                     .returns("""
-                            v\tavg1\tavg11
+                            v\tavg\tavg1
+                            null\t2024-01-01T00:00:00.000000Z\t2024-01-01T02:00:00.000000Z
+                            null\t2024-01-01T01:00:00.000000Z\t2024-01-01T02:00:00.000000Z
+                            null\t2024-01-01T02:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T04:00:00.000000Z
                             4.0\t2024-01-01T01:00:00.000000Z\t2024-01-01T04:00:00.000000Z
                             4.0\t2024-01-01T02:00:00.000000Z\t2024-01-01T04:00:00.000000Z
                             4.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T04:00:00.000000Z
                             7.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
-                            null\t2024-01-01T00:00:00.000000Z\t2024-01-01T02:00:00.000000Z
-                            null\t2024-01-01T01:00:00.000000Z\t2024-01-01T02:00:00.000000Z
-                            null\t2024-01-01T02:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             """);
         });
     }
 
     @Test
     public void testFillPrevBucketWhenLastTimestampAliasedAsTimestamp() throws Exception {
-        // last(ts) AS ts takes the timestamp's name, so generateFill must fill by the recorded
-        // bucket and not by the TIMESTAMP column that merely carries the name ts (#7838).
+        // last(ts) AS ts takes the timestamp's name; the fill must key on the bucket the
+        // FillPlan records, not on the TIMESTAMP column that merely carries the name ts (#7838).
         assertMemoryLeak(() -> {
             SampleByFillNullValueTest.createBucketAliasTable();
             assertQuery("SELECT last(ts) AS ts, avg(val) AS v FROM t SAMPLE BY 1h FILL(PREV)")
@@ -181,10 +332,9 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
 
     @Test
     public void testFillPrevBucketWhenTimestampNamedLikeAggregate() throws Exception {
-        // The designated timestamp is named max, so max(v) carries the same token and
-        // rewriteSampleBy puts its bucket on the explicit GROUP BY list. The aggregate
-        // column surfaces as max1 because of the pre-existing alias de-duplication; the
-        // test pins the filled gap row, not that name.
+        // The designated timestamp is named max, so max(v) carries the same token. The
+        // aggregate column surfaces as max1 through alias de-duplication; the test pins
+        // the filled gap row, not that name.
         assertMemoryLeak(() -> {
             SampleByFillNullValueTest.createTimestampNamedMaxTable();
             assertQuery("SELECT max, max(v) FROM m SAMPLE BY 1h FILL(PREV)")
@@ -763,16 +913,16 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns("""
                             ts\tsym\tfirst
-                            2024-01-01T00:00:00.000000Z\tA\t12.34
                             2024-01-01T00:00:00.000000Z\tB\t99.99
-                            2024-01-01T01:00:00.000000Z\tA\t12.34
+                            2024-01-01T00:00:00.000000Z\tA\t12.34
                             2024-01-01T01:00:00.000000Z\tB\t99.99
+                            2024-01-01T01:00:00.000000Z\tA\t12.34
                             2024-01-01T02:00:00.000000Z\tA\t
                             2024-01-01T02:00:00.000000Z\tB\t99.99
-                            2024-01-01T03:00:00.000000Z\tA\t
                             2024-01-01T03:00:00.000000Z\tB\t99.99
-                            2024-01-01T04:00:00.000000Z\tA\t56.78
+                            2024-01-01T03:00:00.000000Z\tA\t
                             2024-01-01T04:00:00.000000Z\tB\t11.11
+                            2024-01-01T04:00:00.000000Z\tA\t56.78
                             """);
         });
     }
@@ -795,12 +945,12 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns("""
                             ts\tsym\tfirst
-                            2024-01-01T00:00:00.000000Z\tA\t1234567890.123456789
                             2024-01-01T00:00:00.000000Z\tB\t0.000000001
-                            2024-01-01T01:00:00.000000Z\tA\t1234567890.123456789
+                            2024-01-01T00:00:00.000000Z\tA\t1234567890.123456789
                             2024-01-01T01:00:00.000000Z\tB\t0.000000001
-                            2024-01-01T02:00:00.000000Z\tA\t1234567890.123456789
+                            2024-01-01T01:00:00.000000Z\tA\t1234567890.123456789
                             2024-01-01T02:00:00.000000Z\tB\t0.000000001
+                            2024-01-01T02:00:00.000000Z\tA\t1234567890.123456789
                             2024-01-01T03:00:00.000000Z\tA\t9876543210.987654321
                             2024-01-01T03:00:00.000000Z\tB\t0.000000001
                             """);
@@ -1024,10 +1174,9 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
             // At 01:00: London gap -> prev = gcpuuz, Paris gap -> prev = u09tvw
             // At 02:00: London data = gcpvn0, Paris gap -> prev = u09tvw
             assertQuery("SELECT ts, city, first(g) FROM geo_weather " +
-                    "SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR")
+                    "SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR ORDER BY ts, city")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .noRandomAccess()
                     .returns("""
                             ts\tcity\tfirst
                             2024-01-01T00:00:00.000000Z\tLondon\tgcpuuz
@@ -1266,24 +1415,20 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
 
     @Test
     public void testFillPrevKeyedBucketKeyRenamedByAggregateAlias() throws Exception {
-        // The emitted avg(val) aggregate claims the alias avg first, so the group-by model
-        // renames the bucket key to avg1. The column surfaces as avg1 instead of avg: that
-        // naming comes from the pre-existing key rename, not from fill, and this test does
-        // not endorse it.
         assertMemoryLeak(() -> {
             SampleByFillNullValueTest.createBucketAliasTable();
             assertQuery("SELECT k, avg(val) * 2 AS v, ts AS avg FROM t SAMPLE BY 1h FILL(PREV) ORDER BY k, v")
                     .noLeakCheck()
                     .returns("""
-                            k\tv\tavg1
+                            k\tv\tavg
                             a\t2.0\t2024-01-01T00:00:00.000000Z
                             a\t2.0\t2024-01-01T01:00:00.000000Z
                             a\t2.0\t2024-01-01T02:00:00.000000Z
                             a\t6.0\t2024-01-01T03:00:00.000000Z
+                            b\tnull\t2024-01-01T00:00:00.000000Z
                             b\t4.0\t2024-01-01T01:00:00.000000Z
                             b\t4.0\t2024-01-01T02:00:00.000000Z
                             b\t8.0\t2024-01-01T03:00:00.000000Z
-                            b\tnull\t2024-01-01T00:00:00.000000Z
                             """);
         });
     }
@@ -1475,6 +1620,200 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFillPrevKeyedPercentileNoPrevYet() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, d DOUBLE, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('A', 1.0, 1, '2024-01-01T00:10:00.000000Z'),
+                    ('B', 2.0, 2, '2024-01-01T01:10:00.000000Z'),
+                    ('A', 3.0, 3, '2024-01-01T02:10:00.000000Z')
+                    """);
+            final String sql = """
+                    SELECT ts, k, approx_percentile(d, 0.5) pd, approx_percentile(d, 0.5, 3) pp, approx_percentile(l, 0.5, 3) pl
+                    FROM %s SAMPLE BY 1h %s ORDER BY ts, k""";
+            final String expected = """
+                    ts\tk\tpd\tpp\tpl
+                    2024-01-01T00:%1$s:00.000000Z\tA\t1.0\t1.0\t1.0
+                    2024-01-01T00:%1$s:00.000000Z\tB\tnull\tnull\tnull
+                    2024-01-01T01:%1$s:00.000000Z\tA\t1.0\t1.0\t1.0
+                    2024-01-01T01:%1$s:00.000000Z\tB\t2.0\t2.0\t2.0
+                    2024-01-01T02:%1$s:00.000000Z\tA\t3.0\t3.0\t3.0
+                    2024-01-01T02:%1$s:00.000000Z\tB\t2.0\t2.0\t2.0
+                    """;
+            assertQuery(String.format(sql, "(SELECT * FROM t WHERE d > 0)", "FILL(PREV)"))
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns(String.format(expected, "00"));
+            assertQuery(String.format(sql, "t", "FILL(PREV) ALIGN TO FIRST OBSERVATION"))
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns(String.format(expected, "10"));
+        });
+    }
+
+    @Test
+    public void testFillPrevKeyedPooledStringAggregates() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, s STRING, vc VARCHAR, sy SYMBOL, d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('A', 'A1', 'A1', 'A1', 1.0, '2024-01-01T00:10:00.000000Z'),
+                    ('B', 'B1', 'B1', 'B1', 2.0, '2024-01-01T01:10:00.000000Z'),
+                    ('B', 'B2', 'B2', 'B2', 3.0, '2024-01-01T02:10:00.000000Z'),
+                    ('A', 'A2', 'A2', 'A2', 4.0, '2024-01-01T03:10:00.000000Z'),
+                    ('A', 'A3', 'A3', 'A3', 5.0, '2024-01-01T03:20:00.000000Z')
+                    """);
+            final String sql = """
+                    SELECT ts, k, string_agg(s, ',') sa, string_agg(vc, ',') va, string_distinct_agg(s, ',') sd,
+                    string_distinct_agg(vc, ',') vd, string_distinct_agg(sy, ',') yd, count_distinct(s) cs, count_distinct(vc) cv
+                    FROM %s SAMPLE BY 1h %s ORDER BY ts, k""";
+            final String expected = """
+                    ts\tk\tsa\tva\tsd\tvd\tyd\tcs\tcv
+                    2024-01-01T00:%1$s:00.000000Z\tA\tA1\tA1\tA1\tA1\tA1\t1\t1
+                    2024-01-01T00:%1$s:00.000000Z\tB\t\t\t\t\t\tnull\tnull
+                    2024-01-01T01:%1$s:00.000000Z\tA\tA1\tA1\tA1\tA1\tA1\t1\t1
+                    2024-01-01T01:%1$s:00.000000Z\tB\tB1\tB1\tB1\tB1\tB1\t1\t1
+                    2024-01-01T02:%1$s:00.000000Z\tA\tA1\tA1\tA1\tA1\tA1\t1\t1
+                    2024-01-01T02:%1$s:00.000000Z\tB\tB2\tB2\tB2\tB2\tB2\t1\t1
+                    2024-01-01T03:%1$s:00.000000Z\tA\tA2,A3\tA2,A3\tA2,A3\tA2,A3\tA2,A3\t2\t2
+                    2024-01-01T03:%1$s:00.000000Z\tB\tB2\tB2\tB2\tB2\tB2\t1\t1
+                    """;
+            assertQuery(String.format(sql, "(SELECT * FROM t WHERE d > 0)", "FROM '2024-01-01' TO '2024-01-01T04:00:00.000000Z' FILL(PREV)"))
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns(String.format(expected, "00"));
+            assertQuery(String.format(sql, "(SELECT * FROM t WHERE d > 0)", "FILL(PREV)"))
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns(String.format(expected, "00"));
+            assertQuery(String.format(sql, "t", "FILL(PREV) ALIGN TO FIRST OBSERVATION"))
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns(String.format(expected, "10"));
+            assertQuery("""
+                    SELECT ts, k, string_agg(s, ',') sa, string_distinct_agg(vc, ',') vd, sum(d) sm
+                    FROM (SELECT * FROM t WHERE d > 0) SAMPLE BY 1h FILL(PREV, PREV, NULL) ORDER BY ts, k""")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tk\tsa\tvd\tsm
+                            2024-01-01T00:00:00.000000Z\tA\tA1\tA1\t1.0
+                            2024-01-01T00:00:00.000000Z\tB\t\t\tnull
+                            2024-01-01T01:00:00.000000Z\tA\tA1\tA1\tnull
+                            2024-01-01T01:00:00.000000Z\tB\tB1\tB1\t2.0
+                            2024-01-01T02:00:00.000000Z\tA\tA1\tA1\tnull
+                            2024-01-01T02:00:00.000000Z\tB\tB2\tB2\t3.0
+                            2024-01-01T03:00:00.000000Z\tA\tA2,A3\tA2,A3\t9.0
+                            2024-01-01T03:00:00.000000Z\tB\tB2\tB2\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testFillPrevKeyedPooledStringAggregatesReuseKeyState() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, s STRING, vc VARCHAR, sy SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // 20 keys, each with a row in every one of 1_000 hourly buckets
+            execute("INSERT INTO t SELECT 'k' || (x % 20), NULL, NULL, NULL, (x * 180_000_000)::TIMESTAMP FROM long_sequence(20_000)");
+            final String sql = """
+                    SELECT ts, k, string_agg(s, ',') sa, string_agg(vc, ',') va, string_distinct_agg(s, ',') sd,
+                    string_distinct_agg(vc, ',') vd, string_distinct_agg(sy, ',') yd, count_distinct(s) cs, count_distinct(vc) cv
+                    FROM t SAMPLE BY 1h FILL(PREV) ALIGN TO FIRST OBSERVATION""";
+            try (TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+                long minSinkMemGrowth = Long.MAX_VALUE;
+                long minAllocatedBytes = Long.MAX_VALUE;
+                for (int round = 0; round < 2; round++) {
+                    try (RecordCursorFactory factory = select(sql)) {
+                        final long sinkMemBefore = sinkMemUsed();
+                        final long allocatedBefore = scope.getBean().getCurrentThreadAllocatedBytes();
+                        long rowCount = 0;
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                                rowCount++;
+                            }
+                            minSinkMemGrowth = Math.min(minSinkMemGrowth, sinkMemUsed() - sinkMemBefore);
+                        }
+                        minAllocatedBytes = Math.min(minAllocatedBytes, scope.getBean().getCurrentThreadAllocatedBytes() - allocatedBefore);
+                        Assert.assertEquals(20_000, rowCount);
+                    }
+                }
+                Assert.assertTrue("native sink memory grew by " + minSinkMemGrowth + " bytes", minSinkMemGrowth < 1_048_576);
+                Assert.assertTrue("Java heap allocations: " + minAllocatedBytes + " bytes", minAllocatedBytes < 1_048_576);
+            }
+        });
+    }
+
+    @Test
+    public void testFillPrevKeyedStringAggregatesCursorMatchesGroupBy() throws Exception {
+        // Key a has no row in the 06:00 bucket, where key c has c5
+        assertMemoryLeak(() -> {
+            for (String type : new String[]{"VARCHAR", "STRING"}) {
+                execute("DROP TABLE IF EXISTS n");
+                execute("CREATE TABLE n (ts TIMESTAMP, sym SYMBOL, s " + type + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO n VALUES
+                        ('2024-01-01T02:00:00.000000Z', 'a', 'a1'),
+                        ('2024-01-01T02:10:00.000000Z', 'c', 'c3'),
+                        ('2024-01-01T04:30:00.000000Z', 'a', 'a4'),
+                        ('2024-01-01T06:30:00.000000Z', 'c', 'c5')
+                        """);
+                final String select = "SELECT ts, sym, %s(s, ',') sa, first(s) fs FROM n SAMPLE BY 1h FILL(PREV)";
+                for (String function : new String[]{"string_agg", "string_distinct_agg"}) {
+                    final String groupBy = select.formatted(function) + " ORDER BY ts, sym";
+                    final String cursor = select.formatted(function) + " ALIGN TO FIRST OBSERVATION ORDER BY ts, sym";
+                    assertQuery(cursor)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tsym\tsa\tfs
+                                    2024-01-01T02:00:00.000000Z\ta\ta1\ta1
+                                    2024-01-01T02:00:00.000000Z\tc\tc3\tc3
+                                    2024-01-01T03:00:00.000000Z\ta\ta1\ta1
+                                    2024-01-01T03:00:00.000000Z\tc\tc3\tc3
+                                    2024-01-01T04:00:00.000000Z\ta\ta4\ta4
+                                    2024-01-01T04:00:00.000000Z\tc\tc3\tc3
+                                    2024-01-01T05:00:00.000000Z\ta\ta4\ta4
+                                    2024-01-01T05:00:00.000000Z\tc\tc3\tc3
+                                    2024-01-01T06:00:00.000000Z\ta\ta4\ta4
+                                    2024-01-01T06:00:00.000000Z\tc\tc5\tc5
+                                    """);
+                    assertSqlCursors(groupBy, cursor);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFillPrevLinearResetsArgumentsEveryBucket() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1.0, '2024-01-01T00:00:00.000000Z'), (2.0, '2024-01-01T00:10:00.000000Z'),
+                    (3.0, '2024-01-01T01:00:00.000000Z'), (4.0, '2024-01-01T01:10:00.000000Z'),
+                    (5.0, '2024-01-01T03:00:00.000000Z'), (6.0, '2024-01-01T03:10:00.000000Z'),
+                    (7.0, '2024-01-01T04:00:00.000000Z'), (8.0, '2024-01-01T04:10:00.000000Z')
+                    """);
+            final String sa = "1970-01-01T00:00:00.000000Z,1970-01-01T00:00:00.000001Z";
+            assertQuery("""
+                    SELECT ts, first(timestamp_sequence(0, 1)) f, string_agg(timestamp_sequence(0, 1)::varchar, ',') sa, avg(v) a
+                    FROM (SELECT * FROM t WHERE v > 0) SAMPLE BY 1h FILL(PREV, PREV, LINEAR)
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("fill: value\n")
+                    .returns("ts\tf\tsa\ta\n"
+                            + "2024-01-01T00:00:00.000000Z\t1970-01-01T00:00:00.000000Z\t" + sa + "\t1.5\n"
+                            + "2024-01-01T01:00:00.000000Z\t1970-01-01T00:00:00.000000Z\t" + sa + "\t3.5\n"
+                            + "2024-01-01T02:00:00.000000Z\t1970-01-01T00:00:00.000000Z\t" + sa + "\t4.5\n"
+                            + "2024-01-01T03:00:00.000000Z\t1970-01-01T00:00:00.000000Z\t" + sa + "\t5.5\n"
+                            + "2024-01-01T04:00:00.000000Z\t1970-01-01T00:00:00.000000Z\t" + sa + "\t7.5\n");
+        });
+    }
+
+    @Test
     public void testFillPrevLong() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1622,16 +1961,13 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             Sample By Fill
                               stride: '1h'
                               fill: mixed
-                                Encode sort light
+                                Async Stream Group By workers: 1
                                   keys: [ts]
-                                    Async Group By workers: 1
-                                      keys: [ts]
-                                      keyFunctions: [timestamp_floor_utc('1h',ts)]
-                                      values: [sum(val),first(sym)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [sum(val),first(sym)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
         });
     }
@@ -1648,10 +1984,9 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                     "('K1', 3.0, 'C', '2024-01-01T02:00:00.000000Z')");
             // At 01:00: K1 gap -> sum=prev(1.0), sym=null; K2 gap -> sum=prev(2.0), sym=null
             // At 02:00: K1 data -> sum=3.0, sym=C; K2 gap -> sum=prev(2.0), sym=null
-            assertQuery("SELECT ts, key, sum(val), first(sym) FROM x SAMPLE BY 1h FILL(PREV, NULL) ALIGN TO CALENDAR")
+            assertQuery("SELECT ts, key, sum(val), first(sym) FROM x SAMPLE BY 1h FILL(PREV, NULL) ALIGN TO CALENDAR ORDER BY ts, key")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .noRandomAccess()
                     .returns("""
                             ts\tkey\tsum\tfirst
                             2024-01-01T00:00:00.000000Z\tK1\t1.0\tA
@@ -1743,6 +2078,127 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFillPrevNonKeyedPooledStringAggregates() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL, s STRING, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('a', 'a1', 'a1', '2024-01-01T02:00:00.000000Z'),
+                    ('c', 'c3', 'c3', '2024-01-01T02:10:00.000000Z'),
+                    ('a', 'a4', 'a4', '2024-01-01T04:30:00.000000Z'),
+                    ('c', 'c5', 'c5', '2024-01-01T06:30:00.000000Z')
+                    """);
+            final String select = """
+                    SELECT ts, string_agg(s, ',') sa, string_agg(vc, ',') va, string_distinct_agg(s, ',') sd,
+                    string_distinct_agg(vc, ',') vd, count() c FROM""";
+            final String sampleBy = " SAMPLE BY 1h FILL(PREV, PREV, PREV, PREV, 0)";
+            final String groupBy = select + " t WHERE sym = 'a'" + sampleBy;
+            final String cursor = select + " (SELECT * FROM t WHERE sym = 'a')" + sampleBy;
+            final String expected = """
+                    ts\tsa\tva\tsd\tvd\tc
+                    2024-01-01T02:00:00.000000Z\ta1\ta1\ta1\ta1\t1
+                    2024-01-01T03:00:00.000000Z\ta1\ta1\ta1\ta1\t0
+                    2024-01-01T04:00:00.000000Z\ta4\ta4\ta4\ta4\t1
+                    """;
+            assertQuery(groupBy)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanNotContaining("Sample By\n")
+                    .returns(expected);
+            assertQuery(cursor)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("Sample By\n")
+                    .returns(expected);
+            assertSqlCursors(groupBy, cursor);
+            assertQuery(select + " t SAMPLE BY 1h FILL(PREV, PREV, PREV, PREV, 0) ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("Sample By\n")
+                    .returns("""
+                            ts\tsa\tva\tsd\tvd\tc
+                            2024-01-01T02:00:00.000000Z\ta1,c3\ta1,c3\ta1,c3\ta1,c3\t2
+                            2024-01-01T03:00:00.000000Z\ta1,c3\ta1,c3\ta1,c3\ta1,c3\t0
+                            2024-01-01T04:00:00.000000Z\ta4\ta4\ta4\ta4\t1
+                            2024-01-01T05:00:00.000000Z\ta4\ta4\ta4\ta4\t0
+                            2024-01-01T06:00:00.000000Z\tc5\tc5\tc5\tc5\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testFillPrevNonKeyedPooledStringAggregatesWithLinear() throws Exception {
+        // With a LINEAR column, the cursor aggregates the bucket after a gap while the gap still reads the bucket before it
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL, s STRING, vc VARCHAR, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('a', 'a1', 'a1', 10.0, '2024-01-01T02:00:00.000000Z'),
+                    ('c', 'c3', 'c3', 20.0, '2024-01-01T02:10:00.000000Z'),
+                    ('a', 'a4', 'a4', 10.0, '2024-01-01T04:30:00.000000Z'),
+                    ('c', 'c5', 'c5', 50.0, '2024-01-01T06:30:00.000000Z'),
+                    ('e', 'e9', 'e9', 80.0, '2024-01-01T09:10:00.000000Z'),
+                    ('f', 'f10', 'f10', 100.0, '2024-01-01T10:05:00.000000Z'),
+                    ('g', 'g12', 'g12', 120.0, '2024-01-01T12:20:00.000000Z')
+                    """);
+            final String columns = "ts, sa, va, sd, vd, yd, cs, cv, fv";
+            final String select = """
+                    SELECT ts, string_agg(s, ',') sa, string_agg(vc, ',') va, string_distinct_agg(s, ',') sd, string_distinct_agg(vc, ',') vd,
+                    string_distinct_agg(sym, ',') yd, count_distinct(s) cs, count_distinct(vc) cv, first(vc) fv, sum(v) sm
+                    FROM (SELECT * FROM t WHERE v > 0) SAMPLE BY 1h""";
+            final String fillLinear = " FILL(PREV, PREV, PREV, PREV, PREV, PREV, PREV, PREV, LINEAR)";
+            assertQuery(select + fillLinear)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("fill: value\n")
+                    .returns("""
+                            ts\tsa\tva\tsd\tvd\tyd\tcs\tcv\tfv\tsm
+                            2024-01-01T02:00:00.000000Z\ta1,c3\ta1,c3\ta1,c3\ta1,c3\ta,c\t2\t2\ta1\t30.0
+                            2024-01-01T03:00:00.000000Z\ta1,c3\ta1,c3\ta1,c3\ta1,c3\ta,c\t2\t2\ta1\t20.0
+                            2024-01-01T04:00:00.000000Z\ta4\ta4\ta4\ta4\ta\t1\t1\ta4\t10.0
+                            2024-01-01T05:00:00.000000Z\ta4\ta4\ta4\ta4\ta\t1\t1\ta4\t30.0
+                            2024-01-01T06:00:00.000000Z\tc5\tc5\tc5\tc5\tc\t1\t1\tc5\t50.0
+                            2024-01-01T07:00:00.000000Z\tc5\tc5\tc5\tc5\tc\t1\t1\tc5\t60.0
+                            2024-01-01T08:00:00.000000Z\tc5\tc5\tc5\tc5\tc\t1\t1\tc5\t70.0
+                            2024-01-01T09:00:00.000000Z\te9\te9\te9\te9\te\t1\t1\te9\t80.0
+                            2024-01-01T10:00:00.000000Z\tf10\tf10\tf10\tf10\tf\t1\t1\tf10\t100.0
+                            2024-01-01T11:00:00.000000Z\tf10\tf10\tf10\tf10\tf\t1\t1\tf10\t110.0
+                            2024-01-01T12:00:00.000000Z\tg12\tg12\tg12\tg12\tg\t1\t1\tg12\t120.0
+                            """);
+            assertSqlCursors(
+                    "SELECT " + columns + " FROM (" + select + " FILL(PREV))",
+                    "SELECT " + columns + " FROM (" + select + fillLinear + ")"
+            );
+            final String range = " FROM '2024-01-01T01:00:00.000000Z' TO '2024-01-01T14:00:00.000000Z'";
+            assertQuery(select + range + fillLinear)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("fill: value\n")
+                    .returns("""
+                            ts\tsa\tva\tsd\tvd\tyd\tcs\tcv\tfv\tsm
+                            2024-01-01T01:00:00.000000Z\t\t\t\t\t\tnull\tnull\t\tnull
+                            2024-01-01T02:00:00.000000Z\ta1,c3\ta1,c3\ta1,c3\ta1,c3\ta,c\t2\t2\ta1\t30.0
+                            2024-01-01T03:00:00.000000Z\ta1,c3\ta1,c3\ta1,c3\ta1,c3\ta,c\t2\t2\ta1\t20.0
+                            2024-01-01T04:00:00.000000Z\ta4\ta4\ta4\ta4\ta\t1\t1\ta4\t10.0
+                            2024-01-01T05:00:00.000000Z\ta4\ta4\ta4\ta4\ta\t1\t1\ta4\t30.0
+                            2024-01-01T06:00:00.000000Z\tc5\tc5\tc5\tc5\tc\t1\t1\tc5\t50.0
+                            2024-01-01T07:00:00.000000Z\tc5\tc5\tc5\tc5\tc\t1\t1\tc5\t60.0
+                            2024-01-01T08:00:00.000000Z\tc5\tc5\tc5\tc5\tc\t1\t1\tc5\t70.0
+                            2024-01-01T09:00:00.000000Z\te9\te9\te9\te9\te\t1\t1\te9\t80.0
+                            2024-01-01T10:00:00.000000Z\tf10\tf10\tf10\tf10\tf\t1\t1\tf10\t100.0
+                            2024-01-01T11:00:00.000000Z\tf10\tf10\tf10\tf10\tf\t1\t1\tf10\t110.0
+                            2024-01-01T12:00:00.000000Z\tg12\tg12\tg12\tg12\tg\t1\t1\tg12\t120.0
+                            2024-01-01T13:00:00.000000Z\tg12\tg12\tg12\tg12\tg\t1\t1\tg12\t120.0
+                            """);
+        });
+    }
+
+    @Test
     public void testFillPrevNumericWithTimezone() throws Exception {
         assertMemoryLeak(() -> {
             // Numeric PREV with timezone stays on fast path.
@@ -1765,16 +2221,14 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
             assertQuery("SELECT sum(val), ts FROM x SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By Fill
-                              stride: '1h'
-                              fill: prev
-                                Encode sort light
-                                  keys: [ts]
-                                    Async Group By workers: 1
+                            SelectedRecord
+                                Sample By Fill
+                                  stride: '1h'
+                                  fill: prev
+                                    Async Stream Group By workers: 1
                                       keys: [ts]
                                       keyFunctions: [timestamp_floor_utc('1h',ts,null,'00:00','Europe/Berlin')]
                                       values: [sum(val)]
-                                      filter: null
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: x
@@ -1796,10 +2250,9 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
             // At 01:00 gap: both keys emit fill rows with m=k (not null).
             // At 02:00 gap for key=2: m=2 (mirrors the key value).
             assertQuery("SELECT ts, k, sum(val) AS s, last(mirror) AS m " +
-                    "FROM x SAMPLE BY 1h FILL(PREV, PREV(k)) ALIGN TO CALENDAR")
+                    "FROM x SAMPLE BY 1h FILL(PREV, PREV(k)) ALIGN TO CALENDAR ORDER BY ts, k")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .noRandomAccess()
                     .returns("""
                             ts\tk\ts\tm
                             2024-01-01T00:00:00.000000Z\t1\t10.0\t100
@@ -1903,7 +2356,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
             // Two distinct keys, with a data gap between 00:00 and 04:00 so
             // the intermediate buckets must carry forward key + a+b via
             // FILL(PREV). The outer expression `a + b` over the inner
-            // SAMPLE BY triggers propagateTopDownColumns0 in SqlOptimiser,
+            // SAMPLE BY triggers ColumnPruning in SqlOptimiser,
             // reordering the inner model's columns. Pre-fix: the bare
             // FILL(PREV) branch called isKeyColumn(factoryIdx, bottomUpCols,
             // timestampIndex) with a factory-indexed `i` against a
@@ -1918,10 +2371,9 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                         ('2024-01-01T04:00:00.000000Z', 'B', 6.0, 60.0)""");
             assertQuery("""
                     SELECT a + b, k FROM (
-                        SELECT k, sum(x) a, sum(y) b FROM t SAMPLE BY 1h FILL(PREV)
-                    )""")
+                        SELECT k, sum(x) a, sum(y) b, ts FROM t SAMPLE BY 1h FILL(PREV)
+                    ) ORDER BY ts, k""")
                     .noLeakCheck()
-                    .noRandomAccess()
                     .returns("""
                             column\tk
                             11.0\tA
@@ -2025,7 +2477,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
     public void testFillPrevRejectNoArg() throws Exception {
         assertMemoryLeak(() -> {
             // FILL(PREV()) -- zero-argument function call. The PREV grammar
-            // rule in SqlCodeGenerator.generateFill rejects this at codegen
+            // rule in SampleByFactoryGenerator.generateFill rejects this at codegen
             // time with "PREV argument must be a single column name" thrown
             // at the PREV token's position (43 = sql.indexOf("PREV(")). This
             // pins both the exact wording and the token position so a future
@@ -2319,11 +2771,10 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                     "('K1', 'A', '2024-01-01T00:00:00.000000Z')," +
                     "('K2', 'B', '2024-01-01T00:00:00.000000Z')," +
                     "('K1', 'C', '2024-01-01T02:00:00.000000Z')");
-            final String query = "SELECT ts, key, first(sym) FROM x SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR";
+            final String query = "SELECT ts, key, first(sym) FROM x SAMPLE BY 1h FILL(PREV) ALIGN TO CALENDAR ORDER BY ts, key";
             assertQuery(query)
                     .noLeakCheck()
                     .timestamp("ts")
-                    .noRandomAccess()
                     .returns("""
                             ts\tkey\tfirst
                             2024-01-01T00:00:00.000000Z\tK1\tA
@@ -2428,10 +2879,10 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns("""
                             ts\tkey\tfirst
-                            2024-01-01T00:00:00.000000Z\tK1\t11111111-1111-1111-1111-111111111111
                             2024-01-01T00:00:00.000000Z\tK2\t22222222-2222-2222-2222-222222222222
-                            2024-01-01T01:00:00.000000Z\tK1\t11111111-1111-1111-1111-111111111111
+                            2024-01-01T00:00:00.000000Z\tK1\t11111111-1111-1111-1111-111111111111
                             2024-01-01T01:00:00.000000Z\tK2\t22222222-2222-2222-2222-222222222222
+                            2024-01-01T01:00:00.000000Z\tK1\t11111111-1111-1111-1111-111111111111
                             2024-01-01T02:00:00.000000Z\tK1\t33333333-3333-3333-3333-333333333333
                             2024-01-01T02:00:00.000000Z\tK2\t22222222-2222-2222-2222-222222222222
                             """);
@@ -2538,5 +2989,9 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             2024-01-03T10:00:00.000000Z\t3.0
                             """);
         });
+    }
+
+    private static long sinkMemUsed() {
+        return Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_CHAR_SINK) + Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
     }
 }
