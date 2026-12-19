@@ -262,7 +262,10 @@ public class CairoEngine implements Closeable, WriterSource {
     public static final String REASON_CHECKPOINT_IN_PROGRESS = "checkpointInProgress";
     public static final String REASON_TABLE_EXISTS = "table exists";
     private static final long LOCK_ALL_RETRY_MAX_SLEEP_MILLIS = 32;
-    private static final Log LOG = LogFactory.getLog(CairoEngine.class);
+    // Not final: LogFactory.enableGuaranteedLogging() swaps in a logger that never drops a line, so a
+    // test can assert a line the async log would drop when its ring is full.
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(CairoEngine.class);
     // Every engine between construction and close: a failed flush is told to the engines whose files facade ran it.
     private static final CopyOnWriteArrayList<CairoEngine> LIVE_ENGINES = new CopyOnWriteArrayList<>();
     // Hard cap on TableReferenceOutOfDateException recompile retries in execute(). A

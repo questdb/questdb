@@ -24,19 +24,24 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.mp.SCSequence;
+import io.questdb.std.Chars;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
@@ -518,6 +523,74 @@ public class WalUpdateFilterValidationTest extends AbstractCairoTest {
      * healthy. The sequencer transaction count is the load-bearing part: an error raised after the
      * statement was sequenced would leave the count at 2 and the table suspended.
      */
+    @Test
+    public void testCancelDuringValidationLeavesTableUnchanged() throws Exception {
+        // The registry cancels the UPDATE while the probe of its client plan runs, the only registration of the
+        // statement under the simple circuit breaker on this context: the UPDATE fails before it sequences or writes
+        // anything, and the context runs the next statement.
+        assertMemoryLeak(() -> {
+            createSecondTimestampTable();
+            final String updateSql = "UPDATE u SET v = 999 WHERE ts > '2024-07-08'";
+            engine.getQueryRegistry().setListener((query, queryId, executionContext) -> {
+                if (Chars.equalsNc(updateSql, query) && executionContext.getCircuitBreaker() == executionContext.getSimpleCircuitBreaker()) {
+                    engine.getQueryRegistry().cancel(queryId, executionContext);
+                }
+            });
+            try {
+                update(updateSql);
+                Assert.fail("the cancelled UPDATE must fail");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isCancellation());
+                TestUtils.assertEquals("cancelled by user", e.getFlyweightMessage());
+            } finally {
+                engine.getQueryRegistry().setListener(null);
+            }
+            if (walEnabled) {
+                drainWalQueue();
+                Assert.assertEquals(1, engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("u")));
+            }
+            assertQuery("SELECT ts, v FROM u")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("ts\tv\n" + FOUR_ROWS_UNCHANGED);
+
+            update(updateSql);
+            if (walEnabled) {
+                drainWalQueue();
+            }
+            assertQuery("SELECT ts, v FROM u")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("ts\tv\n" + LAST_ROW_UPDATED);
+        });
+    }
+
+    @Test
+    public void testUpdateRunsWhenContextCancellationIsUnbound() throws Exception {
+        // The registry clears the cancellation binding it would restore to a context when the statement that binding
+        // belonged to has ended, and the simple circuit breaker reads an unbound context as cancelled. The probe of
+        // the client plan registers the UPDATE before it opens a cursor, so the UPDATE still runs.
+        assertMemoryLeak(() -> {
+            createSecondTimestampTable();
+            try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine)) {
+                final SqlExecutionCircuitBreaker simpleCircuitBreaker = context.getSimpleCircuitBreaker();
+                simpleCircuitBreaker.clearCancelledFlag(simpleCircuitBreaker.getCancelledFlag());
+                Assert.assertTrue(simpleCircuitBreaker.checkIfTripped());
+                engine.execute("UPDATE u SET v = 999 WHERE ts > '2024-07-08'", context);
+            }
+            if (walEnabled) {
+                drainWalQueue();
+            }
+            assertQuery("SELECT ts, v FROM u")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("ts\tv\n" + LAST_ROW_UPDATED);
+        });
+    }
+
     private void assertWrappedTimestampUpdateApplies(String updateSql) throws Exception {
         update(updateSql);
         if (walEnabled) {

@@ -8160,6 +8160,41 @@ public class IODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testUpdateIgnoresQueryTimeout() throws Exception {
+        // An UPDATE answers cancellation but not the query timeout of the request: the WAL apply job reads the rows
+        // of a WAL table, and the request thread reads those of a non-WAL table under the cancel-only breaker. For a
+        // WAL table, "updated" reports the sequencer txn of the UPDATE, 2 after the INSERT, rather than a row count.
+        new HttpQueryTestBuilder().withTempFolder(root).withWorkerCount(1).withHttpServerConfigBuilder(new HttpServerConfigurationBuilder()).withTelemetry(false).withQueryTimeout(SqlExecutionCircuitBreaker.TIMEOUT_FAIL_ON_FIRST_CHECK).run((engine, _) -> {
+            try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
+                final StringSink sink = new StringSink();
+                for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                    engine.execute("CREATE TABLE tab (b BOOLEAN, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walMode, executionContext);
+                    engine.execute("INSERT INTO tab VALUES (true, '2024-01-01T00:00:00'), (false, '2024-01-02T00:00:00'), (true, '2024-01-03T00:00:00')", executionContext);
+                    drainWalQueue(engine);
+                    testHttpClient.assertGet(
+                            "/exec",
+                            "WAL".equals(walMode) ? "{\"dml\":\"OK\",\"updated\":2}" : "{\"dml\":\"OK\",\"updated\":3}",
+                            "UPDATE tab SET b = NOT b WHERE ts > '2023-12-31'"
+                    );
+                    drainWalQueue(engine);
+                    TestUtils.printSql(engine, executionContext, "SELECT b, ts FROM tab", sink);
+                    TestUtils.assertEquals(
+                            walMode,
+                            """
+                                    b\tts
+                                    false\t2024-01-01T00:00:00.000000Z
+                                    true\t2024-01-02T00:00:00.000000Z
+                                    false\t2024-01-03T00:00:00.000000Z
+                                    """,
+                            sink
+                    );
+                    engine.execute("DROP TABLE tab", executionContext);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testUpdateWhereSubQueryOnViewRedefinedDuringStatementClosesStalePlan() throws Exception {
         // As testUpdateFromViewRedefinedDuringStatementClosesStalePlan, with the view read by a
         // sub-query of the WHERE clause. The sub-query joins, so its plan holds native memory from
