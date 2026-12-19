@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
@@ -48,6 +49,7 @@ import io.questdb.griffin.engine.join.NestedLoopFullJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.SpliceJoinLightRecordCursorFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
@@ -536,12 +538,12 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
             executeWithoutQueryMemoryLimit("CREATE TABLE s AS (SELECT CASE WHEN x = 1 THEN 2.0 ELSE 1.0 END AS x, 1.0 AS y FROM long_sequence(20_000))");
             executeWithoutQueryMemoryLimit("CREATE TABLE s_pf AS (SELECT CASE WHEN x = 20_000 THEN 2.0 ELSE 1.0 END AS x, 1.0 AS y FROM long_sequence(20_000))");
             drainWalQueue();
-            final String rightSql = "SELECT count(*) FROM m a RIGHT JOIN s b ON a.k = b.x AND a.k = b.y";
-            final String fullSql = "SELECT count(*) FROM m a FULL JOIN s b ON a.k = b.x AND a.k = b.y";
-            final String rightPfSql = "SELECT count(*) FROM m a RIGHT JOIN s_pf b ON a.k = b.x AND a.k = b.y";
-            final String fullPfSql = "SELECT count(*) FROM m a FULL JOIN s_pf b ON a.k = b.x AND a.k = b.y";
-            final String unionRightSql = "SELECT count(*) FROM m a RIGHT JOIN (SELECT x, y FROM s UNION ALL SELECT x, y FROM s WHERE false) b ON a.k = b.x AND a.k = b.y";
-            final String unionFullSql = "SELECT count(*) FROM m a FULL JOIN (SELECT x, y FROM s UNION ALL SELECT x, y FROM s WHERE false) b ON a.k = b.x AND a.k = b.y";
+            final String rightSql = "SELECT count(*) FROM m a RIGHT JOIN s b ON a.k = b.y AND b.x = b.y";
+            final String fullSql = "SELECT count(*) FROM m a FULL JOIN s b ON a.k = b.y AND b.x = b.y";
+            final String rightPfSql = "SELECT count(*) FROM m a RIGHT JOIN s_pf b ON a.k = b.y AND b.x = b.y";
+            final String fullPfSql = "SELECT count(*) FROM m a FULL JOIN s_pf b ON a.k = b.y AND b.x = b.y";
+            final String unionRightSql = "SELECT count(*) FROM m a RIGHT JOIN (SELECT x, y FROM s UNION ALL SELECT x, y FROM s WHERE false) b ON a.k = b.y AND b.x = b.y";
+            final String unionFullSql = "SELECT count(*) FROM m a FULL JOIN (SELECT x, y FROM s UNION ALL SELECT x, y FROM s WHERE false) b ON a.k = b.y AND b.x = b.y";
             assertUsesFactory(rightSql, HashOuterJoinFilteredLightRecordCursorFactory.class);
             assertUsesFactory(fullSql, HashOuterJoinFilteredLightRecordCursorFactory.class);
             assertUsesFactory(unionRightSql, HashOuterJoinFilteredRecordCursorFactory.class);
@@ -608,12 +610,12 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE s AS (SELECT x::DOUBLE x, x::DOUBLE y FROM long_sequence(20))");
             drainWalQueue();
             assertOpenFailureReleasesAllocations(
-                    "SELECT * FROM m RIGHT JOIN s ON m.k = s.x AND m.k = s.y",
+                    "SELECT * FROM m RIGHT JOIN s ON m.k = s.y AND s.x = s.y",
                     HashOuterJoinFilteredLightRecordCursorFactory.class
             );
             setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 50_000);
             assertFullFatOpenFailureReleasesAllocations(
-                    "SELECT * FROM m RIGHT JOIN s ON m.k = s.x AND m.k = s.y",
+                    "SELECT * FROM m RIGHT JOIN s ON m.k = s.y AND s.x = s.y",
                     HashOuterJoinFilteredRecordCursorFactory.class
             );
         });
@@ -700,6 +702,49 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
                         Assert.assertFalse(cursor.hasNext());
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testHashOuterJoinFilteredLightImpliedKeyFullJoinHashesSmallerInput() throws Exception {
+        // The later INNER join implies the key of the FULL join, which hashes its smaller input, so the
+        // 200_000-row table on either side of it never enters the hash and the query stays under the limit.
+        // ORDER BY sorts the joined rows in a row store, whose default 16 MiB page alone exceeds any limit
+        // that the 2.4 MB chain of the larger table's row ids breaches.
+        setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, 128 * 1024L);
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024 * 1024L);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (SELECT x::INT id, CASE WHEN x > 8 THEN NULL ELSE x::INT END w FROM long_sequence(10))");
+            execute("""
+                    CREATE TABLE b AS (
+                        SELECT x::INT id,
+                            CASE WHEN x >= 199_999 THEN NULL ELSE x::INT END k,
+                            CASE WHEN x <= 10 OR x = 199_999 THEN 2 ELSE 0 END v
+                        FROM long_sequence(200_000)
+                    )""");
+            execute("CREATE TABLE c AS (SELECT x::INT id, x::INT k FROM long_sequence(8))");
+            execute("INSERT INTO c VALUES (0, NULL)");
+            drainWalQueue();
+            final String expected = """
+                    aid\tbid\tcid
+                    null\t200000\t0
+                    1\t1\t1
+                    2\t2\t2
+                    3\t3\t3
+                    4\t4\t4
+                    5\t5\t5
+                    6\t6\t6
+                    7\t7\t7
+                    8\t8\t8
+                    9\t199999\t0
+                    10\t199999\t0
+                    """;
+            for (String join : new String[]{"a FULL JOIN b", "b FULL JOIN a"}) {
+                assertQuery("SELECT a.id aid, b.id bid, c.id cid FROM " + join + " ON b.v > 1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .withPlanContaining("Hash Full Outer Join Light")
+                        .returns(expected);
             }
         });
     }
@@ -893,9 +938,6 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
         // (now tracker-bound) past the limit, so getCursor() breaches with isOutOfMemory() set. Without
         // the binding the RecordArray escapes the limit and the open completes, firing Assert.fail.
         // assertMemoryLeak additionally guards the of()-throw path: the partial RecordArray must be freed.
-        // Shrink the RecordArray page so the breach comes from accumulating ~32K offset rows under the
-        // 512 KiB limit rather than from the default 16 MiB first page.
-        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 64 * 1024L);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, order_ts TIMESTAMP) TIMESTAMP(order_ts)");
             execute("INSERT INTO orders VALUES (1, 0::timestamp), (2, 1_000_000::timestamp)");
@@ -941,10 +983,8 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
     public void testMarkoutHorizonRepeatedCursorRunsReleaseAllocations() throws Exception {
         // The reuse loop cycles the markout cursor's slave RecordArray (now tracker-bound) across
         // of()/close(); assertMemoryLeak is the load-bearing check that its malloc/free stays symmetric
-        // on the per-query counter.
-        // Shrink the RecordArray page so the small offset grid stays well under the 512 KiB limit
-        // (the default 16 MiB first page would breach on the first row).
-        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 64 * 1024L);
+        // on the per-query counter. The RecordArray starts at the light join's value page and holds the
+        // small offset grid well under the 512 KiB limit.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, order_ts TIMESTAMP) TIMESTAMP(order_ts)");
             execute("INSERT INTO orders VALUES (1, 0::timestamp), (2, 1_000_000::timestamp), (3, 2_000_000::timestamp)");
@@ -968,13 +1008,217 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSpliceJoinPrefixCopyBreachesQueryMemoryLimit() throws Exception {
+        // a SPLICE JOIN after a CROSS JOIN reads a copy of the joined rows, which the query memory limit bounds
+        assertMemoryLeak(() -> {
+            executeWithoutQueryMemoryLimit("CREATE TABLE m AS (SELECT x, (x * 1_000_000L)::timestamp ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            executeWithoutQueryMemoryLimit("CREATE TABLE s AS (SELECT x, (x * 1_000_000L)::timestamp ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            executeWithoutQueryMemoryLimit("CREATE TABLE t AS (SELECT x, (x * 1_000_000L)::timestamp ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            final String sql = "SELECT * FROM m CROSS JOIN s SPLICE JOIN t";
+            assertQuery(sql).noLeakCheck().assertsPlanContaining("Splice Join", "Materialize", "Cross Join");
+            try (SqlCompiler compiler = engine.getSqlCompiler();
+                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                for (int i = 0; i < 2; i++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.fail("expected per-query memory breach");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "memoryTag=" + MemoryTag.NATIVE_RECORD_CHAIN + ']');
+                    }
+                }
+            }
+            executeWithoutQueryMemoryLimit("CREATE TABLE p AS (SELECT m.x, m.ts, s.x sx, s.ts sts FROM m CROSS JOIN s WHERE m.x < 3) TIMESTAMP(ts)");
+            assertSqlCursors(
+                    "SELECT p.x, p.ts, p.sx, p.sts, t.x tx, t.ts tts FROM p SPLICE JOIN t",
+                    "SELECT m.x, m.ts, s.x sx, s.ts sts, t.x tx, t.ts tts FROM (m WHERE x < 3) m CROSS JOIN s SPLICE JOIN t"
+            );
+        });
+    }
+
+    @Test
+    public void testSpliceJoinPrefixCopyFailsPastJoinValueMaxPages() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 1024L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x, (x * 1_000_000L)::timestamp ts FROM long_sequence(100)) TIMESTAMP(ts)");
+            execute("CREATE TABLE s AS (SELECT x, (x * 1_000_000L)::timestamp ts FROM long_sequence(10)) TIMESTAMP(ts)");
+            assertQuery("SELECT * FROM m CROSS JOIN s SPLICE JOIN s s2")
+                    .noLeakCheck()
+                    .failsWith("materialized rows exceed the memory limit [maxBytes=1024] (raise cairo.sql.hash.join.value.max.pages)");
+        });
+    }
+
+    @Test
+    public void testMaterializedNestedLoopLimitOffsetCrossesFallback() throws Exception {
+        // The second master row copies the slave and frees the copy on the fifth slave row, the first row the LIMIT
+        // returns: the copy's 256 bytes hold the five rows of the first pass without their text, but not with it.
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 256L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 16L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT id, (x * 1_000_000L)::TIMESTAMP ts FROM long_sequence(3)) TIMESTAMP(ts)");
+            execute("CREATE TABLE b AS (SELECT 1 k, x v, 'value_of_row_' || x s FROM long_sequence(5))");
+            execute("CREATE TABLE c AS (SELECT 1 k FROM long_sequence(1))");
+            final String sql = "SELECT * FROM (SELECT m.id,m.ts,b.v,b.s FROM m CROSS JOIN b JOIN c ON b.k=c.k) TIMESTAMP(ts) LIMIT 9,13";
+            final String expected = """
+                    id\tts\tv\ts
+                    2\t1970-01-01T00:00:02.000000Z\t5\tvalue_of_row_5
+                    3\t1970-01-01T00:00:03.000000Z\t1\tvalue_of_row_1
+                    3\t1970-01-01T00:00:03.000000Z\t2\tvalue_of_row_2
+                    3\t1970-01-01T00:00:03.000000Z\t3\tvalue_of_row_3
+                    """;
+            assertQuery(sql).noLeakCheck().noRandomAccess().sizeMayVary().timestamp("ts")
+                    .withPlanContaining("Materialize").returns(expected);
+            // over the full-fat hash join the cursor reports no size
+            assertQuery(sql).noLeakCheck().fullFatJoins().noRandomAccess().timestamp("ts").returns(expected);
+        });
+    }
+
+    @Test
+    public void testMaterializedNestedLoopStreamsBeyondJoinValueMaxPages() throws Exception {
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024 * 1024L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 64 * 1024L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 4);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT id, (x * 1_000_000L)::TIMESTAMP ts FROM long_sequence(3)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b AS (SELECT 1 k, x v FROM long_sequence(100_000))");
+            execute("CREATE TABLE c AS (SELECT 1 k FROM long_sequence(1))");
+            drainWalQueue();
+            final String sql = "SELECT twap(m.id, m.ts), sum(b.v) FROM m CROSS JOIN b JOIN c ON b.k = c.k";
+            assertUsesMaterializedNestedLoop(sql);
+            assertQuery(sql).noLeakCheck().noRandomAccess().expectSize()
+                    .returns("twap\tsum\n1.5\t15000150000\n");
+            assertQuery(sql).noLeakCheck().fullFatJoins().noRandomAccess().expectSize()
+                    .returns("twap\tsum\n1.5\t15000150000\n");
+        });
+    }
+
+    @Test
+    public void testMaterializedNestedLoopOverStreamJoinStaysUnderQueryMemoryLimit() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 64 * 1024L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT id, (x * 1_000_000L)::TIMESTAMP ts FROM long_sequence(3)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t AS (SELECT (x * 1_000_000L)::TIMESTAMP ts, 1 k, x v FROM long_sequence(2_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE c AS (SELECT 1 k FROM long_sequence(500))");
+            drainWalQueue();
+            final String sql = "SELECT count(), sum(v) FROM (SELECT m.ts, b.v FROM m CROSS JOIN (SELECT ts, k, sum(v) v FROM t SAMPLE BY 1s) b "
+                    + "JOIN c ON b.k = c.k) TIMESTAMP(ts)";
+            assertUsesMaterializedNestedLoop(sql);
+            assertQuery(sql).noLeakCheck().noRandomAccess().expectSize()
+                    .returns("count\tsum\n3000000\t3001500000\n");
+        });
+    }
+
+    @Test
+    public void testMaterializedNestedLoopStreamsBeyondQueryMemoryLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT id, (x * 1_000_000L)::TIMESTAMP ts FROM long_sequence(3)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b AS (SELECT 1 k, x v FROM long_sequence(100_000))");
+            execute("CREATE TABLE c AS (SELECT 1 k FROM long_sequence(1))");
+            drainWalQueue();
+            final String sql = "SELECT count(), sum(v) FROM (SELECT m.ts, b.v FROM m CROSS JOIN b JOIN c ON b.k = c.k) TIMESTAMP(ts)";
+            assertUsesMaterializedNestedLoop(sql);
+            assertQuery(sql).noLeakCheck().noRandomAccess().expectSize()
+                    .returns("count\tsum\n300000\t15000150000\n");
+        });
+    }
+
+    @Test
+    public void testMaterializedNestedOuterJoinCountsAgainstQueryMemoryLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (SELECT x::INT id FROM long_sequence(3))");
+            execute("CREATE TABLE b AS (SELECT 1 k, x v FROM long_sequence(100_000))");
+            execute("CREATE TABLE c AS (SELECT 1 k FROM long_sequence(1))");
+            final String sql = "SELECT a.id, b.v FROM a, b FULL JOIN c ON c.k = b.k";
+            assertUsesMaterializedNestedLoop(sql);
+            // the first row of a streams b, and the second copies its 100_000 LONG values into the cache
+            final long copyBytes = 100_000 * Long.BYTES;
+            final long roomyLimit = 64 * 1024 * 1024L;
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, roomyLimit);
+            final long cachedBytes = assertNestedOuterJoinRows(sql, roomyLimit);
+            Assert.assertTrue("the tracker must count the cache: " + cachedBytes, cachedBytes >= copyBytes);
+            // past the limit the join frees the cache and reads b and c again for each row of a
+            final long tightLimit = 512 * 1024L;
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, tightLimit);
+            final long streamedBytes = assertNestedOuterJoinRows(sql, tightLimit);
+            Assert.assertTrue("the join must free the cache: " + streamedBytes, streamedBytes < cachedBytes - copyBytes / 2);
+            // the hash table of the nested join itself does not fit, which fails the query
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L);
+            assertQueryBreaches(sql);
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, roomyLimit);
+            assertNestedOuterJoinRows(sql, roomyLimit);
+        });
+    }
+
+    @Test
+    public void testMaterializedNestedLoopRepeatedCursorRunsReleaseAllocations() throws Exception {
+        // The reuse loop cycles the copy of the keyed component across of()/close(), after a full read and after a
+        // LIMIT that stops part way through the first copy; assertMemoryLeak checks that its malloc/free stays
+        // symmetric on the per-query counter.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT id, (x * 1_000_000L)::TIMESTAMP ts FROM long_sequence(3)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b AS (SELECT (x % 10)::INT k, x v FROM long_sequence(1_000))");
+            execute("CREATE TABLE c AS (SELECT x::INT k FROM long_sequence(2))");
+            drainWalQueue();
+            final String fullSql = "SELECT twap(m.id, m.ts) t, count() n FROM m CROSS JOIN b JOIN c ON b.k = c.k";
+            final String limitSql = "SELECT * FROM (SELECT m.id, m.ts, b.v FROM m CROSS JOIN b JOIN c ON b.k = c.k) TIMESTAMP(ts) LIMIT 5";
+            assertUsesMaterializedNestedLoop(fullSql);
+            assertUsesMaterializedNestedLoop(limitSql);
+            try (SqlCompiler compiler = engine.getSqlCompiler();
+                 RecordCursorFactory fullFactory = compiler.compile(fullSql, sqlExecutionContext).getRecordCursorFactory();
+                 RecordCursorFactory limitFactory = compiler.compile(limitSql, sqlExecutionContext).getRecordCursorFactory()) {
+                for (int i = 0; i < 20; i++) {
+                    try (RecordCursor cursor = fullFactory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(600, cursor.getRecord().getLong(1));
+                    }
+                    try (RecordCursor cursor = limitFactory.getCursor(sqlExecutionContext)) {
+                        long rows = 0;
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                        Assert.assertEquals(5, rows);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMaterializedNestedLoopSmallComponentStaysUnderLimit() throws Exception {
+        // A one-row component costs one small page, so the query runs under the 512 KiB limit with default page
+        // sizes.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT id, (x * 1_000_000L)::TIMESTAMP ts FROM long_sequence(3)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b AS (SELECT x::INT k, 'v' || x v FROM long_sequence(1))");
+            execute("CREATE TABLE c AS (SELECT x::INT k FROM long_sequence(1))");
+            drainWalQueue();
+            final String sql = "SELECT * FROM (SELECT m.id, m.ts, b.v FROM m CROSS JOIN b JOIN c ON b.k = c.k) TIMESTAMP(ts)";
+            assertUsesMaterializedNestedLoop(sql);
+            assertQuery(sql).noLeakCheck().noRandomAccess().timestamp("ts").returns("""
+                    id\tts\tv
+                    1\t1970-01-01T00:00:01.000000Z\tv1
+                    2\t1970-01-01T00:00:02.000000Z\tv1
+                    3\t1970-01-01T00:00:03.000000Z\tv1
+                    """);
+            assertQuery("SELECT twap(m.id, m.ts) t, count() n FROM m CROSS JOIN b JOIN c ON b.k = c.k")
+                    .noLeakCheck().noRandomAccess().expectSize().returns("t\tn\n1.5\t3\n");
+        });
+    }
+
+    @Test
     public void testNestedLoopFullJoinFailsOnLargeInput() throws Exception {
         // A one-row master keeps the nested loop cheap while the non-equi FULL
-        // OUTER condition matches nearly every slave row, growing the matched-id
+        // OUTER condition matches nearly every slave row, growing the matched-row
         // map past the limit.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE m AS (SELECT 1L AS k FROM long_sequence(1))");
-            execute("CREATE TABLE s AS (SELECT x AS k FROM long_sequence(100_000))");
+            execute("CREATE TABLE s AS (SELECT x AS k FROM long_sequence(5_000_000))");
             drainWalQueue();
             final String sql = "SELECT count(*) FROM m FULL OUTER JOIN s ON m.k <> s.k";
             assertUsesFactory(sql, NestedLoopFullJoinRecordCursorFactory.class);
@@ -984,18 +1228,34 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
 
     @Test
     public void testNestedLoopFullJoinOpenFailureReleasesAllocations() throws Exception {
-        // Inflate the matched-id map far above the limit so the nested-loop full join's of()
-        // breaches on matchIdsMap.reopen() with isOpen already set. A small input keeps every other
-        // allocation under the limit; reusing one factory across opens catches the isOpen desync.
-        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 50_000);
+        // The nested-loop full join's of() reopens its tracker-bound matched-row map with isOpen
+        // already set; a tiny limit breaches that reopen. Reusing one factory across opens catches
+        // the isOpen desync.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE m AS (SELECT x AS k FROM long_sequence(20))");
             execute("CREATE TABLE s AS (SELECT x AS k FROM long_sequence(20))");
             drainWalQueue();
+            // Set the tiny limit only after table creation so the populating SELECT does not breach it.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L);
             assertOpenFailureReleasesAllocations(
                     "SELECT * FROM m FULL OUTER JOIN s ON m.k <> s.k",
                     NestedLoopFullJoinRecordCursorFactory.class
             );
+        });
+    }
+
+    @Test
+    public void testNestedLoopFullJoinSparseMatchesStayUnderLimit() throws Exception {
+        // One match at the last of five million slave rows: the matched-row map holds that one row, where a bitmap
+        // over slave positions would need 625 KB, past the 512 KiB limit. The count is the matched pair plus the
+        // 4_999_999 unmatched slave rows.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT 4_999_999L AS k FROM long_sequence(1))");
+            execute("CREATE TABLE s AS (SELECT x AS k FROM long_sequence(5_000_000))");
+            drainWalQueue();
+            final String sql = "SELECT count(*) FROM m FULL OUTER JOIN s ON m.k < s.k";
+            assertUsesFactory(sql, NestedLoopFullJoinRecordCursorFactory.class);
+            assertQuery(sql).noLeakCheck().noRandomAccess().expectSize().returns("count\n5000000\n");
         });
     }
 
@@ -1187,6 +1447,32 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
         }
     }
 
+    // Reads the rows of three rows of a over 100_000 rows of b, and returns the bytes in use after those of the second.
+    private long assertNestedOuterJoinRows(String sql, long limit) throws Exception {
+        long usedBytes = 0;
+        try (RecordCursorFactory factory = select(sql);
+             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
+            Assert.assertNotNull(tracker);
+            final Record record = cursor.getRecord();
+            for (int id = 1; id <= 3; id++) {
+                long sum = 0;
+                for (int i = 0; i < 100_000; i++) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(id, record.getInt(0));
+                    sum += record.getLong(1);
+                    Assert.assertTrue(tracker.getUsed() <= limit);
+                }
+                Assert.assertEquals(5_000_050_000L, sum);
+                if (id == 2) {
+                    usedBytes = tracker.getUsed();
+                }
+            }
+            Assert.assertFalse(cursor.hasNext());
+        }
+        return usedBytes;
+    }
+
     private void assertOpenFailureReleasesAllocations(String sql, Class<?> factoryClass) throws Exception {
         // The query is configured to breach during the join cursor's of() (an inflated
         // structure crosses the per-query limit on the first reopen). Reusing one factory
@@ -1249,6 +1535,16 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
             sink.clear();
             CursorPrinter.println(cursor, factory.getMetadata(), sink);
             TestUtils.assertContains(sink, "Markout Horizon Join");
+        }
+    }
+
+    private void assertUsesMaterializedNestedLoop(String sql) throws Exception {
+        try (RecordCursorFactory factory = select("EXPLAIN " + sql);
+             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            sink.clear();
+            CursorPrinter.println(cursor, factory.getMetadata(), sink);
+            TestUtils.assertContains(sink, "Cross Join");
+            TestUtils.assertContains(sink, "Materialize");
         }
     }
 

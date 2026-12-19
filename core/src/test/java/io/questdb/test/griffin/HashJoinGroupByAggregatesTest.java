@@ -39,6 +39,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.HashJoinGroupByAggregates;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
@@ -47,6 +48,8 @@ import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.TreeSet;
 
 import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.assertDifferential;
 import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.context;
@@ -60,6 +63,11 @@ import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.result;
  * plan aggregates serially.
  */
 public class HashJoinGroupByAggregatesTest extends AbstractCairoTest {
+    private static final String[] CONSTANT_ARGUMENTS = {
+            "NULL", "true", "1::byte", "1::short", "'1'::char", "1", "1L", "1.5f", "1.5", "'2024-01-01'::date",
+            "'2024-01-01'::timestamp", "'2024-01-01'::timestamp_ns", "'1'", "'1'::varchar", "'1'::symbol", "'1.2.3.4'::ipv4",
+            "1.5m", "1.5::decimal(20,2)", "1.5::decimal(40,2)"
+    };
     // Two-argument aggregates declare DOUBLE parameters. The function parser converts these column types.
     // CHAR converts too, but a NULL CHAR fails the conversion, so CHAR arguments run separately.
     private static final String[] BINARY_ARGUMENTS = {"d", "f", "l", "i", "h", "y", "dt", "t"};
@@ -111,6 +119,34 @@ public class HashJoinGroupByAggregatesTest extends AbstractCairoTest {
                 Assert.assertEquals("admitted classes that no fused plan compiled", "", missing.toString());
                 Assert.assertEquals(supported.size(), fusedClasses.size());
             }, configuration, LOG);
+        });
+    }
+
+    @Test
+    public void testEveryGroupByOverloadDeclaresWhetherTheFusedJoinComputesIt() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjHashSet<Class<?>> fusibleClasses = new ObjHashSet<>();
+            final TreeSet<String> fusibleCalls = new TreeSet<>();
+            // A factory may build another function over a constant. The sweep rescales to scale 4, which takes
+            // DECIMAL(76,2) past the maximum precision.
+            GroupByCallSweep.bindAggregateCalls(engine, sqlExecutionContext, CONSTANT_ARGUMENTS, new String[]{"avg(d256, 2)"}, (call, bound, aggregate) -> {
+                final boolean isDeclared = (bound.getFunctionFlags() & BoundExpression.HASH_JOIN_FUSIBLE) != 0;
+                Assert.assertEquals(call, HashJoinGroupByAggregates.isFusible(aggregate), isDeclared);
+                if (isDeclared) {
+                    fusibleClasses.add(aggregate.getClass());
+                    fusibleCalls.add(call);
+                }
+            });
+            final ObjList<Class<?>> supported = HashJoinGroupByAggregates.getSupportedClasses();
+            final StringBuilder missing = new StringBuilder();
+            for (int i = 0, n = supported.size(); i < n; i++) {
+                if (!fusibleClasses.contains(supported.getQuick(i))) {
+                    missing.append(supported.getQuick(i).getName()).append('\n');
+                }
+            }
+            Assert.assertEquals("admitted classes that no factory declares", "", missing.toString());
+            Assert.assertEquals(supported.size(), fusibleClasses.size());
+            Assert.assertTrue("too few calls the fused join computes: " + fusibleCalls.size(), fusibleCalls.size() >= supported.size());
         });
     }
 

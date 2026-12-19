@@ -24,11 +24,13 @@
 
 package io.questdb.griffin.engine.functions;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.Misc;
 
 /**
  * Interface for functions that take two arguments.
@@ -41,20 +43,12 @@ public interface BinaryFunction extends Function {
 
     @Override
     default void close() {
-        final Function left = getLeft();
-        if (left != null) {
-            left.close();
-        }
-        final Function right = getRight();
-        if (right != null) {
-            right.close();
-        }
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, getLeft()), getRight()));
     }
 
     @Override
     default void cursorClosed() {
-        getLeft().cursorClosed();
-        getRight().cursorClosed();
+        CairoException.rethrowCleanupFailure(Function.cursorClosed(Function.cursorClosed(null, getLeft()), getRight()));
     }
 
     @Override

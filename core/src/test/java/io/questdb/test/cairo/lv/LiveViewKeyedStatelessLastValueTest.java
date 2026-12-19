@@ -27,6 +27,7 @@ package io.questdb.test.cairo.lv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.QueryProgress;
@@ -321,7 +322,7 @@ public class LiveViewKeyedStatelessLastValueTest extends AbstractLiveViewTest {
     // declares no checkpoint state at all, the disposition the carve-out rests on.
     private void assertStatelessProjection(String window) throws Exception {
         final String sql = "SELECT ts, sym, " + FN + " OVER (" + window + ") AS l FROM base";
-        sqlExecutionContext.setLiveViewCompile(true);
+        sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)
@@ -337,7 +338,7 @@ public class LiveViewKeyedStatelessLastValueTest extends AbstractLiveViewTest {
             Assert.assertTrue(sql + " must declare itself checkpoint-stateless", function.isCheckpointStateless());
             Assert.assertFalse(sql + " must carry no checkpoint state", function.supportsCheckpointState());
         } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         }
     }
 

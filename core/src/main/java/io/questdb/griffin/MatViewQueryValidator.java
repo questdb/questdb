@@ -25,11 +25,11 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.plan.logical.LogicalPlan;
 
 /**
  * Checks the SQL of a materialized view while {@link SqlCompiler#compileMatViewSql} compiles it, as ALTER
- * MATERIALIZED VIEW ... AS checks its new SQL against the view: once on the optimised query, then on the columns the
+ * MATERIALIZED VIEW ... AS checks its new SQL against the view: once on the bound query, then on the columns the
  * query produces.
  */
 public interface MatViewQueryValidator {
@@ -44,7 +44,10 @@ public interface MatViewQueryValidator {
     void validateMetadata(RecordMetadata queryMetadata, boolean hasGeneratedColumnNames) throws SqlException;
 
     /**
-     * Checks the optimised query, before the compiler generates its factory.
+     * Checks the bound query, before the compiler optimises it and generates its factory.
+     *
+     * @param root             the plan the binder built for the query
+     * @param executionContext the context the query compiles under
      */
-    void validateModel(IQueryModel queryModel, FunctionFactoryCache functionFactoryCache) throws SqlException;
+    void validatePlan(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException;
 }

@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.window.MaxDecimalWindowFunctionFactory;
@@ -377,7 +378,7 @@ public class LiveViewCheckpointLegacyDequeCompatTest extends AbstractCairoTest {
                 + frameClause + ") AS v FROM base";
 
         final MemoryCARW buffer = Vm.getCARWInstance(4096, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
-        sqlExecutionContext.setLiveViewCompile(true);
+        sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory srcFactory = select(compiler, sql, sqlExecutionContext);
@@ -510,7 +511,7 @@ public class LiveViewCheckpointLegacyDequeCompatTest extends AbstractCairoTest {
                 }
             }
         } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             Misc.free(buffer);
         }
     }

@@ -85,7 +85,7 @@ public class PGLiveViewTest extends BasePGTest {
     public void testCreateWithAnchorCompileErrorInScriptReportsScriptPosition() throws Exception {
         // In simple mode the server parses the whole script, so an error position is an offset into the
         // script, one-based on the wire. A CREATE LIVE VIEW after another statement reports an error from
-        // compiling its anchor at the anchor expression's root token there too.
+        // compiling its anchor at the offending token there too.
         assertWithPgServer(CONN_AWARE_SIMPLE, (connection, _, _, _) -> {
             setCurrentMicros(0);
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -99,7 +99,7 @@ public class PGLiveViewTest extends BasePGTest {
                     final ServerErrorMessage serverError = e.getServerErrorMessage();
                     Assert.assertNotNull(serverError);
                     Assert.assertEquals("Invalid column: nope", serverError.getMessage());
-                    Assert.assertEquals(script.indexOf("timestamp_floor") + 1, serverError.getPosition());
+                    Assert.assertEquals(script.indexOf("nope") + 1, serverError.getPosition());
                 }
             }
             Assert.assertNull(engine.getTableTokenIfExists("lv"));
@@ -110,18 +110,17 @@ public class PGLiveViewTest extends BasePGTest {
     public void testCreateWithAnchorCompileErrorReportsTheAnchorOnEveryExecution() throws Exception {
         // A prepared CREATE LIVE VIEW whose anchor fails to compile, executed twice, for each kind of error
         // the anchor compile raises: an SqlException, an ImplicitCastException, a CairoException, and an
-        // unknown ANCHOR DAILY time zone. Both executions report the root token of the anchor expression,
-        // or the ANCHOR keyword for ANCHOR DAILY, which the server sends one-based, and neither leaves a
-        // view behind.
+        // unknown ANCHOR DAILY time zone. Both executions report the offending token, which the server
+        // sends one-based, and neither leaves a view behind.
         assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             setCurrentMicros(0);
             execute("CREATE TABLE base (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             // {the anchor clause, the token it fails at, the message}
             final String[][] cases = {
-                    {"ANCHOR EXPRESSION timestamp_floor('1d', nope)", "timestamp_floor", "Invalid column: nope"},
-                    {"ANCHOR EXPRESSION ts::long + 'a'::int", "+", "inconvertible value: a [CHAR -> INT]"},
-                    {"ANCHOR EXPRESSION ts::long + (1.00m / 0.00m)::long", "+", "'/' operation failed: Division by zero"},
-                    {"ANCHOR DAILY '00:00' 'Not/AZone'", "ANCHOR", "invalid timezone: Not/AZone"}
+                    {"ANCHOR EXPRESSION timestamp_floor('1d', nope)", "nope", "Invalid column: nope"},
+                    {"ANCHOR EXPRESSION ts::long + 'a'::int", "::int", "inconvertible value: a [CHAR -> INT]"},
+                    {"ANCHOR EXPRESSION ts::long + (1.00m / 0.00m)::long", "/", "'/' operation failed: Division by zero"},
+                    {"ANCHOR DAILY '00:00' 'Not/AZone'", "'Not/AZone'", "invalid timezone: Not/AZone"}
             };
             for (String[] c : cases) {
                 final String sql = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS SELECT ts, x, sum(x) OVER w a FROM base "

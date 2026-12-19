@@ -629,9 +629,8 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
             sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
             sqlExecutionContext.setParallelHorizonJoinEnabled(false);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                // Use distinct letter casings so SqlOptimiser keeps all 4 predicates as join keys;
-                // ASOF and HORIZON must deduplicate the repeated synthetic pair (m.sym, s.t1) and assign
-                // the next sequential synthetic slot to (m.sym, s.t0), opening 3 caches instead of 4.
+                // m.sym keys against three slave columns in four letter cases. The ASOF and HORIZON joins filter the
+                // slave on t0 = t1 = t2 and key m.sym on one of them, so they translate it once and open 1 cache.
                 final String[] syntheticQueries = {
                         "SELECT count(s.price), sum(s.price) FROM m_dup m ASOF JOIN s_dup s ON m.sym = s.t0 AND m.Sym = s.t1 AND m.SYM = s.t1 AND m.sYm = s.t2",
                         "SELECT count(s.price), sum(s.price) FROM m_dup m HORIZON JOIN s_dup s ON (m.sym = s.t0 AND m.Sym = s.t1 AND m.SYM = s.t1 AND m.sYm = s.t2) LIST (0s) AS h"
@@ -640,7 +639,7 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
                     try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
                         final long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            Assert.assertEquals(query, 3 * INITIAL_CACHE_SIZE, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP) - baseline);
+                            Assert.assertEquals(query, INITIAL_CACHE_SIZE, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP) - baseline);
                             println(factory, cursor);
                             TestUtils.assertEquals("count\tsum\n2\t30.0\n", sink);
                         }

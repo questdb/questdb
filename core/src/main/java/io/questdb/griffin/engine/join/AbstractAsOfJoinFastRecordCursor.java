@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.join;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -35,6 +36,7 @@ import io.questdb.cairo.sql.TimeFrame;
 import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.Nullable;
 
@@ -56,6 +58,7 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
     protected final int slaveTimestampIndex;
     // Scale factor for slave timestamps to normalize to nanoseconds.
     protected final long slaveTimestampScale;
+    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
     // Circuit breaker for cancellation checks during frame scans.
     protected SqlExecutionCircuitBreaker circuitBreaker;
     // The lookahead timestamp value.
@@ -111,6 +114,15 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
     }
 
     /**
+     * The error of a slave whose first row has a NULL designated timestamp, which only a sub-query that declares its
+     * designated timestamp can produce. NULL sorts first, so the first row is the only one of an ordered slave that
+     * can hold it.
+     */
+    public static CairoException nullSlaveTimestamp() {
+        return CairoException.nonCritical().put("designated timestamp column cannot be NULL");
+    }
+
+    /**
      * Scales a timestamp by the given scale factor.
      *
      * @param timestamp the timestamp to scale
@@ -142,14 +154,12 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
         masterCursor = null;
         final TimeFrameCursor slave = slaveTimeFrameCursor;
         slaveTimeFrameCursor = null;
-        Throwable failure = Misc.freeBestEffort(null, master);
-        failure = Misc.freeBestEffort(failure, slave);
-        CairoException.rethrowCleanupFailure(failure);
+        nullSymbolTables.clear();
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, master), slave));
     }
 
     @Override
     public void expectLimitedIteration() {
-        // the join returns one row per master row, so a limited read of the join is a limited read of the master
         masterCursor.expectLimitedIteration();
     }
 
@@ -163,7 +173,12 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
         if (columnIndex < columnSplit) {
             return masterCursor.getSymbolTable(columnIndex);
         }
-        return slaveTimeFrameCursor.getSymbolTable(columnIndex - columnSplit);
+        final int slaveCol = columnIndex - columnSplit;
+        return NullIncludingSymbolTable.wrapBorrowed(
+                slaveTimeFrameCursor.getSymbolTable(slaveCol),
+                slaveCol,
+                nullSymbolTables
+        );
     }
 
     @Override
@@ -171,7 +186,9 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
         if (columnIndex < columnSplit) {
             return masterCursor.newSymbolTable(columnIndex);
         }
-        return slaveTimeFrameCursor.newSymbolTable(columnIndex - columnSplit);
+        return NullIncludingSymbolTable.wrapOwned(
+                slaveTimeFrameCursor.newSymbolTable(columnIndex - columnSplit)
+        );
     }
 
     /**

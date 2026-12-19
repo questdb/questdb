@@ -24,14 +24,12 @@
 
 package io.questdb.griffin.model;
 
-import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.std.Interval;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -325,8 +323,6 @@ abstract class IntervalExpr implements QuietCloseable {
 
     abstract boolean isNonDeterministic();
 
-    abstract boolean isStableWithinExecution();
-
     private static @Nullable LongList extractAndStatic(IntervalExpr expr) {
         if (expr instanceof StaticIntervalsExpr s) {
             return s.intervals;
@@ -426,16 +422,6 @@ abstract class IntervalExpr implements QuietCloseable {
             }
             return false;
         }
-
-        @Override
-        boolean isStableWithinExecution() {
-            for (int i = 0, n = children.size(); i < n; i++) {
-                if (!children.getQuick(i).isStableWithinExecution()) {
-                    return false;
-                }
-            }
-            return true;
-        }
     }
 
     static final class DynamicLeafExpr extends IntervalExpr {
@@ -497,108 +483,92 @@ abstract class IntervalExpr implements QuietCloseable {
                 SqlExecutionContext executionContext
         ) throws SqlException {
             final int base = outIntervals.size();
-            switch (func1) {
-                case CompiledTickExpression compiled -> {
-                    compiled.init(null, executionContext);
-                    compiled.evaluate(outIntervals);
-                    if (operation == IntervalOperation.SUBTRACT_INTERVALS) {
+            if (model.evaluateIntervalProducer(func1, operation, outIntervals, base, executionContext)) {
+                return;
+            }
+
+            func1.init(null, executionContext);
+            final int functionType = func1.getType();
+            if (operation == IntervalOperation.INTERSECT_INTERVALS || operation == IntervalOperation.SUBTRACT_INTERVALS) {
+                final boolean negated = operation == IntervalOperation.SUBTRACT_INTERVALS;
+                if (ColumnType.isInterval(functionType)) {
+                    final Interval interval = model.getTimestampDriver().fixInterval(func1.getInterval(null), functionType);
+                    model.applyInterval(outIntervals, interval);
+                    if (negated) {
                         IntervalUtils.invert(outIntervals, base);
                     }
-                }
-                case TimestampMonotonicInverter inverter -> {
-                    inverter.init(null, executionContext);
-                    inverter.evaluate(outIntervals);
-                }
-                default -> {
-                    func1.init(null, executionContext);
-                    final int functionType = func1.getType();
-                    if (operation == IntervalOperation.INTERSECT_INTERVALS || operation == IntervalOperation.SUBTRACT_INTERVALS) {
-                        final boolean negated = operation == IntervalOperation.SUBTRACT_INTERVALS;
-                        if (ColumnType.isInterval(functionType)) {
-                            final Interval interval = model.getTimestampDriver().fixInterval(func1.getInterval(null), functionType);
-                            model.applyInterval(outIntervals, interval);
-                            if (negated) {
-                                IntervalUtils.invert(outIntervals, base);
-                            }
-                        } else {
-                            final CharSequence strInterval = func1.getStrA(null);
-                            final CairoConfiguration configuration = model.getConfiguration(executionContext);
-                            if (model.tryParseInterval(outIntervals, strInterval, configuration)) {
-                                outIntervals.setPos(base);
-                                if (negated) {
-                                    outIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
-                                }
-                            } else if (negated) {
-                                IntervalUtils.invert(outIntervals, base);
-                            }
-                        }
-                        return;
-                    }
-
-                    long lo = staticLo;
-                    long hi = staticHi;
-                    long dynamicValue = model.getTimestampAtPosition(func1, functionType, executionContext, func1Pos);
-                    long dynamicValue2 = 0;
-                    if (dynamicIndicator == IntervalDynamicIndicator.IS_LO_SEPARATE_DYNAMIC) {
-                        assert func2 != null;
-                        func2.init(null, executionContext);
-                        final int functionType2 = func2.getType();
-                        dynamicValue2 = hi = model.getTimestampAtPosition(func2, functionType2, executionContext, func2Pos);
-                        lo = dynamicValue;
-                    } else {
-                        if ((dynamicIndicator & IntervalDynamicIndicator.IS_HI_DYNAMIC) != 0) {
-                            hi = dynamicValue + adjustment;
-                        }
-                        if ((dynamicIndicator & IntervalDynamicIndicator.IS_LO_DYNAMIC) != 0) {
-                            lo = dynamicValue + adjustment;
-                        }
-                    }
-
-                    final boolean negated = operation == IntervalOperation.SUBTRACT
-                            || operation == IntervalOperation.SUBTRACT_BETWEEN;
-
-                    if (dynamicValue == Numbers.LONG_NULL || dynamicValue2 == Numbers.LONG_NULL) {
+                } else {
+                    final CharSequence strInterval = func1.getStrA(null);
+                    if (strInterval == null) {
                         if (negated) {
                             outIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
                         }
                         return;
                     }
-
-                    if (adjustment > 0 && dynamicValue == Long.MAX_VALUE) {
-                        if (negated) {
-                            outIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
-                        }
-                        return;
-                    }
-
-                    if (operation == IntervalOperation.INTERSECT_BETWEEN || operation == IntervalOperation.SUBTRACT_BETWEEN) {
-                        if (lo > hi) {
-                            final long t = lo;
-                            lo = hi;
-                            hi = t;
-                        }
-                    }
-
-                    if (lo > hi) {
-                        if (negated) {
-                            outIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
-                        }
-                        return;
-                    }
-
-                    outIntervals.add(lo, hi);
+                    model.parseRuntimeIntervals(strInterval, func1Pos, executionContext, outIntervals);
                     if (negated) {
                         IntervalUtils.invert(outIntervals, base);
                     }
                 }
+                return;
+            }
+
+            long lo = staticLo;
+            long hi = staticHi;
+            model.readDynamicBoundAtPosition(func1, functionType, executionContext, func1Pos);
+            final long ceil = model.dynamicCeil;
+            final long floor = model.dynamicFloor;
+            long dynamicValue2 = 0;
+            if (dynamicIndicator == IntervalDynamicIndicator.IS_LO_SEPARATE_DYNAMIC) {
+                assert func2 != null;
+                func2.init(null, executionContext);
+                final int functionType2 = func2.getType();
+                model.readDynamicBoundAtPosition(func2, functionType2, executionContext, func2Pos);
+                dynamicValue2 = model.dynamicFloor;
+                lo = Math.min(ceil, model.dynamicCeil);
+                hi = Math.max(floor, model.dynamicFloor);
+            } else if (operation == IntervalOperation.INTERSECT_BETWEEN || operation == IntervalOperation.SUBTRACT_BETWEEN) {
+                // The static end of BETWEEN sits in staticLo (ceil) and staticHi (floor);
+                // the dynamic end may lie on either side of it.
+                lo = Math.min(lo, ceil);
+                hi = Math.max(hi, floor);
+            } else {
+                if ((dynamicIndicator & IntervalDynamicIndicator.IS_HI_DYNAMIC) != 0) {
+                    hi = (adjustment < 0 ? ceil : floor) + adjustment;
+                }
+                if ((dynamicIndicator & IntervalDynamicIndicator.IS_LO_DYNAMIC) != 0) {
+                    lo = (adjustment > 0 ? floor : ceil) + adjustment;
+                }
+            }
+
+            final boolean negated = operation == IntervalOperation.SUBTRACT
+                    || operation == IntervalOperation.SUBTRACT_BETWEEN;
+
+            if (floor == Numbers.LONG_NULL || dynamicValue2 == Numbers.LONG_NULL || lo > hi) {
+                if (negated) {
+                    outIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+                }
+                return;
+            }
+
+            if (adjustment > 0 && floor == Long.MAX_VALUE) {
+                if (negated) {
+                    outIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+                }
+                return;
+            }
+
+            outIntervals.add(lo, hi);
+            if (negated) {
+                IntervalUtils.invert(outIntervals, base);
             }
         }
 
         @Override
         void initSharedBoundHolders(SqlExecutionContext executionContext) throws SqlException {
-            initFunctionSharedHolders(func1, executionContext);
+            RuntimeIntervalModel.initFunctionSharedHolders(func1, executionContext);
             if (func2 != func1) {
-                initFunctionSharedHolders(func2, executionContext);
+                RuntimeIntervalModel.initFunctionSharedHolders(func2, executionContext);
             }
         }
 
@@ -606,20 +576,6 @@ abstract class IntervalExpr implements QuietCloseable {
         boolean isNonDeterministic() {
             return (func1 != null && func1.isNonDeterministic())
                     || (func2 != null && func2.isNonDeterministic());
-        }
-
-        @Override
-        boolean isStableWithinExecution() {
-            return (func1 == null || func1.isStableWithinExecution())
-                    && (func2 == null || func2.isStableWithinExecution());
-        }
-
-        private static void initFunctionSharedHolders(@Nullable Function func, SqlExecutionContext ctx) throws SqlException {
-            if (func instanceof ScalarSubQueryTimestampFunction ssf && ssf.hasPublishHolder()) {
-                ssf.init(null, ctx);
-            } else if (func instanceof TimestampMonotonicInverter inv) {
-                inv.initSharedBoundHolders(ctx);
-            }
         }
     }
 
@@ -737,16 +693,6 @@ abstract class IntervalExpr implements QuietCloseable {
             return false;
         }
 
-        @Override
-        boolean isStableWithinExecution() {
-            for (int i = 0, n = children.size(); i < n; i++) {
-                if (!children.getQuick(i).isStableWithinExecution()) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
         void sortStaticInPlace() {
             if (staticIntervals != null) {
                 IntervalUtils.sortAndUnionInPlace(staticIntervals, 0);
@@ -803,11 +749,6 @@ abstract class IntervalExpr implements QuietCloseable {
         @Override
         boolean isNonDeterministic() {
             return false;
-        }
-
-        @Override
-        boolean isStableWithinExecution() {
-            return true;
         }
 
         static {

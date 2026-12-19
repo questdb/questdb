@@ -956,31 +956,49 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                 bindVariableService.setTimestamp(1, t5);
                 bindVariableService.setStr(4, bad);
 
-                // ts IN $5 alone returns empty set on invalid interval string
+                final String[] badInQueries = {
+                        "SELECT v, ts FROM t WHERE ts IN $5",
+                        "SELECT v, ts FROM t WHERE ts IN $5 AND (ts < $1 OR ts > $2)",
+                        "SELECT v, ts FROM t WHERE ts NOT IN $5 AND (ts < $1 OR ts > $2)",
+                };
+                for (String sql : badInQueries) {
+                    assertExceptionNoLeakCheck(sql, sql.indexOf("$5"), "Invalid date");
+                }
+                final String badEqSql = "SELECT v, ts FROM t WHERE ts = $5 AND (ts < $1 OR ts > $2)";
+                assertExceptionNoLeakCheck(badEqSql, badEqSql.indexOf("$5"), "inconvertible value");
+            }
+
+            // NULL and valid empty-range interval strings stay consistent across IN / NOT IN / OR / AND
+            for (String emptyStr : new String[]{null, "2024-01-06#workday"}) {
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, t2);
+                bindVariableService.setTimestamp(1, t5);
+                bindVariableService.setStr(4, emptyStr);
+
                 assertQuery("SELECT v, ts FROM t WHERE ts IN $5")
                         .noLeakCheck()
                         .timestamp("ts")
                         .returns("v\tts\n");
 
-                // ts IN $5 AND (ts < $1 OR ts > $2) is consistent (empty set)
                 assertQuery("SELECT v, ts FROM t WHERE ts IN $5 AND (ts < $1 OR ts > $2)")
                         .noLeakCheck()
                         .timestamp("ts")
                         .withPlanContaining("Interval forward scan on: t")
                         .returns("v\tts\n");
 
-                // ts NOT IN $5 AND (ts < $1 OR ts > $2) leaves (ts < $1 OR ts > $2) intact
                 assertSqlCursors(
                         "SELECT v, ts FROM t WHERE ts < $1 OR ts > $2",
                         "SELECT v, ts FROM t WHERE ts NOT IN $5 AND (ts < $1 OR ts > $2)"
                 );
-
-                // ts = $5 AND (ts < $1 OR ts > $2) returns empty set
-                assertQuery("SELECT v, ts FROM t WHERE ts = $5 AND (ts < $1 OR ts > $2)")
-                        .noLeakCheck()
-                        .timestamp("ts")
-                        .returns("v\tts\n");
             }
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t2);
+            bindVariableService.setTimestamp(1, t5);
+            bindVariableService.setStr(4, null);
+            assertQuery("SELECT v, ts FROM t WHERE ts = $5 AND (ts < $1 OR ts > $2)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("v\tts\n");
         });
     }
 
@@ -1310,12 +1328,27 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (120249, 2000000) OR nts = '2024-01-02'"
             );
 
-            // Non-ISO date formats rejected by runtime InTimestampTimestampFunctionFactory
+            // Date formats accepted by ComparedInstant.ofText match oracle
+            for (String validInList : new String[]{
+                    "('2024-01-02 00:00:00.000EST', '2024-01-01')",
+                    "('24-01-02 00:00:00.000Z', '2024-01-01')"
+            }) {
+                assertMatchesOracle(
+                        "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN " + validInList,
+                        "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN " + validInList
+                );
+                assertMatchesOracle(
+                        "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN " + validInList + " OR ts = '2024-01-02'",
+                        "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN " + validInList + " OR nts = '2024-01-02'"
+                );
+            }
+
+            // Invalid date formats rejected by runtime InTimestampTimestampFunctionFactory
             // must also be rejected when the designated timestamp is inside a monotonic wrapper
             final String[] invalidInLists = {
                     "('2024-01-02T00:00:00EST', '2024-01-01')",
-                    "('2024-01-02 00:00:00.000EST', '2024-01-01')",
-                    "('24-01-02 00:00:00.000Z', '2024-01-01')"
+                    "('not-a-timestamp', '2024-01-01')",
+                    "('2024-13-01T00:00:00Z', '2024-01-01')"
             };
             for (String inList : invalidInLists) {
                 assertSameCompileFailure(
@@ -1790,7 +1823,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     RecordCursorFactory fNotIn = select(notInStrSql);
                     RecordCursorFactory oNotIn = select(notInStrOracle)
             ) {
-                final String[] strIntervals = {"2024-01-02", "2024-01-01;2d", "2024-01-01#Tue", null};
+                final String[] strIntervals = {"2024-01-02", "2024-01-01;2d", "2024-01-01#Tue", "2024-01-06#workday", null};
                 final long[] rhsValues = {t5, t2, tNull};
                 for (String s : strIntervals) {
                     for (long rhs : rhsValues) {
@@ -1800,14 +1833,18 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                         assertCompiledFactoriesEqual(oNotIn, fNotIn);
                     }
                 }
-                // Invalid interval string in RuntimeIntervalModel.tryParseInterval: empty for IN, full domain for NOT IN
+                // Invalid interval string in IntervalSearch.parseIntervals throws Invalid date consistently
                 bindVariableService.setStr(0, "not-a-date");
-                bindVariableService.setTimestamp(1, t5);
-                assertCursorCount(fIn, 1);
-                assertCursorCount(fNotIn, 12);
-                bindVariableService.setTimestamp(1, tNull);
-                assertCursorCount(fIn, 0);
-                assertCursorCount(fNotIn, 12);
+                for (long rhs : new long[]{t5, tNull}) {
+                    bindVariableService.setTimestamp(1, rhs);
+                    for (RecordCursorFactory factory : new RecordCursorFactory[]{fIn, oIn, fNotIn, oNotIn}) {
+                        try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                            Assert.fail("Expected SqlException for invalid interval string");
+                        } catch (SqlException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "Invalid date");
+                        }
+                    }
+                }
             }
 
             // 8. IN and NOT IN with runtime INTERVAL function inside OR (IntervalExpr lines 390-396)
@@ -2503,14 +2540,14 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                 Assert.assertEquals("subquery must be opened exactly once per execution", 1, TestTimestampDriftFactory.OPENS.get());
             }
 
-            // 2. Unstable scalar subquery (rnd_timestamp) in pruning-only OR safely declines
+            // 2. Non-deterministic scalar subquery (rnd_timestamp) in pruning-only OR safely prunes via shared bound
             assertQuery("""
                     SELECT v, ts FROM t
                     WHERE (ts >= (SELECT rnd_timestamp(to_timestamp('2024-01-01', 'yyyy-MM-dd'), to_timestamp('2024-01-06', 'yyyy-MM-dd'), 0) FROM long_sequence(1)) AND sym = 'A')
                        OR (ts IN '2024-01-01' AND sym = 'B')
                     """)
                     .noLeakCheck()
-                    .assertsPlanContaining("Frame forward scan on: t");
+                    .assertsPlanContaining("Interval forward scan on: t", "scalar_subquery_bound");
 
             // 3. Empty scalar subquery in exact OR is empty-set identity under union
             assertQuery("SELECT v, ts FROM t WHERE ts = (SELECT ts FROM empty_b) OR ts IN '2024-01-05'")
@@ -2647,24 +2684,32 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     """
             };
 
-            for (String sql : collapsedQueries) {
+            for (int q = 0; q < collapsedQueries.length; q++) {
+                final String sql = collapsedQueries[q];
                 final boolean hasShifted = sql.contains("SELECT shifted, v");
                 final String expectedHeader = hasShifted ? "shifted\tv\n" : "v\n";
                 if (hasShifted) {
                     assertQuery(sql)
                             .noLeakCheck()
                             .timestamp("shifted")
+                            .withPlanContaining("Empty table")
                             .returns(expectedHeader);
+                } else if (q == 7) {
                     assertQuery(sql)
                             .noLeakCheck()
-                            .assertsPlanContaining("Empty table", "Frame forward scan on: sub");
+                            .withPlanContaining("Empty table")
+                            .returns(expectedHeader);
+                } else if (q == 6) {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .withPlanContaining("Interval forward scan on: t", "scalar_subquery_bound")
+                            .returns(expectedHeader);
                 } else {
                     assertQuery(sql)
                             .noLeakCheck()
+                            .withPlanContaining("Interval forward scan on: t", "Frame forward scan on: sub")
+                            .withPlanNotContaining("scalar_subquery_bound")
                             .returns(expectedHeader);
-                    assertQuery(sql)
-                            .noLeakCheck()
-                            .assertsPlanContaining("Interval forward scan on: t");
                 }
                 // Re-execute the same compiled factory twice (including after mutating sub)
                 try (RecordCursorFactory factory = select(sql)) {
@@ -3172,23 +3217,27 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     offsetCombos
             );
 
-            // With TIMESTAMP(shifted), outer WHERE pushes and_offset first (lhs) and the dynamic OR second (rhs),
-            // so extract0 enters tree mode on the OR before analyzeAndOffset invokes mergeWithAddMethod.
+            // Pushed projected offset combined with dynamic OR (and tree-mode OR) in the inner filter,
+            // exercising mergeWithAddMethod alongside tree-mode OR and projected offset inside OR.
             final String treeModeOffsetInSql = """
                     SELECT v, shifted
-                    FROM (SELECT v, dateadd('d', 1, ts) AS shifted, ts FROM t) TIMESTAMP(shifted)
-                    WHERE shifted IN '2024-01-03' AND (ts = $1 OR ts = $2)
+                    FROM (SELECT v, dateadd('d', 1, ts) AS shifted FROM t WHERE ts = $1 OR ts = $2)
+                    WHERE shifted IN '2024-01-03'
                     """;
             final String treeModeOffsetBetweenSql = """
                     SELECT v, shifted
-                    FROM (SELECT v, dateadd('d', 1, ts) AS shifted, ts FROM t) TIMESTAMP(shifted)
+                    FROM (SELECT v, dateadd('d', 1, ts) AS shifted FROM t WHERE ts >= $1 OR ts <= $2)
                     WHERE shifted BETWEEN '2024-01-03T00:00:00.000000Z' AND '2024-01-04T00:00:00.000000Z'
-                      AND (ts >= $1 OR ts <= $2)
                     """;
             final String reverseOrderOffsetInSql = """
                     SELECT v, shifted
-                    FROM (SELECT v, dateadd('d', 1, ts) AS shifted, ts FROM t) TIMESTAMP(shifted)
-                    WHERE (ts = $1 OR ts = $2) AND shifted IN '2024-01-03'
+                    FROM (SELECT v, dateadd('d', 1, ts) AS shifted FROM t WHERE (ts >= $1 OR ts <= $2) AND (ts = $1 OR ts = $2))
+                    WHERE shifted IN '2024-01-03'
+                    """;
+            final String orProjectedOffsetSql = """
+                    SELECT v, shifted
+                    FROM (SELECT v, dateadd('d', 1, ts) AS shifted FROM t)
+                    WHERE shifted IN '2024-01-03' OR shifted IN '2024-01-05'
                     """;
             bindVariableService.clear();
             bindVariableService.setTimestamp(0, t2);
@@ -3211,12 +3260,18 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             assertQuery(reverseOrderOffsetInSql)
                     .noLeakCheck()
                     .assertsPlanNotContaining("Filter", "filter:");
+            assertQuery(orProjectedOffsetSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(orProjectedOffsetSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter", "filter:");
             assertFactoryMatchesNonDesignatedOracle(
                     treeModeOffsetInSql,
                     """
                     SELECT v, shifted
-                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted, nts FROM t)
-                    WHERE shifted IN '2024-01-03' AND (nts = $1 OR nts = $2)
+                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t WHERE nts = $1 OR nts = $2)
+                    WHERE shifted IN '2024-01-03'
                     """,
                     offsetCombos
             );
@@ -3224,9 +3279,8 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     treeModeOffsetBetweenSql,
                     """
                     SELECT v, shifted
-                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted, nts FROM t)
+                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t WHERE nts >= $1 OR nts <= $2)
                     WHERE shifted BETWEEN '2024-01-03T00:00:00.000000Z' AND '2024-01-04T00:00:00.000000Z'
-                      AND (nts >= $1 OR nts <= $2)
                     """,
                     offsetCombos
             );
@@ -3234,10 +3288,18 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     reverseOrderOffsetInSql,
                     """
                     SELECT v, shifted
-                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted, nts FROM t)
-                    WHERE (nts = $1 OR nts = $2) AND shifted IN '2024-01-03'
+                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t WHERE (nts >= $1 OR nts <= $2) AND (nts = $1 OR nts = $2))
+                    WHERE shifted IN '2024-01-03'
                     """,
                     offsetCombos
+            );
+            assertMatchesOracle(
+                    orProjectedOffsetSql,
+                    """
+                    SELECT v, shifted
+                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t)
+                    WHERE shifted IN '2024-01-03' OR shifted IN '2024-01-05'
+                    """
             );
         });
     }

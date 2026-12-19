@@ -34,6 +34,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.table.WaitWalFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
@@ -51,6 +52,10 @@ import io.questdb.std.ObjList;
  * through the native getter, so every conversion - including NULL handling - matches what a real
  * function of that type would return. A flat hand-rolled getter table would have to reproduce all
  * of that by hand, which is exactly where a wrong-field read can sneak in.
+ * <p>
+ * {@link #wrapTemporalText(Function, int, int)} reuses the TIMESTAMP and DATE wrappers for runtime-constant text that a
+ * TIMESTAMP or DATE parameter receives and no comparison reads, so the text parses once per cursor;
+ * {@link TemporalTextFunctionFactory} builds them.
  * <p>
  * Every subclass is read-only after init(), so it inherits the argument's thread-safety
  * ({@link UnaryFunction#isThreadSafe()}) and a single instance serves every parallel worker.
@@ -127,6 +132,18 @@ public interface RuntimeConstFunction extends UnaryFunction {
     }
 
     /**
+     * True if the function computes its value from the argument functions it holds, as a unary, binary, ternary,
+     * quaternary or multi-argument function.
+     */
+    static boolean isComposite(Function function) {
+        return function instanceof UnaryFunction
+                || function instanceof BinaryFunction
+                || function instanceof TernaryFunction
+                || function instanceof QuaternaryFunction
+                || function instanceof MultiArgFunction;
+    }
+
+    /**
      * True if the function is worth folding: runtime constant (but not compile-time constant), of a
      * fixed-width type, and composite (performs per-row work). Trivial runtime-constant leaves
      * (bind variables, {@code now()}) already cache their value, so wrapping them only adds overhead.
@@ -134,17 +151,16 @@ public interface RuntimeConstFunction extends UnaryFunction {
     static boolean isFoldable(Function function) {
         // O(1) gates first; the two recursive predicates (isConstant/isRuntimeConstant walk the whole
         // arg subtree) run last, so a non-composite or non-foldable-type arg never pays for them.
-        // WaitWalFunction.WithSeqTxn implements UnaryFunction only so AST walkers reach seqTxnArg;
-        // init() already resolves seqTxn once and getBool() blocks on WAL apply, so folding it
-        // eagerly in init() saves no per-row work and stalls unreached branches or empty scans.
-        return function != null
-                && function.extendedOps() == null
-                && !(function instanceof RuntimeConstFunction)
-                && isComposite(function)
-                && isFoldableType(function.getType())
-                && !(function instanceof WaitWalFunction)
-                && !function.isConstant()
-                && function.isRuntimeConstant();
+        return isFoldableShape(function) && !function.isConstant() && function.isRuntimeConstant();
+    }
+
+    /**
+     * True if the function is worth folding as {@link #isFoldable(Function)} decides, reading its constness from
+     * {@code functionFlags}, the {@link BoundExpression} flags it was built from.
+     */
+    static boolean isFoldable(Function function, int functionFlags) {
+        return (functionFlags & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) == BoundExpression.RUNTIME_CONSTANT
+                && isFoldableShape(function);
     }
 
     static boolean isFoldableType(int type) {
@@ -194,9 +210,9 @@ public interface RuntimeConstFunction extends UnaryFunction {
             case ColumnType.DOUBLE:
                 return new DoubleRuntimeConstFunction(arg);
             case ColumnType.DATE:
-                return new DateRuntimeConstFunction(arg);
+                return new DateRuntimeConstFunction(arg, 0);
             case ColumnType.TIMESTAMP:
-                return new TimestampRuntimeConstFunction(arg);
+                return new TimestampRuntimeConstFunction(arg, arg.getType(), 0);
             case ColumnType.IPv4:
                 return new IPv4RuntimeConstFunction(arg);
             case ColumnType.GEOBYTE:
@@ -214,6 +230,18 @@ public interface RuntimeConstFunction extends UnaryFunction {
         }
     }
 
+    /**
+     * Wraps {@code arg}, runtime-constant text that a parameter reads as {@code temporalType}, TIMESTAMP or DATE, so
+     * the text parses once per cursor rather than on every row, and text that spells no value fails at
+     * {@code position} as the cursor opens, as constant text fails while the query compiles. Unlike
+     * {@link #isFoldable(Function)}, this wraps a leaf too: a text bind variable caches its text, not the value it
+     * parses to.
+     */
+    static Function wrapTemporalText(Function arg, int temporalType, int position) {
+        assert ColumnType.isVarcharOrString(arg.getType()) && arg.isRuntimeConstant() : "runtime-constant text expected";
+        return temporalType == ColumnType.DATE ? new DateRuntimeConstFunction(arg, position) : new TimestampRuntimeConstFunction(arg, temporalType, position);
+    }
+
     // Correctness hinges on this gate: only a composite foldable-type function is ever wrapped, and the
     // wrapper trusts that function's isRuntimeConstant() report - it freezes the value at init() and
     // serves it per row. A composite function that read per-row data while reporting runtime constant
@@ -221,12 +249,16 @@ public interface RuntimeConstFunction extends UnaryFunction {
     // functions (e.g. arithmetic over a column) correctly report isRuntimeConstant()==false. Trivial
     // runtime-constant leaves (bind variables, now()) are deliberately excluded by the composite check:
     // they already cache their value, so wrapping them would only add an indirection.
-    static boolean isComposite(Function function) {
-        return function instanceof UnaryFunction
-                || function instanceof BinaryFunction
-                || function instanceof TernaryFunction
-                || function instanceof QuaternaryFunction
-                || function instanceof MultiArgFunction;
+    private static boolean isFoldableShape(Function function) {
+        // WaitWalFunction.WithSeqTxn implements UnaryFunction only so AST walkers reach seqTxnArg;
+        // init() already resolves seqTxn once and getBool() blocks on WAL apply, so folding it
+        // eagerly in init() saves no per-row work and stalls unreached branches or empty scans.
+        return function != null
+                && function.extendedOps() == null
+                && !(function instanceof RuntimeConstFunction)
+                && isComposite(function)
+                && isFoldableType(function.getType())
+                && !(function instanceof WaitWalFunction);
     }
 
     private static void closeArgOnFailure(Function arg, Throwable primary) {
@@ -518,13 +550,17 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
     final class DateRuntimeConstFunction extends DateFunction implements RuntimeConstFunction {
         private final Function arg;
+        private final boolean isText;
+        private final int position;
         private boolean hasInitError;
         private boolean isArgOpen;
         private boolean isStateInherited;
         private long value;
 
-        DateRuntimeConstFunction(Function arg) {
+        DateRuntimeConstFunction(Function arg, int position) {
             this.arg = arg;
+            this.isText = ColumnType.isVarcharOrString(arg.getType());
+            this.position = position;
         }
 
         @Override
@@ -574,12 +610,15 @@ public interface RuntimeConstFunction extends UnaryFunction {
             try {
                 value = arg.getDate(null);
             } catch (Throwable th) {
-                if (RuntimeConstFunction.isDeferrable(th)) {
+                if (!isText && RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
                     return;
                 }
                 isArgOpen = false;
                 RuntimeConstFunction.closeArgOnFailure(arg, th);
+                if (th instanceof ImplicitCastException e) {
+                    e.position(position);
+                }
                 throw th;
             }
             isArgOpen = false;
@@ -1418,14 +1457,18 @@ public interface RuntimeConstFunction extends UnaryFunction {
 
     final class TimestampRuntimeConstFunction extends TimestampFunction implements RuntimeConstFunction {
         private final Function arg;
+        private final boolean isText;
+        private final int position;
         private boolean hasInitError;
         private boolean isArgOpen;
         private boolean isStateInherited;
         private long value;
 
-        TimestampRuntimeConstFunction(Function arg) {
-            super(arg.getType());
+        TimestampRuntimeConstFunction(Function arg, int timestampType, int position) {
+            super(timestampType);
             this.arg = arg;
+            this.isText = ColumnType.isVarcharOrString(arg.getType());
+            this.position = position;
         }
 
         @Override
@@ -1475,12 +1518,15 @@ public interface RuntimeConstFunction extends UnaryFunction {
             try {
                 value = arg.getTimestamp(null);
             } catch (Throwable th) {
-                if (RuntimeConstFunction.isDeferrable(th)) {
+                if (!isText && RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
                     return;
                 }
                 isArgOpen = false;
                 RuntimeConstFunction.closeArgOnFailure(arg, th);
+                if (th instanceof ImplicitCastException e) {
+                    e.position(position);
+                }
                 throw th;
             }
             isArgOpen = false;

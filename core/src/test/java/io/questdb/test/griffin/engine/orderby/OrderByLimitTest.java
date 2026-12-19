@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.orderby.EncodedSortLimitedLightRecordCursorFactory;
 import io.questdb.std.BytecodeAssembler;
@@ -463,19 +464,19 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("""
                             id\td
+                            8\tnull
+                            4\tnull
                             10\t0.0
                             5\t0.0
-                            6\t1.0
-                            1\t1.0
                             """);
             assertQuery("SELECT id, d FROM " + UNION + " ORDER BY d DESC LIMIT 3")
                     .noLeakCheck()
                     .expectSize()
                     .returns("""
                             id\td
-                            8\tnull
-                            4\tnull
                             9\t4.0
+                            3\t3.0
+                            7\t2.0
                             """);
             assertQuery("SELECT id, s, v FROM " + UNION + " ORDER BY s DESC, v LIMIT 5")
                     .noLeakCheck()
@@ -984,11 +985,10 @@ public class OrderByLimitTest extends AbstractCairoTest {
                         configuration,
                         base.getMetadata(),
                         base,
-                        new LongConstant(10),
-                        null,
-                        0,
+                        new LimitBounds(new LongConstant(10), null, 0),
                         sortColumnFilter,
                         -1,
+                        false,
                         sink,
                         configuration.getSqlSortValueMaxBytes()
                 );

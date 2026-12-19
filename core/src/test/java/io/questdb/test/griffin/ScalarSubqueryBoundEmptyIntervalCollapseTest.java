@@ -47,7 +47,7 @@ import org.junit.Test;
  * be written <em>before</em> the monotonic predicate to be processed <em>after</em> it. Both orders are
  * pinned here.
  *
- * @see io.questdb.griffin.model.IntrinsicModel
+ * @see io.questdb.griffin.model.RuntimeIntervalModelBuilder
  * @see io.questdb.griffin.engine.functions.ScalarSubQueryBoundRefFunction
  */
 public class ScalarSubqueryBoundEmptyIntervalCollapseTest extends AbstractCairoTest {
@@ -252,7 +252,7 @@ public class ScalarSubqueryBoundEmptyIntervalCollapseTest extends AbstractCairoT
                     .timestamp("ts")
                     .returns("ts\tv\n");
 
-            // 3. ts IN $1 with $1 = NULL / invalid interval string
+            // 3. ts IN $1 with $1 = NULL / empty-range interval string / invalid interval string
             bindVariableService.clear();
             bindVariableService.setStr(0, null);
             final String strInSql = """
@@ -264,11 +264,13 @@ public class ScalarSubqueryBoundEmptyIntervalCollapseTest extends AbstractCairoT
                     .noLeakCheck()
                     .timestamp("ts")
                     .returns("ts\tv\n");
-            bindVariableService.setStr(0, "not-a-date");
+            bindVariableService.setStr(0, "2024-01-06#workday");
             assertQuery(strInSql)
                     .noLeakCheck()
                     .timestamp("ts")
                     .returns("ts\tv\n");
+            bindVariableService.setStr(0, "not-a-date");
+            assertExceptionNoLeakCheck(strInSql, strInSql.indexOf("$1"), "Invalid date: not-a-date");
         });
     }
 

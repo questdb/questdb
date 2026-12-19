@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.model.IntervalDynamicIndicator;
 import io.questdb.griffin.model.IntervalOperation;
@@ -56,9 +57,8 @@ import org.junit.Assert;
 import org.junit.Test;
 
 /**
- * Covers sparse cursor-position handling in {@link RuntimeIntervalModel}. Models without a cursor
- * position list (or with a shorter one) must evaluate dynamic intervals normally and fall back to
- * position 0. Cursor entries carry their positions in cursor encounter order.
+ * Covers sparse cursor-position handling, flat dynamic interval evaluation, and composable
+ * {@code IntervalExpr} tree evaluation in {@link RuntimeIntervalModel}.
  */
 public class RuntimeIntervalModelTest extends AbstractCairoTest {
     private static final long DAY_MICROS = 86_400_000_000L;
@@ -75,18 +75,9 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         assertOnePartition(ColumnType.TIMESTAMP, new LongList(new long[]{-2_000, -1_000, 0, 1_000}), true);
         assertOnePartition(ColumnType.TIMESTAMP, new LongList(new long[]{Long.MIN_VALUE, Long.MAX_VALUE}), false);
         assertOnePartition(ColumnType.TIMESTAMP_NANO, new LongList(new long[]{DAY_NANOS - 1, DAY_NANOS}), false);
-        assertOnePartition(
-                ColumnType.TIMESTAMP,
-                new LongList(new long[]{Long.MAX_VALUE - 3 * DAY_MICROS, Long.MAX_VALUE - 3 * DAY_MICROS + 1}),
-                false,
-                PartitionBy.WEEK
-        );
-        assertOnePartition(
-                ColumnType.TIMESTAMP_NANO,
-                new LongList(new long[]{Long.MAX_VALUE - 3 * DAY_NANOS, Long.MAX_VALUE - 3 * DAY_NANOS + 1}),
-                false,
-                PartitionBy.WEEK
-        );
+        // Adding three days to align the epoch with Monday would overflow at the second tick.
+        assertLastWeek(ColumnType.TIMESTAMP, DAY_MICROS);
+        assertLastWeek(ColumnType.TIMESTAMP_NANO, DAY_NANOS);
     }
 
     @Test
@@ -173,11 +164,9 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
                 Assert.assertEquals(2, model.getDynamicRangeList().size());
                 Assert.assertNull(model.getDynamicRangeList().getQuick(1));
                 Assert.assertFalse(model.isNonDeterministic());
-                Assert.assertTrue(model.isStableWithinExecution());
             }
 
-            assertRuntimeStabilityClassification(true);
-            assertRuntimeStabilityClassification(false);
+            assertNonDeterministicClassification();
         });
     }
 
@@ -282,259 +271,78 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMultiRowSubQueryErrorFallsBackToPositionZeroWithNullPositionList() throws Exception {
+    public void testFlatModeEarlyEmptyShortCircuitInitializesSharedBoundHolders() throws Exception {
         assertMemoryLeak(() -> {
-            createTwoRowTable();
-            assertMultiRowSubQueryError(null, 0);
-        });
-    }
+            execute("create table bound_tbl as (select 5000::timestamp ts from long_sequence(1))");
 
-    @Test
-    public void testMultiRowSubQueryErrorFallsBackToPositionZeroWithShortPositionList() throws Exception {
-        assertMemoryLeak(() -> {
-            createTwoRowTable();
-            assertMultiRowSubQueryError(new IntList(), 0);
-        });
-    }
-
-    @Test
-    public void testMultiRowSubQueryErrorUsesCursorPositionAfterNonCursorFunction() throws Exception {
-        assertMemoryLeak(() -> {
-            createTwoRowTable();
-            final ObjList<Function> dynamicFunctions = new ObjList<>();
-            dynamicFunctions.add(TimestampConstant.newInstance(2_000L, ColumnType.TIMESTAMP));
-            dynamicFunctions.add(new CursorFunction(select("SELECT ts FROM tab")));
-            final IntList positions = new IntList();
-            positions.add(42);
-            assertMultiRowSubQueryError(dynamicFunctions, positions, 42);
-        });
-    }
-
-    @Test
-    public void testMultiRowSubQueryErrorUsesSecondCursorPosition() throws Exception {
-        assertMemoryLeak(() -> {
-            createTwoRowTable();
-            final RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
-            builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
-            // The builder stores the incoming BETWEEN boundary before the pending one. Supplying
-            // the multi-row cursor first therefore makes it the second cursor evaluated by the
-            // runtime model, while preserving its distinct parse position.
-            builder.setBetweenBoundary(new CursorFunction(select("SELECT ts FROM tab")), 42);
-            builder.setBetweenBoundary(new CursorFunction(select("SELECT 2_000::timestamp")), 17);
-            builder.clearBetweenParsing();
-            final RuntimeIntrinsicIntervalModel model = builder.build();
-            builder.clear();
-            assertModelMultiRowSubQueryError(model, 42);
-        });
-    }
-
-    @Test
-    public void testMultiRowSubQueryErrorUsesSparseCursorPosition() throws Exception {
-        assertMemoryLeak(() -> {
-            createTwoRowTable();
-            final IntList positions = new IntList();
-            positions.add(42);
-            assertMultiRowSubQueryError(positions, 42);
-        });
-    }
-
-    // A negated NULL bound is the FIRST expression applied: nothing has been accumulated yet, so
-    // "subtract nothing" legitimately seeds the full timestamp domain. This is the case the
-    // divider == 0 branch of negatedNothing() exists to serve, and it must keep working - the
-    // established-empty guard added alongside it must not swallow a genuine anchor.
-    @Test
-    public void testNegatedNullAsFirstExpressionSeedsFullDomain() throws Exception {
-        assertMemoryLeak(() -> {
-            final LongList intervals = new LongList();
-            final ObjList<Function> dynamicFunctions = new ObjList<>();
-            encodeSubtractPointLeaf(intervals);
-            dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
-            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
-                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
-                    PartitionBy.DAY,
-                    intervals,
-                    dynamicFunctions
-            )) {
-                // nothing applied yet MINUS empty = the full domain
-                assertIntervals(model.calculateIntervals(sqlExecutionContext), Long.MIN_VALUE, Long.MAX_VALUE);
-            }
-        });
-    }
-
-    @Test
-    public void testUnionLeafRunAllNullLeavesFollowingIntersectYieldsEmptySet() throws Exception {
-        assertMemoryLeak(() -> {
-            final LongList intervals = new LongList();
-            final ObjList<Function> dynamicFunctions = new ObjList<>();
-            // every union leaf is NULL: the union expression's value is the empty set. A
-            // following intersect must combine with that empty result and stay empty; it
-            // must NOT be treated as the first applied expression and seed the intervals.
-            for (int i = 0; i < 3; i++) {
-                encodeUnionPointLeaf(intervals);
-                dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
-            }
-            IntervalUtils.encodeInterval(
-                    1_500L,
-                    0,
-                    (short) 0,
-                    IntervalDynamicIndicator.IS_HI_DYNAMIC,
-                    IntervalOperation.INTERSECT,
-                    intervals
-            );
-            dynamicFunctions.add(TimestampConstant.newInstance(6_000L, ColumnType.TIMESTAMP));
-            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
-                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
-                    PartitionBy.DAY,
-                    intervals,
-                    dynamicFunctions
-            )) {
-                // (empty UNION empty UNION empty) INTERSECT [1500, 6000] = empty
-                assertIntervals(model.calculateIntervals(sqlExecutionContext));
-            }
-        });
-    }
-
-    // Control for the test above: the same all-NULL union run followed by a NON-NULL negated
-    // bound already stayed empty (subtract takes the normal path), which is what made the NULL
-    // variant an isolated leak rather than a broadly visible failure.
-    @Test
-    public void testUnionLeafRunAllNullLeavesFollowingNegatedNonNullYieldsEmptySet() throws Exception {
-        assertMemoryLeak(() -> {
-            final LongList intervals = new LongList();
-            final ObjList<Function> dynamicFunctions = new ObjList<>();
-            for (int i = 0; i < 2; i++) {
-                encodeUnionPointLeaf(intervals);
-                dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
-            }
-            encodeSubtractPointLeaf(intervals);
-            dynamicFunctions.add(TimestampConstant.newInstance(5_000L, ColumnType.TIMESTAMP));
-            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
-                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
-                    PartitionBy.DAY,
-                    intervals,
-                    dynamicFunctions
-            )) {
-                // (empty UNION empty) MINUS [5000,5000] = empty
-                assertIntervals(model.calculateIntervals(sqlExecutionContext));
-            }
-        });
-    }
-
-    // Sibling of the intersect case above, for the NEGATED follow-on. When every union leaf is
-    // NULL the run's value is the empty set and the accumulator sits at divider == 0 with
-    // firstFuncApplied already true. A following negated NULL bound (`ts != $n`) must subtract
-    // from that established empty set and stay empty - it must NOT be mistaken for the first
-    // applied expression and seed [MIN, MAX]. The residual predicate is already removed from the
-    // filter by WhereClauseParser (intrinsicValue = TRUE), so a full-domain seed here returns
-    // every row of the table for an identically-false predicate.
-    @Test
-    public void testUnionLeafRunAllNullLeavesFollowingNegatedNullYieldsEmptySet() throws Exception {
-        assertMemoryLeak(() -> {
-            final LongList intervals = new LongList();
-            final ObjList<Function> dynamicFunctions = new ObjList<>();
-            for (int i = 0; i < 2; i++) {
-                encodeUnionPointLeaf(intervals);
-                dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
-            }
-            encodeSubtractPointLeaf(intervals);
-            dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
-            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
-                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
-                    PartitionBy.DAY,
-                    intervals,
-                    dynamicFunctions
-            )) {
-                // (empty UNION empty) MINUS empty = empty
-                assertIntervals(model.calculateIntervals(sqlExecutionContext));
-            }
-        });
-    }
-
-    @Test
-    public void testUnionLeafRunFoldsBeforeFollowingIntersect() throws Exception {
-        assertMemoryLeak(() -> {
-            final LongList intervals = new LongList();
-            final ObjList<Function> dynamicFunctions = new ObjList<>();
-            for (long value : new long[]{8_000L, 2_000L, 5_000L, 2_000L}) {
-                encodeUnionPointLeaf(intervals);
-                dynamicFunctions.add(TimestampConstant.newInstance(value, ColumnType.TIMESTAMP));
-            }
-            // the trailing intersect leaf must see the union run already folded into one
-            // sorted, coalesced accumulator
-            IntervalUtils.encodeInterval(
-                    1_500L,
-                    0,
-                    (short) 0,
-                    IntervalDynamicIndicator.IS_HI_DYNAMIC,
-                    IntervalOperation.INTERSECT,
-                    intervals
-            );
-            dynamicFunctions.add(TimestampConstant.newInstance(6_000L, ColumnType.TIMESTAMP));
-            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
-                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
-                    PartitionBy.DAY,
-                    intervals,
-                    dynamicFunctions
-            )) {
-                assertIntervals(
-                        model.calculateIntervals(sqlExecutionContext),
-                        2_000L, 2_000L, 5_000L, 5_000L
+            // 1. NULL dynamic bound short-circuits flat loop -> later shared holder still publishes
+            try (var factory = select("select ts from bound_tbl")) {
+                final ScalarTimestampBoundHolder holder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
+                final ScalarSubQueryTimestampFunction ssf = new ScalarSubQueryTimestampFunction(
+                        new CursorFunction(factory),
+                        0
                 );
-            }
-        });
-    }
+                ssf.setPublishHolder(holder);
 
-    // A live union leaf must survive a following negated NULL bound: the run is non-empty, so the
-    // subtract removes nothing and the accumulated point stays. Guards against over-correcting the
-    // established-empty fix into "a negated NULL always yields empty".
-    @Test
-    public void testUnionLeafRunWithLiveLeafFollowingNegatedNullKeepsIntervals() throws Exception {
-        assertMemoryLeak(() -> {
-            final LongList intervals = new LongList();
-            final ObjList<Function> dynamicFunctions = new ObjList<>();
-            encodeUnionPointLeaf(intervals);
-            dynamicFunctions.add(TimestampConstant.newInstance(1_000L, ColumnType.TIMESTAMP));
-            encodeUnionPointLeaf(intervals);
-            dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
-            encodeSubtractPointLeaf(intervals);
-            dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
-            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
-                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
-                    PartitionBy.DAY,
-                    intervals,
-                    dynamicFunctions
-            )) {
-                // ([1000,1000] UNION empty) MINUS empty = [1000,1000]
-                assertIntervals(model.calculateIntervals(sqlExecutionContext), 1_000L, 1_000L);
-            }
-        });
-    }
+                final RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
+                builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+                builder.intersectRuntimeTimestamp(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), 0);
+                builder.intersect(ssf, Long.MAX_VALUE, (short) 0, 0);
 
-    @Test
-    public void testUnionLeafRunsMergeOnceAndMatchIncrementalSemantics() throws Exception {
-        assertMemoryLeak(() -> {
-            // shuffled OR-ed point leaves with duplicates, adjacent values and a NULL: the NULL
-            // is the empty-set identity, duplicates collapse, and adjacent points stay separate
-            // intervals - exactly what per-leaf incremental unionInPlace used to produce
-            final long[] values = {5_000L, 1_000L, 5_000L, 3_000L, 1_001L, 9_000L};
-            final LongList intervals = new LongList();
-            final ObjList<Function> dynamicFunctions = new ObjList<>();
-            for (long value : values) {
-                encodeUnionPointLeaf(intervals);
-                dynamicFunctions.add(TimestampConstant.newInstance(value, ColumnType.TIMESTAMP));
+                try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                    builder.clear();
+                    bindVariableService.clear();
+                    bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+                    assertIntervals(model.calculateIntervals(sqlExecutionContext));
+                    Assert.assertTrue(holder.isPublished());
+                    Assert.assertEquals(5_000L, holder.value());
+                }
             }
-            encodeUnionPointLeaf(intervals);
-            dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
-            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
-                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
-                    PartitionBy.DAY,
-                    intervals,
-                    dynamicFunctions
-            )) {
-                assertIntervals(
-                        model.calculateIntervals(sqlExecutionContext),
-                        1_000L, 1_000L, 1_001L, 1_001L, 3_000L, 3_000L, 5_000L, 5_000L, 9_000L, 9_000L
+
+            // 2. Strict > Long.MAX_VALUE bound short-circuits flat loop -> later shared holder still publishes
+            try (var factory = select("select ts from bound_tbl")) {
+                final ScalarTimestampBoundHolder holder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
+                final ScalarSubQueryTimestampFunction ssf = new ScalarSubQueryTimestampFunction(
+                        new CursorFunction(factory),
+                        0
                 );
+                ssf.setPublishHolder(holder);
+
+                final RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
+                builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+                builder.intersect(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), Long.MAX_VALUE, (short) 1, 0);
+                builder.intersect(ssf, Long.MAX_VALUE, (short) 0, 0);
+
+                try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                    builder.clear();
+                    bindVariableService.clear();
+                    bindVariableService.setTimestamp(0, Long.MAX_VALUE);
+                    assertIntervals(model.calculateIntervals(sqlExecutionContext));
+                    Assert.assertTrue(holder.isPublished());
+                    Assert.assertEquals(5_000L, holder.value());
+                }
+            }
+
+            // 3. NULL runtime interval text short-circuits flat loop -> later shared holder still publishes
+            try (var factory = select("select ts from bound_tbl")) {
+                final ScalarTimestampBoundHolder holder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
+                final ScalarSubQueryTimestampFunction ssf = new ScalarSubQueryTimestampFunction(
+                        new CursorFunction(factory),
+                        0
+                );
+                ssf.setPublishHolder(holder);
+
+                final RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
+                builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+                builder.intersectRuntimeIntervals(StrConstant.NULL, 12);
+                builder.intersect(ssf, Long.MAX_VALUE, (short) 0, 0);
+
+                try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                    builder.clear();
+                    assertIntervals(model.calculateIntervals(sqlExecutionContext));
+                    Assert.assertTrue(holder.isPublished());
+                    Assert.assertEquals(5_000L, holder.value());
+                }
             }
         });
     }
@@ -613,7 +421,6 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
                 b1.clear();
                 Assert.assertFalse(model.isStatic());
                 Assert.assertTrue(model.isNonDeterministic());
-                Assert.assertTrue(model.isStableWithinExecution());
 
                 // Run 1: two disjoint ranges
                 bindVariableService.clear();
@@ -665,7 +472,45 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testIntervalExprDeterminismStabilityAndReuseAfterError() throws Exception {
+    public void testIntervalExprCrossPrecisionBetweenAndEquality() throws Exception {
+        assertMemoryLeak(() -> {
+            // Microsecond column compared with nanosecond bounds inside tree mode (OR + AND)
+            // 10_500 ns sits between 10 us (floor) and 11 us (ceil); 20_500 ns sits between 20 us and 21 us.
+            final RuntimeIntervalModelBuilder eqBranch = new RuntimeIntervalModelBuilder();
+            eqBranch.of(ColumnType.TIMESTAMP_MICRO, PartitionBy.DAY, configuration);
+            eqBranch.intersectRuntimeTimestamp(TimestampConstant.newInstance(10_500L, ColumnType.TIMESTAMP_NANO), 0);
+
+            final RuntimeIntervalModelBuilder betweenBranch = new RuntimeIntervalModelBuilder();
+            betweenBranch.of(ColumnType.TIMESTAMP_MICRO, PartitionBy.DAY, configuration);
+            // Semi-dynamic BETWEEN: const 10_500 ns (ceil=11, floor=10) AND dynamic 20_500 ns (ceil=21, floor=20)
+            // -> [min(11, 21), max(10, 20)] = [11, 20]
+            betweenBranch.setBetweenBoundary(11L, 10L);
+            betweenBranch.setBetweenBoundary(TimestampConstant.newInstance(20_500L, ColumnType.TIMESTAMP_NANO), 0);
+            betweenBranch.clearBetweenParsing();
+
+            eqBranch.unionBuilder(betweenBranch, 0);
+
+            // Also intersect a dynamic BETWEEN with both ends in nanos:
+            // 15_100 ns (ceil=16, floor=15) AND 15_900 ns (ceil=16, floor=15) -> lo=16 > hi=15 -> empty if intersected,
+            // or unioned as a separate branch -> contributes nothing.
+            final RuntimeIntervalModelBuilder emptyBetweenBranch = new RuntimeIntervalModelBuilder();
+            emptyBetweenBranch.of(ColumnType.TIMESTAMP_MICRO, PartitionBy.DAY, configuration);
+            emptyBetweenBranch.setBetweenBoundary(TimestampConstant.newInstance(15_100L, ColumnType.TIMESTAMP_NANO), 0);
+            emptyBetweenBranch.setBetweenBoundary(TimestampConstant.newInstance(15_900L, ColumnType.TIMESTAMP_NANO), 0);
+            emptyBetweenBranch.clearBetweenParsing();
+            eqBranch.unionBuilder(emptyBetweenBranch, 0);
+
+            try (RuntimeIntrinsicIntervalModel model = eqBranch.build()) {
+                eqBranch.clear();
+                // eqBranch is empty (no microsecond equals 10.5 us), emptyBetweenBranch is empty,
+                // betweenBranch produces [11, 20].
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 11L, 20L);
+            }
+        });
+    }
+
+    @Test
+    public void testIntervalExprDeterminismAndReuse() throws Exception {
         assertMemoryLeak(() -> {
             final RuntimeIntervalModelBuilder b1 = new RuntimeIntervalModelBuilder();
             b1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
@@ -677,7 +522,7 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
 
             final RuntimeIntervalModelBuilder b3 = new RuntimeIntervalModelBuilder();
             b3.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
-            b3.intersectRuntimeTimestamp(new StabilityFunction(false), 0);
+            b3.intersectRuntimeTimestamp(new NonDeterministicFunction(), 0);
 
             b1.unionBuilder(b2, 17);
             b1.unionBuilder(b3, 17);
@@ -685,7 +530,6 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
             try (RuntimeIntrinsicIntervalModel model = b1.build()) {
                 b1.clear();
                 Assert.assertTrue(model.isNonDeterministic());
-                Assert.assertFalse(model.isStableWithinExecution());
 
                 // 3 disjoint points sort and union cleanly
                 bindVariableService.clear();
@@ -807,6 +651,48 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntervalExprInvalidRuntimeIntervalTextThrowsAtPosition() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Direct tree-mode intersectRuntimeIntervals throws at its parse position
+            final RuntimeIntervalModelBuilder b1 = new RuntimeIntervalModelBuilder();
+            b1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            b1.intersectRuntimeTimestamp(TimestampConstant.newInstance(100L, ColumnType.TIMESTAMP), 0);
+            final RuntimeIntervalModelBuilder b2 = new RuntimeIntervalModelBuilder();
+            b2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            b2.intersectRuntimeTimestamp(TimestampConstant.newInstance(200L, ColumnType.TIMESTAMP), 0);
+            b1.unionBuilder(b2, 0);
+            b1.intersectRuntimeIntervals(new StrConstant("not-an-interval"), 37);
+            try (RuntimeIntrinsicIntervalModel model = b1.build()) {
+                b1.clear();
+                try {
+                    model.calculateIntervals(sqlExecutionContext);
+                    Assert.fail("invalid runtime interval text must throw SqlException");
+                } catch (SqlException e) {
+                    Assert.assertEquals(37, e.getPosition());
+                }
+            }
+
+            // 2. Flat-mode subtractRuntimeIntervals promoted to tree via unionBuilder preserves position
+            final RuntimeIntervalModelBuilder flat = new RuntimeIntervalModelBuilder();
+            flat.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            flat.subtractRuntimeIntervals(new StrConstant("bad-interval"), 53);
+            final RuntimeIntervalModelBuilder other = new RuntimeIntervalModelBuilder();
+            other.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            other.intersectRuntimeTimestamp(TimestampConstant.newInstance(100L, ColumnType.TIMESTAMP), 0);
+            flat.unionBuilder(other, 0);
+            try (RuntimeIntrinsicIntervalModel model = flat.build()) {
+                flat.clear();
+                try {
+                    model.calculateIntervals(sqlExecutionContext);
+                    Assert.fail("invalid runtime interval text must throw SqlException");
+                } catch (SqlException e) {
+                    Assert.assertEquals(53, e.getPosition());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testIntervalExprOuterAndWithDynamicOr() throws Exception {
         assertMemoryLeak(() -> {
             // ts >= $1 AND (ts <= $2 OR ts >= $3)
@@ -838,6 +724,128 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
                 bindVariableService.setTimestamp(1, 200L);
                 bindVariableService.setTimestamp(2, 500L);
                 assertIntervals(model.calculateIntervals(sqlExecutionContext), 500L, Long.MAX_VALUE);
+            }
+        });
+    }
+
+    @Test
+    public void testIntervalExprSubtractDynamicRangeAndBounds() throws Exception {
+        assertMemoryLeak(() -> {
+            // Tree mode: (ts = 100 OR ts = $1) AND NOT (ts > $2) AND NOT (ts < $3)
+            final RuntimeIntervalModelBuilder b1 = new RuntimeIntervalModelBuilder();
+            b1.of(ColumnType.TIMESTAMP_MICRO, PartitionBy.DAY, configuration);
+            b1.intersect(100L, 500L);
+
+            final RuntimeIntervalModelBuilder b2 = new RuntimeIntervalModelBuilder();
+            b2.of(ColumnType.TIMESTAMP_MICRO, PartitionBy.DAY, configuration);
+            b2.intersectRuntimeTimestamp(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP_MICRO, 0), 0);
+
+            b1.unionBuilder(b2, 0);
+            // NOT (ts > $1) => subtract($1, MAX, +1) => keeps [MIN, $1]
+            b1.subtract(new IndexedParameterLinkFunction(1, ColumnType.TIMESTAMP_MICRO, 0), Long.MAX_VALUE, (short) 1, 0);
+            // NOT (ts < $2) => subtract(MIN, $2, -1) => keeps [$2, MAX]
+            b1.subtract(Long.MIN_VALUE, new IndexedParameterLinkFunction(2, ColumnType.TIMESTAMP_MICRO, 0), (short) -1, 0);
+
+            try (RuntimeIntrinsicIntervalModel model = b1.build()) {
+                b1.clear();
+                bindVariableService.clear();
+                // 1. Normal bounds: ([100, 500] U {700}) ∩ [200, 400] = [200, 400]
+                bindVariableService.setTimestamp(0, 700L);
+                bindVariableService.setTimestamp(1, 400L);
+                bindVariableService.setTimestamp(2, 200L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 200L, 400L);
+
+                // 2. NULL bounds in subtract(fn, MAX, +1) and subtract(MIN, fn, -1) subtract nothing
+                bindVariableService.setTimestamp(0, 700L);
+                bindVariableService.setTimestamp(1, Numbers.LONG_NULL);
+                bindVariableService.setTimestamp(2, Numbers.LONG_NULL);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100L, 500L, 700L, 700L);
+
+                // 3. Strict > Long.MAX_VALUE in subtract(fn, MAX, +1) subtracts nothing (no wrap)
+                bindVariableService.setTimestamp(0, 700L);
+                bindVariableService.setTimestamp(1, Long.MAX_VALUE);
+                bindVariableService.setTimestamp(2, 300L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 300L, 500L, 700L, 700L);
+            }
+        });
+    }
+
+    @Test
+    public void testMultiRowSubQueryErrorFallsBackToPositionZeroWithNullPositionList() throws Exception {
+        assertMemoryLeak(() -> {
+            createTwoRowTable();
+            assertMultiRowSubQueryError(null, 0);
+        });
+    }
+
+    @Test
+    public void testMultiRowSubQueryErrorFallsBackToPositionZeroWithShortPositionList() throws Exception {
+        assertMemoryLeak(() -> {
+            createTwoRowTable();
+            assertMultiRowSubQueryError(new IntList(), 0);
+        });
+    }
+
+    @Test
+    public void testMultiRowSubQueryErrorUsesCursorPositionAfterNonCursorFunction() throws Exception {
+        assertMemoryLeak(() -> {
+            createTwoRowTable();
+            final ObjList<Function> dynamicFunctions = new ObjList<>();
+            dynamicFunctions.add(TimestampConstant.newInstance(2_000L, ColumnType.TIMESTAMP));
+            dynamicFunctions.add(new CursorFunction(select("SELECT ts FROM tab")));
+            final IntList positions = new IntList();
+            positions.add(42);
+            assertMultiRowSubQueryError(dynamicFunctions, positions, 42);
+        });
+    }
+
+    @Test
+    public void testMultiRowSubQueryErrorUsesSecondCursorPosition() throws Exception {
+        assertMemoryLeak(() -> {
+            createTwoRowTable();
+            final RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
+            builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            // The builder stores the incoming BETWEEN boundary before the pending one. Supplying
+            // the multi-row cursor first therefore makes it the second cursor evaluated by the
+            // runtime model, while preserving its distinct parse position.
+            builder.setBetweenBoundary(new CursorFunction(select("SELECT ts FROM tab")), 42);
+            builder.setBetweenBoundary(new CursorFunction(select("SELECT 2_000::timestamp")), 17);
+            builder.clearBetweenParsing();
+            final RuntimeIntrinsicIntervalModel model = builder.build();
+            builder.clear();
+            assertModelMultiRowSubQueryError(model, 42);
+        });
+    }
+
+    @Test
+    public void testMultiRowSubQueryErrorUsesSparseCursorPosition() throws Exception {
+        assertMemoryLeak(() -> {
+            createTwoRowTable();
+            final IntList positions = new IntList();
+            positions.add(42);
+            assertMultiRowSubQueryError(positions, 42);
+        });
+    }
+
+    // A negated NULL bound is the FIRST expression applied: nothing has been accumulated yet, so
+    // "subtract nothing" legitimately seeds the full timestamp domain. This is the case the
+    // divider == 0 branch of negatedNothing() exists to serve, and it must keep working - the
+    // established-empty guard added alongside it must not swallow a genuine anchor.
+    @Test
+    public void testNegatedNullAsFirstExpressionSeedsFullDomain() throws Exception {
+        assertMemoryLeak(() -> {
+            final LongList intervals = new LongList();
+            final ObjList<Function> dynamicFunctions = new ObjList<>();
+            encodeSubtractPointLeaf(intervals);
+            dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
+                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
+                    PartitionBy.DAY,
+                    intervals,
+                    dynamicFunctions
+            )) {
+                // nothing applied yet MINUS empty = the full domain
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), Long.MIN_VALUE, Long.MAX_VALUE);
             }
         });
     }
@@ -911,6 +919,8 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
             dynOr2.intersect(new IndexedParameterLinkFunction(1, ColumnType.TIMESTAMP, 0), Long.MAX_VALUE, (short) 0, 0);
             dynOr1.unionBuilder(dynOr2, 0);
             singleDayAnd.intersectBuilder(dynOr1);
+            Assert.assertTrue(singleDayAnd.hasStaticUpperBound());
+            Assert.assertTrue(singleDayAnd.allIntervalsHitOnePartition(PartitionBy.DAY));
             try (RuntimeIntrinsicIntervalModel model = singleDayAnd.build()) {
                 singleDayAnd.clear();
                 Assert.assertFalse(model.isStatic());
@@ -929,6 +939,8 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
             dynOr4.intersect(new IndexedParameterLinkFunction(1, ColumnType.TIMESTAMP, 0), Long.MAX_VALUE, (short) 0, 0);
             dynOr3.unionBuilder(dynOr4, 0);
             multiDayAnd.intersectBuilder(dynOr3);
+            Assert.assertTrue(multiDayAnd.hasStaticUpperBound());
+            Assert.assertFalse(multiDayAnd.allIntervalsHitOnePartition(PartitionBy.DAY));
             try (RuntimeIntrinsicIntervalModel model = multiDayAnd.build()) {
                 multiDayAnd.clear();
                 Assert.assertFalse(model.allIntervalsHitOnePartition());
@@ -942,6 +954,8 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
             dynBranch.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
             dynBranch.intersect(Long.MIN_VALUE, new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), (short) 0, 0);
             orBuilder.unionBuilder(dynBranch, 0);
+            Assert.assertFalse(orBuilder.hasStaticUpperBound());
+            Assert.assertFalse(orBuilder.allIntervalsHitOnePartition(PartitionBy.DAY));
             try (RuntimeIntrinsicIntervalModel model = orBuilder.build()) {
                 orBuilder.clear();
                 Assert.assertFalse(model.allIntervalsHitOnePartition());
@@ -952,6 +966,8 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
             flatIntersect.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
             flatIntersect.intersect(day1Start, day1End);
             flatIntersect.intersect(Long.MIN_VALUE, new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), (short) 0, 0);
+            Assert.assertTrue(flatIntersect.hasStaticUpperBound());
+            Assert.assertTrue(flatIntersect.allIntervalsHitOnePartition(PartitionBy.DAY));
             try (RuntimeIntrinsicIntervalModel model = flatIntersect.build()) {
                 flatIntersect.clear();
                 Assert.assertFalse(model.isStatic());
@@ -963,6 +979,8 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
             flatUnion.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
             flatUnion.intersect(day1Start, day1End);
             flatUnion.unionRuntimeTimestamp(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), 0);
+            Assert.assertFalse(flatUnion.hasStaticUpperBound());
+            Assert.assertFalse(flatUnion.allIntervalsHitOnePartition(PartitionBy.DAY));
             try (RuntimeIntrinsicIntervalModel model = flatUnion.build()) {
                 flatUnion.clear();
                 Assert.assertFalse(model.allIntervalsHitOnePartition());
@@ -1004,11 +1022,251 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testUnionLeafRunAllNullLeavesFollowingIntersectYieldsEmptySet() throws Exception {
+        assertMemoryLeak(() -> {
+            final LongList intervals = new LongList();
+            final ObjList<Function> dynamicFunctions = new ObjList<>();
+            // every union leaf is NULL: the union expression's value is the empty set. A
+            // following intersect must combine with that empty result and stay empty; it
+            // must NOT be treated as the first applied expression and seed the intervals.
+            for (int i = 0; i < 3; i++) {
+                encodeUnionPointLeaf(intervals);
+                dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            }
+            IntervalUtils.encodeInterval(
+                    1_500L,
+                    0,
+                    (short) 0,
+                    IntervalDynamicIndicator.IS_HI_DYNAMIC,
+                    IntervalOperation.INTERSECT,
+                    intervals
+            );
+            dynamicFunctions.add(TimestampConstant.newInstance(6_000L, ColumnType.TIMESTAMP));
+            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
+                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
+                    PartitionBy.DAY,
+                    intervals,
+                    dynamicFunctions
+            )) {
+                // (empty UNION empty UNION empty) INTERSECT [1500, 6000] = empty
+                assertIntervals(model.calculateIntervals(sqlExecutionContext));
+            }
+        });
+    }
+
+    // Control for the test above: the same all-NULL union run followed by a NON-NULL negated
+    // bound already stayed empty (subtract takes the normal path), which is what made the NULL
+    // variant an isolated leak rather than a broadly visible failure.
+    @Test
+    public void testUnionLeafRunAllNullLeavesFollowingNegatedNonNullYieldsEmptySet() throws Exception {
+        assertMemoryLeak(() -> {
+            final LongList intervals = new LongList();
+            final ObjList<Function> dynamicFunctions = new ObjList<>();
+            for (int i = 0; i < 2; i++) {
+                encodeUnionPointLeaf(intervals);
+                dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            }
+            encodeSubtractPointLeaf(intervals);
+            dynamicFunctions.add(TimestampConstant.newInstance(5_000L, ColumnType.TIMESTAMP));
+            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
+                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
+                    PartitionBy.DAY,
+                    intervals,
+                    dynamicFunctions
+            )) {
+                // (empty UNION empty) MINUS [5000,5000] = empty
+                assertIntervals(model.calculateIntervals(sqlExecutionContext));
+            }
+        });
+    }
+
+    // Sibling of the intersect case above, for the NEGATED follow-on. When every union leaf is
+    // NULL the run's value is the empty set and the accumulator sits at divider == 0 with
+    // firstFuncApplied already true. A following negated NULL bound (`ts != $n`) must subtract
+    // from that established empty set and stay empty - it must NOT be mistaken for the first
+    // applied expression and seed [MIN, MAX]. IntervalExtractor has already removed the residual
+    // predicate from the filter, so a full-domain seed here returns
+    // every row of the table for an identically-false predicate.
+    @Test
+    public void testUnionLeafRunAllNullLeavesFollowingNegatedNullYieldsEmptySet() throws Exception {
+        assertMemoryLeak(() -> {
+            final LongList intervals = new LongList();
+            final ObjList<Function> dynamicFunctions = new ObjList<>();
+            for (int i = 0; i < 2; i++) {
+                encodeUnionPointLeaf(intervals);
+                dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            }
+            encodeSubtractPointLeaf(intervals);
+            dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
+                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
+                    PartitionBy.DAY,
+                    intervals,
+                    dynamicFunctions
+            )) {
+                // (empty UNION empty) MINUS empty = empty
+                assertIntervals(model.calculateIntervals(sqlExecutionContext));
+            }
+        });
+    }
+
+    @Test
+    public void testUnionLeafRunFoldsBeforeFollowingIntersect() throws Exception {
+        assertMemoryLeak(() -> {
+            final LongList intervals = new LongList();
+            final ObjList<Function> dynamicFunctions = new ObjList<>();
+            for (long value : new long[]{8_000L, 2_000L, 5_000L, 2_000L}) {
+                encodeUnionPointLeaf(intervals);
+                dynamicFunctions.add(TimestampConstant.newInstance(value, ColumnType.TIMESTAMP));
+            }
+            // the trailing intersect leaf must see the union run already folded into one
+            // sorted, coalesced accumulator
+            IntervalUtils.encodeInterval(
+                    1_500L,
+                    0,
+                    (short) 0,
+                    IntervalDynamicIndicator.IS_HI_DYNAMIC,
+                    IntervalOperation.INTERSECT,
+                    intervals
+            );
+            dynamicFunctions.add(TimestampConstant.newInstance(6_000L, ColumnType.TIMESTAMP));
+            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
+                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
+                    PartitionBy.DAY,
+                    intervals,
+                    dynamicFunctions
+            )) {
+                assertIntervals(
+                        model.calculateIntervals(sqlExecutionContext),
+                        2_000L, 2_000L, 5_000L, 5_000L
+                );
+            }
+        });
+    }
+
+    // A live union leaf must survive a following negated NULL bound: the run is non-empty, so the
+    // subtract removes nothing and the accumulated point stays. Guards against over-correcting the
+    // established-empty fix into "a negated NULL always yields empty".
+    @Test
+    public void testUnionLeafRunWithLiveLeafFollowingNegatedNullKeepsIntervals() throws Exception {
+        assertMemoryLeak(() -> {
+            final LongList intervals = new LongList();
+            final ObjList<Function> dynamicFunctions = new ObjList<>();
+            encodeUnionPointLeaf(intervals);
+            dynamicFunctions.add(TimestampConstant.newInstance(1_000L, ColumnType.TIMESTAMP));
+            encodeUnionPointLeaf(intervals);
+            dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            encodeSubtractPointLeaf(intervals);
+            dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
+                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
+                    PartitionBy.DAY,
+                    intervals,
+                    dynamicFunctions
+            )) {
+                // ([1000,1000] UNION empty) MINUS empty = [1000,1000]
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 1_000L, 1_000L);
+            }
+        });
+    }
+
+    @Test
+    public void testUnionLeafRunsMergeOnceAndMatchIncrementalSemantics() throws Exception {
+        assertMemoryLeak(() -> {
+            // shuffled OR-ed point leaves with duplicates, adjacent values and a NULL: the NULL
+            // is the empty-set identity, duplicates collapse, and adjacent points stay separate
+            // intervals - exactly what per-leaf incremental unionInPlace used to produce
+            final long[] values = {5_000L, 1_000L, 5_000L, 3_000L, 1_001L, 9_000L};
+            final LongList intervals = new LongList();
+            final ObjList<Function> dynamicFunctions = new ObjList<>();
+            for (long value : values) {
+                encodeUnionPointLeaf(intervals);
+                dynamicFunctions.add(TimestampConstant.newInstance(value, ColumnType.TIMESTAMP));
+            }
+            encodeUnionPointLeaf(intervals);
+            dynamicFunctions.add(TimestampConstant.TIMESTAMP_MICRO_NULL);
+            try (RuntimeIntervalModel model = new RuntimeIntervalModel(
+                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
+                    PartitionBy.DAY,
+                    intervals,
+                    dynamicFunctions
+            )) {
+                assertIntervals(
+                        model.calculateIntervals(sqlExecutionContext),
+                        1_000L, 1_000L, 1_001L, 1_001L, 3_000L, 3_000L, 5_000L, 5_000L, 9_000L, 9_000L
+                );
+            }
+        });
+    }
+
+    private static void assertDynamicModel(int timestampType, long lo, long hi) throws SqlException {
+        final LongList intervals = new LongList();
+        IntervalUtils.encodeInterval(
+                lo,
+                0,
+                (short) 0,
+                IntervalDynamicIndicator.IS_HI_DYNAMIC,
+                IntervalOperation.INTERSECT,
+                intervals
+        );
+        final ObjList<Function> dynamicFunctions = new ObjList<>();
+        dynamicFunctions.add(TimestampConstant.newInstance(hi, timestampType));
+        try (RuntimeIntervalModel model = new RuntimeIntervalModel(
+                ColumnType.getTimestampDriver(timestampType),
+                PartitionBy.DAY,
+                intervals,
+                dynamicFunctions
+        )) {
+            final LongList calculated = model.calculateIntervals(sqlExecutionContext);
+            Assert.assertEquals(lo, calculated.getQuick(0));
+            Assert.assertEquals(hi, calculated.getQuick(1));
+            Assert.assertFalse(model.allIntervalsHitOnePartition());
+        }
+    }
+
     private static void assertIntervals(LongList actual, long... expectedLoHiPairs) {
         Assert.assertEquals("interval count", expectedLoHiPairs.length, actual.size());
         for (int i = 0; i < expectedLoHiPairs.length; i++) {
             Assert.assertEquals("value at index " + i, expectedLoHiPairs[i], actual.getQuick(i));
         }
+    }
+
+    private static void assertLastWeek(int type, long day) {
+        final long tick = Long.MAX_VALUE - 3 * day;
+        assertOnePartition(type, new LongList(new long[]{tick, tick + 1}), true, PartitionBy.WEEK);
+        // 1970-01-01 was a Thursday. Count whole days before shifting to avoid overflow.
+        final long lastDay = Long.MAX_VALUE / day;
+        final long monday = (lastDay - (lastDay + 3) % 7) * day;
+        assertOnePartition(type, new LongList(new long[]{monday - 1, monday}), false, PartitionBy.WEEK);
+        assertOnePartition(type, new LongList(new long[]{monday, Long.MAX_VALUE}), true, PartitionBy.WEEK);
+    }
+
+    private static void assertNonDeterministicClassification() {
+        final ObjList<Function> dynamicFunctions = new ObjList<>();
+        dynamicFunctions.add(new NonDeterministicFunction());
+        dynamicFunctions.add(null);
+        try (RuntimeIntervalModel model = new RuntimeIntervalModel(
+                ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
+                PartitionBy.DAY,
+                new LongList(),
+                dynamicFunctions
+        )) {
+            Assert.assertTrue(model.isNonDeterministic());
+        }
+    }
+
+    private static void assertOnePartition(int timestampType, LongList intervals, boolean expected) {
+        assertOnePartition(timestampType, intervals, expected, PartitionBy.DAY);
+    }
+
+    private static void assertOnePartition(int timestampType, LongList intervals, boolean expected, int partitionBy) {
+        final RuntimeIntervalModel model = new RuntimeIntervalModel(
+                ColumnType.getTimestampDriver(timestampType),
+                partitionBy,
+                intervals
+        );
+        Assert.assertEquals(expected, model.allIntervalsHitOnePartition());
     }
 
     private static void encodeIntersectPointLeaf(LongList intervals) {
@@ -1047,59 +1305,6 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
                 IntervalOperation.UNION,
                 intervals
         );
-    }
-
-    private static void assertDynamicModel(int timestampType, long lo, long hi) throws SqlException {
-        final LongList intervals = new LongList();
-        IntervalUtils.encodeInterval(
-                lo,
-                0,
-                (short) 0,
-                IntervalDynamicIndicator.IS_HI_DYNAMIC,
-                IntervalOperation.INTERSECT,
-                intervals
-        );
-        final ObjList<Function> dynamicFunctions = new ObjList<>();
-        dynamicFunctions.add(TimestampConstant.newInstance(hi, timestampType));
-        try (RuntimeIntervalModel model = new RuntimeIntervalModel(
-                ColumnType.getTimestampDriver(timestampType),
-                PartitionBy.DAY,
-                intervals,
-                dynamicFunctions
-        )) {
-            final LongList calculated = model.calculateIntervals(sqlExecutionContext);
-            Assert.assertEquals(lo, calculated.getQuick(0));
-            Assert.assertEquals(hi, calculated.getQuick(1));
-            Assert.assertFalse(model.allIntervalsHitOnePartition());
-        }
-    }
-
-    private static void assertRuntimeStabilityClassification(boolean isStableWithinExecution) {
-        final ObjList<Function> dynamicFunctions = new ObjList<>();
-        dynamicFunctions.add(new StabilityFunction(isStableWithinExecution));
-        dynamicFunctions.add(null);
-        try (RuntimeIntervalModel model = new RuntimeIntervalModel(
-                ColumnType.getTimestampDriver(ColumnType.TIMESTAMP),
-                PartitionBy.DAY,
-                new LongList(),
-                dynamicFunctions
-        )) {
-            Assert.assertTrue(model.isNonDeterministic());
-            Assert.assertEquals(isStableWithinExecution, model.isStableWithinExecution());
-        }
-    }
-
-    private static void assertOnePartition(int timestampType, LongList intervals, boolean expected) {
-        assertOnePartition(timestampType, intervals, expected, PartitionBy.DAY);
-    }
-
-    private static void assertOnePartition(int timestampType, LongList intervals, boolean expected, int partitionBy) {
-        final RuntimeIntervalModel model = new RuntimeIntervalModel(
-                ColumnType.getTimestampDriver(timestampType),
-                partitionBy,
-                intervals
-        );
-        Assert.assertEquals(expected, model.allIntervalsHitOnePartition());
     }
 
     private void assertModelMultiRowSubQueryError(RuntimeIntrinsicIntervalModel model, int expectedPosition) {
@@ -1291,12 +1496,10 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         }
     }
 
-    private static class StabilityFunction extends TimestampFunction {
-        private final boolean isStableWithinExecution;
+    private static class NonDeterministicFunction extends TimestampFunction {
 
-        private StabilityFunction(boolean isStableWithinExecution) {
+        private NonDeterministicFunction() {
             super(ColumnType.TIMESTAMP);
-            this.isStableWithinExecution = isStableWithinExecution;
         }
 
         @Override
@@ -1307,11 +1510,6 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         @Override
         public boolean isNonDeterministic() {
             return true;
-        }
-
-        @Override
-        public boolean isStableWithinExecution() {
-            return isStableWithinExecution;
         }
     }
 }

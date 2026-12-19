@@ -118,19 +118,22 @@ public class ViewDependencyGapAuthorizationTest extends AbstractViewTest {
     public void testMissingDependencyColumnRequiresExplicitBaseTableSelect() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            // A read that names n alone keeps the sub-query whole, and scans k and v: the view lends k only to the
-            // reads that set none of its variables.
-            createView(VIEW1, "SELECT count() n, max(v) mx FROM (SELECT k, v FROM " + TABLE1 + ")", TABLE1);
+            createView(VIEW1, "SELECT k, max(v) mx FROM (SELECT k, v FROM " + TABLE1 + ")", TABLE1);
             final LowerCaseCharSequenceHashSet columns = getViewDefinition(VIEW1).getDependencies().get(TABLE1);
             assertEquals(2, columns.size());
-            assertTrue(columns.contains(ViewDefinition.OTHER_READ_COLUMN_PREFIX + "k"));
-            // simulate the gap: the entry no longer lists v
+            assertTrue(columns.contains("k"));
+            assertTrue(columns.contains("v"));
+            // The new planner lends a view the columns its plan reads to every read. The legacy planner also records
+            // columns it lends only to the reads that set none of the view's variables, marked: k becomes one of
+            // those. Then simulate the gap: the entry no longer lists v.
+            assertTrue(columns.remove("k") > -1);
+            columns.add(ViewDefinition.OTHER_READ_COLUMN_PREFIX + "k");
             assertTrue(columns.remove("v") > -1);
 
             // The view lends the column it marks, and not the one it lists neither plainly nor marked, which the
             // read then needs SELECT on the base table for.
             try (SqlExecutionContext denyContext = denyBaseTableSelectContext()) {
-                assertQuery("SELECT n FROM " + VIEW1)
+                assertQuery("SELECT * FROM " + VIEW1)
                         .withContext(denyContext)
                         .noLeakCheck()
                         .failsWith("permission denied [table=" + TABLE1 + ", columns=v]");
@@ -172,6 +175,45 @@ public class ViewDependencyGapAuthorizationTest extends AbstractViewTest {
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "permission denied");
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testNestedViewReadsWhatItsInnerViewReadsNow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a LONG, b LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO x VALUES (0, 'k1', 1, 2), (3_600_000_000, 'k1', 3, 4)");
+            execute("CREATE VIEW v2 AS (SELECT k, a FROM x)");
+            execute("CREATE VIEW vo AS (SELECT * FROM v2)");
+            drainWalAndViewQueues();
+            try (SqlExecutionContext denyContext = denyBaseTableSelectContext()) {
+                assertQuery("SELECT * FROM vo").noLeakCheck().withContext(denyContext).expectSize().returns("""
+                        k\ta
+                        k1\t1
+                        k1\t3
+                        """);
+
+                execute("ALTER VIEW v2 AS (SELECT k, b FROM x)");
+                drainWalAndViewQueues();
+                assertQuery("SELECT * FROM v2").noLeakCheck().withContext(denyContext).expectSize().returns("""
+                        k\tb
+                        k1\t2
+                        k1\t4
+                        """);
+                assertQuery("SELECT * FROM vo").noLeakCheck().withContext(denyContext).expectSize().returns("""
+                        k\tb
+                        k1\t2
+                        k1\t4
+                        """);
+
+                execute("CREATE OR REPLACE VIEW v2 AS (SELECT k, a, b FROM x)");
+                drainWalAndViewQueues();
+                assertQuery("SELECT * FROM vo").noLeakCheck().withContext(denyContext).expectSize().returns("""
+                        k\ta\tb
+                        k1\t1\t2
+                        k1\t3\t4
+                        """);
             }
         });
     }

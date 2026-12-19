@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
@@ -37,15 +38,53 @@ import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public class TimestampDiffFunctionFactory implements FunctionFactory {
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(0) instanceof ConstantExpression periodConst) {
+            final int timestampType = ColumnType.getImplicitTimestampType(args.getQuick(1).getDataType(), args.getQuick(2).getDataType());
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            if (driver.getTimestampDiffMethod(periodConst.getChar()) == null) {
+                return bindContext.nullConstant(timestampType, position);
+            }
+        }
+        return null;
+    }
+
+    @Override
     public String getSignature() {
         return "datediff(ANN)";
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(0) instanceof ConstantExpression periodConst) {
+            final int timestampType = ColumnType.getImplicitTimestampType(args.getQuick(1).getDataType(), args.getQuick(2).getDataType());
+            if (ColumnType.getTimestampDriver(timestampType).getTimestampDiffMethod(periodConst.getChar()) == null) {
+                return timestampType;
+            }
+        }
+        return ColumnType.LONG;
     }
 
     @Override
@@ -61,8 +100,7 @@ public class TimestampDiffFunctionFactory implements FunctionFactory {
         final Function end = args.getQuick(2);
         final int startType = ColumnType.getTimestampType(start.getType());
         final int endType = ColumnType.getTimestampType(end.getType());
-        int timestampType = ColumnType.getHigherPrecisionTimestampType(startType, endType);
-        timestampType = ColumnType.getHigherPrecisionTimestampType(timestampType, ColumnType.TIMESTAMP_MICRO);
+        final int timestampType = ColumnType.getImplicitTimestampType(start.getType(), end.getType());
         TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
 
         if (periodFunction.isConstant()) {
@@ -83,7 +121,14 @@ public class TimestampDiffFunctionFactory implements FunctionFactory {
                 }
                 return new DiffVarVarFunction(start, end, driver, diffMethod, startType, endType, period);
             }
-            Misc.freeObjList(args);
+            // This result retains no argument. Detach each slot
+            // before closing so caller cleanup cannot close it again on failure.
+            args.setQuick(0, null);
+            Misc.free(periodFunction);
+            args.setQuick(1, null);
+            Misc.free(start);
+            args.setQuick(2, null);
+            Misc.free(end);
             return driver.getTimestampConstantNull();
         }
         return new DateDiffFunc(args.getQuick(0), args.getQuick(1), args.getQuick(2), driver, startType, endType);

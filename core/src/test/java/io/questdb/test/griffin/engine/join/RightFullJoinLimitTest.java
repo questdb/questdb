@@ -155,15 +155,17 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
 
     @Test
     public void testFullJoinKeepsRowsOfFirstTable() throws Exception {
-        // Without a conjunct on w, the FULL join returns every row of t that passes x > 1, matched or not,
-        // ahead of the unmatched rows of w, which the post-join filter drops.
+        // Without a conjunct on w, the FULL join returns every row of t that passes x > 1, matched or not, and
+        // the WHERE drops the unmatched rows of w, so it runs as a LEFT join and the filter of t takes the LIMIT.
         assertMemoryLeak(() -> {
             createTables();
             final String sql = "SELECT t.id, w.k FROM t FULL JOIN w ON t.k = w.k WHERE t.x > 1";
             assertRows(sql + " LIMIT 2", "1\tnull\n2\tnull\n");
             assertRows(sql + " LIMIT -2", "9\tnull\n10\tnull\n");
             assertRows(sql + " LIMIT 3, 6", "4\t10\n6\t11\n7\t10\n");
-            assertNoScanLimit(sql + " LIMIT 2", "filter: 1<x");
+            assertQuery(sql + " LIMIT 2")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Left Outer Join Light", "filter: 1<x", "limit: 2\n");
         });
     }
 
@@ -240,7 +242,9 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
 
     @Test
     public void testNonEquiRightAndFullJoins() throws Exception {
-        // OR makes the ON clause non-equi, so the joins run as nested loops; w.k + 1_000 matches no t row
+        // OR makes the ON clause non-equi, and w.k + 1_000 matches no t row. The WHERE drops the NULL-extended rows,
+        // so the joins run as CROSS joins and a filter; without one they run as nested loops, which return w row 13
+        // and, for the FULL join, t rows 1, 2, 3, 5, 9 and 10 NULL-extended besides the four rows that match.
         assertMemoryLeak(() -> {
             createTables();
             final String on = " ON t.k = w.k OR t.k = w.k + 1_000 WHERE t.x > 1";
@@ -249,7 +253,13 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
                 assertRowsWithHeader("SELECT count(*) FROM (" + sql + " LIMIT 3)", "count\n3\n");
                 assertRowsWithHeader("SELECT count(*) FROM (" + sql + " LIMIT -3)", "count\n3\n");
                 assertRowsWithHeader("SELECT count(*) FROM (" + sql + " LIMIT 10)", "count\n4\n");
-                assertNoScanLimit(sql + " LIMIT 3", "Nested Loop");
+                assertNoScanLimit(sql + " LIMIT 3", "Cross Join");
+                final String nestedLoop = "SELECT t.id, w.k FROM t " + join + " JOIN w ON (t.k = w.k OR t.k = w.k + 1_000) AND t.x > 1";
+                assertRowsWithHeader("SELECT count(*) FROM (" + nestedLoop + " LIMIT 3)", "count\n3\n");
+                assertRowsWithHeader("SELECT count(*) FROM (" + nestedLoop + " LIMIT -3)", "count\n3\n");
+                assertRowsWithHeader("SELECT count(*) FROM (" + nestedLoop + " LIMIT 20)", "count\n" + (join.equals("FULL") ? 11 : 5) + "\n");
+                assertNoScanLimit(nestedLoop + " LIMIT 3", "Nested Loop");
+                assertNoScanLimit(nestedLoop + " LIMIT -3", "Nested Loop");
             }
         });
     }
@@ -287,8 +297,8 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
 
     @Test
     public void testSymbolPatternIndex() throws Exception {
-        // A LIKE on an indexed symbol runs through the adaptive symbol pattern factory, which a negative
-        // LIMIT on the filter used to route around, to a backward scan of the table.
+        // A LIKE on an indexed symbol runs through the adaptive symbol pattern factory, except that a negative
+        // LIMIT reads the last rows of the table first, as it does without the join.
         assertMemoryLeak(() -> {
             createTables();
             execute("CREATE TABLE ti (id INT, sym SYMBOL INDEX, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -299,14 +309,15 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .sizeMayVary()
-                    .withPlanContaining("AdaptiveSymbolPattern")
-                    .withPlanNotContaining("limit:")
+                    .withPlanContaining("filter: sym ~ .", "limit: 2\n", "Row backward scan")
                     .returns("id\tsym\n7\tp\n8\tr\n");
             assertQuery(sql + " LIMIT 2")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .sizeMayVary()
+                    .withPlanContaining("AdaptiveSymbolPattern")
+                    .withPlanNotContaining("limit:")
                     .returns("id\tsym\n4\tp\n5\tq\n");
         });
     }
@@ -358,7 +369,7 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
                         if (isParallel) {
                             final String filter = jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter";
                             assertNoScanLimit(RIGHT_WHERE + " LIMIT 2", filter);
-                            assertNoScanLimit(RIGHT_WHERE + " LIMIT -2", filter);
+                            assertLastRowsRead(RIGHT_WHERE + " LIMIT -2", 2, filter);
                             assertNoScanLimit(FULL_WHERE_BOTH + " LIMIT 2", filter);
                             assertNoScanLimit(RIGHT_IMPLIED_KEY + " LIMIT 3", "filter: k=k2");
                         }
@@ -377,6 +388,13 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
         assertRows(RIGHT_IMPLIED_KEY + " LIMIT -2", "8\t12\nnull\t13\n");
         assertRows(RIGHT_IMPLIED_KEY + " LIMIT 10", rows(0, 4) + "null\t13\n");
         assertRows(RIGHT_IMPLIED_KEY + " LIMIT 1, 3", rows(1, 3));
+    }
+
+    // the filter of t returns its last limit rows first, and older ones once the LIMIT needs them
+    private void assertLastRowsRead(String sql, int limit, String planFragment) throws Exception {
+        assertQuery(sql)
+                .noLeakCheck()
+                .assertsPlanContaining(planFragment, "filter: 1<x", "limit: " + limit + "\n", "Row backward scan");
     }
 
     // the plan holds the fragment, and no filter in it takes the LIMIT
