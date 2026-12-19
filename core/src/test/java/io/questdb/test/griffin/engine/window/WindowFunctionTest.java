@@ -11623,7 +11623,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // Same shape as the Double counterpart: partition 0 (even x) row-50 = x=100 -> 100,
             // partition 1 (odd x) row-50 = x=99 -> 99. 49 NULLs per partition + 31 locked-value
             // rows per partition = 98 NULLs and 62 hits. ORDER BY a Long places NULL first
-            // (LONG_NULL = Long.MIN_VALUE), unlike Double where NaN sorts last.
+            // (LONG_NULL = Long.MIN_VALUE), as ORDER BY a Double does for NaN.
             assertQuery("select nv, count(*) cnt from (" +
                     "select nth_value(val, 50) over (" +
                     "partition by i order by ts range between 1000 second preceding and current row) nv from tab" +
@@ -13201,9 +13201,9 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             nv\tcnt
+                            null\t98
                             99.0\t31
                             100.0\t31
-                            null\t98
                             """);
         });
     }
@@ -13696,7 +13696,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                 // Non-partitioned: all 50 rows fit in the 100-second frame, so after row 1 the
                 // frame always contains at least 2 rows and nth_value(val,2) locks onto row 2's
                 // value (2.0). Expected distribution: 49 occurrences of 2.0, 1 NaN (NaN sorts
-                // last in ascending order).
+                // first in ascending order).
                 assertQuery("select nv, count(*) cnt from (" +
                         "select nth_value(val, 2) over (" +
                         "order by ts range between 100 second preceding and current row) nv from tab" +
@@ -13705,8 +13705,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .returns("""
                                 nv\tcnt
-                                2.0\t49
                                 null\t1
+                                2.0\t49
                                 """);
 
                 // Partitioned by i (x%2). Each partition has 25 rows; the 100-second frame holds
@@ -13721,9 +13721,9 @@ public class WindowFunctionTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .returns("""
                                 nv\tcnt
+                                null\t2
                                 3.0\t24
                                 4.0\t24
-                                null\t2
                                 """);
             });
         } finally {
@@ -14908,7 +14908,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
             // Same shape as the Double counterpart: partition 0 (even x) row-50 = x=100 ->
             // timestamp 100us, partition 1 (odd x) row-50 = x=99 -> timestamp 99us. NULL
             // timestamp renders as the empty string. ORDER BY a TIMESTAMP places NULL first
-            // (LONG_NULL backing value is Long.MIN_VALUE), unlike Double where NaN sorts last.
+            // (LONG_NULL backing value is Long.MIN_VALUE), as ORDER BY a Double does for NaN.
             assertQuery("select nv, count(*) cnt from (" +
                     "select nth_value(val, 50) over (" +
                     "partition by i order by ts range between 1000 second preceding and current row) nv from tab" +
@@ -17205,6 +17205,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns("min\nnull\nnull\nnull\n");
+        });
+    }
+
+    @Test
+    public void testOrderByNullsIsRejected() throws Exception {
+        // the ORDER BY of a window takes no NULL placement
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (x INT)");
+            assertException(
+                    "SELECT row_number() OVER (ORDER BY x NULLS FIRST) FROM tab",
+                    37,
+                    "'rows', 'range', 'groups', 'cumulative' or ')' expected"
+            );
+            assertException(
+                    "SELECT row_number() OVER (ORDER BY x DESC NULLS LAST) FROM tab",
+                    42,
+                    "'rows', 'range', 'groups', 'cumulative' or ')' expected"
+            );
         });
     }
 

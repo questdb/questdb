@@ -1407,6 +1407,28 @@ public class ViewQueryTest extends AbstractViewTest {
     }
 
     @Test
+    public void testOrderByNullsLast() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO t VALUES (1, 20, '2024-01-01'), (2, NULL, '2024-01-02'), (3, 10, '2024-01-03'),
+                        (4, 30, '2024-01-04'), (5, NULL, '2024-01-05')""");
+            drainWalQueue();
+            execute("CREATE VIEW ordered AS (SELECT id, v FROM t ORDER BY v NULLS LAST, id LIMIT 3)");
+            drainWalAndViewQueues();
+            assertQuery("SELECT id FROM ordered")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .returns("id\n3\n1\n4\n");
+            assertQuery("SHOW CREATE VIEW ordered")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("ddl\nCREATE VIEW 'ordered' AS ( \nSELECT id, v FROM t ORDER BY v NULLS LAST, id LIMIT 3\n);\n");
+        });
+    }
+
+    @Test
     public void testQueryViewInQuotes() throws Exception {
         assertMemoryLeak(() -> {
             final String query1 = "select 42 as col";

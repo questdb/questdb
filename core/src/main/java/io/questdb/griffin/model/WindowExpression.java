@@ -553,7 +553,7 @@ public final class WindowExpression extends QueryColumn {
             } else {
                 for (int i = 0, max = orderBy.size(); i < max; i++) {
                     if (!Chars.equalsIgnoreCase(modelOrder.getQuick(i).token, orderBy.getQuick(i).token) ||
-                            modelOrderDirection.getQuick(i) != orderByDirection.getQuick(i)) {
+                            OrderDirection.toPlain(modelOrderDirection.getQuick(i)) != orderByDirection.getQuick(i)) {
                         sameOrder = false;
                         break;
                     }
