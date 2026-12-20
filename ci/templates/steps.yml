@@ -317,7 +317,7 @@ steps:
           group: ${{ parameters.testCommitModeGroup }}
           member: ${{ parameters.testCommitModeMember }}
 
-  - task: Maven@3
+  - task: Maven@4
     displayName: "Compile with Maven"
     inputs:
       mavenVersionOption: "$(MAVEN_VERSION_OPTION)"
@@ -349,7 +349,7 @@ steps:
       Write-Host "##vso[task.setvariable variable=TEST_TMPDIR_OPT]-DtestTmpDirArg=-Djava.io.tmpdir=$(Agent.TempDirectory)/qdb-test"
     displayName: "Create the test root on the agent temp drive"
     condition: and(succeeded(), eq(variables['os'], 'Windows'))
-  - task: Maven@3
+  - task: Maven@4
     displayName: "Run tests (prebuilt Rust library)"
     inputs:
       mavenVersionOption: "$(MAVEN_VERSION_OPTION)"
@@ -378,7 +378,7 @@ steps:
         eq(variables['SOURCE_CODE_CHANGED'], 'true'),
         or(eq(variables['os'], 'Windows'), eq(variables['os'], 'macOS'))
       )
-  - task: Maven@3
+  - task: Maven@4
     displayName: "Run tests"
     inputs:
       mavenVersionOption: "$(MAVEN_VERSION_OPTION)"
@@ -436,7 +436,7 @@ steps:
         eq(variables['RUST_SOURCE_CODE_CHANGED'], 'true'),
         ne(variables['System.PullRequest.IsFork'], 'true')
       )
-  - task: Maven@3
+  - task: Maven@4
     displayName: "Pre-build for Coverage"
     inputs:
       mavenVersionOption: "$(MAVEN_VERSION_OPTION)"
@@ -483,7 +483,7 @@ steps:
     condition: startsWith(variables['testset'], 'coverage')
     env:
       COVERAGE_DIFF: $(COVERAGE_DIFF)
-  - task: Maven@3
+  - task: Maven@4
     displayName: "Run tests with Coverage (jemalloc)"
     inputs:
       mavenVersionOption: "$(MAVEN_VERSION_OPTION)"

@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -41,6 +42,7 @@ import io.questdb.griffin.engine.functions.decimal.Decimal64Function;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -83,6 +85,11 @@ public class CastByteToDecimalFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.castTarget(argTypes);
+    }
+
+    @Override
     public String getSignature() {
         return "cast(Bξ)";
     }
@@ -95,7 +102,17 @@ public class CastByteToDecimalFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        return newInstance(argPositions.getQuick(0), args.getQuick(0), args.getQuick(1).getType(), sqlExecutionContext);
+        final Function arg = args.getQuick(0);
+        final int argPosition = argPositions.getQuick(0);
+        final int targetType = args.getQuick(1).getType();
+        if (arg.isConstant()) {
+            final Function result = newConstantInstance(sqlExecutionContext, argPosition, targetType, arg.getByte(null));
+            Misc.freeObjList(args);
+            return result;
+        }
+        final Function result = newInstance(argPosition, arg, targetType, sqlExecutionContext);
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static Function newConstantInstance(

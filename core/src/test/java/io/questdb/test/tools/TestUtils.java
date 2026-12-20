@@ -41,6 +41,7 @@ import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableStructure;
@@ -60,6 +61,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StatefulAtom;
+import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.cairo.view.ViewState;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
@@ -69,16 +71,21 @@ import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.text.CopyImportRequestJob;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.PerWorkerLockOwner;
 import io.questdb.griffin.engine.PerWorkerLocks;
+import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.functions.str.SizePrettyFunctionFactory;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
+import io.questdb.griffin.engine.table.AbstractAsyncFilteredRecordCursorFactory;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -150,6 +157,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.URISyntaxException;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -159,10 +167,13 @@ import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -184,6 +195,10 @@ public final class TestUtils {
     private static final Log LOG = LogFactory.getLog(TestUtils.class);
     private static final long THREAD_JOIN_CLEANUP_TIMEOUT_MILLIS = 1_000;
     private static final long THREAD_JOIN_TIMEOUT_MILLIS = 20_000;
+    // per nest of classes, the Rnds generateRandom(Log) seeded from the clock or from -Dfuzz.s0
+    // and -Dfuzz.s1 for the code of the nest
+    private static final ConcurrentHashMap<Class<?>, AtomicLong> generatedRandomCounts = new ConcurrentHashMap<>();
+    private static final StackWalker stackWalker = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
     private static final Object threadAllocationLock = new Object();
     private static final Object threadCpuTimeLock = new Object();
     private static final CarrierLocal<StringSink> tlSink = new CarrierLocal<>(StringSink::new);
@@ -744,11 +759,23 @@ public final class TestUtils {
         assertEventually(assertion, 60);
     }
 
+    /**
+     * Runs {@code assertion} until it completes, for up to 30 seconds, retrying the failures
+     * of {@code exceptionTypesToCatch} and of {@link AssertionError}. It leaves the caller's
+     * set as it was.
+     */
     public static void assertEventually(EventualCode assertion, Set<Class<?>> exceptionTypesToCatch) throws Exception {
-        exceptionTypesToCatch.add(AssertionError.class);
-        assertEventually(assertion, 30, exceptionTypesToCatch);
+        final Set<Class<?>> types = new HashSet<>(exceptionTypesToCatch);
+        types.add(AssertionError.class);
+        assertEventually(assertion, 30, types);
     }
 
+    /**
+     * Runs {@code assertion} until it completes, for up to {@code timeoutSeconds}. A failure of
+     * one of {@code exceptionTypesToCatch}, or of a subclass, makes it try again; that includes
+     * errors such as {@link AssertionError} when the caller lists them. Any other failure, and
+     * the last one when the time is up, goes to the caller.
+     */
     public static void assertEventually(EventualCode assertion, int timeoutSeconds, Set<Class<?>> exceptionTypesToCatch) throws Exception {
         long maxSleepingTimeMillis = 1000;
         long nextSleepingTimeMillis = 10;
@@ -758,11 +785,8 @@ public final class TestUtils {
             try {
                 assertion.run();
                 return;
-            } catch (Exception error) {
-                if (!exceptionTypesToCatch.contains(error.getClass())) {
-                    throw error;
-                }
-                if (System.nanoTime() >= deadline) {
+            } catch (Throwable error) {
+                if (!isInstanceOfAny(exceptionTypesToCatch, error) || System.nanoTime() >= deadline) {
                     throw error;
                 }
             }
@@ -1173,6 +1197,32 @@ public final class TestUtils {
         }
     }
 
+    /**
+     * Asserts the {@link Utf8Sequence#ptr()} contract: a sequence that reports an off-heap address keeps
+     * its UTF-8 bytes there. Hash maps, the QWP egress and regex functions copy or hash {@code size()}
+     * bytes from {@code ptr()} instead of calling {@code byteAt()}, so a sequence that reports any other
+     * address hands them the wrong bytes.
+     */
+    public static void assertPtrCompliance(@Nullable Utf8Sequence utf8Sequence) {
+        if (utf8Sequence == null) {
+            return;
+        }
+        final long ptr = utf8Sequence.ptr();
+        final int size = utf8Sequence.size();
+        if (ptr == -1 || size == 0) {
+            return;
+        }
+        if (ptr <= 0) {
+            Assert.fail("ptr() is not an address [class=" + utf8Sequence.getClass().getName() + ", ptr=" + ptr + ", size=" + size + ']');
+        }
+        for (int i = 0; i < size; i++) {
+            if (Unsafe.getByte(ptr + i) != utf8Sequence.byteAt(i)) {
+                Assert.fail("ptr() does not address the bytes of the sequence [class=" + utf8Sequence.getClass().getName()
+                        + ", index=" + i + ", size=" + size + ']');
+            }
+        }
+    }
+
     public static void assertReader(CharSequence expected, TableReader reader, MutableUtf16Sink sink) {
         try (TestTableReaderRecordCursor cursor = new TestTableReaderRecordCursor().of(reader)) {
             assertCursor(expected, cursor, reader.getMetadata(), true, sink);
@@ -1308,20 +1358,9 @@ public final class TestUtils {
                         RecordCursor expectedCursor = factory.getCursor(sqlExecutionContext);
                         RecordCursor actualCursor = factory2.getCursor(sqlExecutionContext)
                 ) {
-                    log.xDebugW().$();
-
-                    LogRecordSinkAdapter recordSinkAdapter = new LogRecordSinkAdapter();
-                    LogRecord record = log.xDebugW().$("java.lang.AssertionError: expected:<");
-                    CursorPrinter.printHeader(factory.getMetadata(), recordSinkAdapter.of(record));
-                    record.$();
-                    CursorPrinter.println(expectedCursor, factory.getMetadata(), false, log);
-
-                    record = log.xDebugW().$("> but was:<");
-                    CursorPrinter.printHeader(factory2.getMetadata(), recordSinkAdapter.of(record));
-                    record.$();
-
-                    CursorPrinter.println(actualCursor, factory2.getMetadata(), false, log);
-                    log.xDebugW().$(">").$();
+                    logCursors(log, expectedCursor, factory.getMetadata(), actualCursor, factory2.getMetadata());
+                } catch (Throwable th) {
+                    e.addSuppressed(th);
                 }
                 throw e;
             }
@@ -1357,20 +1396,9 @@ public final class TestUtils {
                                 RecordCursor expectedCursor = factory.getCursor(node.getSqlExecutionContext());
                                 RecordCursor actualCursor = factory2.getCursor(dbNode.getSqlExecutionContext())
                         ) {
-                            log.xDebugW().$();
-
-                            LogRecordSinkAdapter recordSinkAdapter = new LogRecordSinkAdapter();
-                            LogRecord record = log.xDebugW().$("java.lang.AssertionError: expected:<");
-                            CursorPrinter.printHeader(factory.getMetadata(), recordSinkAdapter.of(record));
-                            record.$();
-                            CursorPrinter.println(expectedCursor, factory.getMetadata(), false, log);
-
-                            record = log.xDebugW().$("> but was:<");
-                            CursorPrinter.printHeader(factory2.getMetadata(), recordSinkAdapter.of(record));
-                            record.$();
-
-                            CursorPrinter.println(actualCursor, factory2.getMetadata(), false, log);
-                            log.xDebugW().$(">").$();
+                            logCursors(log, expectedCursor, factory.getMetadata(), actualCursor, factory2.getMetadata());
+                        } catch (Throwable th) {
+                            e.addSuppressed(th);
                         }
                         throw e;
                     }
@@ -1536,6 +1564,17 @@ public final class TestUtils {
                 ff.close(srcFd);
             }
         }
+    }
+
+    /**
+     * The number of times {@code part} occurs in {@code text}, without overlaps.
+     */
+    public static int countOccurrences(String text, String part) {
+        int count = 0;
+        for (int i = text.indexOf(part); i > -1; i = text.indexOf(part, i + part.length())) {
+            count++;
+        }
+        return count;
     }
 
     public static void createPopulateTable(
@@ -1751,7 +1790,6 @@ public final class TestUtils {
         }
         path.of(engine.getConfiguration().getDbRoot()).concat(token);
         TableUtils.createTable(engine.getConfiguration(), memory, engine.getTelemetry(), path, structure, ColumnType.VERSION, tableId, token.getDirName());
-        engine.registerTableToken(token);
         // Publish the generation-zero epoch anchor, as CairoEngine's create path does before it registers
         // the sequencer. Otherwise only TableWriter writes the anchor, so a table built here and never written
         // to has none, and RecoveryCoordinator refuses to fall back to live state for an adaptive table without
@@ -1772,6 +1810,8 @@ public final class TestUtils {
         if (structure.isWalEnabled()) {
             engine.getTableSequencerAPI().registerTable(tableId, structure, token);
         }
+        // Last, as in CairoEngine: once the name resolves, the WAL apply job can open the table and its sequencer.
+        engine.registerTableToken(token);
         return token;
     }
 
@@ -1908,6 +1948,32 @@ public final class TestUtils {
     }
 
     /**
+     * Returns the only parallel filter in the plan of the factory, which reaches inputs that {@code getBaseFactory()}
+     * does not expose, such as the one of UNNEST. Fails when there is none.
+     */
+    public static AbstractAsyncFilteredRecordCursorFactory<?> findAsyncFilter(RecordCursorFactory factory, SqlExecutionContext ctx) {
+        final AbstractAsyncFilteredRecordCursorFactory<?>[] found = new AbstractAsyncFilteredRecordCursorFactory<?>[1];
+        final TextPlanSink sink = new TextPlanSink() {
+            @Override
+            public PlanSink child(Plannable p) {
+                if (p instanceof AbstractAsyncFilteredRecordCursorFactory<?> filter) {
+                    Assert.assertNull("one parallel filter", found[0]);
+                    found[0] = filter;
+                }
+                return super.child(p);
+            }
+        };
+        // QueryProgress prints the plan of its base in place of its own
+        final RecordCursorFactory root = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+        if (root instanceof AbstractAsyncFilteredRecordCursorFactory<?> filter) {
+            return filter;
+        }
+        sink.of(root, ctx);
+        Assert.assertNotNull("no parallel filter under " + factory.getClass().getName(), found[0]);
+        return found[0];
+    }
+
+    /**
      * Returns the first atom found walking down the factory tree, failing when there is none.
      */
     public static StatefulAtom findAtom(RecordCursorFactory factory, CharSequence context) {
@@ -1948,7 +2014,15 @@ public final class TestUtils {
 
     @NotNull
     public static Rnd generateRandom(Log log) {
-        return generateRandom(log, seedOf("fuzz.s0", System.nanoTime()), seedOf("fuzz.s1", System.currentTimeMillis()));
+        // only the clock readings go through mixSeed(): -Dfuzz.s0 and -Dfuzz.s1, set to the printed seeds,
+        // reproduce the run
+        final Rnd rnd = generateRandom(
+                log,
+                seedOf("fuzz.s0", mixSeed(System.nanoTime())),
+                seedOf("fuzz.s1", mixSeed(System.currentTimeMillis()))
+        );
+        generatedRandomCounts.computeIfAbsent(stackWalker.getCallerClass().getNestHost(), _ -> new AtomicLong()).incrementAndGet();
+        return rnd;
     }
 
     @NotNull
@@ -1967,6 +2041,19 @@ public final class TestUtils {
 
     public static String getCsvRoot() {
         return getTestResourcePath("/csv");
+    }
+
+    /**
+     * Returns how many Rnds {@link #generateRandom(Log)} has seeded in this JVM for the code of the
+     * nest of {@code cls}: its top-level class and every class nested in that one. Each of them
+     * logs seeds of its own, which {@code -Dfuzz.s0} and {@code -Dfuzz.s1} replace with one pair
+     * for all, so a test that must replay from the one pair it logged checks that its code seeded
+     * no other Rnd. {@link #generateRandom(Log, long, long)} takes its seeds from the caller and
+     * does not count.
+     */
+    public static long getGeneratedRandomCount(Class<?> cls) {
+        final AtomicLong count = generatedRandomCounts.get(cls.getNestHost());
+        return count != null ? count.get() : 0;
     }
 
     public static int getJavaVersion() {
@@ -2235,6 +2322,33 @@ public final class TestUtils {
         return loader.loadClass(className);
     }
 
+    /**
+     * Logs the cursors of a failed comparison at DEBUG level, from where they are. The caller adds whatever this
+     * throws to its assertion as suppressed, so that a failure to read or log the rows cannot replace the assertion.
+     */
+    public static void logCursors(
+            Log log,
+            RecordCursor expectedCursor,
+            RecordMetadata expectedMetadata,
+            RecordCursor actualCursor,
+            RecordMetadata actualMetadata
+    ) {
+        log.xDebugW().$();
+
+        LogRecordSinkAdapter recordSinkAdapter = new LogRecordSinkAdapter();
+        LogRecord record = log.xDebugW().$("java.lang.AssertionError: expected:<");
+        CursorPrinter.printHeader(expectedMetadata, recordSinkAdapter.of(record));
+        record.$();
+        CursorPrinter.println(expectedCursor, expectedMetadata, false, log);
+
+        record = log.xDebugW().$("> but was:<");
+        CursorPrinter.printHeader(actualMetadata, recordSinkAdapter.of(record));
+        record.$();
+
+        CursorPrinter.println(actualCursor, actualMetadata, false, log);
+        log.xDebugW().$(">").$();
+    }
+
     public static int maxDayOfMonth(int month) {
         return switch (month) {
             case 1, 3, 5, 7, 8, 10, 12 -> 31;
@@ -2341,7 +2455,9 @@ public final class TestUtils {
         CursorPrinter.println(record, metadata, sink);
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             if (metadata.getColumnType(i) == ColumnType.VARCHAR) {
-                assertAsciiCompliance(record.getVarcharA(i));
+                final Utf8Sequence value = record.getVarcharA(i);
+                assertAsciiCompliance(value);
+                assertPtrCompliance(value);
             }
         }
     }
@@ -2568,6 +2684,25 @@ public final class TestUtils {
      * counting failures instead reports them as "expected:&lt;0&gt; but was:&lt;3&gt;" -- no message, no stack
      * trace, no failing value.
      */
+    /**
+     * Rewrites the {@code created_by} QuestDB's parquet writer stamps on every footer of a file into one of the same
+     * length, so the file reads as another writer's.
+     */
+    public static void rewriteParquetCreatedBy(String path) throws IOException {
+        final java.nio.file.Path file = Paths.get(path);
+        final byte[] bytes = java.nio.file.Files.readAllBytes(file);
+        final byte[] createdBy = "QuestDB version 9.0".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        boolean isFound = false;
+        for (int i = 0, n = bytes.length - createdBy.length; i <= n; i++) {
+            if (Arrays.equals(bytes, i, i + createdBy.length, createdBy, 0, createdBy.length)) {
+                bytes[i] = 'X';
+                isFound = true;
+            }
+        }
+        Assert.assertTrue("created_by not found", isFound);
+        java.nio.file.Files.write(file, bytes);
+    }
+
     public static void runConcurrently(int threadCount, IntConsumer worker) throws Exception {
         final CyclicBarrier barrier = new CyclicBarrier(threadCount);
         final AtomicReference<Throwable> firstError = new AtomicReference<>();
@@ -2596,6 +2731,55 @@ public final class TestUtils {
      * network pool split by CPU socket runs on its socket's CPUs. A failure on that thread fails the
      * calling test through {@link #rethrowFirst(AtomicReference)}. Linux only.
      */
+    /**
+     * Runs the {@code main} of {@code mainClass} in a JVM of its own, with assertions enabled as the server runs, on the
+     * test classes and the QuestDB classes, and returns what it printed to its standard output once it exited with 0;
+     * its standard error, where QuestDB prints its startup notices, shows only when it fails. A test runs a main when
+     * the classes the JVM has initialized already, as the test's own JVM has, could hide what it checks.
+     */
+    public static String runMainInNewJvm(Class<?> mainClass, String... args) throws Exception {
+        File javaExecutable = new File(new File(System.getProperty("java.home"), "bin"), "java");
+        if (!javaExecutable.exists()) {
+            javaExecutable = new File(javaExecutable.getPath() + ".exe");
+        }
+        final String classPath = Paths.get(mainClass.getProtectionDomain().getCodeSource().getLocation().toURI())
+                + File.pathSeparator
+                + Paths.get(CairoEngine.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        final ArrayList<String> command = new ArrayList<>(List.of(
+                javaExecutable.getAbsolutePath(),
+                "-ea",
+                "--enable-native-access=ALL-UNNAMED",
+                "--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED",
+                "--add-opens=java.base/java.lang=ALL-UNNAMED",
+                "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                "--sun-misc-unsafe-memory-access=allow",
+                "-cp",
+                classPath,
+                mainClass.getName()
+        ));
+        command.addAll(List.of(args));
+        final File outputFile = File.createTempFile(mainClass.getSimpleName(), ".out");
+        final File errorFile = File.createTempFile(mainClass.getSimpleName(), ".err");
+        try {
+            final Process process = new ProcessBuilder(command).redirectOutput(outputFile).redirectError(errorFile).start();
+            try {
+                process.getOutputStream().close();
+                if (!process.waitFor(120, TimeUnit.SECONDS)) {
+                    Assert.fail(mainClass.getName() + " timed out:\n" + java.nio.file.Files.readString(errorFile.toPath(), StandardCharsets.UTF_8));
+                }
+                Assert.assertEquals(java.nio.file.Files.readString(errorFile.toPath(), StandardCharsets.UTF_8), 0, process.exitValue());
+                return java.nio.file.Files.readString(outputFile.toPath(), StandardCharsets.UTF_8);
+            } finally {
+                if (process.isAlive()) {
+                    process.destroyForcibly().onExit().join();
+                }
+            }
+        } finally {
+            Assert.assertTrue(outputFile.delete());
+            Assert.assertTrue(errorFile.delete());
+        }
+    }
+
     public static void runOnOneCpu(LeakProneCode code) throws Exception {
         final int cpu = getThreadAllowedCpus()[0];
         final AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -2696,6 +2880,20 @@ public final class TestUtils {
     public static void setupWorkerPool(WorkerPool workerPool, CairoEngine cairoEngine) throws SqlException {
         WorkerPoolUtils.setupQueryJobs(workerPool, cairoEngine, true);
         WorkerPoolUtils.setupWriterJobs(workerPool, cairoEngine);
+    }
+
+    /**
+     * The descriptor a partition frame factory keeps for the table whose columns {@code metadata} lists.
+     */
+    public static TableDescriptor tableDescriptor(RecordMetadata metadata) {
+        final ObjList<String> columnNames = new ObjList<>(metadata.getColumnCount());
+        boolean hasConvertedColumns = false;
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            final TableColumnMetadata column = metadata.getColumnMetadata(i);
+            columnNames.add(column.getColumnName());
+            hasConvertedColumns |= column.isTypeConverted();
+        }
+        return new TableDescriptor(columnNames, metadata.getTimestampIndex(), metadata.getTimestampType(), hasConvertedColumns);
     }
 
     /**
@@ -3099,12 +3297,14 @@ public final class TestUtils {
                     if (!Utf8s.equalsUtf16Nc(right, left)) {
                         Assert.fail("Expected " + right + ", but was: " + left);
                     }
+                    assertPtrCompliance(left);
                 } else {
                     CharSequence left = readAsCharSequence(colTypeL, lr, col);
                     Utf8Sequence right = rr.getVarcharA(col);
                     if (!Utf8s.equalsUtf16Nc(left, right)) {
                         Assert.fail("Expected " + right + ", but was: " + left);
                     }
+                    assertPtrCompliance(right);
                 }
             }
             return;
@@ -3117,9 +3317,14 @@ public final class TestUtils {
             case ColumnType.STRING:
                 TestUtils.assertEquals(rr.getStrA(col), lr.getStrA(col));
                 break;
-            case ColumnType.VARCHAR:
-                TestUtils.assertEquals(rr.getVarcharA(col), lr.getVarcharA(col));
+            case ColumnType.VARCHAR: {
+                final Utf8Sequence expected = rr.getVarcharA(col);
+                final Utf8Sequence actual = lr.getVarcharA(col);
+                TestUtils.assertEquals(expected, actual);
+                assertPtrCompliance(expected);
+                assertPtrCompliance(actual);
                 break;
+            }
             default:
                 throw new UnsupportedOperationException("Unexpected column type: " + ColumnType.nameOf(colTypeL));
         }
@@ -3346,6 +3551,15 @@ public final class TestUtils {
         return ss;
     }
 
+    private static boolean isInstanceOfAny(Set<Class<?>> types, Throwable error) {
+        for (Class<?> type : types) {
+            if (type.isInstance(error)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static long partitionIncrement(TimestampDriver driver, int partitionBy, long fromTimestamp, int totalRows, int partitionCount) {
         long increment = 0;
         if (PartitionBy.isPartitioned(partitionBy)) {
@@ -3487,6 +3701,18 @@ public final class TestUtils {
         properties.setProperty("user", username);
         properties.setProperty("password", password);
         return DriverManager.getConnection(getPgConnectionUri(pgPort), properties);
+    }
+
+    /**
+     * Spreads a clock reading over all 64 bits of a seed: returns the first value of SplitMix64 seeded with it. Rnd
+     * carries the bits of its seeds into the high bits of its values slowly, so Rnds seeded with close raw readings,
+     * such as those of tests that start close together, draw nearly the same first values.
+     */
+    static long mixSeed(long value) {
+        long z = value + 0x9e3779b97f4a7c15L;
+        z = (z ^ (z >>> 30)) * 0xbf58476d1ce4e5b9L;
+        z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
+        return z ^ (z >>> 31);
     }
 
     public interface CheckedIntFunction {

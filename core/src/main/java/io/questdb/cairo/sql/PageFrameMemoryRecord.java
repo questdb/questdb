@@ -101,6 +101,10 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
     private final StringSink utf16DecodeSink = new StringSink();
     private final ObjList<Utf8SplitString> utf8Views = new ObjList<>();
     private final ObjList<Utf8StringSink> varcharSinks = new ObjList<>();
+    // Owned copy of per-column source types populated only by init(PageFrameMemory)
+    // and the copy constructor; pool-backed navigateTo() binds directly to the pinned
+    // DecodedFrameBuffers.sourceColumnTypes without copying.
+    private IntList ownedSourceColumnTypes;
     // Single-entry cache so the two UUID accessors (getLong128Hi/getLong128Lo) parse a
     // var->UUID value once per row instead of once each. Keyed by (frame, row, column): frameIndex
     // is part of the key so any frame switch -- via either init() overload -- self-invalidates the
@@ -150,10 +154,12 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
     protected boolean stableStrings;
     protected SymbolTableSource symbolTableSource;
     // Per-column lazy fixed->str/varchar cache: one converter singleton (same for both
-    // destinations), packed (precision<<16)|scale args for DECIMAL, and ColumnType.sizeOf
-    // width. Null until first type-cast read; invalidated when sourceColumnTypes changes.
+    // destinations), packed (precision<<16)|scale args for DECIMAL, the source column
+    // type that produced the entry, and ColumnType.sizeOf width. Null until first
+    // type-cast read; self-validates against srcType across frames without per-frame flush.
     protected IntList typeCastArgs;
     protected ObjList<ColumnTypeConverter.Fixed2VarConverter> typeCastConverters;
+    protected IntList typeCastSourceTypes;
     protected IntList typeCastWidth;
 
     public PageFrameMemoryRecord() {
@@ -178,12 +184,13 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
         this.columnTopRows = other.columnTopRows;
         this.stableStrings = other.stableStrings;
         this.hasTypeCasts = other.hasTypeCasts;
-        // Deep-copy the per-column conversion state. Sharing the reference would race
-        // with init()'s in-place mutation when this record is later navigated to a
-        // different frame. A null source list with hasTypeCasts == true would NPE in
-        // any typecast-aware getter called before the first navigateTo() on Record B.
+        // Deep-copy the per-column conversion state so subsequent init(PageFrameMemory)
+        // calls on either record cannot mutate the other's sourceColumnTypes view. A null
+        // source list with hasTypeCasts == true would NPE in any typecast-aware getter
+        // called before the first navigateTo() on Record B.
         if (other.sourceColumnTypes != null) {
-            this.sourceColumnTypes = new IntList(other.sourceColumnTypes);
+            this.ownedSourceColumnTypes = new IntList(other.sourceColumnTypes);
+            this.sourceColumnTypes = this.ownedSourceColumnTypes;
         }
         this.letter = letter;
     }
@@ -201,13 +208,12 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
         boundPool = null;
         boundGeneration = 0;
         columnTopRows = null;
-        // Reset the type-cast gate and its backing data symmetrically: in steady state
-        // the gate is what protects readers from a stale sourceColumnTypes, but clearing
-        // both keeps the cleared-state invariant honest and avoids relying on every
-        // future caller to re-init before the next read.
+        // Reset the type-cast gate and detach any pool-owned sourceColumnTypes reference
+        // without mutating the pool's IntList.
         hasTypeCasts = false;
-        if (sourceColumnTypes != null) {
-            sourceColumnTypes.clear();
+        sourceColumnTypes = null;
+        if (ownedSourceColumnTypes != null) {
+            ownedSourceColumnTypes.clear();
         }
         invalidateTypeCastConverterCache();
         // Drop the var->UUID parse cache key so a recycled record cannot serve a prior query's
@@ -257,6 +263,11 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
     @Override
     public double getArrayDouble1d2d(int columnIndex, int columnType, int idx0, int idx1) {
         return getArrayDouble1d2d0(columnIndex, columnType, idx0, idx1, rowIndex);
+    }
+
+    public long getBatchPageAddress(int columnIndex, long rowIndex, long compactedRowIndex, long valueSize) {
+        final long pageAddress = getPageAddress(columnIndex);
+        return pageAddress != 0 ? pageAddress + rowIndex * valueSize : 0;
     }
 
     @Override
@@ -839,16 +850,18 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
         this.columnCount = frameMemory.getColumnCount();
         this.columnTopRows = frameMemory.getColumnTopRows();
         if (this.hasTypeCasts) {
-            // Copy source column types from PageFrameMemory.
-            if (this.sourceColumnTypes == null) {
-                this.sourceColumnTypes = new IntList(columnCount);
+            // Copy source column types from PageFrameMemory into this record's owned list.
+            if (this.ownedSourceColumnTypes == null) {
+                this.ownedSourceColumnTypes = new IntList(columnCount);
             }
-            this.sourceColumnTypes.setAll(columnCount, -1);
+            this.ownedSourceColumnTypes.setAll(columnCount, -1);
             for (int col = 0; col < columnCount; col++) {
-                this.sourceColumnTypes.setQuick(col, frameMemory.getSourceColumnType(col));
+                this.ownedSourceColumnTypes.setQuick(col, frameMemory.getSourceColumnType(col));
             }
+            this.sourceColumnTypes = this.ownedSourceColumnTypes;
+        } else {
+            this.sourceColumnTypes = null;
         }
-        invalidateTypeCastConverterCache();
         // Stamp the owning pool so navigateTo() can early-return only while this
         // record still points at that pool's live buffers. A foreign pool (e.g. a
         // reduce task's) that later frees its buffers leaves boundPool != the
@@ -912,11 +925,12 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
     private ColumnTypeConverter.Fixed2VarConverter cacheTypeCastConverter(int columnIndex, int srcType, int dstType) {
         // The destination only affects the unsupported diagnostic in getFixedToVarConverter,
         // so the resolved singleton is the same for STRING and VARCHAR targets and one
-        // converter cache serves both. Caller guarantees this runs at most once per column
-        // per frame (it gates on typeCastConverters being null or returning null at index).
+        // converter cache serves both. Callers validate typeCastSourceTypes per column, so
+        // this runs only on the first read for a column or when its source type changes.
         if (typeCastConverters == null) {
             typeCastConverters = new ObjList<>();
             typeCastArgs = new IntList();
+            typeCastSourceTypes = new IntList();
             typeCastWidth = new IntList();
         }
         final ColumnTypeConverter.Fixed2VarConverter converter =
@@ -929,6 +943,7 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
             args = 0;
         }
         typeCastArgs.extendAndSet(columnIndex, args);
+        typeCastSourceTypes.extendAndSet(columnIndex, srcType);
         typeCastWidth.extendAndSet(columnIndex, ColumnType.sizeOf(srcType));
         return converter;
     }
@@ -936,9 +951,9 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
     /**
      * Converts a fixed-type value to a STRING CharSequence.
      * Returns null for null values. Called only when the column needs a type cast.
-     * The first call per column per frame resolves and caches the
-     * {@link ColumnTypeConverter.Fixed2VarConverter}, the packed (precision, scale)
-     * args for decimal columns, and the row stride; subsequent rows pay only a flat
+     * Caches the {@link ColumnTypeConverter.Fixed2VarConverter}, packed (precision, scale)
+     * args for decimal columns, source type, and row stride per column across frames,
+     * refreshing only when {@code srcType} changes; subsequent rows pay only a flat
      * array load instead of repeating the type dispatch.
      */
     private CharSequence convertFixedToStr(int srcType, int columnIndex, StringSink sink) {
@@ -956,7 +971,7 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
         sink.clear();
         ColumnTypeConverter.Fixed2VarConverter converter =
                 typeCastConverters != null ? typeCastConverters.getQuiet(columnIndex) : null;
-        if (converter == null) {
+        if (converter == null || typeCastSourceTypes.getQuick(columnIndex) != srcType) {
             converter = cacheTypeCastConverter(columnIndex, srcType, ColumnType.STRING);
         }
         final int args = typeCastArgs.getQuick(columnIndex);
@@ -985,7 +1000,7 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
         sink.clear();
         ColumnTypeConverter.Fixed2VarConverter converter =
                 typeCastConverters != null ? typeCastConverters.getQuiet(columnIndex) : null;
-        if (converter == null) {
+        if (converter == null || typeCastSourceTypes.getQuick(columnIndex) != srcType) {
             converter = cacheTypeCastConverter(columnIndex, srcType, ColumnType.VARCHAR);
         }
         final int args = typeCastArgs.getQuick(columnIndex);
@@ -1256,13 +1271,10 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
     }
 
     private void invalidateTypeCastConverterCache() {
-        // Source types can differ between frames (older partitions may predate an
-        // ALTER and still carry the original fixed type), so the cache must drop
-        // whenever the frame is repointed. The lists are null on records that have
-        // never seen a type-cast column, which is the common case.
         if (typeCastConverters != null) {
             typeCastConverters.clear();
             typeCastArgs.clear();
+            typeCastSourceTypes.clear();
             typeCastWidth.clear();
         }
     }
@@ -1626,20 +1638,9 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
         this.frameFormat = frameFormat;
         this.stableStrings = (frameFormat == PartitionFormat.NATIVE);
         this.hasTypeCasts = hasTypeCasts;
+        // Native and covered frames pass (false, null); direct tests may supply a caller-owned list.
+        this.sourceColumnTypes = hasTypeCasts ? sourceColumnTypes : null;
         this.columnTopRows = columnTopRows;
-        // The pool passes its own IntList by reference and mutates it in place on every
-        // openParquet() call. Snapshot the contents so a later navigateTo() on Record B
-        // does not overwrite this record's view of the per-column conversion state.
-        if (hasTypeCasts) {
-            if (this.sourceColumnTypes == null) {
-                this.sourceColumnTypes = new IntList(sourceColumnTypes.size());
-            }
-            final int n = sourceColumnTypes.size();
-            this.sourceColumnTypes.setAll(n, -1);
-            for (int c = 0; c < n; c++) {
-                this.sourceColumnTypes.setQuick(c, sourceColumnTypes.getQuick(c));
-            }
-        }
         this.rowIdOffset = rowIdOffset;
         this.pageAddresses = pageAddresses;
         this.auxPageAddresses = auxPageAddresses;
@@ -1647,6 +1648,41 @@ public class PageFrameMemoryRecord implements Record, StableStringSource, QuietC
         this.auxPageSizes = auxPageLimits;
         this.columnOffset = columnOffset;
         this.columnCount = columnCount;
-        invalidateTypeCastConverterCache();
+        this.boundPool = null;
+        this.boundGeneration = 0;
+    }
+
+    void initDecoded(
+            int frameIndex,
+            byte frameFormat,
+            long rowIdOffset,
+            DirectLongList pageAddresses,
+            DirectLongList auxPageAddresses,
+            DirectLongList pageLimits,
+            DirectLongList auxPageLimits,
+            int columnCount,
+            boolean hasTypeCasts,
+            IntList sourceColumnTypes,
+            DirectLongList columnTopRows,
+            PageFrameMemoryPool boundPool,
+            long boundGeneration
+    ) {
+        this.frameIndex = frameIndex;
+        this.frameFormat = frameFormat;
+        this.stableStrings = false;
+        this.hasTypeCasts = hasTypeCasts;
+        // Pool-backed navigateTo() passes each frame's own DecodedFrameBuffers.sourceColumnTypes,
+        // which stays immutable while that frame is bound (matching pageAddresses and columnTopRows).
+        this.sourceColumnTypes = hasTypeCasts ? sourceColumnTypes : null;
+        this.columnTopRows = columnTopRows;
+        this.rowIdOffset = rowIdOffset;
+        this.pageAddresses = pageAddresses;
+        this.auxPageAddresses = auxPageAddresses;
+        this.pageSizes = pageLimits;
+        this.auxPageSizes = auxPageLimits;
+        this.columnOffset = 0;
+        this.columnCount = columnCount;
+        this.boundPool = boundPool;
+        this.boundGeneration = boundGeneration;
     }
 }

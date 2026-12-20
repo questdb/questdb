@@ -383,18 +383,6 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
     }
 
     /**
-     * testConvertSplitAndCompositeNoSentinelWideningFuzz with seeds that change a BYTE column to FLOAT over a day whose
-     * NULLs do not lead it. The lazy change decodes the column at the width of BYTE, and read stored values as NULL
-     * when the decode took the column-top rows of a row group from its NULL count, as rows that lead it.
-     */
-    @Test
-    public void testConvertSplitAndCompositeNoSentinelWideningAtSourceWidthOverNonLeadingNulls() throws Exception {
-        replayPinnedSeedsWithoutVacuum();
-        runConvertSplitAndCompositeNoSentinelWideningFuzz(generateRandom(LOG, 860669443537073L, 1794047339980L));
-        Assert.assertTrue(FuzzRunner.getCheckedSourceWidthWideningsOverNonLeadingNulls() > 0);
-    }
-
-    /**
      * No TRUNCATE, TTL, and almost no DROP PARTITION, so older days keep collecting O3 splits and composite pieces.
      */
     @Test
@@ -693,6 +681,90 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
     }
 
     @Test
+    public void testNonWalAbandonedRows() throws Exception {
+        // The non-WAL apply leaves the rows that the fuzz cancels in progress, as ILP UDP leaves the row of a line with a
+        // value it cannot put, and the next newRow() or the commit cancels them. Out-of-order writes over several
+        // partitions of tables that start empty: the cancel of the first out-of-order row of a transaction, and of the
+        // only row of a table, changes the path of the next row. The non-WAL table must still match the WAL tables.
+        Rnd rnd = generateRandom(LOG);
+        setTestParams(rnd);
+
+        setFuzzProbabilities(
+                0.3,
+                0.1,
+                0.1,
+                0.05,
+                0.02,
+                0.02,
+                0.02,
+                0.01,
+                1.0,
+                0.01,
+                0.01,
+                0.0,
+                0.0,
+                0.05,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+        );
+        // no planted IO failure
+        fuzzer.setFuzzCounts(true, 50_000, 100, 20, 10, 1000, 0, 3 + rnd.nextInt(8), -1, 0);
+        fuzzer.setAbandonedRowsEnabled(true);
+        runFuzz(rnd);
+    }
+
+    @Test
+    public void testNonWalIoFailuresAtPageSwitches() throws Exception {
+        // Column files grow by pages of the smallest size, and the IO failures planted in the non-WAL apply fail
+        // allocate() calls. Two in three count the calls of inserts only, so that they land in the row of an insert:
+        // on a page switch of a column file, the designated timestamp's first, or on the files of a new partition.
+        // After each failure, the apply checks the writer and recovers as a user of the writer does: it cancels the
+        // failed row, as ILP TCP, CSV import and INSERT do, or leaves it for the next row to cancel, as CSV import
+        // after a failed append() and ILP UDP do, then writes the row again and goes on with the transaction; or it
+        // rolls the writer back, or returns it to the pool, and runs the transaction again. Then it checks the writer
+        // again, and the non-WAL table must still match the WAL tables.
+        Rnd rnd = generateRandom(LOG);
+        setTestParams(rnd);
+        // after setTestParams(), which can set the test up again
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+
+        setFuzzProbabilities(
+                0.01,
+                0.01,
+                0.01,
+                0.1,
+                0.02,
+                0.02,
+                0.02,
+                0.0,
+                1.0,
+                0.01,
+                0.01,
+                0.0,
+                0.0,
+                0.01,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+        );
+        // Three in four runs write in order, through newRow(), whose files the failures hit. Out-of-order rows go to
+        // memory, so the failures of the other runs hit the O3 commit. Without type changes, the no-sentinel setting
+        // only makes the generator write in order and keep the last text column.
+        final boolean isInOrder = rnd.nextInt(4) > 0;
+        fuzzer.setNoSentinelTypeChangeEnabled(isInOrder);
+        fuzzer.setFuzzCounts(!isInOrder && rnd.nextBoolean(), 50_000, 50, 20, 10, 1000, 100, 3 + rnd.nextInt(8), -1, 5 + rnd.nextInt(6));
+        // a third of the failures fail the designated timestamp column only, the first value of each row
+        fuzzer.setIoFailuresOnAllocate(new Rnd(rnd.nextLong(), rnd.nextLong()), "ts.d", 1.0 / 3);
+        runFuzz(rnd);
+        Assert.assertTrue("no planted IO failure fired", fuzzer.getIoFailuresObserved() > 0);
+    }
+
+    @Test
     public void testSimpleDataTransaction() throws Exception {
         Rnd rnd = generateRandom(LOG);
         setTestParams(rnd);
@@ -986,30 +1058,6 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
         setRandomAppendPageSize(rnd);
         setFuzzProperties(rnd);
         fullRandomFuzz(rnd);
-    }
-
-    @Test
-    public void testWalWriteFullRandomWithPurgeLogFaults() throws Exception {
-        // Pins a run of the fuzz test above with a fault planted on the column purge log before each run of the purge
-        // job of an apply: without a worker pool, the applies run purge jobs of their own. The job of the non-WAL apply
-        // cannot allocate a page for the first purge it logs, purges without the log, and reopens the log in the same
-        // run. The tables still match, and nothing leaks. Which faults fire after that depends on timing, such as the
-        // retry delays of the log and of the purges: FuzzRunnerTest#testPurgeLogFaultShapesFire pins that every kind
-        // fires. The fuzz test drew the default symbol index type from other seeds. The seeds were found on DAY
-        // partitions, from before the fuzz picked the partitioning.
-        fuzzer.setPartitionBy(PartitionBy.DAY);
-        Rnd rnd = generateRandom(LOG, 7691099080043588L, 1795450685756L);
-        setTestParams(rnd);
-
-        setRandomAppendPageSize(rnd);
-        setFuzzProperties(rnd);
-        // after setTestParams(), which can set the test up again, with another default symbol index type and a new
-        // files facade
-        node1.setProperty(PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE, "BITMAP");
-        fuzzer.setPurgeLogFaultProbability(1, 7691099082681958L, 1795450685759L);
-        fullRandomFuzz(rnd);
-        final int firedCount = fuzzer.getFiredPurgeLogFaultCount(false, FailureFileFacade.TableFailureKind.PAGE_ALLOCATE);
-        Assert.assertTrue("page allocation faults fired on the column purge log: " + firedCount, firedCount > 0);
     }
 
     @Test

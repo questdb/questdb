@@ -184,7 +184,8 @@ public class O3ParquetPartitionFuzzTest extends AbstractO3Test {
                 " rnd_date(to_date('2015', 'yyyy'), to_date('2016', 'yyyy'), 0) g," +
                 " rnd_symbol(4,4,4,2) ik," +
                 " rnd_long() j," +
-                " timestamp_sequence(500000000000L, " + microsBetweenRows + "L)::" + timestampTypeName + " ts," +
+                // Start on the hour so every selectable partition has row groups to copy as well as merge.
+                " timestamp_sequence('1970-01-06T18:00:00Z', " + microsBetweenRows + "L)::" + timestampTypeName + " ts," +
                 " rnd_byte(2,50) l," +
                 " rnd_bin(10, 20, 2) m," +
                 " rnd_str(5,16,2) n," +

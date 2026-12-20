@@ -126,7 +126,6 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
             this.slaveFactory = slaveFactory;
             this.joinMetadata = joinMetadata;
             this.joinFilter = joinFilter;
-            this.groupByFunctions = groupByFunctions;
             this.windowLo = windowLo;
             this.windowHi = windowHi;
             this.windowLoFunc = windowLoFunc;
@@ -179,7 +178,7 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
                 );
             }
         } catch (Throwable th) {
-            releaseAdoptedStateOnConstructorFailure();
+            Misc.free(this, th);
             throw th;
         }
     }
@@ -321,28 +320,14 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    /**
-     * Releases what THIS constructor adopted, and only that.
-     * <p>
-     * The base factories and the join metadata belong to {@code SqlCodeGenerator} until the
-     * constructor returns - the contract the async siblings already honour, and the one the
-     * generator's own catch implements (it frees master, slave and the join metadata itself).
-     * Calling {@link #close()} here instead released them a second time. That is a no-op for an
-     * {@link io.questdb.cairo.AbstractRecordCursorFactory}, whose {@code close()} is flag-guarded,
-     * but not for a factory implementing {@code RecordCursorFactory} directly: for instance
-     * {@code CoveringIndexRecordCursorFactory.close()} frees its partition-frame factory and its
-     * functions unguarded, so a master of that shape was double freed. {@link JoinRecordMetadata}
-     * is reference counted, so the second close drove its count below zero as well.
-     * <p>
-     * Nulling the three fields before {@code close()} keeps the release of the adopted handles -
-     * the join filter, the window bound functions, the group-by functions, the cursor and the map
-     * value - in one place.
-     */
-    private void releaseAdoptedStateOnConstructorFailure() {
-        masterFactory = null;
-        slaveFactory = null;
-        joinMetadata = null;
-        close();
+    // The cursor calls this from close() to release what init() built in the join filter, the
+    // window bounds and the aggregates. _close() nulls them before it closes the cursor.
+    private void functionsCursorClosed() {
+        Throwable failure = Function.cursorClosedBestEffort(null, joinFilter);
+        failure = Function.cursorClosedBestEffort(failure, windowLoFunc);
+        failure = Function.cursorClosedBestEffort(failure, windowHiFunc);
+        failure = Function.cursorClosedBestEffort(failure, groupByFunctions);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     private class WindowJoinRecordCursor implements NoRandomAccessRecordCursor {
@@ -421,11 +406,17 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
         public void close() {
             if (isOpen) {
                 isOpen = false;
-                Misc.free(allocator);
-                Misc.clearObjList(groupByFunctions);
-                masterCursor = Misc.free(masterCursor);
-                slaveCursor = Misc.free(slaveCursor);
+                final RecordCursor master = masterCursor;
+                masterCursor = null;
+                final TimeFrameCursor slave = slaveCursor;
+                slaveCursor = null;
+                Throwable failure = Misc.freeBestEffort(null, allocator);
+                failure = Misc.clearObjListBestEffort(failure, groupByFunctions);
+                failure = Misc.freeBestEffort(failure, master);
+                failure = Misc.freeBestEffort(failure, slave);
+                CairoException.rethrowCleanupFailure(failure);
             }
+            functionsCursorClosed();
         }
 
         @Override
@@ -525,8 +516,23 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return masterCursor == null || masterCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return masterCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return masterCursor != null ? masterCursor.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
         }
 
         @Override
@@ -675,6 +681,11 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
                         groupByFunctionsUpdater,
                         value
                 );
+                final int slaveFrameIndex = Rows.toPartitionIndex(baseSlaveRowId);
+                if (slaveTimeFrameHelper.getTimeFrameIndex() != slaveFrameIndex) {
+                    slaveTimeFrameHelper.jumpTo(slaveFrameIndex);
+                    slaveTimeFrameHelper.recordAt(baseSlaveRowId);
+                }
             }
 
             // Aggregate the rows within the time window.

@@ -41,13 +41,17 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
@@ -85,12 +89,80 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
     private static final int MODE_TIME_WEIGHTED = 2;
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc());
+
+        if (!windowContext.isOrdered()) {
+            throw SqlException.$(position, "avg() requires ORDER BY");
+        }
+        if (!windowContext.isDefaultFrame()) {
+            throw SqlException.$(position, "avg() does not support framing; remove ROWS/RANGE clause");
+        }
+
+        final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(windowContext.getTimestampType());
+        final BoundExpression kindArg = args.getQuick(1);
+        final BoundExpression paramArg = args.getQuick(2);
+
+        if (!kindArg.isConstant()) {
+            throw SqlException.$(argPositions.getQuick(1), "kind parameter must be a constant");
+        }
+        final CharSequence kind = ((ConstantExpression) kindArg).getStr();
+        if (kind == null) {
+            throw SqlException.$(argPositions.getQuick(1), "kind parameter cannot be null");
+        }
+
+        if (!paramArg.isConstant()) {
+            throw SqlException.$(argPositions.getQuick(2), "parameter value must be a constant");
+        }
+        final double paramValue = ((ConstantExpression) paramArg).getDouble();
+        if (!Numbers.isFinite(paramValue) || paramValue <= 0) {
+            throw SqlException.$(argPositions.getQuick(2), "parameter value must be a positive number");
+        }
+
+        if (SqlKeywords.isAlphaKeyword(kind)) {
+            if (paramValue > 1) {
+                throw SqlException.$(argPositions.getQuick(2), "alpha must be between 0 (exclusive) and 1 (inclusive)");
+            }
+        } else if (!SqlKeywords.isPeriodKeyword(kind)) {
+            parseTimeUnit(kind, paramValue, argPositions.getQuick(1), timestampDriver);
+            windowContext.getTimestampIndex();
+        }
+        return 0;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
     }
 
     @Override
     public Function newInstance(
+            int position,
+            ObjList<Function> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        final Function result = newEmaFunction(position, args, argPositions, configuration, sqlExecutionContext);
+        // the returned function keeps the values of the kind and the parameter, not their arguments
+        Misc.free(args.getQuick(1));
+        Misc.free(args.getQuick(2));
+        return result;
+    }
+
+    private Function newEmaFunction(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -113,7 +185,6 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         RecordSink partitionBySink = windowContext.getPartitionBySink();
         ColumnTypes partitionByKeyTypes = windowContext.getPartitionByKeyTypes();
         VirtualRecord partitionByRecord = windowContext.getPartitionByRecord();
-        int timestampIndex = windowContext.getTimestampIndex();
         int timestampType = windowContext.getTimestampType();
         TimestampDriver timestampDriver = ColumnType.getTimestampDriver(timestampType);
 
@@ -177,7 +248,7 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                         partitionByRecord,
                         partitionBySink,
                         valueArg,
-                        timestampIndex,
+                        windowContext.getTimestampIndex(),
                         tau,
                         kind.toString(),
                         paramValue,
@@ -204,7 +275,7 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             if (mode == MODE_TIME_WEIGHTED) {
                 return new EmaTimeWeightedOverUnboundedRowsFrameFunction(
                         valueArg,
-                        timestampIndex,
+                        windowContext.getTimestampIndex(),
                         tau,
                         kind.toString(),
                         paramValue

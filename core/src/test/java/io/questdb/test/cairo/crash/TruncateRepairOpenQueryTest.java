@@ -45,6 +45,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.cairo.crash.LegacyTruncateTodo.SymbolMapState;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -150,6 +151,47 @@ public class TruncateRepairOpenQueryTest extends AbstractCrashConsistencyTest {
             assertOldVersionPurged(table, txnBefore, "l", false);
             assertOldVersionPurged(table, txnBefore, "v", true);
             assertOldVersionPurged(table, txnBefore, "arr2", true);
+        });
+    }
+
+    @Test
+    public void testCancelledRowKeepsRowsOfOpenQuery() throws Exception {
+        // A row that the writer cancels after the repair moves the columns back within their new file versions, which
+        // the query of the old rows does not map: the cancel must not fail as an overwrite of the rows of the query,
+        // and the writer goes on
+        runWithCrashFacade(() -> {
+            final String table = "t_cancel";
+            createTable(table);
+            interruptTruncate(table, true);
+            final int overwriteErrorCount = engine.getPartitionOverwriteControl().getErrorCount();
+            try (RecordCursorFactory factory = select("SELECT * FROM " + table)) {
+                final RecordMetadata metadata = factory.getMetadata();
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    // the query maps the old files before the INSERT opens the writer, which repairs the table
+                    Assert.assertTrue(cursor.hasNext());
+                    execute(String.format(INSERT_AFTER_REPAIR, table));
+                    try (TableWriter writer = getWriter(table)) {
+                        // the third row of the default partition, which the query sees three rows of
+                        final TableWriter.Row row = writer.newRow();
+                        row.putSym(0, "c");
+                        row.putSym(1, "k7");
+                        row.putSym(2, "p7");
+                        row.putVarchar(3, new Utf8String("v7"));
+                        row.putStr(4, "s7");
+                        row.putLong(5, 7);
+                        row.putInt(7, 70);
+                        row.cancel();
+                        Assert.assertFalse(writer.isDistressed());
+                        Assert.assertEquals(2, writer.size());
+                        writer.commit();
+                    }
+                    cursor.toTop();
+                    CursorPrinter.println(cursor, metadata, printSink);
+                    TestUtils.assertEquals("the rows read after the cancel", COMMITTED_ROWS, printSink);
+                }
+            }
+            Assert.assertEquals(overwriteErrorCount, engine.getPartitionOverwriteControl().getErrorCount());
+            assertRowsAfterRepair(table);
         });
     }
 

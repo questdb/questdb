@@ -26,13 +26,16 @@ package io.questdb.test.griffin.engine.functions.lt;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -46,13 +49,19 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.LongFunction;
+import io.questdb.griffin.engine.functions.columns.DoubleColumn;
 import io.questdb.griffin.engine.functions.groupby.CountLongConstGroupByFunction;
+import io.questdb.griffin.engine.functions.lt.GtDoubleCursorFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestCloseCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
 import io.questdb.griffin.engine.functions.test.TestWorkerCloneFunctionFactory;
+import io.questdb.griffin.engine.groupby.GroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
+import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinNotKeyedAtom;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinResources;
@@ -63,8 +72,10 @@ import io.questdb.griffin.engine.table.HorizonJoinNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.HorizonJoinSlaveState;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.test.tools.TestUtils;
@@ -106,7 +117,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             try (RecordCursorFactory factory = new HorizonJoinNotKeyedRecordCursorFactory(
                     configuration, new BytecodeAssembler(), new GenericRecordMetadata(),
                     new JoinRecordMetadata(configuration, 0), select("trades"), select("quotes"), filter,
-                    new long[]{0}, 0, groups, 1, null, null, null, 1, null, null, new int[0], new int[0]
+                    new long[]{0}, 0, groups, 1, null, null, null, 1, null, null, null, new int[0], new int[0]
             )) {
                 Assert.assertSame(initFailure, Assert.assertThrows(RuntimeException.class, () -> factory.getCursor(sqlExecutionContext)));
                 Assert.assertArrayEquals(new Throwable[]{cursorClosedFailure}, initFailure.getSuppressed());
@@ -366,10 +377,12 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
 
     @Test
     public void testScalarOwnerInitFailureKeepsCachedFactoryReusable() throws Exception {
-        // A shared consumer can open the serial not-keyed group by before its primary consumer.
+        // A shared consumer can open a not-keyed group by before its primary consumer.
         // Fail while the owner's scalar RHS initializes: getSharedCursor must close the partial
-        // owner open before it reaches the single shared-clone donation. Reopening the same cached
-        // factory must execute a fresh scalar RHS and donate that value to the one shared clone.
+        // owner open before any worker donation or shared init runs. Reopening the same cached
+        // factory must execute a fresh scalar RHS. Under GroupByFunction.initShared(), shared
+        // sum() clones skip unused input-argument init and donation, so the serial path records
+        // zero donations while the parallel path donates only to its worker clones.
         runWithPool((compiler, ctx) -> {
             execute(compiler, "create table src (ts timestamp)", ctx);
             execute(compiler, "insert into src values (5000)", ctx);
@@ -388,22 +401,74 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                     "FROM (SELECT sum((test_fault() AND price::string::double > " +
                     "(SELECT test_timestamp_counter(ts)::long FROM src WHERE test_fault()))::int) s FROM t) o " +
                     "JOIN LATERAL (SELECT rate FROM rates WHERE min_amount <= o.s) sub1";
+
+            // serial path: GroupByNotKeyedRecordCursorFactory has no worker clones, and
+            // SumIntGroupByFunction.initShared() is a no-op so it never donates to the shared clone
             ctx.setParallelGroupByEnabled(false);
+            try {
+                assertQuery(query)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .assertsPlanContaining("(Shared)", "GroupBy vectorized: false");
+
+                try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                    // The outer test_fault initializes first; the second test_fault is in the
+                    // scalar RHS and fails next.
+                    TestFaultFunctionFactory.armToFailAfterInits(1);
+                    try {
+                        factory.getCursor(ctx).close();
+                        Assert.fail("injected scalar RHS init failure expected");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getMessage(), "test_fault: injected init failure");
+                    } finally {
+                        TestFaultFunctionFactory.disarm();
+                    }
+                    Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+                    Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
+                    Assert.assertEquals(
+                            "serial: owner state must not be donated before scalar RHS initialization succeeds",
+                            0,
+                            TestFaultFunctionFactory.offersFromInitProbe()
+                    );
+
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        TestUtils.assertCursor("s\trate\n5000\t0.1\n", cursor, factory.getMetadata(), true, sink);
+                    }
+                    Assert.assertEquals("serial: scalar sub-query must re-execute once after a failed owner open", 1, TestTimestampCounterFactory.COUNTER.get());
+                    Assert.assertEquals(
+                            "serial: shared sum() clone must skip unused input argument donation under initShared()",
+                            0,
+                            TestFaultFunctionFactory.offersFromInitProbe()
+                    );
+                    Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
+                }
+            } finally {
+                ctx.setParallelGroupByEnabled(true);
+            }
+
+            // parallel path: AsyncGroupByNotKeyedRecordCursorFactory donates owner state to its
+            // worker clones after owner init succeeds, while its shared sum() clone still skips
+            // unused input-argument donation
+            assertQuery(query)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .assertsPlanContaining("(Shared)", "Async Group By workers: 4");
+
             try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
-                // The outer test_fault initializes first and later counts the one owner-to-shared
-                // donation. The second test_fault is in the scalar RHS and fails next.
                 TestFaultFunctionFactory.armToFailAfterInits(1);
                 try {
                     factory.getCursor(ctx).close();
                     Assert.fail("injected scalar RHS init failure expected");
-                } catch (Throwable e) {
+                } catch (CairoException e) {
                     TestUtils.assertContains(e.getMessage(), "test_fault: injected init failure");
                 } finally {
                     TestFaultFunctionFactory.disarm();
                 }
                 Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+                Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
                 Assert.assertEquals(
-                        "owner state must not be donated before scalar RHS initialization succeeds",
+                        "parallel: owner state must not be donated to workers before scalar RHS initialization succeeds",
                         0,
                         TestFaultFunctionFactory.offersFromInitProbe()
                 );
@@ -412,25 +477,25 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                 try (RecordCursor cursor = factory.getCursor(ctx)) {
                     TestUtils.assertCursor("s\trate\n5000\t0.1\n", cursor, factory.getMetadata(), true, sink);
                 }
-                Assert.assertEquals("scalar sub-query must re-execute once after a failed owner open", 1, TestTimestampCounterFactory.COUNTER.get());
+                Assert.assertEquals("parallel: scalar sub-query must re-execute once after a failed owner open", 1, TestTimestampCounterFactory.COUNTER.get());
                 Assert.assertEquals(
-                        "owner state must be donated to exactly one shared clone",
-                        1,
+                        "parallel: owner state must be donated only to worker clones, not to the shared sum() clone",
+                        ctx.getSharedQueryWorkerCount(),
                         TestFaultFunctionFactory.offersFromInitProbe()
                 );
-            } finally {
-                ctx.setParallelGroupByEnabled(true);
+                Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
             }
         });
     }
 
     @Test
     public void testSharedCursorInitFailureKeepsCachedFactoryReusable() throws Exception {
-        // When a shared consumer opens the base cursor first (it sits on the build side of the
-        // enclosing join), getSharedCursor initializes the owner functions before donating
-        // state. If the consumer's own clone initialization then throws, the catch must fully
-        // close the primary cursor so the next execution of the cached factory re-initializes
-        // the owner functions; otherwise it serves the previous execution's stale scalar state.
+        // When a shared consumer opens the serial not-keyed group by before the primary consumer
+        // (it sits on the build side of the enclosing join), getSharedCursor opens and initializes
+        // the owner functions, evaluating the scalar sub-query. If either the consumer's enclosing
+        // LATERAL init or GroupByUtils.initSharedFunctions() then throws, rollback must close the
+        // owner cursor so the next execution of the cached factory re-initializes the owner
+        // functions instead of serving the previous failed execution's stale scalar state.
         runWithPool((compiler, ctx) -> {
             execute(compiler, "create table src (ts timestamp)", ctx);
             execute(compiler, "insert into src values (5000)", ctx);
@@ -445,30 +510,124 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             execute(compiler, "create table rates (min_amount double, rate double)", ctx);
             execute(compiler, "insert into rates values (1000.0, 0.1)", ctx);
 
+            // Part 1: LATERAL filter init throws after getSharedCursor opened the owner and ran
+            // the scalar sub-query. Unwinding closes the shared cursor and releases the unclaimed
+            // owner cursor.
             final String query = "SELECT o.s, sub1.rate " +
-                    "FROM (SELECT sum(case when test_fault() and price::string::double > (SELECT test_timestamp_counter(ts)::long FROM src) then 1 else 0 end) s FROM t) o " +
-                    "JOIN LATERAL (SELECT rate FROM rates WHERE min_amount <= o.s) sub1";
+                    "FROM (SELECT sum(case when price::string::double > (SELECT test_timestamp_counter(ts)::long FROM src) then 1 else 0 end) s FROM t) o " +
+                    "JOIN LATERAL (SELECT rate FROM rates WHERE test_fault() AND min_amount <= o.s) sub1";
             ctx.setParallelGroupByEnabled(false);
-            try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
-                // the owner list initializes test_fault() once inside getSharedCursor; the
-                // shared consumer's clone init runs next and fails
-                TestFaultFunctionFactory.armToFailAfterInits(1);
-                try {
-                    factory.getCursor(ctx).close();
-                    Assert.fail("injected init failure expected");
-                } catch (Throwable e) {
-                    TestUtils.assertContains(e.getMessage(), "test_fault: injected init failure");
-                } finally {
-                    TestFaultFunctionFactory.disarm();
+            try {
+                assertQuery(query)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .assertsPlanContaining("(Shared)", "GroupBy vectorized: false");
+
+                try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    TestFaultFunctionFactory.armToFailAfterInits(0);
+                    try {
+                        factory.getCursor(ctx).close();
+                        Assert.fail("injected init failure expected");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getMessage(), "test_fault: injected init failure");
+                    } finally {
+                        TestFaultFunctionFactory.disarm();
+                    }
+                    Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+                    Assert.assertEquals(
+                            "owner scalar sub-query must have initialized before the LATERAL filter failed",
+                            1,
+                            TestTimestampCounterFactory.COUNTER.get()
+                    );
+                    Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
+
+                    // Update src so serving the previous execution's stale cached scalar (5000)
+                    // would return s = 5000 instead of the fresh s = 3000.
+                    execute(compiler, "update src set ts = 7000", ctx);
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        TestUtils.assertCursor("s\trate\n3000\t0.1\n", cursor, factory.getMetadata(), true, sink);
+                    }
+                    Assert.assertEquals("scalar sub-query must re-execute after a failed LATERAL open", 1, TestTimestampCounterFactory.COUNTER.get());
+                    Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
                 }
-                // the cached factory must re-initialize the owner functions on the next
-                // execution: the scalar sub-query executes exactly once more and the results
-                // are fresh
-                TestTimestampCounterFactory.COUNTER.set(0);
-                try (RecordCursor cursor = factory.getCursor(ctx)) {
-                    TestUtils.assertCursor("s\trate\n5000\t0.1\n", cursor, factory.getMetadata(), true, sink);
+
+                // Part 2: GroupByUtils.initSharedFunctions() itself throws inside
+                // GroupByNotKeyedRecordCursorFactory.getSharedCursor() after openOwner() evaluated
+                // the scalar sub-query. The catch block must close the owner cursor so reopening
+                // the cached factory observes updated scalar state.
+                final RecordCursorFactory baseFactory = compiler.compile("SELECT price FROM t", ctx).getRecordCursorFactory();
+                final RecordCursorFactory scalarFactory = compiler.compile("SELECT test_timestamp_counter(ts)::long FROM src", ctx).getRecordCursorFactory();
+                final ObjList<Function> gtArgs = new ObjList<>(2);
+                gtArgs.add(DoubleColumn.newInstance(0));
+                gtArgs.add(new CursorFunction(scalarFactory));
+                final IntList gtArgPositions = new IntList(2);
+                gtArgPositions.add(0);
+                gtArgPositions.add(0);
+                final Function gtFunc = new GtDoubleCursorFunctionFactory().newInstance(0, gtArgs, gtArgPositions, configuration, ctx);
+
+                final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+                final ScalarPredicateCountGroupByFunction ownerCount = new ScalarPredicateCountGroupByFunction(gtFunc);
+                ownerCount.initValueTypes(valueTypes);
+                final FailingInitSharedGroupByFunction ownerProbe = new FailingInitSharedGroupByFunction();
+                ownerProbe.initValueTypes(valueTypes);
+
+                final ScalarPredicateCountGroupByFunction sharedCount = new ScalarPredicateCountGroupByFunction(null);
+                sharedCount.initSharedFrom(ownerCount);
+                final FailingInitSharedGroupByFunction sharedProbe = new FailingInitSharedGroupByFunction();
+                sharedProbe.initSharedFrom(ownerProbe);
+
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("s", ColumnType.LONG));
+                metadata.add(new TableColumnMetadata("c", ColumnType.LONG));
+
+                final ObjList<GroupByFunction> ownerFunctions = new ObjList<>(2);
+                ownerFunctions.add(ownerCount);
+                ownerFunctions.add(ownerProbe);
+                final ObjList<Function> sharedFuncs = new ObjList<>(2);
+                sharedFuncs.add(sharedCount);
+                sharedFuncs.add(sharedProbe);
+                final ObjList<ObjList<Function>> sharedRecordFunctions = new ObjList<>(1);
+                sharedRecordFunctions.add(sharedFuncs);
+
+                try (GroupByNotKeyedRecordCursorFactory factory = new GroupByNotKeyedRecordCursorFactory(
+                        new BytecodeAssembler(),
+                        configuration,
+                        baseFactory,
+                        metadata,
+                        ownerFunctions,
+                        valueTypes.getColumnCount(),
+                        sharedRecordFunctions
+                )) {
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    sharedProbe.isFailNextInitShared = true;
+                    try {
+                        factory.getSharedCursor(ctx, 1).close();
+                        Assert.fail("injected initShared failure expected");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getMessage(), "injected initShared failure");
+                    } finally {
+                        sharedProbe.isFailNextInitShared = false;
+                    }
+                    Assert.assertEquals(
+                            "owner scalar sub-query must have initialized before initShared() failed",
+                            1,
+                            TestTimestampCounterFactory.COUNTER.get()
+                    );
+                    Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
+
+                    // Update src from 7000 to 8000 so stale owner state would produce 3000 instead of 2000.
+                    execute(compiler, "update src set ts = 8000", ctx);
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    try (RecordCursor sharedCursor = factory.getSharedCursor(ctx, 1);
+                         RecordCursor primaryCursor = factory.getCursor(ctx)) {
+                        TestUtils.assertCursor("s\tc\n2000\t10000\n", sharedCursor, factory.getMetadata(), true, sink);
+                        TestUtils.assertCursor("s\tc\n2000\t10000\n", primaryCursor, factory.getMetadata(), true, sink);
+                    }
+                    Assert.assertEquals("scalar sub-query must re-execute once after a failed initShared()", 1, TestTimestampCounterFactory.COUNTER.get());
+                    Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
                 }
-                Assert.assertEquals("scalar sub-query must re-execute after a failed open", 1, TestTimestampCounterFactory.COUNTER.get());
             } finally {
                 ctx.setParallelGroupByEnabled(true);
             }
@@ -573,13 +732,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                     .withContext(ctx)
                     .noLeakCheck()
                     .assertsPlanContaining("Async Horizon Join workers: 4");
-            TestCloseCounterFunctionFactory.reset();
-            compiler.compile(query, ctx).getRecordCursorFactory().close();
-            Assert.assertEquals(
-                    "each aggregate must compile once for the owner and once per worker clone",
-                    5,
-                    TestCloseCounterFunctionFactory.created()
-            );
+            assertAggregateCompilesOncePerWorker(compiler, ctx, query);
         });
     }
 
@@ -598,13 +751,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                     .withContext(ctx)
                     .noLeakCheck()
                     .assertsPlanContaining("Async Multi Horizon Join workers: 4");
-            TestCloseCounterFunctionFactory.reset();
-            compiler.compile(query, ctx).getRecordCursorFactory().close();
-            Assert.assertEquals(
-                    "each aggregate must compile once for the owner and once per worker clone",
-                    5,
-                    TestCloseCounterFunctionFactory.created()
-            );
+            assertAggregateCompilesOncePerWorker(compiler, ctx, query);
         });
     }
 
@@ -700,6 +847,50 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
     }
 
     @Test
+    public void testMultiHorizonJoinPendingSlaveRollbackFreesBuiltSlaves() throws Exception {
+        // When a later slave in a valid multi-HORIZON JOIN fails during codegen,
+        // AggregateFactoryGenerator.generateHorizonJoin must free every already-built
+        // slave factory and pop/close every pending slave PreparedFilter in LIFO order
+        // while preserving the compile failure as primary.
+        runWithPool((compiler, ctx) -> {
+            createHorizonJoinTables(compiler, ctx);
+            TestCloseCounterFunctionFactory.reset();
+            TestFaultFunctionFactory.armCloseFailures(0);
+            // Slave 0 (prices) and slave 1 (asks) instantiate their stolen filters;
+            // slave 2 (p2) fails on the third test_fault() compilation.
+            TestFaultFunctionFactory.armToFailAfterCompiles(2);
+            try {
+                compiler.compile(
+                        "SELECT count() FROM trades t " +
+                                "HORIZON JOIN (SELECT * FROM prices WHERE test_fault() AND price > length(test_close_counter('p')) + alloc(32)) p ON (t.sym = p.sym) " +
+                                "HORIZON JOIN (SELECT * FROM asks WHERE test_fault() AND ask > length(test_close_counter('a')) + alloc(32)) a ON (t.sym = a.sym) " +
+                                "HORIZON JOIN (SELECT * FROM prices WHERE test_fault()) p2 ON (t.sym = p2.sym) " +
+                                "LIST (0) AS h",
+                        ctx
+                );
+                Assert.fail("slave filter compile failure expected");
+            } catch (Throwable failure) {
+                Assert.assertSame(TestFaultFunctionFactory.lastCompileFailure(), failure);
+                Assert.assertEquals(2, TestFaultFunctionFactory.created());
+                Assert.assertEquals(TestFaultFunctionFactory.created(), TestFaultFunctionFactory.closeCalls());
+                Assert.assertEquals(2, TestFaultFunctionFactory.closeFailureCount());
+                final Throwable[] suppressed = failure.getSuppressed();
+                Assert.assertEquals(2, suppressed.length);
+                // popHorizonFilters pops slave PreparedFilters innermost-first (slave 1 then slave 0).
+                Assert.assertSame(TestFaultFunctionFactory.closeFailure(1), suppressed[0]);
+                Assert.assertSame(TestFaultFunctionFactory.closeFailure(0), suppressed[1]);
+                Assert.assertEquals(2, TestCloseCounterFunctionFactory.created());
+                Assert.assertEquals(TestCloseCounterFunctionFactory.created(), TestCloseCounterFunctionFactory.closeCalls());
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+            } finally {
+                TestFaultFunctionFactory.disarm();
+                TestCloseCounterFunctionFactory.reset();
+            }
+        });
+    }
+
+    @Test
     public void testMultiHorizonJoinPendingRollbackPreservesValidationPrimary() throws Exception {
         runWithPool((compiler, ctx) -> {
             createHorizonJoinTables(compiler, ctx);
@@ -717,17 +908,39 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                 Assert.assertEquals(29, ((SqlException) failure).getPosition());
                 TestUtils.assertContains(failure.getMessage(), "HORIZON JOIN requires offset configuration");
                 Assert.assertEquals(TestFaultFunctionFactory.created(), TestFaultFunctionFactory.closeCalls());
-                // HORIZON retains one interpreted owner filter per pending slave.
-                // Worker clones are compiled only after the join passes validation.
-                Assert.assertEquals(2, TestFaultFunctionFactory.created());
-                Assert.assertArrayEquals(
-                        new Throwable[]{
-                                TestFaultFunctionFactory.closeFailure(0),
-                                TestFaultFunctionFactory.closeFailure(1)
-                        },
-                        failure.getSuppressed()
-                );
                 Assert.assertEquals(0, engine.getBusyReaderCount());
+                // The compiler validates the offsets before it creates any sub-query or filter.
+                Assert.assertEquals(0, TestFaultFunctionFactory.created());
+                Assert.assertEquals(0, failure.getSuppressed().length);
+            } finally {
+                TestFaultFunctionFactory.disarm();
+            }
+        });
+    }
+
+    @Test
+    public void testMultiHorizonJoinSlaveFilterRollbackPreservesValidationPrimary() throws Exception {
+        runWithPool((compiler, ctx) -> {
+            createHorizonJoinTables(compiler, ctx);
+            TestFaultFunctionFactory.armCloseFailures();
+            try {
+                compiler.compile(
+                        "SELECT count() FROM trades t " +
+                                "HORIZON JOIN (SELECT * FROM prices WHERE test_fault()) p ON (t.sym = p.sym) " +
+                                "HORIZON JOIN (SELECT * FROM asks WHERE test_fault()) a ON (t.sym = a.sym) " +
+                                "HORIZON JOIN (asks LIMIT 1) l LIST (0) AS h",
+                        ctx
+                );
+                Assert.fail("right-hand side validation expected");
+            } catch (Throwable failure) {
+                Assert.assertTrue(failure instanceof SqlException);
+                Assert.assertEquals(179, ((SqlException) failure).getPosition());
+                TestUtils.assertContains(failure.getMessage(), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                Assert.assertEquals(TestFaultFunctionFactory.created(), TestFaultFunctionFactory.closeCalls());
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+                // Right-hand side validation rejects the query during binding, before instantiating any slave filter.
+                Assert.assertEquals(0, TestFaultFunctionFactory.created());
+                Assert.assertEquals(0, failure.getSuppressed().length);
             } finally {
                 TestFaultFunctionFactory.disarm();
             }
@@ -847,6 +1060,42 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
     }
 
     @Test
+    public void testWindowJoinWorkerAggregateCloneCompilationFailureFreesPartialClones() throws Exception {
+        runWithPool((compiler, ctx) -> {
+            execute(
+                    compiler,
+                    "create table trades as (" +
+                            "  select x::double qty, timestamp_sequence(10_000_000, 10_000_000) ts" +
+                            "  from long_sequence(1_000)" +
+                            ") timestamp(ts) partition by day",
+                    ctx
+            );
+            execute(
+                    compiler,
+                    "create table prices as (" +
+                            "  select x::double price, timestamp_sequence(10_000_000, 10_000_000) ts" +
+                            "  from long_sequence(1_000)" +
+                            ") timestamp(ts) partition by day",
+                    ctx
+            );
+            final String query = "SELECT avg(p.price + alloc(32) + (case when test_fault() then 1.0 else 2.0 end)) a " +
+                    "FROM trades t " +
+                    "WINDOW JOIN prices p RANGE BETWEEN 1 seconds PRECEDING AND 1 seconds FOLLOWING EXCLUDE PREVAILING";
+            // owner assembly compiles test_fault() once, then each of the 4 worker clones
+            // compiles it once more; fail on the second clone
+            TestFaultFunctionFactory.armToFailAfterCompiles(2);
+            try {
+                compiler.compile(query, ctx);
+                Assert.fail("compilation should have failed with the injected fault");
+            } catch (Throwable e) {
+                TestUtils.assertContains(e.getMessage(), "test_fault: injected compile failure");
+            } finally {
+                TestFaultFunctionFactory.disarm();
+            }
+        });
+    }
+
+    @Test
     public void testSampleByFillLinearCursorComparisonKey() throws Exception {
         // regression: compiling the scalar sub-query of a cursor-comparison key must not corrupt
         // generateSampleBy's projection scratch state, and the execution plan must render across
@@ -875,7 +1124,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
 
     @Test
     public void testWorkerGroupByCloneCompilationFailureFreesPartialClones() throws Exception {
-        // compileWorkerGroupByFunctionsConditionally compiles one clone list per worker. When a
+        // AggregateFactoryGenerator compiles one clone list per worker. When a
         // later clone's compilation throws, the helper must free the already-compiled clones, or
         // their resources leak. alloc() places tracked native memory in the aggregate argument
         // and the armed test_fault() makes a later worker clone's compilation throw after the
@@ -909,7 +1158,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
 
     @Test
     public void testWorkerKeyCloneCompilationFailureFreesPartialClones() throws Exception {
-        // compilePerWorkerInnerProjectionFunctions compiles one projection clone list per worker.
+        // AggregateFactoryGenerator compiles one projection clone list per worker.
         // When a later clone's compilation throws, the helper must free the already-compiled
         // clones, or their resources - including the cursor-comparison key's nested sub-query
         // factory - leak. alloc() places tracked native memory in the key expression and the
@@ -1045,7 +1294,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         // generator catch must free the completed projection clones - including the
         // cursor-comparison key's nested sub-query factory and its tracked native memory. The
         // helper that compiled the projection clones has already returned, so only a
-        // catch-visible owner in generateSelectGroupBy can reach them. alloc() places tracked
+        // catch-visible owner in AggregateFactoryGenerator can reach them. alloc() places tracked
         // native memory in each projection clone and the armed test_fault() makes a later
         // worker filter clone's compilation throw after every projection clone compiled.
         runWithPool((compiler, ctx) -> {
@@ -1059,13 +1308,10 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             );
             final String query = "SELECT qty + alloc(32) > (SELECT max(price) FROM t) k, avg(price) a " +
                     "FROM t WHERE test_fault() GROUP BY k";
-            // test_fault() compiles five times before the keyed group-by clones the stolen
-            // filter: once for the owner filter and four times for the async filter factory's
-            // worker clones (generateFilter0 builds those before the group-by steals the
-            // filter). The keyed group-by then compiles the per-worker projection clones and
-            // re-clones the filter once per worker; fail on the second of those, after every
-            // projection clone compiled
-            TestFaultFunctionFactory.armToFailAfterCompiles(6);
+            // test_fault() compiles once for the owner filter. The keyed group-by then compiles
+            // the per-worker projection clones and clones the filter it applies once per worker;
+            // fail on the second filter clone, after every projection clone compiled
+            TestFaultFunctionFactory.armToFailAfterCompiles(2);
             try {
                 compiler.compile(query, ctx);
                 Assert.fail("compilation should have failed with the injected fault");
@@ -1096,38 +1342,38 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             );
             try {
                 compiler.compile(
-                        "select ts, sum(price + alloc(32)) s from t sample by 1d fill(no_such_column)",
+                        "select ts, sum(price + alloc(32)) s from t sample by 1d fill('abc')",
                         ctx
                 );
                 Assert.fail("fill-value parse failure expected");
             } catch (Throwable e) {
-                TestUtils.assertContains(e.getMessage(), "Invalid column");
+                TestUtils.assertContains(e.getMessage(), "inconvertible value: `abc` [STRING -> DOUBLE]");
             }
         });
     }
 
     @Test
-    public void testSampleByKeyedFromToFailureFreesAssembledFunctions() throws Exception {
+    public void testSampleByKeyedLinearFailureFreesAssembledFunctions() throws Exception {
         // generateSampleBy assembles the group-by and projection functions (including any
         // resource-bearing scalar sub-query keys and aggregate arguments) before rejecting the
-        // unsupported keyed FROM/TO combination. When guardAgainstFromToWithKeyedSampleBy throws,
-        // the catch must free the assembled owner lists. alloc() places tracked native memory in
-        // both the key and the aggregate argument so assertMemoryLeak() sees the leak.
+        // unsupported keyed LINEAR fill list. When that rejection throws, the catch must free the
+        // assembled owner lists. alloc() places tracked native memory in both the key and the
+        // aggregate argument so assertMemoryLeak() sees the leak.
         assertMemoryLeak(() -> {
             execute("create table t as (" +
                     "select x::double price, x::double qty, timestamp_sequence(0, 60000000) ts" +
                     " from long_sequence(10)" +
                     ") timestamp(ts) partition by day");
-            assertQuery("select price + alloc(32) > (select avg(price) from t) k, sum(qty + alloc(32)) s " +
-                    "from t sample by 1h from dateadd('h', 0, '1970-01-01'::timestamp) fill(prev)")
-                    .fails(-1, "FROM-TO intervals are not supported for keyed SAMPLE BY queries");
+            assertQuery("select price + alloc(32) > (select avg(price) from t) k, sum(qty + alloc(32)) s, max(qty) m " +
+                    "from t sample by 1h fill(linear, prev)")
+                    .fails(-1, "linear interpolation is not supported when using fill values for keyed sample by expression");
         });
     }
 
     @Test
     public void testWindowJoinCursorComparisonProjection() throws Exception {
         // regression: compiling the scalar sub-query of a cursor-comparison projection must not
-        // corrupt the WINDOW JOIN aggregation scratch state in generateJoins, and the execution
+        // corrupt the WINDOW JOIN aggregation temporary state in JoinFactoryGenerator, and the execution
         // plan must render across the nested sub-query plan
         assertMemoryLeak(() -> {
             execute("create table trades as (" +
@@ -1199,7 +1445,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
     @Test
     public void testHorizonJoinAggregateSubQueryKey() throws Exception {
         // regression: a cursor-comparison GROUP BY key whose scalar sub-query itself aggregates
-        // recursively re-enters group-by generation while generateHorizonJoinFactory holds its
+        // recursively re-enters group-by generation while AggregateFactoryGenerator holds its
         // projection scratch state; the factory must stay keyed and produce correct groups
         assertMemoryLeak(() -> {
             execute("create table trades as (" +
@@ -1229,7 +1475,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
     @Test
     public void testMultiHorizonJoinAggregateSubQueryKey() throws Exception {
         // multi-slave counterpart of testHorizonJoinAggregateSubQueryKey, covering
-        // generateMultiHorizonJoinFactory's projection scratch state
+        // AggregateFactoryGenerator's projection temporary state
         assertMemoryLeak(() -> {
             execute("create table trades as (" +
                     "select 'A'::symbol sym, x::double qty, timestamp_sequence(1000000, 1000000) ts" +
@@ -2106,12 +2352,23 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         });
     }
 
+    private static void assertAggregateCompilesOncePerWorker(SqlCompiler compiler, SqlExecutionContext ctx, String query) throws SqlException {
+        TestCloseCounterFunctionFactory.reset();
+        compiler.compile(query, ctx).getRecordCursorFactory().close();
+        Assert.assertEquals(
+                "each aggregate must compile once for the owner and once per worker clone",
+                5,
+                TestCloseCounterFunctionFactory.created()
+        );
+        Assert.assertEquals(TestCloseCounterFunctionFactory.created(), TestCloseCounterFunctionFactory.closeCalls());
+    }
+
     private static void assertHorizonCompileRollback(
             SqlCompiler compiler,
             SqlExecutionContext ctx,
             String query
     ) {
-        TestFaultFunctionFactory.armCloseFailures();
+        TestFaultFunctionFactory.armCloseFailures(0);
         // Owner assembly compiles once; fail on the second worker clone after one worker succeeds.
         TestFaultFunctionFactory.armToFailAfterCompiles(2);
         try {
@@ -2161,19 +2418,11 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         groupByFunctions.add(groupByFunction);
         final JoinRecordMetadata horizonMetadata = new JoinRecordMetadata(configuration, 0);
         final GenericRecordMetadata outputMetadata = new GenericRecordMetadata();
-        final AsyncHorizonJoinResources resources = new AsyncHorizonJoinResources(
-                null,
-                null,
-                null,
-                null,
-                null,
-                ownerFilter,
-                null,
-                perWorkerFilters
-        );
+        final AsyncFilterResources masterFilter = new AsyncFilterResources(null, null, null, null, ownerFilter, null, perWorkerFilters);
 
         try {
             if (isMulti) {
+                final AsyncHorizonJoinResources resources = new AsyncHorizonJoinResources(null, null, null, masterFilter, null, null, null);
                 final ObjList<HorizonJoinSlaveState> slaveStates = new ObjList<>();
                 slaveStates.add(new HorizonJoinSlaveState(firstSlaveFactory, 1, 1, null, null, null, 1, null, null));
                 slaveStates.add(new HorizonJoinSlaveState(secondSlaveFactory, 1, 1, null, null, null, 1, null, null));
@@ -2199,7 +2448,8 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                         2
                 );
             } else {
-                resources.setSlaveFilters(slaveFilter, perWorkerSlaveFilters);
+                final AsyncHorizonJoinResources resources = new AsyncHorizonJoinResources(null, null, null, masterFilter,
+                        new AsyncFilterResources(null, null, null, null, slaveFilter, null, perWorkerSlaveFilters), null, null);
                 new AsyncHorizonJoinNotKeyedRecordCursorFactory(
                         configuration,
                         new BytecodeAssembler(),
@@ -2290,16 +2540,14 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         workerFilters.add(workerFilter);
         final AsyncHorizonJoinResources resources = new AsyncHorizonJoinResources(
                 perWorkerGroups,
-                perWorkerKeys,
-                compiledFilter,
-                bindMemory,
-                bindFunctions,
-                ownerFilter,
                 null,
-                workerFilters
+                perWorkerKeys,
+                new AsyncFilterResources(compiledFilter, null, bindMemory, bindFunctions, ownerFilter, null, workerFilters),
+                new AsyncFilterResources(null, null, null, null, slaveFilter, null, perWorkerSlaveFilters),
+                null,
+                null
         );
 
-        resources.setSlaveFilters(slaveFilter, perWorkerSlaveFilters);
         try {
             new AsyncHorizonJoinNotKeyedRecordCursorFactory(
                     configuration,
@@ -2376,9 +2624,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         states.add(new CountingSlaveState(thirdSlave, null, Integer.MAX_VALUE));
         final ObjList<GroupByFunction> groups = new ObjList<>();
         groups.add(new CountingGroupByFunction(null));
-        final AsyncHorizonJoinResources resources = new AsyncHorizonJoinResources(
-                null, null, null, null, null, null, null, null
-        );
+        final AsyncHorizonJoinResources resources = new AsyncHorizonJoinResources(null, null, null, new AsyncFilterResources(), null, null, null);
 
         try {
             new AsyncMultiHorizonJoinNotKeyedRecordCursorFactory(
@@ -2472,7 +2718,8 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         final CountingGroupByFunction group = new CountingGroupByFunction(null);
         final ObjList<GroupByFunction> groups = new ObjList<>(group);
         final ObjList<HorizonJoinSlaveState> states = new ObjList<>();
-        final AsyncHorizonJoinResources resources = new AsyncHorizonJoinResources(null, null, null, null, null, null, null, null);
+        final AsyncHorizonJoinResources resources = new AsyncHorizonJoinResources(null, null, null, new AsyncFilterResources(),
+                isMulti ? null : new AsyncFilterResources(null, null, null, null, ownerFilter, null, workerFilters), null, null);
         final StatefulAtom atom;
         if (isMulti) {
             final HorizonJoinSlaveState state = new HorizonJoinSlaveState(slaveFactory, 1, 1, null, null, null, 1, null, null);
@@ -2484,7 +2731,6 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                     0, new long[]{0}, 1, new int[0], new int[0], groups, resources, 2
             );
         } else {
-            resources.setSlaveFilters(ownerFilter, workerFilters);
             atom = new AsyncHorizonJoinNotKeyedAtom(
                     new BytecodeAssembler(), configuration, slaveFactory, 0, new long[]{0}, 1,
                     null, null, null, 1, null, null, new int[0], new int[0], groups, resources, 1, 1, 2
@@ -2743,4 +2989,112 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
         }
     }
 
+    private static class FailingInitSharedGroupByFunction extends CountLongConstGroupByFunction {
+        private boolean isFailNextInitShared;
+
+        @Override
+        public void initShared(
+                GroupByFunction primary,
+                SymbolTableSource symbolTableSource,
+                SqlExecutionContext executionContext
+        ) {
+            if (isFailNextInitShared) {
+                throw CairoException.nonCritical().put("injected initShared failure");
+            }
+        }
+    }
+
+    private static class ScalarPredicateCountGroupByFunction extends LongFunction implements GroupByFunction {
+        private final Function predicate;
+        private int valueIndex;
+
+        private ScalarPredicateCountGroupByFunction(Function predicate) {
+            this.predicate = predicate;
+        }
+
+        @Override
+        public void close() {
+            Misc.free(predicate);
+        }
+
+        @Override
+        public void computeFirst(MapValue mapValue, io.questdb.cairo.sql.Record record, long rowId) {
+            mapValue.putLong(valueIndex, predicate.getBool(record) ? 1L : 0L);
+        }
+
+        @Override
+        public void computeNext(MapValue mapValue, io.questdb.cairo.sql.Record record, long rowId) {
+            if (predicate.getBool(record)) {
+                mapValue.addLong(valueIndex, 1L);
+            }
+        }
+
+        @Override
+        public void cursorClosed() {
+            if (predicate != null) {
+                predicate.cursorClosed();
+            }
+        }
+
+        @Override
+        public long getLong(io.questdb.cairo.sql.Record rec) {
+            return rec.getLong(valueIndex);
+        }
+
+        @Override
+        public int getValueIndex() {
+            return valueIndex;
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            predicate.init(symbolTableSource, executionContext);
+        }
+
+        @Override
+        public void initValueIndex(int valueIndex) {
+            this.valueIndex = valueIndex;
+        }
+
+        @Override
+        public void initValueTypes(ArrayColumnTypes columnTypes) {
+            this.valueIndex = columnTypes.getColumnCount();
+            columnTypes.add(ColumnType.LONG);
+        }
+
+        @Override
+        public void setEmpty(MapValue mapValue) {
+            mapValue.putLong(valueIndex, 0L);
+        }
+
+        @Override
+        public void setNull(MapValue mapValue) {
+            mapValue.putLong(valueIndex, Numbers.LONG_NULL);
+        }
+    }
+
+    @Test
+    public void testNotNegatesOrderingComparisons() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, d DOUBLE)");
+            execute("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, NULL)");
+            assertQuery("""
+                    SELECT id, NOT (d < (SELECT max(d) - 2 FROM t)) n_lt, NOT (d > (SELECT min(d) + 1 FROM t)) n_gt,
+                        NOT (d <= (SELECT max(d) - 2 FROM t)) n_le, NOT (d >= (SELECT min(d) + 1 FROM t)) n_ge,
+                        NOT (d < (SELECT d FROM t WHERE id = 6)) n_null
+                    FROM t
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tn_lt\tn_gt\tn_le\tn_ge\tn_null
+                            1\tfalse\ttrue\tfalse\ttrue\ttrue
+                            2\tfalse\ttrue\tfalse\tfalse\ttrue
+                            3\ttrue\tfalse\tfalse\tfalse\ttrue
+                            4\ttrue\tfalse\ttrue\tfalse\ttrue
+                            5\ttrue\tfalse\ttrue\tfalse\ttrue
+                            6\ttrue\ttrue\ttrue\ttrue\ttrue
+                            """);
+        });
+    }
 }

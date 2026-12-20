@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.std.NumericException;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
@@ -240,10 +241,10 @@ public class HaversineDistDegreeGroupByFunctionFactoryTest extends AbstractCairo
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Record record = cursor.getRecord();
                     Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals("AAA", record.getSymA(0));
+                    TestUtils.assertEquals("AAA", record.getSymA(0));
                     Assert.assertEquals(1414.545985354098, record.getDouble(1), DELTA);
                     Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals("BBB", record.getSymA(0));
+                    TestUtils.assertEquals("BBB", record.getSymA(0));
                     Assert.assertEquals(137.51028123371657, record.getDouble(1), DELTA);
                 }
             }
@@ -1244,6 +1245,38 @@ public class HaversineDistDegreeGroupByFunctionFactoryTest extends AbstractCairo
     }
 
     @Test
+    public void testAggregationWithSampleFillNullFirstPoint() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (lat DOUBLE, lon DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tab VALUES
+                        (0.0, 0.0, '2024-01-01'),
+                        (NULL, NULL, '2024-01-02'), (0.0, 1.0, '2024-01-02T12:00'),
+                        (0.0, 2.0, '2024-01-03'),
+                        (NULL, NULL, '2024-01-05'), (0.0, 4.0, '2024-01-05T12:00')
+                    """);
+            final String expected = """
+                    ts\th
+                    2024-01-01T00:00:00.000000Z\t74.13097502286698
+                    2024-01-02T00:00:00.000000Z\t148.26195004573395
+                    2024-01-03T00:00:00.000000Z\t88.95717002744037
+                    2024-01-04T00:00:00.000000Z\t88.95717002744037
+                    2024-01-05T00:00:00.000000Z\t44.478585013720185
+                    """;
+            assertQuery("SELECT ts, haversine_dist_deg(lat, lon, ts) h FROM tab WHERE lat IS NOT NULL SAMPLE BY 1d FILL(LINEAR)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT ts, haversine_dist_deg(lat, lon, ts) h FROM tab SAMPLE BY 1d FILL(LINEAR)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns(expected);
+        });
+    }
+
+    @Test
     public void testAllNull() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table tab (lat double, lon double, k timestamp)");
@@ -1264,6 +1297,40 @@ public class HaversineDistDegreeGroupByFunctionFactoryTest extends AbstractCairo
                     Assert.assertEquals(0, record.getDouble(0), DELTA);
                 }
             }
+        });
+    }
+
+    @Test
+    public void testAntipodalSteps() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (k SYMBOL, lat DOUBLE, lon DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tab VALUES
+                        ('a', 12.0, 0.0, 1_000_000), ('a', -12.0, 180.0, 2_000_000),
+                        ('b', 0.0, 0.0, 1_000_000), ('b', 12.0, 0.0, 2_000_000), ('b', -12.0, 180.0, 3_000_000), ('b', -11.0, 180.0, 4_000_000),
+                        ('c', 135.0, 0.0, 1_000_000), ('c', 45.0, 180.0, 2_000_000)
+                    """);
+            assertQuery("SELECT haversine_dist_deg(lat, lon, ts) h FROM tab WHERE k = 'a'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            h
+                            20015.36325617409
+                            """);
+            assertQuery("SELECT k, haversine_dist_deg(lat, lon, ts) h FROM tab WHERE k IN ('a', 'c') ORDER BY k")
+                    .expectSize()
+                    .returns("""
+                            k\th
+                            a\t20015.36325617409
+                            c\t0.0
+                            """);
+            assertQuery("SELECT abs(haversine_dist_deg(lat, lon, ts) - 21460.917269119996) < 1e-9 ok FROM tab WHERE k = 'b'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ok
+                            true
+                            """);
         });
     }
 

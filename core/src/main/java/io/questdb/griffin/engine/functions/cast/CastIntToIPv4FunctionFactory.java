@@ -25,16 +25,23 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.IPv4Constant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
 public class CastIntToIPv4FunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.IPv4;
+    }
 
     @Override
     public String getSignature() {
@@ -53,10 +60,14 @@ public class CastIntToIPv4FunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             final int value = arg.getInt(null);
             if (value == Numbers.INT_NULL) {
+                Misc.freeObjList(args);
                 return IPv4Constant.NULL;
             }
-            return IPv4Constant.newInstance(value);
+            final Function result = IPv4Constant.newInstance(value);
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(arg);
     }
 

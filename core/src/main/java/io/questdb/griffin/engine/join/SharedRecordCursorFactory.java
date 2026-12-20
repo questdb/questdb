@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Thin wrapper that delegates to a shared factory's materialized data
@@ -44,11 +45,24 @@ import io.questdb.griffin.SqlExecutionContext;
 public class SharedRecordCursorFactory extends AbstractRecordCursorFactory {
     private final RecordCursorFactory primaryFactory;
     private final int sharedId;
+    private final @Nullable String sourceName;
 
     public SharedRecordCursorFactory(RecordCursorFactory primaryFactory, int sharedId) {
+        this(primaryFactory, sharedId, null);
+    }
+
+    /**
+     * A shared cursor whose plan names the join input {@code sourceName} instead of repeating its factory, unless the
+     * name is null: a decorrelation domain of a later step of the same join reads the input, see
+     * {@link io.questdb.griffin.plan.logical.SourceReadPlan}, and the join's plan shows the input's factory at the
+     * input's place. A domain of a nested LATERAL join reads a join input that holds the domains of the joins nested in
+     * it, so repeating the input at every level would double the plan at each one.
+     */
+    public SharedRecordCursorFactory(RecordCursorFactory primaryFactory, int sharedId, @Nullable String sourceName) {
         super(primaryFactory.getMetadata());
         this.primaryFactory = primaryFactory;
         this.sharedId = sharedId;
+        this.sourceName = sourceName;
     }
 
     @Override
@@ -69,7 +83,11 @@ public class SharedRecordCursorFactory extends AbstractRecordCursorFactory {
     @Override
     public void toPlan(PlanSink sink) {
         sink.type("(Shared)");
-        sink.child(primaryFactory);
+        if (sourceName == null) {
+            sink.child(primaryFactory);
+        } else {
+            sink.attr("source").val(sourceName);
+        }
     }
 
     // Shares a single underlying factory without exposing it through getBaseFactory(), so the

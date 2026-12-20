@@ -80,3 +80,7 @@ harness = false
 [[bench]]
 name = "bench_row_group"
 harness = false
+
+[[bench]]
+name = "dedup_sort"
+harness = false

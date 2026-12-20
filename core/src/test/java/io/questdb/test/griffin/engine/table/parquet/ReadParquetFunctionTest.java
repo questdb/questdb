@@ -26,7 +26,9 @@ package io.questdb.test.griffin.engine.table.parquet;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordCursor;
@@ -38,15 +40,18 @@ import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -55,6 +60,8 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collection;
 
@@ -216,6 +223,34 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                         .expectSize()
                         .returns("cnt\n0\n");
                 Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+            }
+        });
+    }
+
+    @Test
+    public void testColumnIdsOtherThanPositions() throws Exception {
+        // QuestDB writes the writer index of each column as its field id and leaves dropped columns out:
+        // c, of writer index 2, sits at position 1 of the file.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT x::INT a, x * 2 b, (x * 3)::INT c FROM long_sequence(5))");
+            execute("ALTER TABLE x DROP COLUMN b");
+            try (
+                    Path path = new Path();
+                    PartitionDescriptor partitionDescriptor = new PartitionDescriptor();
+                    TableReader reader = engine.getReader("x")
+            ) {
+                path.of(root).concat("x.parquet");
+                PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                PartitionEncoder.encode(partitionDescriptor, path);
+            }
+            Assert.assertEquals("[0,2]", parquetColumnIds("x.parquet"));
+
+            for (String query : new String[]{
+                    "SELECT c, a FROM %s",
+                    "SELECT a, c, c c2 FROM %s",
+                    "SELECT sum(a) s1, sum(c) s2, sum(c2) s3 FROM (SELECT a, c, c c2 FROM %s)"
+            }) {
+                assertSqlCursors(query.replace("%s", "x"), query.replace("%s", "read_parquet('x.parquet')"));
             }
         });
     }
@@ -537,6 +572,112 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDecimalPushdownAcrossPhysicalEncodings() throws Exception {
+        assertMemoryLeak(() -> {
+            // PyArrow writes each column at the narrowest physical width its precision allows:
+            // INT32/INT64 with store_decimal_as_integer, a FIXED_LEN_BYTE_ARRAY of 1 to 17 bytes
+            // otherwise. Every column holds the same values in four row groups:
+            // [-9.0, -5.0], [-1.5, 2.5] plus a NULL at id 7, [3.0, 7.0] and [8.0, 9.9].
+            final String[] predicates = {
+                    "%s = 5", "13\n", "3",
+                    "%s = -7", "3\n", "3",
+                    "%s = 2.5m", "10\n", "3",
+                    "%s = 2.50m", "10\n", "3",
+                    "%s = 5 OR %s = -8.5m", "2\n13\n", "2",
+                    "%s = -7 OR %s = NULL", "3\n7\n", "2",
+                    "%s = NULL", "7\n", "3",
+                    "%s < 0", "1\n2\n3\n4\n5\n6\n", "2",
+                    "%s < -6.5m", "1\n2\n3\n", "3",
+                    "%s <= -5", "1\n2\n3\n4\n5\n", "3",
+                    "%s > 7", "16\n17\n18\n19\n20\n", "3",
+                    "7 < %s", "16\n17\n18\n19\n20\n", "3",
+                    "%s >= 7", "15\n16\n17\n18\n19\n20\n", "2",
+                    "%s >= -1.50m", "6\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n", "1",
+                    "%s > 2.55m", "11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n", "0",
+                    "%s > -1 AND %s < 3", "8\n9\n10\n", "3",
+                    "%s > 9.9m", "", "4",
+            };
+            for (String fixture : new String[]{"decimal_int_physical.parquet", "decimal_flba_physical.parquet"}) {
+                copyParquetFixture("/parquet/", fixture);
+                for (String column : new String[]{"d2", "d4", "d5", "d9", "d11", "d18", "d25", "d40"}) {
+                    for (int i = 0; i < predicates.length; i += 3) {
+                        assertIdsAndRowGroupsSkipped(
+                                "SELECT id FROM read_parquet('" + fixture + "') WHERE " + predicates[i].replace("%s", column),
+                                "id\n" + predicates[i + 1],
+                                Integer.parseInt(predicates[i + 2])
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalPushdownIgnoresSignedByteLegacyStatistics() throws Exception {
+        assertMemoryLeak(() -> {
+            // parquet-mr 1.8.2 records [2.00, 24.00] in the deprecated min/max of this
+            // FIXED_LEN_BYTE_ARRAY(11) column, which holds 1.00 to 24.00.
+            copyParquetFixture("/sqllogictest/data/parquet-testing/decimal/", "fixed_length_decimal.parquet");
+            assertIdsAndRowGroupsSkipped("SELECT value FROM read_parquet('fixed_length_decimal.parquet') WHERE value < 1.5m", "value\n1.00\n", 0);
+            assertIdsAndRowGroupsSkipped("SELECT value FROM read_parquet('fixed_length_decimal.parquet') WHERE value = 1", "value\n1.00\n", 0);
+            // The same writer's INT64 statistics are numeric and keep pruning.
+            copyParquetFixture("/sqllogictest/data/parquet-testing/decimal/", "int64_decimal.parquet");
+            assertIdsAndRowGroupsSkipped(
+                    "SELECT value FROM read_parquet('int64_decimal.parquet') WHERE value < 10",
+                    """
+                            value
+                            1.00
+                            2.00
+                            3.00
+                            4.00
+                            5.00
+                            6.00
+                            7.00
+                            8.00
+                            9.00
+                            """,
+                    0
+            );
+            assertIdsAndRowGroupsSkipped("SELECT value FROM read_parquet('int64_decimal.parquet') WHERE value > 24", "value\n", 1);
+        });
+    }
+
+    @Test
+    public void testDeprecatedStringStatisticsKeepNonAsciiRows() throws Exception {
+        assertMemoryLeak(() -> {
+            // parquet-mr 1.8.1 wrote only the deprecated min/max for `comments`, ordered by signed
+            // bytes: its upper bound starts with 't' although 82 values start with a non-ASCII byte.
+            copyParquetFixture("/sqllogictest/data/parquet-testing/", "userdata1.parquet");
+            assertRowGroupsSkipped("SELECT count() FROM read_parquet('userdata1.parquet') WHERE comments > 'u'", "count\n82\n", 0);
+
+            // QuestDB writes min_value/max_value, which order UTF-8 bytes unsigned and keep pruning.
+            execute("CREATE TABLE x (v VARCHAR)");
+            execute("INSERT INTO x VALUES ('a'), ('bé'), ('bz')");
+            try (
+                    Path path = new Path();
+                    PartitionDescriptor partitionDescriptor = new PartitionDescriptor();
+                    TableReader reader = engine.getReader("x")
+            ) {
+                path.of(root).concat("current_stats.parquet");
+                PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                PartitionEncoder.encodeWithOptions(
+                        partitionDescriptor,
+                        path,
+                        ParquetCompression.COMPRESSION_UNCOMPRESSED,
+                        true,
+                        false,
+                        100,
+                        0,
+                        ParquetVersion.PARQUET_VERSION_V1,
+                        0.0
+                );
+            }
+            assertIdsAndRowGroupsSkipped("SELECT v FROM read_parquet('current_stats.parquet') WHERE v > 'bz'", "v\nbé\n", 0);
+            assertIdsAndRowGroupsSkipped("SELECT v FROM read_parquet('current_stats.parquet') WHERE v > 'c'", "v\n", 1);
+        });
+    }
+
+    @Test
     public void testDesignatedTimestamp() throws Exception {
         assertMemoryLeak(() -> {
             final long rows = 100;
@@ -758,6 +899,53 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDottedColumnName() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (colqzx VARCHAR, k INT)");
+            execute("INSERT INTO x VALUES ('a', 1), ('b', 2)");
+            execute("CREATE TABLE pub (symbol SYMBOL, price DOUBLE)");
+            execute("INSERT INTO pub VALUES ('a', 1.0), ('b', 2.0)");
+            try (
+                    Path path = new Path();
+                    PartitionDescriptor partitionDescriptor = new PartitionDescriptor();
+                    TableReader reader = engine.getReader("x")
+            ) {
+                path.of(root).concat("x.parquet");
+                PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                PartitionEncoder.encode(partitionDescriptor, path);
+            }
+            // A table column cannot hold a dot, so the file gets the name the way another writer would write it.
+            final java.nio.file.Path file = java.nio.file.Paths.get(root, "x.parquet");
+            final String content = new String(java.nio.file.Files.readAllBytes(file), StandardCharsets.ISO_8859_1);
+            java.nio.file.Files.write(file, content.replace("colqzx", "col.zx").getBytes(StandardCharsets.ISO_8859_1));
+
+            assertQuery("SELECT \"col.zx\", k FROM read_parquet('x.parquet')")
+                    .noLeakCheck()
+                    .supportsRandomAccess(parallel)
+                    .expectSize()
+                    .returns("col.zx\tk\na\t1\nb\t2\n");
+            assertQuery("SELECT * FROM (SELECT \"col.zx\" FROM read_parquet('x.parquet') WHERE \"col.zx\" = 'b')")
+                    .noLeakCheck()
+                    .supportsRandomAccess(parallel)
+                    .returns("col.zx\nb\n");
+            assertQuery("SELECT t.\"col.zx\" FROM read_parquet('x.parquet') t ORDER BY \"col.zx\" DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("col.zx\nb\na\n");
+            assertQuery("SELECT * FROM pub PIVOT (sum(price) FOR symbol IN (SELECT \"col.zx\" FROM read_parquet('x.parquet')))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("a\tb\n1.0\t2.0\n");
+            assertQuery("SELECT \"t.k\" FROM read_parquet('x.parquet') t")
+                    .noLeakCheck()
+                    .supportsRandomAccess(parallel)
+                    .expectSize()
+                    .returns("k\n1\n2\n");
+        });
+    }
+
+    @Test
     public void testFileDeleted() throws Exception {
         assertMemoryLeak(() -> {
             final long rows = 10;
@@ -805,6 +993,48 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                     Assert.fail();
                 } catch (SqlException e) {
                     TestUtils.assertContains(e.getMessage(), "could not open, file does not exist");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFileReplacedWithPartialFieldIds() throws Exception {
+        // A compiled read_parquet() query reads the file anew on every run. The file that replaces the one
+        // that QuestDB wrote has the same columns, a without a field id and b with field id 0, so the
+        // query runs without a recompile. DuckDB reads a = 1, 3 and b = 2, 4 from it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT (x * 10)::INT a, (x * 100)::INT b FROM long_sequence(3))");
+            try (
+                    Path path = new Path();
+                    PartitionDescriptor partitionDescriptor = new PartitionDescriptor();
+                    TableReader reader = engine.getReader("x")
+            ) {
+                path.of(root).concat("swap.parquet");
+                PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                PartitionEncoder.encode(partitionDescriptor, path);
+                Assert.assertEquals("[0,1]", parquetColumnIds("swap.parquet"));
+                final String tableRows = """
+                        a\tb
+                        10\t100
+                        20\t200
+                        30\t300
+                        """;
+                try (RecordCursorFactory factory = select("SELECT a, b FROM read_parquet('swap.parquet')")) {
+                    assertSwappedFileQuery(factory, tableRows);
+
+                    copyParquetTestFile("partial_field_ids.parquet", "swap.parquet");
+                    Assert.assertEquals("[-1,0]", parquetColumnIds("swap.parquet"));
+                    assertSwappedFileQuery(factory, """
+                            a\tb
+                            1\t2
+                            3\t4
+                            """);
+
+                    Assert.assertTrue(Files.remove(path.$()));
+                    PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                    PartitionEncoder.encode(partitionDescriptor, path);
+                    assertSwappedFileQuery(factory, tableRows);
                 }
             }
         });
@@ -1068,6 +1298,293 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                                 AAA\t3\t2024-01-01T02:00:00.000000Z
                                 """);
             }
+        });
+    }
+
+    @Test
+    public void testNegatedRangeKeepsNullSentinelValues() throws Exception {
+        assertMemoryLeak(() -> {
+            // PyArrow stores NaN and integer NULL sentinels as values; every column has null_count=0.
+            final String fixture = "null_sentinel_values.parquet";
+            try (java.io.InputStream is = ReadParquetFunctionTest.class.getResourceAsStream(
+                    "/sqllogictest/data/parquet-testing/" + fixture)) {
+                Assert.assertNotNull("missing test fixture on classpath", is);
+                java.nio.file.Files.write(java.nio.file.Paths.get(root, fixture), is.readAllBytes());
+            }
+
+            final int previousJitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (String column : new String[]{"i", "l", "f", "d"}) {
+                        final String query = "SELECT p.id FROM long_sequence(2) q JOIN read_parquet('" + fixture
+                                + "') p ON q.x = p.id AND NOT (p." + column;
+                        for (String comparison : new String[]{" < 2)", " <= 1)", " > 0)", " >= 1)"}) {
+                            assertQuery(query + comparison)
+                                    .noLeakCheck()
+                                    .noRandomAccess()
+                                    .expectSize(!parallel)
+                                    .returns("id\n1\n");
+                        }
+                        assertQuery("SELECT p.id FROM long_sequence(2) q JOIN read_parquet('" + fixture
+                                + "') p ON q.x = p.id AND NOT (2 > p." + column + ") AND p.id < 2")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize(!parallel)
+                                .returns("id\n1\n");
+
+                        ParquetRowGroupFilter.resetRowGroupsSkipped();
+                        assertQuery(query + " < 2)")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize(!parallel)
+                                .returns("id\n1\n");
+                        Assert.assertEquals(0, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+                        ParquetRowGroupFilter.resetRowGroupsSkipped();
+                        assertQuery(query + " < 2) AND p.id > 2")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .returns("id\n");
+                        Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+
+                        ParquetRowGroupFilter.resetRowGroupsSkipped();
+                        assertQuery("SELECT id FROM read_parquet('" + fixture + "') WHERE " + column + " > 2")
+                                .noLeakCheck()
+                                .supportsRandomAccess(parallel)
+                                .returns("id\n");
+                        Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(previousJitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testNullFiltersKeepNullSentinelValues() throws Exception {
+        assertMemoryLeak(() -> {
+            // PyArrow stores NaN and integer NULL sentinels as ordinary non-null values; every column has null_count=0.
+            final String fixture = "null_sentinel_values.parquet";
+            copyParquetFixture("/sqllogictest/data/parquet-testing/", fixture);
+
+            final int previousJitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (String[] col : new String[][]{
+                            {"i", "1000000", "null::INT"},
+                            {"l", "1000000", "null::LONG"},
+                            {"f", "1000000.0", "null::FLOAT"},
+                            {"d", "1000000.0", "null::DOUBLE"},
+                    }) {
+                        final String column = col[0];
+                        final String absent = col[1];
+                        final String typedNull = col[2];
+                        assertIdsAndRowGroupsSkipped(
+                                "SELECT id FROM read_parquet('" + fixture + "') WHERE " + column + " IS NULL",
+                                "id\n1\n",
+                                0
+                        );
+                        assertIdsAndRowGroupsSkipped(
+                                "SELECT id FROM read_parquet('" + fixture + "') WHERE " + column + " = " + typedNull,
+                                "id\n1\n",
+                                0
+                        );
+                        assertIdsAndRowGroupsSkipped(
+                                "SELECT id FROM read_parquet('" + fixture + "') WHERE " + column + " IN (" + absent + ", NULL)",
+                                "id\n1\n",
+                                0
+                        );
+                        assertIdsAndRowGroupsSkipped(
+                                "SELECT id FROM read_parquet('" + fixture + "') WHERE " + column + " = " + absent + " OR " + column + " IS NULL",
+                                "id\n1\n",
+                                0
+                        );
+                    }
+
+                    // Positive control: `id` holds [1, 2] with null_count=0, so bounds exclude i64::MIN
+                    // and IS NULL / NULL-bearing equality filters still prune the row group.
+                    assertIdsAndRowGroupsSkipped(
+                            "SELECT id FROM read_parquet('" + fixture + "') WHERE id IS NULL",
+                            "id\n",
+                            1
+                    );
+                    assertIdsAndRowGroupsSkipped(
+                            "SELECT id FROM read_parquet('" + fixture + "') WHERE id IN (1000000, NULL)",
+                            "id\n",
+                            1
+                    );
+                    assertIdsAndRowGroupsSkipped(
+                            "SELECT id FROM read_parquet('" + fixture + "') WHERE id = 1000000 OR id IS NULL",
+                            "id\n",
+                            1
+                    );
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(previousJitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testNegatedFloatingPointRangePrunesFiniteRowGroupsQuestDB8Wrote() throws Exception {
+        assertMemoryLeak(() -> {
+            // QuestDB 8.3.5 wrote d DOUBLE and f FLOAT, both 1, 2 | NaN, 4 | 5, 6, with created_by "QuestDB version 8.0".
+            copyParquetFixture("/parquet/", "questdb_8_3_5_nan.parquet");
+            for (String column : new String[]{"d", "f"}) {
+                assertRowGroupsSkipped(
+                        "SELECT count() FROM read_parquet('questdb_8_3_5_nan.parquet') WHERE NOT (" + column + " < 5.0)",
+                        "count\n3\n",
+                        1
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testNegatedFloatingPointRangePrunesOnlyQuestDBWrittenFiniteRowGroups() throws Exception {
+        assertMemoryLeak(() -> {
+            // Rows 101-150 hold NULLs, row 250 +Infinity and row 350 -Infinity, which QuestDB also reads as NULL.
+            execute("""
+                    CREATE TABLE x AS (
+                        SELECT
+                            CASE WHEN x BETWEEN 101 AND 150 THEN NULL WHEN x = 250 THEN power(10.0, 400)
+                                WHEN x = 350 THEN -power(10.0, 400) ELSE x::DOUBLE END d,
+                            CASE WHEN x BETWEEN 101 AND 150 THEN NULL WHEN x = 250 THEN power(10.0, 400)::FLOAT
+                                WHEN x = 350 THEN -power(10.0, 400)::FLOAT ELSE x::FLOAT END f
+                        FROM long_sequence(5_000)
+                    )
+                    """);
+            try (
+                    Path path = new Path();
+                    PartitionDescriptor partitionDescriptor = new PartitionDescriptor();
+                    TableReader reader = engine.getReader("x")
+            ) {
+                for (String file : new String[]{"questdb.parquet", "other.parquet"}) {
+                    path.of(root).concat(file);
+                    PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                    PartitionEncoder.encodeWithOptions(
+                            partitionDescriptor,
+                            path,
+                            ParquetCompression.COMPRESSION_UNCOMPRESSED,
+                            true,
+                            false,
+                            100,
+                            0,
+                            ParquetVersion.PARQUET_VERSION_V1,
+                            0.0
+                    );
+                }
+            }
+            TestUtils.rewriteParquetCreatedBy(root + Files.SEPARATOR + "other.parquet");
+            for (String predicate : new String[]{"NOT (d < 4901.0)", "NOT (4901.0 > d)", "NOT (f < 4901.0)"}) {
+                final StringSink expected = new StringSink();
+                printSql("SELECT count() FROM x WHERE " + predicate, expected);
+                // Every row group below 4901 fails the negation except the three holding NULLs and infinities.
+                assertRowGroupsSkipped("SELECT count() FROM read_parquet('questdb.parquet') WHERE " + predicate, expected.toString(), 46);
+                // Another writer can store NaN as an ordinary value that neither the null count nor the bounds record.
+                assertRowGroupsSkipped("SELECT count() FROM read_parquet('other.parquet') WHERE " + predicate, expected.toString(), 0);
+            }
+        });
+    }
+
+    @Test
+    public void testNegatedRangePrunesNullFreeRowGroups() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE x AS (
+                        SELECT
+                            x::INT i,
+                            x l,
+                            (x * 1_000_000)::TIMESTAMP ts,
+                            x::DATE dt,
+                            x::INT::IPv4 ip,
+                            lpad(x::VARCHAR, 4, '0') s,
+                            x::DECIMAL(9,0) dec,
+                            x::DOUBLE d,
+                            x::FLOAT f
+                        FROM long_sequence(5_000)
+                    )
+                    """);
+            try (
+                    Path path = new Path();
+                    PartitionDescriptor partitionDescriptor = new PartitionDescriptor();
+                    TableReader reader = engine.getReader("x")
+            ) {
+                path.of(root).concat("x.parquet");
+                PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                PartitionEncoder.encodeWithOptions(
+                        partitionDescriptor,
+                        path,
+                        ParquetCompression.COMPRESSION_UNCOMPRESSED,
+                        true,
+                        false,
+                        100,
+                        0,
+                        ParquetVersion.PARQUET_VERSION_V1,
+                        0.0
+                );
+            }
+            // The negation keeps the 100 rows from 4901 up, and the statistics prove the other 49 row groups
+            // hold no NULL.
+            for (String predicate : new String[]{
+                    "NOT (i < 4901)",
+                    "NOT (4900 >= l)",
+                    "NOT (ts < '1970-01-01T01:21:41')",
+                    "NOT (dt < 4901::DATE)",
+                    "NOT (ip < '0.0.19.37')",
+                    "NOT (s < '4901')",
+                    "NOT (dec < 4901::DECIMAL(9,0))",
+                    "NOT (d < 4901.0)",
+                    "NOT (f < 4901.0)"
+            }) {
+                assertRowGroupsSkipped("SELECT count() FROM read_parquet('x.parquet') WHERE " + predicate, "count\n100\n", 49);
+            }
+        });
+    }
+
+    @Test
+    public void testNegatedRangeKeepsPhysicalNulls() throws Exception {
+        assertMemoryLeak(() -> {
+            // Rows 101-150 hold NULLs, so the second row group has them and the other 49 do not.
+            execute("""
+                    CREATE TABLE x AS (
+                        SELECT CASE WHEN x BETWEEN 101 AND 150 THEN NULL ELSE x::INT END AS val
+                        FROM long_sequence(5_000)
+                    )
+                    """);
+            try (
+                    Path path = new Path();
+                    PartitionDescriptor partitionDescriptor = new PartitionDescriptor();
+                    TableReader reader = engine.getReader("x")
+            ) {
+                for (boolean statisticsEnabled : new boolean[]{true, false}) {
+                    path.of(root).concat(statisticsEnabled ? "stats.parquet" : "no_stats.parquet");
+                    PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                    PartitionEncoder.encodeWithOptions(
+                            partitionDescriptor,
+                            path,
+                            ParquetCompression.COMPRESSION_UNCOMPRESSED,
+                            statisticsEnabled,
+                            false,
+                            100,
+                            0,
+                            ParquetVersion.PARQUET_VERSION_V1,
+                            0.0
+                    );
+                }
+            }
+            // Every row group below 4901 fails the negation, except the one holding NULLs. Without statistics
+            // nothing proves a row group NULL-free.
+            final String expected = """
+                    count\tcount1
+                    150\t100
+                    """;
+            assertRowGroupsSkipped("SELECT count(), count(val) FROM read_parquet('stats.parquet') WHERE NOT (val < 4901)", expected, 48);
+            assertRowGroupsSkipped("SELECT count(), count(val) FROM read_parquet('stats.parquet') WHERE NOT (val <= 4900)", expected, 48);
+            assertRowGroupsSkipped("SELECT count(), count(val) FROM read_parquet('no_stats.parquet') WHERE NOT (val < 4901)", expected, 0);
         });
     }
 
@@ -1513,6 +2030,448 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                 sink.put("SELECT * FROM read_parquet('x.parquet') ORDER BY id");
                 assertSqlCursors0("SELECT * FROM x ORDER BY id");
             }
+        });
+    }
+
+    @Test
+    public void testPartialFieldIds() throws Exception {
+        // DuckDB wrote these files with field ids on some columns only. Both hold a at position 0 and b, of
+        // field id 0, at position 1; a has no field id in partial_field_ids.parquet and field id -3 in
+        // negative_field_id.parquet. read_parquet() finds a column by its name, whatever the field ids, and
+        // DuckDB reads a = 1, 3 and b = 2, 4 from both. partial_field_ids_empty.parquet holds the columns of
+        // partial_field_ids.parquet and no row group.
+        assertMemoryLeak(() -> {
+            copyParquetTestFile("partial_field_ids.parquet");
+            copyParquetTestFile("negative_field_id.parquet");
+            copyParquetTestFile("partial_field_ids_empty.parquet");
+            Assert.assertEquals("[-1,0]", parquetColumnIds("partial_field_ids.parquet"));
+            Assert.assertEquals("[-3,0]", parquetColumnIds("negative_field_id.parquet"));
+            Assert.assertEquals("[-1,0]", parquetColumnIds("partial_field_ids_empty.parquet"));
+            for (String fileName : new String[]{"partial_field_ids.parquet", "negative_field_id.parquet"}) {
+                final String file = "read_parquet('" + fileName + "')";
+                assertQuery("SELECT * FROM " + file)
+                        .noLeakCheck()
+                        .supportsRandomAccess(parallel)
+                        .expectSize()
+                        .withPlan(parallel ? """
+                                parquet page frame scan
+                                  columns: a,b
+                                """ : """
+                                parquet file sequential scan
+                                  columns: a,b
+                                """)
+                        .returns("""
+                                a\tb
+                                1\t2
+                                3\t4
+                                """);
+                assertFileScan("SELECT a, b FROM " + file, true, """
+                        a\tb
+                        1\t2
+                        3\t4
+                        """);
+                assertFileScan("SELECT b, a FROM " + file, true, """
+                        b\ta
+                        2\t1
+                        4\t3
+                        """);
+                assertFileScan("SELECT a FROM " + file, true, """
+                        a
+                        1
+                        3
+                        """);
+                assertFileScan("SELECT b FROM " + file, true, """
+                        b
+                        2
+                        4
+                        """);
+                assertFileScan("SELECT a, a a2, b FROM " + file, true, """
+                        a\ta2\tb
+                        1\t1\t2
+                        3\t3\t4
+                        """);
+                assertFileScan("SELECT a, b FROM " + file + " WHERE a > 1", false, """
+                        a\tb
+                        3\t4
+                        """);
+                assertFileScan("SELECT a, b FROM " + file + " WHERE b = 4", false, """
+                        a\tb
+                        3\t4
+                        """);
+                assertAggregate("SELECT sum(a) sa, sum(b) sb FROM " + file, """
+                        sa\tsb
+                        4\t6
+                        """);
+                // The GROUP BY reads the page frames of the projection, whose a and a2 share the file column.
+                assertAggregate("SELECT sum(a) s1, sum(a2) s2, sum(b) s3 FROM (SELECT a, a a2, b FROM " + file + ")", """
+                        s1\ts2\ts3
+                        4\t4\t6
+                        """);
+            }
+
+            final String empty = "read_parquet('partial_field_ids_empty.parquet')";
+            assertFileScan("SELECT * FROM " + empty, true, "a\tb\n");
+            assertFileScan("SELECT b, a FROM " + empty, true, "b\ta\n");
+            assertAggregate("SELECT count() c, sum(a) sa FROM " + empty, """
+                    c\tsa
+                    0\tnull
+                    """);
+        });
+    }
+
+    @Test
+    public void testPartialFieldIdsContexts() throws Exception {
+        // read_parquet() of files with field ids on some columns, inside other queries. DuckDB reads a = 1, 3
+        // and b = 2, 4 from partial_field_ids.parquet, and b = 0, 10, ..., 90 and a = 0, 1, ..., 9 from
+        // partial_field_ids_widths.parquet, whose BIGINT b, without a field id, sits at position 0 and INT a,
+        // of field id 0, at position 1.
+        assertMemoryLeak(() -> {
+            copyParquetTestFile("partial_field_ids.parquet");
+            copyParquetTestFile("partial_field_ids_widths.parquet");
+            final String narrow = "read_parquet('partial_field_ids.parquet')";
+            final String wide = "read_parquet('partial_field_ids_widths.parquet')";
+            execute("CREATE TABLE t AS (SELECT x::INT a, x * 100 c FROM long_sequence(3))");
+
+            assertFileScan("SELECT * FROM (SELECT b, a FROM " + wide + ") WHERE a > 7", false, """
+                    b\ta
+                    80\t8
+                    90\t9
+                    """);
+            assertFileScan("WITH q AS (SELECT a, b FROM " + narrow + ") SELECT b, a FROM q", true, """
+                    b\ta
+                    2\t1
+                    4\t3
+                    """);
+            // The serial reader's cursor has no random access, so its join is a Hash Join, which counts its rows.
+            assertQuery("SELECT x.a, x.b, y.b b2 FROM " + narrow + " x JOIN " + wide + " y ON x.a = y.a")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize(!parallel)
+                    .returns("""
+                            a\tb\tb2
+                            1\t2\t10
+                            3\t4\t30
+                            """);
+            assertQuery("SELECT x.a, x.b, y.b b2 FROM " + wide + " x JOIN " + narrow + " y ON x.a = y.a")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize(!parallel)
+                    .returns("""
+                            a\tb\tb2
+                            1\t10\t2
+                            3\t30\t4
+                            """);
+            assertQuery("SELECT t.a, t.c, r.b FROM t LEFT JOIN " + narrow + " r ON t.a = r.a")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            a\tc\tb
+                            1\t100\t2
+                            2\t200\tnull
+                            3\t300\t4
+                            """);
+            assertQuery("SELECT r.a, r.b, t.c FROM " + narrow + " r LEFT JOIN t ON r.a = t.a")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            a\tb\tc
+                            1\t2\t100
+                            3\t4\t300
+                            """);
+            assertQuery("SELECT a FROM " + narrow + " UNION SELECT b FROM " + narrow)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            a
+                            1
+                            3
+                            2
+                            4
+                            """);
+            assertQuery("SELECT a FROM " + narrow + " EXCEPT SELECT b - 1 FROM " + narrow + " WHERE b = 2")
+                    .noLeakCheck()
+                    .supportsRandomAccess(parallel)
+                    .returns("""
+                            a
+                            3
+                            """);
+            assertQuery("SELECT a FROM " + wide + " INTERSECT SELECT (b / 10)::INT FROM " + wide)
+                    .noLeakCheck()
+                    .supportsRandomAccess(parallel)
+                    .returns("""
+                            a
+                            0
+                            1
+                            2
+                            3
+                            4
+                            5
+                            6
+                            7
+                            8
+                            9
+                            """);
+            bindVariableService.clear();
+            bindVariableService.setInt("a", 7);
+            assertFileScan("SELECT a, b FROM " + wide + " WHERE a = :a", false, """
+                    a\tb
+                    7\t70
+                    """);
+        });
+    }
+
+    @Test
+    public void testPartialFieldIdsOfDifferentWidths() throws Exception {
+        // DuckDB wrote these files with BIGINT b at position 0 and INT a at position 1. In
+        // partial_field_ids_widths.parquet b has no field id and a has field id 0; in
+        // repeated_field_ids.parquet both have field id 5. DuckDB reads b = 0, 10, ..., 90 and
+        // a = 0, 1, ..., 9 from both.
+        assertMemoryLeak(() -> {
+            copyParquetTestFile("partial_field_ids_widths.parquet");
+            copyParquetTestFile("repeated_field_ids.parquet");
+            Assert.assertEquals("[-1,0]", parquetColumnIds("partial_field_ids_widths.parquet"));
+            Assert.assertEquals("[5,5]", parquetColumnIds("repeated_field_ids.parquet"));
+            final String rows = """
+                    b\ta
+                    0\t0
+                    10\t1
+                    20\t2
+                    30\t3
+                    40\t4
+                    50\t5
+                    60\t6
+                    70\t7
+                    80\t8
+                    90\t9
+                    """;
+            for (String fileName : new String[]{"partial_field_ids_widths.parquet", "repeated_field_ids.parquet"}) {
+                final String file = "read_parquet('" + fileName + "')";
+                assertFileScan("SELECT * FROM " + file, true, rows);
+                assertFileScan("SELECT b, a FROM " + file, true, rows);
+                assertFileScan("SELECT a, b FROM " + file, true, """
+                        a\tb
+                        0\t0
+                        1\t10
+                        2\t20
+                        3\t30
+                        4\t40
+                        5\t50
+                        6\t60
+                        7\t70
+                        8\t80
+                        9\t90
+                        """);
+                assertFileScan("SELECT b FROM " + file, true, """
+                        b
+                        0
+                        10
+                        20
+                        30
+                        40
+                        50
+                        60
+                        70
+                        80
+                        90
+                        """);
+                assertAggregate("SELECT sum(b) sb, min(b) min_b, max(b) max_b, sum(a) sa FROM " + file, """
+                        sb\tmin_b\tmax_b\tsa
+                        450\t0\t90\t45
+                        """);
+                // The filter reads a, and the rows that pass it read b.
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    assertFileScan("SELECT a, b FROM " + file + " WHERE a > 4", false, """
+                            a\tb
+                            5\t50
+                            6\t60
+                            7\t70
+                            8\t80
+                            9\t90
+                            """);
+                }
+                assertQuery("SELECT a, b FROM " + file + " ORDER BY b DESC LIMIT 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                a\tb
+                                9\t90
+                                8\t80
+                                7\t70
+                                """);
+                assertFileScan("SELECT a, b FROM " + file + " LIMIT -3", true, """
+                        a\tb
+                        7\t70
+                        8\t80
+                        9\t90
+                        """);
+                // QuestDB's window sum() returns DOUBLE, DuckDB's returns the integers 0, 10, 30, ..., 450.
+                assertQuery("SELECT a, b, sum(b) OVER (ORDER BY a) running FROM " + file)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                a\tb\trunning
+                                0\t0\t0.0
+                                1\t10\t10.0
+                                2\t20\t30.0
+                                3\t30\t60.0
+                                4\t40\t100.0
+                                5\t50\t150.0
+                                6\t60\t210.0
+                                7\t70\t280.0
+                                8\t80\t360.0
+                                9\t90\t450.0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testPartialFieldIdsOtherTypes() throws Exception {
+        // DuckDB wrote DOUBLE[] arr, INT x, DECIMAL(38, 10) d, BIGINT y, UUID u and SMALLINT s at positions 0 to
+        // 5, with field ids 0, 2 and 4 on x, y and s: each id is the position of the column before, which has
+        // none. The expected rows are DuckDB's.
+        assertMemoryLeak(() -> {
+            copyParquetTestFile("partial_field_ids_types.parquet");
+            Assert.assertEquals("[-1,0,-1,2,-1,4]", parquetColumnIds("partial_field_ids_types.parquet"));
+            final String file = "read_parquet('partial_field_ids_types.parquet')";
+            assertFileScan("SELECT * FROM " + file, true, """
+                    arr\tx\td\ty\tu\ts
+                    [0.0,-0.25]\t-150\t-1.0000000000\tnull\t11111111-2222-3333-4444-555555555550\t-2000
+                    [1.5,-1.25]\t-50\t1234567889.0123456789\t9999999999\t\t-1000
+                    null\t50\t2469135779.0246913578\t19999999999\t11111111-2222-3333-4444-555555555552\t0
+                    [4.5,-3.25]\tnull\t-9999999999999999999999999999.9999999999\t29999999999\t11111111-2222-3333-4444-555555555553\t1000
+                    [6.0,-4.25]\t250\t\t39999999999\t11111111-2222-3333-4444-555555555554\t2000
+                    """);
+            assertFileScan("SELECT s, u, y, d, x, arr FROM " + file, true, """
+                    s\tu\ty\td\tx\tarr
+                    -2000\t11111111-2222-3333-4444-555555555550\tnull\t-1.0000000000\t-150\t[0.0,-0.25]
+                    -1000\t\t9999999999\t1234567889.0123456789\t-50\t[1.5,-1.25]
+                    0\t11111111-2222-3333-4444-555555555552\t19999999999\t2469135779.0246913578\t50\tnull
+                    1000\t11111111-2222-3333-4444-555555555553\t29999999999\t-9999999999999999999999999999.9999999999\tnull\t[4.5,-3.25]
+                    2000\t11111111-2222-3333-4444-555555555554\t39999999999\t\t250\t[6.0,-4.25]
+                    """);
+        });
+    }
+
+    @Test
+    public void testPartialFieldIdsRowGroups() throws Exception {
+        // DuckDB wrote 2_500 rows in row groups of 2_048 and 452 rows. b, s, f and n have no field id, and a,
+        // ts, d and k have field ids 0, 2, 4 and 6, each the position of the column before. Table expected
+        // holds the rows by DuckDB's formulas, with i = x - 1.
+        assertMemoryLeak(() -> {
+            copyParquetTestFile("partial_field_ids_row_groups.parquet");
+            Assert.assertEquals("[-1,0,-1,2,-1,4,-1,6]", parquetColumnIds("partial_field_ids_row_groups.parquet"));
+            execute("""
+                    CREATE TABLE expected AS (
+                        SELECT
+                            CASE WHEN i % 7 = 0 THEN NULL ELSE i * 10 END b,
+                            CASE WHEN i % 5 = 0 THEN NULL ELSE i::INT END a,
+                            CASE WHEN i % 3 = 0 THEN NULL ELSE ('v' || i)::VARCHAR END s,
+                            '2024-01-01'::TIMESTAMP + i * 1_000_000 ts,
+                            i % 2 = 0 f,
+                            i / 4.0 d,
+                            NULL::INT n,
+                            (i % 100)::INT k
+                        FROM (SELECT x - 1 i FROM long_sequence(2_500))
+                    )""");
+            final String file = "read_parquet('partial_field_ids_row_groups.parquet')";
+            // Every column, in file order and reversed, and each column with the one that has its position as id.
+            for (String columns : new String[]{
+                    "*", "k, n, d, f, ts, s, a, b",
+                    "b, a", "a, b", "s, ts", "ts, s", "f, d", "d, f", "n, k", "k, n"
+            }) {
+                assertSqlCursors("SELECT " + columns + " FROM expected", "SELECT " + columns + " FROM " + file);
+            }
+            // DuckDB's aggregates of the file.
+            assertAggregate(
+                    "SELECT count() c, count(b) cb, count(a) ca, count(s) cs, count(n) cn, sum(b) sb, sum(a) sa, sum(d) sd,"
+                            + " min(ts) min_ts, max(ts) max_ts, sum(CASE WHEN f THEN 1 ELSE 0 END) fs, sum(k) sk FROM " + file,
+                    """
+                            c\tcb\tca\tcs\tcn\tsb\tsa\tsd\tmin_ts\tmax_ts\tfs\tsk
+                            2500\t2142\t2000\t1666\t0\t26764290\t2500000\t780937.5\t2024-01-01T00:00:00.000000Z\t2024-01-01T00:41:39.000000Z\t1250\t123750
+                            """
+            );
+            for (String query : new String[]{
+                    "SELECT k, count() c, count(a) ca, sum(a) sa, sum(b) sb, count(s) cs, sum(d) sd FROM %s GROUP BY k ORDER BY k",
+                    "SELECT ts, count() c, sum(a) sa, sum(b) sb, count(s) cs, sum(d) sd, sum(k) sk FROM (SELECT * FROM %s ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 10m",
+                    "SELECT * FROM (SELECT * FROM (SELECT * FROM %s ORDER BY ts) TIMESTAMP(ts) LATEST ON ts PARTITION BY k) ORDER BY k"
+            }) {
+                assertSqlCursors(query.replace("%s", "expected"), query.replace("%s", file));
+            }
+        });
+    }
+
+    @Test
+    public void testPartialFieldIdsVarchar() throws Exception {
+        // DuckDB wrote INT a, without a field id, at position 0 and VARCHAR b, of field id 0, at position 1, and
+        // reads a = 0, 1, ..., 9 and b = v0, v1, ..., v9.
+        assertMemoryLeak(() -> {
+            copyParquetTestFile("partial_field_ids_varchar.parquet");
+            Assert.assertEquals("[-1,0]", parquetColumnIds("partial_field_ids_varchar.parquet"));
+            final String file = "read_parquet('partial_field_ids_varchar.parquet')";
+            final String rows = """
+                    a\tb
+                    0\tv0
+                    1\tv1
+                    2\tv2
+                    3\tv3
+                    4\tv4
+                    5\tv5
+                    6\tv6
+                    7\tv7
+                    8\tv8
+                    9\tv9
+                    """;
+            assertFileScan("SELECT * FROM " + file, true, rows);
+            assertFileScan("SELECT a, b FROM " + file, true, rows);
+            assertFileScan("SELECT b, a FROM " + file, true, """
+                    b\ta
+                    v0\t0
+                    v1\t1
+                    v2\t2
+                    v3\t3
+                    v4\t4
+                    v5\t5
+                    v6\t6
+                    v7\t7
+                    v8\t8
+                    v9\t9
+                    """);
+            assertFileScan("SELECT a FROM " + file, true, """
+                    a
+                    0
+                    1
+                    2
+                    3
+                    4
+                    5
+                    6
+                    7
+                    8
+                    9
+                    """);
+            assertFileScan("SELECT b FROM " + file, true, """
+                    b
+                    v0
+                    v1
+                    v2
+                    v3
+                    v4
+                    v5
+                    v6
+                    v7
+                    v8
+                    v9
+                    """);
+            assertFileScan("SELECT a, b FROM " + file + " WHERE b = 'v3'", false, """
+                    a\tb
+                    3\tv3
+                    """);
+            assertAggregate("SELECT count() c, sum(a) sa, min(b) min_b, max(b) max_b FROM " + file, """
+                    c\tsa\tmin_b\tmax_b
+                    10\t45\tv0\tv9
+                    """);
         });
     }
 
@@ -2156,12 +3115,62 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
         }
     }
 
+    private static void copyParquetFixture(String directory, String fixture) throws Exception {
+        try (java.io.InputStream is = ReadParquetFunctionTest.class.getResourceAsStream(directory + fixture)) {
+            Assert.assertNotNull("missing test fixture on classpath", is);
+            java.nio.file.Files.write(java.nio.file.Paths.get(root, fixture), is.readAllBytes());
+        }
+    }
+
+    private void assertIdsAndRowGroupsSkipped(String query, String expected, int expectedSkipped) throws Exception {
+        assertQuery(query)
+                .noLeakCheck()
+                .supportsRandomAccess(parallel)
+                .returns(expected);
+        drainAndAssertRowGroupsSkipped(query, expectedSkipped);
+    }
+
+    private void assertRowGroupsSkipped(String query, String expected, int expectedSkipped) throws Exception {
+        assertQuery(query)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected);
+        drainAndAssertRowGroupsSkipped(query, expectedSkipped);
+    }
+
+    private void drainAndAssertRowGroupsSkipped(String query, int expectedSkipped) throws Exception {
+        ParquetRowGroupFilter.resetRowGroupsSkipped();
+        try (
+                RecordCursorFactory factory = select(query);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            while (cursor.hasNext()) {
+                // drain a single pass so the skip counter covers exactly one scan
+            }
+        }
+        Assert.assertEquals(query, expectedSkipped, ParquetRowGroupFilter.getRowGroupsSkipped());
+    }
+
     private static String copyFixture(String fixture) throws java.io.IOException {
         try (java.io.InputStream is = ReadParquetFunctionTest.class.getResourceAsStream("/parquet-unordered/" + fixture)) {
             Assert.assertNotNull("missing test fixture on classpath", is);
             java.nio.file.Files.write(java.nio.file.Paths.get(root, fixture), is.readAllBytes());
         }
         return fixture;
+    }
+
+    // Copies a file of sqllogictest's data/parquet-testing directory to the input root.
+    private static void copyParquetTestFile(String fileName) throws IOException {
+        copyParquetTestFile(fileName, fileName);
+    }
+
+    private static void copyParquetTestFile(String fileName, String targetFileName) throws IOException {
+        java.nio.file.Files.copy(
+                java.nio.file.Paths.get(TestUtils.getTestResourcePath("/sqllogictest/data/parquet-testing/" + fileName)),
+                java.nio.file.Paths.get(root, targetFileName),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+        );
     }
 
     private static void encodeParquet(String tableName, String fileName, long rowGroupSize) {
@@ -2184,6 +3193,61 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                     0.0
             );
         }
+    }
+
+    // The field id of each column of the file in the input root, in file order, such as [-1,0]; -1 stands
+    // for a column without one.
+    private static String parquetColumnIds(String fileName) {
+        final FilesFacade ff = configuration.getFilesFacade();
+        long fd = -1;
+        long addr = 0;
+        long fileSize = 0;
+        try (Path path = new Path(); ParquetFileDecoder decoder = new ParquetFileDecoder()) {
+            fd = TableUtils.openRO(ff, path.of(root).concat(fileName).$(), LOG);
+            fileSize = ff.length(fd);
+            addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+            decoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            final StringSink ids = new StringSink();
+            ids.put('[');
+            for (int i = 0, n = decoder.metadata().getColumnCount(); i < n; i++) {
+                if (i > 0) {
+                    ids.put(',');
+                }
+                ids.put(decoder.metadata().getColumnId(i));
+            }
+            return ids.put(']').toString();
+        } finally {
+            ff.close(fd);
+            ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+        }
+    }
+
+    // An aggregate of a read_parquet() file: one row, without random access.
+    private void assertAggregate(String query, String expected) throws Exception {
+        assertQuery(query)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected);
+    }
+
+    // A scan of a read_parquet() file, filtered or not: the cursor of the parallel reader supports random
+    // access, and the cursor of the serial one does not.
+    private void assertFileScan(String query, boolean expectSize, String expected) throws Exception {
+        assertQuery(query)
+                .noLeakCheck()
+                .supportsRandomAccess(parallel)
+                .expectSize(expectSize)
+                .returns(expected);
+    }
+
+    // Runs the factory of a read_parquet() query of swap.parquet, which the test replaces between runs.
+    private void assertSwappedFileQuery(RecordCursorFactory factory, String expected) throws Exception {
+        assertFactory(factory)
+                .withContext(sqlExecutionContext)
+                .supportsRandomAccess(parallel)
+                .expectSize()
+                .returns(expected);
     }
 
     private void testCursor(boolean rawArrayEncoding) throws Exception {

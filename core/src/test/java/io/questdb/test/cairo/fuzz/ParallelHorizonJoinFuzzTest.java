@@ -1214,9 +1214,11 @@ public class ParallelHorizonJoinFuzzTest extends AbstractCairoTest {
         final boolean isOnFilter = keyed && rnd.nextBoolean();
 
         // Build HORIZON JOIN query.
+        // mode() picks among equally frequent values by hash order, so the query reads only whether
+        // the mode is NULL, which holds exactly when the group counted no value.
         String horizonQuery = "SELECT h.offset AS h_offset"
                 + (keyed ? ", t.sym" : "")
-                + ", count(p.bid) AS cnt_bid, max(p.ask) AS max_ask"
+                + ", count(p.bid) AS cnt_bid, max(p.ask) AS max_ask, mode(p.note) IS NULL AS no_note"
                 + " FROM trades t"
                 + horizonSlave("prices", "p", keyed, slaveFilter, isOnFilter)
                 + " " + horizonClause
@@ -1233,7 +1235,7 @@ public class ParallelHorizonJoinFuzzTest extends AbstractCairoTest {
         if (keyed) {
             ref.append(", sym");
         }
-        ref.append(", count(bid) AS cnt_bid, max(ask) AS max_ask FROM (");
+        ref.append(", count(bid) AS cnt_bid, max(ask) AS max_ask, count(note) = 0 AS no_note FROM (");
 
         for (int i = 0; i < offsetsMicros.length; i++) {
             if (i > 0) {
@@ -1243,7 +1245,7 @@ public class ParallelHorizonJoinFuzzTest extends AbstractCairoTest {
             if (keyed) {
                 ref.append(", t.sym");
             }
-            ref.append(", p.bid, p.ask");
+            ref.append(", p.bid, p.ask, p.note");
             ref.append(" FROM (SELECT * FROM (SELECT dateadd('u', ")
                     .append(offsetsMicros[i])
                     .append(", ts) AS ts, sym, side, price, amount FROM trades");
@@ -1304,19 +1306,24 @@ public class ParallelHorizonJoinFuzzTest extends AbstractCairoTest {
                                             ts TIMESTAMP,
                                             sym SYMBOL CAPACITY 1024,
                                             bid DOUBLE,
-                                            ask DOUBLE
+                                            ask DOUBLE,
+                                            note VARCHAR
                                         ) TIMESTAMP(ts) PARTITION BY HOUR;
                                         """,
                                 sqlExecutionContext
                         );
-                        // Price rows at 360_000 us = 360ms spacing, 10x denser than trades.
+                        // Price rows at 360_000 us = 360ms spacing, 10x denser than trades. Column note
+                        // holds a value only in every third block of 1_000 rows, so a group can see only
+                        // NULL notes in some page frames or in all of them; it draws no random numbers,
+                        // so the other columns keep their values.
                         engine.execute(
                                 "INSERT INTO prices "
                                         + "  SELECT "
                                         + "      '2020-01-01'::timestamp + (360000*x) + rnd_long(-200, 200, 0) as ts, "
                                         + "      rnd_symbol_zipf(100, 2.0) as sym, "
                                         + "      rnd_double() * 10.0 + 5.0 as bid, "
-                                        + "      rnd_double() * 10.0 + 5.0 as ask "
+                                        + "      rnd_double() * 10.0 + 5.0 as ask, "
+                                        + "      CASE WHEN (x / 1_000) % 3 = 0 THEN 'n' || (x % 3) END::VARCHAR as note "
                                         + "  FROM long_sequence(" + 10 * ROW_COUNT + ");",
                                 sqlExecutionContext
                         );

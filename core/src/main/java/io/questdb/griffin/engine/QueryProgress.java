@@ -32,10 +32,12 @@ import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.pool.ReaderPool;
 import io.questdb.cairo.pool.ResourcePoolSupervisor;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -50,6 +52,8 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionResources;
+import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -81,6 +85,7 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
     private NanosecondClock clock;
     private RegisteredRecordCursor cursor;
     private SqlExecutionContext executionContext;
+    private SqlExecutionResources executionResources;
     private long firstRowNanos;
     private final boolean jit;
     private RegisteredPageFrameCursor pageFrameCursor;
@@ -130,6 +135,7 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         boolean isJit = executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED;
 
         CharSequence principal = executionContext.getSecurityContext().getPrincipal();
+        final CharSequence variables = executionContext.getRequestVariables();
         LogRecord log = null;
         try {
             if (leakedReadersCount > 0) {
@@ -142,8 +148,9 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
                 log.$("fin");
             }
             log.$(" [id=").$(sqlId)
-                    .$(", sql=`").$safe(sqlText)
-                    .$("`, ").$(executionContext)
+                    .$(", sql=`").$safe(sqlText);
+            putVariables(log, variables);
+            log.$("`, ").$(executionContext)
                     .$(", jit=").$(isJit)
                     .$(", time=").$(durationNanos);
             if (queryTrace != null) {
@@ -210,6 +217,7 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             // causing log sequence leaks.
             long durationNanos =
                     executionContext.getCairoEngine().getConfiguration().getNanosecondClock().getTicks() - beginNanos;
+            final CharSequence variables = executionContext.getRequestVariables();
             final boolean isInterruption = e instanceof CairoException ce && ce.isInterruption();
             log = isInterruption && leakedReadersCount == 0 ? LOG.error() : LOG.errorW();
             if (leakedReadersCount > 0) {
@@ -218,28 +226,23 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             } else {
                 log.$("err");
             }
+            // We need guaranteed logging for errors, hence errorW() call.
+            log.$(" [id=").$(sqlId)
+                    .$(", sql=`").$safe(sqlText == null ? "**subquery**" : sqlText);
+            putVariables(log, variables);
+            log.$("`, ").$(executionContext)
+                    .$(", jit=").$(executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED)
+                    .$(", time=").$(durationNanos);
             if (e instanceof FlyweightMessageContainer) {
                 final int pos = ((FlyweightMessageContainer) e).getPosition();
                 final int errno = e instanceof CairoException ? ((CairoException) e).getErrno() : 0;
                 final CharSequence message = ((FlyweightMessageContainer) e).getFlyweightMessage();
-                // We need guaranteed logging for errors, hence errorW() call.
-
-                log.$(" [id=").$(sqlId)
-                        .$(", sql=`").$safe(sqlText == null ? "**subquery**" : sqlText)
-                        .$("`, ").$(executionContext)
-                        .$(", jit=").$(executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED)
-                        .$(", time=").$(durationNanos)
-                        .$(", msg=").$safe(message)
-                        .$(", errno=").$(errno)
-                        .$(", pos=").$(pos);
+                log.$(", msg=").$safe(message)
+                        .$(", errno=").$(errno);
+                putErrorPosition(log, ", pos=", pos, variables != null);
             } else {
                 // This is unknown exception, can be OOM that can cause exception in logging.
-                log.$(" [id=").$(sqlId)
-                        .$(", sql=`").$safe(sqlText == null ? "**subquery**" : sqlText)
-                        .$("`, ").$(executionContext)
-                        .$(", jit=").$(executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED)
-                        .$(", time=").$(durationNanos)
-                        .$(", exception=").$(e);
+                log.$(", exception=").$(e);
             }
             appendLeakedReaderNames(leakedReaders, leakedReadersCount, log);
         } catch (Throwable th) {
@@ -261,13 +264,33 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             boolean jit
     ) {
         if (executionContext.shouldLogSql() && executionContext.getCairoEngine().getConfiguration().getLogSqlQueryProgressExe() && sqlText != null) {
-            LOG.info()
+            final CharSequence variables = executionContext.getRequestVariables();
+            final LogRecord log = LOG.info()
                     .$("exe")
                     .$(" [id=").$(sqlId)
-                    .$(", sql=`").$safe(sqlText)
-                    .$("`, ").$(executionContext)
+                    .$(", sql=`").$safe(sqlText);
+            putVariables(log, variables);
+            log.$("`, ").$(executionContext)
                     .$(", jit=").$(jit)
                     .I$();
+        }
+    }
+
+    /**
+     * Adds {@code key} and the position of an error to a log record, as the HTTP endpoints report
+     * the position: one that lies in the variables the client sent with the statement, see
+     * {@link SqlParser#isInQueryVariables(int)}, as its offset in them, followed by
+     * {@code , errorSource=variables}, since it points into no text the line shows, and any other
+     * one as it is.
+     *
+     * @param hasVariables whether the client sent the statement with variables; without them, no
+     *                     position lies in them
+     */
+    public static void putErrorPosition(LogRecord log, CharSequence key, int position, boolean hasVariables) {
+        if (hasVariables && SqlParser.isInQueryVariables(position)) {
+            log.$(key).$(position - SqlParser.QUERY_VARIABLES_POSITION).$(", errorSource=variables");
+        } else {
+            log.$(key).$(position);
         }
     }
 
@@ -408,6 +431,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
     public ConcurrentTimeFrameCursor newTimeFrameCursor() {
         return base.newTimeFrameCursor();
     }
@@ -458,6 +486,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
     }
 
     @Override
+    public boolean supportsReversePageFrameScan() {
+        return base.supportsReversePageFrameScan();
+    }
+
+    @Override
     public boolean supportsTimeFrameCursor() {
         return base.supportsTimeFrameCursor();
     }
@@ -483,10 +516,20 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
     }
 
+    // Adds the variables the client sent with the statement, which the statement's text does not
+    // show, see SqlExecutionContext.getRequestVariables(). The record has just written the text
+    // after an opening backtick, and the caller closes the backtick this leaves open.
+    private static void putVariables(LogRecord log, @Nullable CharSequence variables) {
+        if (variables != null) {
+            log.$("`, vars=`").$safe(variables);
+        }
+    }
+
     private void beginExecution(SqlExecutionContext executionContext) {
         this.executionContext = executionContext;
         final CharSequence sqlText = queryTrace.queryText;
         sqlId = registry.register(sqlText, executionContext);
+        this.executionResources = executionContext.getExecutionResources();
         clock = executionContext.getCairoEngine().getConfiguration().getNanosecondClock();
         beginNanos = clock.getTicks();
         clientWaitAccumNanos = 0;
@@ -537,25 +580,63 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             } finally {
                 // Unregister must follow the base cursor close call to avoid concurrent access
                 // to cleaned up circuit breaker.
-                registry.unregister(sqlId, executionContext);
-                if (executionContext.getCairoEngine().getConfiguration().freeLeakedReaders()) {
+                final SqlExecutionContext ctx = executionContext;
+                final SqlExecutionResources resources = executionResources;
+                // make sure we never double-unregister queries
+                executionContext = null;
+                executionResources = null;
+                // Drain any leaked parallel page-frame sequences before releasing execution
+                // resources (e.g. per-worker C++ JSON state) and before expelling leaked readers
+                // (which unmaps column pages underneath workers).
+                Throwable cleanupFailure = resources != null
+                        ? resources.cancelAndAwaitPageFrameSequences(null)
+                        : null;
+                try {
+                    registry.unregister(sqlId, ctx);
+                } catch (Throwable unregisterFailure) {
+                    cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, unregisterFailure);
+                }
+                if (ctx.getCairoEngine().getConfiguration().freeLeakedReaders()) {
                     // Each leaked reader still references this QueryProgress as its pool supervisor,
                     // so closing it re-enters onResourceReturned() -> readers.remove(). A fixed-index
                     // walk (Misc.freeObjListAndClear) would resize the list mid-iteration and skip
-                    // every other reader. Detach each entry from the list BEFORE freeing it, so the
+                    // every other reader. Detach each entry from the list BEFORE closing it, so the
                     // re-entrant remove() is a harmless no-op and no leaked reader is missed.
+                    // Expel pooled readers permanently instead of returning them alive to ReaderPool:
+                    // the leaking cursor still holds a reference to the reader and would otherwise
+                    // double-close another query's active reader once the pool reuses that instance.
                     while (readers.size() > 0) {
                         int last = readers.size() - 1;
                         TableReader reader = readers.getQuick(last);
                         readers.remove(last);
-                        Misc.free(reader);
+                        if (reader instanceof ReaderPool.R pooled) {
+                            try {
+                                pooled.closeAndExpel();
+                            } catch (Throwable closeFailure) {
+                                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, closeFailure);
+                            }
+                        } else {
+                            cleanupFailure = Misc.freeBestEffort(cleanupFailure, reader);
+                        }
                     }
                 } else {
                     // just clearing readers should fail leak test
                     readers.clear();
                 }
-                // make sure we never double-unregister queries
-                executionContext = null;
+                if (cleanupFailure != null) {
+                    if (th != null) {
+                        // Do not attach cleanupFailure to th via addSuppressed(): callers pass reused
+                        // FiberLocal/singleton exceptions (e.g. SqlTimeoutException, EntryLockedException).
+                        LOG.critical()
+                                .$("could not complete query cleanup")
+                                .$(" [id=").$(sqlId)
+                                .$(", sql=`").$safe(queryTrace.queryText)
+                                .$(", error=").$(cleanupFailure)
+                                .I$();
+                    } else {
+                        CairoException.rethrowCleanupFailure(cleanupFailure);
+                    }
+                }
             }
         }
     }
@@ -585,6 +666,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         @Override
         public void calculateSize(RecordCursor.Counter counter) {
             baseCursor.calculateSize(counter);
+        }
+
+        @Override
+        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+            baseCursor.calculateSize(circuitBreaker, counter);
         }
 
         @Override
@@ -618,6 +704,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
 
         @Override
+        public boolean hasInexactFrames() {
+            return baseCursor.hasInexactFrames();
+        }
+
+        @Override
         public boolean isExternal() {
             return baseCursor.isExternal();
         }
@@ -646,6 +737,21 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             this.isOpen = true;
         }
 
+        @Override
+        public void rampUpFrameSizes(int firstFrameRowCount) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount);
+        }
+
+        @Override
+        public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount, isParquetPrefixCapped);
+        }
+
+        @Override
+        public void releaseConsumedFrames() {
+            baseCursor.releaseConsumedFrames();
+        }
+
         // Qodana false positive
         @SuppressWarnings("unused")
         @Override
@@ -668,6 +774,16 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         @Override
         public long size() {
             return baseCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return baseCursor.sizeEstimate();
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return baseCursor.sizeUpperBound();
         }
 
         @Override
@@ -729,6 +845,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
 
         @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            base.collectFrameMemoryPools(out);
+        }
+
+        @Override
         public Record getRecord() {
             return base.getRecord();
         }
@@ -755,6 +876,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
                 close0(th);
                 throw th;
             }
+        }
+
+        @Override
+        public boolean isSizeCheap() {
+            return base.isSizeCheap();
         }
 
         @Override
@@ -806,6 +932,26 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         public long size() {
             try {
                 return base.size();
+            } catch (Throwable th) {
+                close0(th);
+                throw th;
+            }
+        }
+
+        @Override
+        public long sizeEstimate() {
+            try {
+                return base.sizeEstimate();
+            } catch (Throwable th) {
+                close0(th);
+                throw th;
+            }
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            try {
+                return base.sizeUpperBound();
             } catch (Throwable th) {
                 close0(th);
                 throw th;

@@ -1009,8 +1009,8 @@ public class TableWriterTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final LazyTestFilesFacade ff = new LazyTestFilesFacade() {
                 @Override
-                public boolean allocate(long fd, long size) {
-                    return !active && super.allocate(fd, size);
+                public long openRW(LPSZ name, int opts) {
+                    return active ? -1 : super.openRW(name, opts);
                 }
             };
             Rnd rnd = new Rnd();

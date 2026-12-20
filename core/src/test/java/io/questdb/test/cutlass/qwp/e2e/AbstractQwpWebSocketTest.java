@@ -24,6 +24,10 @@
 
 package io.questdb.test.cutlass.qwp.e2e;
 
+import io.questdb.DefaultFactoryProvider;
+import io.questdb.FactoryProvider;
+import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.security.SecurityContextFactory;
 import io.questdb.client.LineSenderServerException;
 import io.questdb.client.Sender;
 import io.questdb.client.SenderError;
@@ -49,7 +53,9 @@ import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
+import org.jetbrains.annotations.NotNull;
 
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -62,9 +68,9 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
     // that without masking real bugs.
     private static final long CLOSE_FLUSH_TIMEOUT_MS = 300_000L;
     private static final Log LOG = LogFactory.getLog(AbstractQwpWebSocketTest.class);
-    // qwp.max.uncommitted.rows for the server runInContext starts; 0 keeps the
-    // configuration default.
-    protected long qwpMaxUncommittedRows;
+    // Factory provider of the HTTP server runInContext() starts, e.g. for the security contexts of its connections.
+    protected FactoryProvider factoryProvider = DefaultFactoryProvider.INSTANCE;
+    protected long qwpMaxUncommittedRows = -1;
     protected int recvChunk;
     protected int sendChunk;
     protected WorkerPoolMode workerPoolMode;
@@ -72,6 +78,7 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
     @Before
     public void setUpFragmentationChunks() {
         Rnd rnd = TestUtils.generateRandom(LOG);
+        qwpMaxUncommittedRows = -1;
         recvChunk = 1 + rnd.nextInt(500);
         sendChunk = 1 + rnd.nextInt(500);
         workerPoolMode = TestUtils.getWorkerPoolMode(rnd);
@@ -120,12 +127,28 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
      * rejected sub-case escalate at once instead of after ~5s.
      */
     protected static QwpWebSocketSender connectWs(int port, SenderErrorHandler errorHandler, int maxFrameRejections) {
+        return connectWs(port, errorHandler, maxFrameRejections, Sender.SchemaMode.AUTO);
+    }
+
+    /**
+     * Like {@link #connectWs(int, SenderErrorHandler, int)} with an explicit
+     * {@code schema_mode}. {@link Sender.SchemaMode#OFF} keeps the legacy
+     * contract, so rows the schema-aware sender would refuse locally reach
+     * the server's own validation.
+     */
+    protected static QwpWebSocketSender connectWs(
+            int port,
+            SenderErrorHandler errorHandler,
+            int maxFrameRejections,
+            Sender.SchemaMode schemaMode
+    ) {
         return (QwpWebSocketSender) Sender.builder(Sender.Transport.WEBSOCKET)
                 .address("localhost:" + port)
                 .errorHandler(errorHandler)
                 .maxFrameRejections(maxFrameRejections)
                 .poisonMinEscalationWindowMillis(0)
                 .closeFlushTimeoutMillis(CLOSE_FLUSH_TIMEOUT_MS)
+                .schemaMode(schemaMode)
                 .build();
     }
 
@@ -182,6 +205,18 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
             Assert.assertTrue("Expected rejection terminal containing '" + part + "' but got: " + msg,
                     msg != null && msg.contains(part));
         }
+    }
+
+    // Asserts that the first error the sender's handler saw is the retriable refusal of a block for a table that was
+    // renamed under the connection, which the client replays on a new connection.
+    protected static void assertRenameRefusal(List<SenderError> errors, String tableName) throws Exception {
+        TestUtils.assertEventually(() -> {
+            Assert.assertFalse("the server must refuse the block for the renamed table", errors.isEmpty());
+            final SenderError error = errors.get(0);
+            Assert.assertSame(SenderError.Category.WRITE_ERROR, error.getCategory());
+            Assert.assertSame(SenderError.Policy.RETRIABLE, error.getAppliedPolicy());
+            Assert.assertEquals("table is being renamed, cannot ingest [table=" + tableName + ']', error.getServerMessage());
+        });
     }
 
     /**
@@ -271,26 +306,44 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
     }
 
     protected void runInContext(QwpTestContext r) throws Exception {
-        runInContext(r, 65_536);
+        runInContext(r, 65_536, recvChunk, sendChunk, true, null);
+    }
+
+    protected void runInContext(QwpTestContext r, SecurityContext securityContext) throws Exception {
+        runInContext(r, 65_536, recvChunk, sendChunk, true, securityContext);
     }
 
     protected void runInContext(QwpTestContext r, int recvBufferSize) throws Exception {
-        runInContext(r, recvBufferSize, recvChunk);
+        runInContext(r, recvBufferSize, recvChunk, sendChunk, true, null);
     }
 
     protected void runInContext(QwpTestContext r, int recvBufferSize, int forceRecvFragmentationChunkSize) throws Exception {
-        runInContext(r, recvBufferSize, forceRecvFragmentationChunkSize, sendChunk, true);
+        runInContext(r, recvBufferSize, forceRecvFragmentationChunkSize, sendChunk, true, null);
     }
 
     protected void runInContext(QwpTestContext r, int recvBufferSize, int forceRecvFragmentationChunkSize, int forceSendFragmentationChunkSize) throws Exception {
-        runInContext(r, recvBufferSize, forceRecvFragmentationChunkSize, forceSendFragmentationChunkSize, true);
+        runInContext(r, recvBufferSize, forceRecvFragmentationChunkSize, forceSendFragmentationChunkSize, true, null);
+    }
+
+    protected void runInContext(QwpTestContext r, int recvBufferSize, int forceRecvFragmentationChunkSize, int forceSendFragmentationChunkSize, int sendBufferSize, SecurityContext securityContext) throws Exception {
+        runInContext(r, recvBufferSize, forceRecvFragmentationChunkSize, forceSendFragmentationChunkSize, true, securityContext, sendBufferSize);
     }
 
     protected void runInContextNoAutoCreate(QwpTestContext r) throws Exception {
-        runInContext(r, 65_536, recvChunk, sendChunk, false);
+        runInContext(r, 65_536, recvChunk, sendChunk, false, null);
     }
 
-    private void runInContext(QwpTestContext r, int recvBufferSize, int forceRecvFragmentationChunkSize, int forceSendFragmentationChunkSize, boolean autoCreateNewColumns) throws Exception {
+    private void runInContext(QwpTestContext r, int recvBufferSize, int forceRecvFragmentationChunkSize, int forceSendFragmentationChunkSize, boolean autoCreateNewColumns, SecurityContext securityContext) throws Exception {
+        runInContext(r, recvBufferSize, forceRecvFragmentationChunkSize, forceSendFragmentationChunkSize, autoCreateNewColumns, securityContext, -1);
+    }
+
+    private void runInContext(QwpTestContext r, int recvBufferSize, int forceRecvFragmentationChunkSize, int forceSendFragmentationChunkSize, boolean autoCreateNewColumns, SecurityContext securityContext, int sendBufferSize) throws Exception {
+        final FactoryProvider effectiveFactoryProvider = securityContext == null ? this.factoryProvider : new DefaultFactoryProvider() {
+            @Override
+            public @NotNull SecurityContextFactory getSecurityContextFactory() {
+                return (principalContext, interfaceId) -> securityContext;
+            }
+        };
         final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(
                 configuration,
                 new DefaultHttpContextConfiguration() {
@@ -311,11 +364,16 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
             }
 
             @Override
+            public FactoryProvider getFactoryProvider() {
+                return effectiveFactoryProvider;
+            }
+
+            @Override
             public LineHttpProcessorConfiguration getLineHttpProcessorConfiguration() {
-                if (autoCreateNewColumns && qwpMaxUncommittedRows <= 0) {
+                if (autoCreateNewColumns && qwpMaxUncommittedRows < 0) {
                     return super.getLineHttpProcessorConfiguration();
                 }
-                final LineHttpProcessorConfiguration defaults = super.getLineHttpProcessorConfiguration();
+                final long maxUncommittedRowsOverride = qwpMaxUncommittedRows;
                 return new DefaultLineHttpProcessorConfiguration(configuration) {
                     @Override
                     public boolean autoCreateNewColumns() {
@@ -324,7 +382,7 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
 
                     @Override
                     public long getQwpMaxUncommittedRows() {
-                        return qwpMaxUncommittedRows > 0 ? qwpMaxUncommittedRows : defaults.getQwpMaxUncommittedRows();
+                        return maxUncommittedRowsOverride >= 0 ? maxUncommittedRowsOverride : super.getQwpMaxUncommittedRows();
                     }
                 };
             }
@@ -332,6 +390,11 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
             @Override
             public int getRecvBufferSize() {
                 return recvBufferSize;
+            }
+
+            @Override
+            public int getSendBufferSize() {
+                return sendBufferSize > 0 ? sendBufferSize : super.getSendBufferSize();
             }
         };
 

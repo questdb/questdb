@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.pool;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
@@ -49,6 +50,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
@@ -1220,6 +1222,47 @@ public class WriterPoolTest extends AbstractCairoTest {
                 Assert.assertEquals(appends.get(), reader.size());
             }
         }, configuration);
+    }
+
+    @Test
+    public void testFailedWriterOpenReportsOpeningThread() throws Exception {
+        // A failed open of the writer reaches the pool listener as EV_CREATE_EX with the thread that
+        // opened it, as a successful open reaches it as EV_CREATE. Each failure takes a different
+        // catch in WriterPool.createWriter().
+        final WriterOpenFailingFacade ff = new WriterOpenFailingFacade(zTableToken);
+        assertWithPool(pool -> {
+            final long testThread = Thread.currentThread().threadId();
+            final LongList createExThreads = new LongList();
+            pool.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                if (event == PoolListener.EV_CREATE_EX) {
+                    createExThreads.add(thread);
+                }
+            });
+            // the lock file does not open, and the writer throws a CairoException
+            failWriterOpen(pool, ff);
+            Assert.assertEquals(1, createExThreads.size());
+            Assert.assertEquals("thread of EV_CREATE_EX after a CairoException", testThread, createExThreads.getQuick(0));
+
+            final ObjList<Error> errors = new ObjList<>();
+            errors.add(new CairoError("injected CairoError"));
+            errors.add(new Error("injected Error"));
+            for (int i = 0, n = errors.size(); i < n; i++) {
+                final Error error = errors.getQuick(i);
+                ff.lockOpenFailureListener = () -> {
+                    throw error;
+                };
+                ff.isLockOpenFailureArmed = true;
+                Throwable thrown = null;
+                try {
+                    pool.get(zTableToken, "testing").close();
+                } catch (Throwable th) {
+                    thrown = th;
+                }
+                Assert.assertSame(error, thrown);
+                Assert.assertEquals(i + 2, createExThreads.size());
+                Assert.assertEquals("thread of EV_CREATE_EX after " + error, testThread, createExThreads.getQuick(i + 1));
+            }
+        }, productionTtlConfiguration(ff));
     }
 
     @Test

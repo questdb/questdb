@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
+import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.SqlException;
@@ -201,6 +202,11 @@ public class AbstractFuzzTest extends AbstractCairoTest {
     @Before
     public void setUp() {
         setProperty(PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE, TestUtils.randomSymbolIndexTypeName(setUpRnd));
+        // Draws from the set-up Rnd, so that the seeds a test pins still generate the same transactions. Most fuzz
+        // tests generate up to 1,000 symbols.
+        if (setUpRnd.nextBoolean()) {
+            lowerPostingDirectKeyFloor(setUpRnd, 1_000);
+        }
         super.setUp();
         fuzzer.withDb(engine, sqlExecutionContext);
     }
@@ -294,6 +300,16 @@ public class AbstractFuzzTest extends AbstractCairoTest {
         return rnd.nextLong(10 * Numbers.SIZE_1MB);
     }
 
+    protected int getRndPostingSealGenThreshold(Rnd rnd) {
+        final int current = Math.max(1, configuration.getPostingSealGenThreshold());
+        if (rnd.nextInt(5) != 0) {
+            return 1 + rnd.nextInt(current);
+        }
+        return rnd.nextBoolean()
+                ? current + 1 + rnd.nextInt(Math.max(1, PostingIndexUtils.MAX_GEN_COUNT - current))
+                : Integer.MAX_VALUE;
+    }
+
     protected String getTestName() {
         return testName.getMethodName()
                 .replace('[', '_')
@@ -304,6 +320,16 @@ public class AbstractFuzzTest extends AbstractCairoTest {
     protected void haltWorkerPool() {
         sharedWorkerPool.halt();
         fuzzer.setHasPoolColumnPurgeJob(false);
+    }
+
+    // The symbols of a fuzz table stay far below PostingIndexWriter.DIRECT_KEY_FLOOR. The direct range of a POSTING
+    // batch starts at 64 slots, so any floor up to 64 puts every higher key of a sparse batch in a compact slot, which
+    // a batch that turns dense moves to a direct slot. A floor among the higher symbol IDs stops the direct range of a
+    // batch there instead: the keys below it take direct slots, and the sparse keys above it compact slots.
+    protected void lowerPostingDirectKeyFloor(Rnd rnd, int symbolCountMax) {
+        final int floor = rnd.nextBoolean() ? 0 : 65 + rnd.nextInt(Math.max(1, symbolCountMax - 65));
+        node1.setProperty(PropertyKey.DEBUG_CAIRO_POSTING_INDEX_DIRECT_KEY_FLOOR, floor);
+        LOG.info().$("posting index direct key floor [floor=").$(floor).I$();
     }
 
     protected void runFuzz(Rnd rnd) throws Exception {
@@ -516,6 +542,7 @@ public class AbstractFuzzTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, getRndPartitionCompactionCheckInterval(rnd));
         node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_IDLE_TIMEOUT, getRndPartitionCompactionIdleTimeout(rnd));
         node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_HOT_COMMITS, getRndPartitionCompactionHotCommits(rnd));
+        node1.setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, getRndPostingSealGenThreshold(rnd));
 
         int txnCount = Math.max(10, fuzzer.getTransactionCount());
         long walChunk = Math.max(0, rnd.nextInt((int) (3.5 * txnCount)) - txnCount);

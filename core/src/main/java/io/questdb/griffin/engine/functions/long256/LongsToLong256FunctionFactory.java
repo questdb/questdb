@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.long256;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -43,6 +44,11 @@ import io.questdb.std.str.CharSink;
 public final class LongsToLong256FunctionFactory implements FunctionFactory {
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.LONG256;
+    }
+
+    @Override
     public String getSignature() {
         return "to_long256(LLLL)";
     }
@@ -55,7 +61,9 @@ public final class LongsToLong256FunctionFactory implements FunctionFactory {
         final Function l3 = args.getQuick(3);
 
         if (l0.isConstant() && l1.isConstant() && l2.isConstant() && l3.isConstant()) {
-            return new Long256Constant(l0.getLong(null), l1.getLong(null), l2.getLong(null), l3.getLong(null));
+            final Function result = new Long256Constant(l0.getLong(null), l1.getLong(null), l2.getLong(null), l3.getLong(null));
+            Misc.freeObjList(args);
+            return result;
         }
         return new LongsToLong256Function(l0, l1, l2, l3);
     }
@@ -73,14 +81,6 @@ public final class LongsToLong256FunctionFactory implements FunctionFactory {
             this.l1 = l1;
             this.l2 = l2;
             this.l3 = l3;
-        }
-
-        @Override
-        public void close() {
-            Misc.free(l0);
-            Misc.free(l1);
-            Misc.free(l2);
-            Misc.free(l3);
         }
 
         @Override

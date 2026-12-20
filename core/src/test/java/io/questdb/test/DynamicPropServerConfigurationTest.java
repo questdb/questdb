@@ -39,13 +39,16 @@ import io.questdb.ServerConfiguration;
 import io.questdb.ServerMain;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.TableDiskSizeCache;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.Services;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
 import io.questdb.cutlass.http.HttpRequestHandler;
 import io.questdb.cutlass.http.HttpRequestHandlerFactory;
 import io.questdb.cutlass.http.HttpServer;
+import io.questdb.cutlass.http.HttpServerConfiguration;
 import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.http.client.HttpClientException;
 import io.questdb.cutlass.http.client.HttpClientFactory;
@@ -767,6 +770,44 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                         "{\"query\":\"select length('qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq');\",\"columns\":[{\"name\":\"length('qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[150]],\"count\":1}",
                         query
                 );
+            }
+        });
+    }
+
+    @Test
+    public void testHttpRecvTimeSliceReload() throws Exception {
+        assertMemoryLeak(() -> {
+            try (FileWriter w = new FileWriter(serverConf)) {
+                w.write("http.net.bind.to=0.0.0.0:9001\n");
+            }
+
+            try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                serverMain.start();
+                final HttpServerConfiguration httpConfig = serverMain.getConfiguration().getHttpServerConfiguration();
+                Assert.assertEquals(HttpServerConfiguration.DEFAULT_RECV_TIME_SLICE_MILLIS, httpConfig.getRecvTimeSliceMillis());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("http.net.bind.to=0.0.0.0:9001\n");
+                    w.write("http.recv.time.slice=3\n");
+                }
+                assertReloadConfigEventually();
+                // a plain number without a unit is in milliseconds
+                Assert.assertEquals(3, httpConfig.getRecvTimeSliceMillis());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("http.net.bind.to=0.0.0.0:9001\n");
+                    w.write("http.recv.time.slice=1s\n");
+                }
+                assertReloadConfigEventually();
+                Assert.assertEquals(1_000, httpConfig.getRecvTimeSliceMillis());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("http.net.bind.to=0.0.0.0:9001\n");
+                    w.write("http.recv.time.slice=500us\n");
+                }
+                assertReloadConfigEventually();
+                // the value has millisecond precision
+                Assert.assertEquals(0, httpConfig.getRecvTimeSliceMillis());
             }
         });
     }
@@ -2279,6 +2320,79 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
     }
 
     @Test
+    public void testSqlLegacyPlannerEnabled() throws Exception {
+        assertMemoryLeak(() -> {
+            try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                serverMain.start();
+                Assert.assertFalse(serverMain.getConfiguration().getCairoConfiguration().isSqlLegacyPlannerEnabled());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("cairo.sql.legacy.planner.enabled=true\n");
+                }
+                assertReloadConfigEventually();
+                Assert.assertTrue(serverMain.getConfiguration().getCairoConfiguration().isSqlLegacyPlannerEnabled());
+                // the engine, whose configuration its compilers read, sees the reloaded value
+                Assert.assertTrue(serverMain.getEngine().getConfiguration().isSqlLegacyPlannerEnabled());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("cairo.sql.legacy.planner.enabled=false\n");
+                }
+                assertReloadConfigEventually();
+                Assert.assertFalse(serverMain.getEngine().getConfiguration().isSqlLegacyPlannerEnabled());
+            }
+        });
+    }
+
+    @Test
+    public void testTableStorageCacheTtlReload() throws Exception {
+        // The cache reads the TTL on every table_storage() call, so what the reload has to reach
+        // is the next call: a zero TTL bypasses the cache and releases the sizes it holds.
+        assertMemoryLeak(() -> {
+            try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                serverMain.start();
+
+                final CairoEngine engine = serverMain.getEngine();
+                final CairoConfiguration cairoConfig = serverMain.getConfiguration().getCairoConfiguration();
+                final TableDiskSizeCache cache = engine.getTableDiskSizeCache();
+                try (SqlExecutionContext executionContext = new SqlExecutionContextImpl(engine, 1)
+                        .with(AllowAllSecurityContext.INSTANCE)) {
+                    engine.execute(
+                            "CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                            executionContext
+                    );
+                    engine.execute(
+                            "INSERT INTO x SELECT timestamp_sequence('2024-01-01', 8_640_000_000L), x FROM long_sequence(30)",
+                            executionContext
+                    );
+                    Assert.assertEquals(600_000, cairoConfig.getTableStorageCacheTTL());
+                    assertTableStorageDiskSize(engine, executionContext);
+                    Assert.assertEquals(1, cache.getTableCount());
+
+                    try (FileWriter w = new FileWriter(serverConf)) {
+                        w.write("cairo.table.storage.cache.ttl=0\n");
+                    }
+
+                    assertReloadConfigEventually();
+
+                    Assert.assertEquals(0, cairoConfig.getTableStorageCacheTTL());
+                    assertTableStorageDiskSize(engine, executionContext);
+                    Assert.assertEquals(0, cache.getTableCount());
+
+                    try (FileWriter w = new FileWriter(serverConf)) {
+                        w.write("cairo.table.storage.cache.ttl=1m\n");
+                    }
+
+                    assertReloadConfigEventually();
+
+                    Assert.assertEquals(60_000, cairoConfig.getTableStorageCacheTTL());
+                    assertTableStorageDiskSize(engine, executionContext);
+                    Assert.assertEquals(1, cache.getTableCount());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testUnknownPropertyAdditionIsIgnored() throws Exception {
         assertMemoryLeak(() -> {
             try (FileWriter w = new FileWriter(serverConf)) {
@@ -2427,6 +2541,17 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
     private static void assertQwpUpgradeRefused(LogCapture capture, String response, String reason) {
         Assert.assertTrue(response, response.startsWith("HTTP/1.1 401"));
         capture.waitFor(reason);
+    }
+
+    private static void assertTableStorageDiskSize(CairoEngine engine, SqlExecutionContext executionContext) throws SqlException {
+        try (
+                RecordCursorFactory factory = engine.select("SELECT diskSize FROM table_storage() WHERE tableName = 'x'", executionContext);
+                RecordCursor cursor = factory.getCursor(executionContext)
+        ) {
+            Assert.assertTrue(cursor.hasNext());
+            Assert.assertTrue(cursor.getRecord().getLong(0) > 0);
+            Assert.assertFalse(cursor.hasNext());
+        }
     }
 
     private static void assertWindowMapFusion(

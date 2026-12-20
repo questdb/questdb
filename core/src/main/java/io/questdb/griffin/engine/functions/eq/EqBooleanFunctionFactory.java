@@ -27,13 +27,44 @@ package io.questdb.griffin.engine.functions.eq;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class EqBooleanFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if ((args.getQuick(0) instanceof ConstantExpression left && left.isNull())
+                || (args.getQuick(1) instanceof ConstantExpression right && right.isNull())) {
+            return bindContext.nextConstant().ofBoolean(false, position);
+        }
+        return null;
+    }
+
+
+    /**
+     * Nothing equals the NULL literal; otherwise NULL equals NULL and no other value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.isNullLiteral(args.getQuick(0)) || NullValue.isNullLiteral(args.getQuick(1)) ? NullValue.FALSE : NullValue.equality(argValues.getQuick(0), argValues.getQuick(1));
+    }
+
     @Override
     public String getSignature() {
         return "=(TT)";
@@ -47,6 +78,7 @@ public class EqBooleanFunctionFactory implements FunctionFactory {
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         if (args.getQuick(0).isNullConstant() || args.getQuick(1).isNullConstant()) {
+            Misc.freeObjList(args);
             return BooleanConstant.FALSE;
         }
         return new EqBooleanFunctionFactory.Func(args.getQuick(0), args.getQuick(1));

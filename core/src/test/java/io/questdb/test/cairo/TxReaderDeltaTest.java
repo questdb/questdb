@@ -80,6 +80,47 @@ public class TxReaderDeltaTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCloseTxnFileKeepsSnapshot() throws Exception {
+        withTxn((writer, reader, path) -> {
+            appendPartition(writer, 0);
+            setDelta(writer, 0);
+            commit(writer);
+            Assert.assertTrue(reader.unsafeLoadAll());
+            Assert.assertTrue(reader.isOpen());
+            final long rowCount = reader.getRowCount();
+            final int partitionCount = reader.getPartitionCount();
+            final long partitionTs = reader.getPartitionTimestampByIndex(0);
+            final long partitionSize = reader.getPartitionSize(0);
+            final long versionWord = reader.getPartitionVersionWord(0);
+            final int metadataVersion = reader.getMetadataVersion();
+            final long truncateVersion = reader.getTruncateVersion();
+
+            reader.closeTxnFile();
+            Assert.assertFalse(reader.isOpen());
+            // Repeated closeTxnFile() is a no-op and keeps the snapshot intact.
+            reader.closeTxnFile();
+            Assert.assertFalse(reader.isOpen());
+            Assert.assertEquals(rowCount, reader.getRowCount());
+            Assert.assertEquals(partitionCount, reader.getPartitionCount());
+            Assert.assertEquals(partitionTs, reader.getPartitionTimestampByIndex(0));
+            Assert.assertEquals(partitionSize, reader.getPartitionSize(0));
+            Assert.assertEquals(versionWord, reader.getPartitionVersionWord(0));
+            Assert.assertEquals(metadataVersion, reader.getMetadataVersion());
+            Assert.assertEquals(truncateVersion, reader.getTruncateVersion());
+            Assert.assertTrue(reader.hasAnyDelta());
+            Assert.assertTrue(reader.getPartitionHasDelta(0));
+
+            // Subsequent ofRO() reuses the closed MemoryCMR wrapper and reads new commits.
+            appendPartition(writer, Micros.DAY_MICROS);
+            commit(writer);
+            reader.ofRO(path.$(), ColumnType.TIMESTAMP, PartitionBy.DAY);
+            Assert.assertTrue(reader.isOpen());
+            Assert.assertTrue(reader.unsafeLoadAll());
+            Assert.assertEquals(2, reader.getPartitionCount());
+        });
+    }
+
+    @Test
     public void testCopyAndClear() throws Exception {
         withTxn((writer, reader, path) -> {
             appendPartition(writer, 0);
@@ -221,6 +262,37 @@ public class TxReaderDeltaTest extends AbstractCairoTest {
             Assert.assertFalse(writer.hasAnyDelta());
             Assert.assertTrue(reader.unsafeLoadAll());
             Assert.assertFalse(reader.hasAnyDelta());
+        });
+    }
+
+    @Test
+    public void testGetPartitionHasDeltaByPartitionTimestamp() throws Exception {
+        withTxn((writer, reader, path) -> {
+            final long day0 = 0L;
+            final long day1 = Micros.DAY_MICROS;
+            final long day2 = 2 * Micros.DAY_MICROS;
+            final long absent = 3 * Micros.DAY_MICROS;
+            appendPartition(writer, day0);
+            appendPartition(writer, day1);
+            appendPartition(writer, day2);
+            // Day 0: non-delta; day 1: delta-active without catalog; day 2: delta with catalog.
+            writer.setPartitionDeltaActiveByTimestamp(day1);
+            setDelta(writer, 2);
+            writer.bumpPartitionTableVersion();
+            commit(writer);
+
+            Assert.assertTrue(reader.unsafeLoadAll());
+            Assert.assertFalse(reader.getPartitionHasDeltaByPartitionTimestamp(absent));
+            Assert.assertFalse(reader.getPartitionHasDeltaByPartitionTimestamp(day0));
+            Assert.assertTrue(reader.isPartitionDeltaActiveByPartitionTimestamp(day1));
+            Assert.assertFalse(reader.getPartitionHasDeltaByPartitionTimestamp(day1));
+            Assert.assertTrue(reader.getPartitionHasDeltaByPartitionTimestamp(day2));
+
+            writer.setPartitionHasDelta(2, false);
+            writer.bumpPartitionTableVersion();
+            commit(writer);
+            Assert.assertTrue(reader.unsafeLoadAll());
+            Assert.assertFalse(reader.getPartitionHasDeltaByPartitionTimestamp(day2));
         });
     }
 

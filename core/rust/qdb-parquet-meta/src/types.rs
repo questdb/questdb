@@ -74,11 +74,36 @@ pub const FOOTER_FEATURE_FLAGS_OFF: usize = 32;
 /// bit positions.
 pub const SUPPORTED_FOOTER_SECTIONS: usize = 3;
 
+/// Reserved scratchpad entry code (`"DEDP"`) storing per-row-group dedup sort claims
+/// inside the `SCRATCHPAD` footer section (bit 1), bound to the footer's
+/// `(parquet_footer_offset, parquet_footer_length)`.
+///
+/// Encoding dedup sort metadata inside the existing TLV scratchpad keeps `INDEX_ROW_MAP`
+/// (bit 32) immediately before the CRC so both 4.2.0-4.2.2's Rust forward section walker
+/// and Java backward offset calculation locate `INDEX_ROW_MAP` accurately. Binding the
+/// entry to `(parquet_footer_offset, parquet_footer_length)` automatically invalidates it
+/// if an older release copies the scratchpad across an in-place O3 update.
+pub const DEDUP_SORT_SCRATCHPAD_CODE: u32 = 0x4445_4450;
+
+/// Fixed prefix size of the `DEDUP_SORT_SCRATCHPAD_CODE` entry content:
+/// `[u64 bound_parquet_footer_offset][u32 bound_parquet_footer_length]`.
+pub const DEDUP_SORT_SCRATCHPAD_HEADER_SIZE: usize = 12;
+
+/// Per-row-group dedup sort version meaning "no claim": the row group's rows with equal
+/// designated timestamps are not known to be in dedup key order.
+pub const DEDUP_SORT_VERSION_UNSET: i64 = -1;
+
 /// Hard cap on the total scratchpad payload (4-byte count + 8 bytes per entry
 /// header + entry contents) per footer. Real entries are tens to hundreds of
 /// bytes; the cap is a defensive guard against a malformed/malicious `_pm`
 /// forcing a multi-gigabyte allocation.
 pub const MAX_SCRATCHPAD_SIZE: usize = 1 << 20;
+
+/// Maximum encoded byte length of a single row-group boundary dedup key (first
+/// or last) stored in `_pm`. Longer keys are omitted so `_pm` stays bounded on
+/// large VARCHAR/STRING/BINARY dedup keys; only tied-timestamp boundaries next
+/// to such a row group fall back to sorting.
+pub const MAX_DEDUP_SORT_KEY_BYTES: usize = 4096;
 
 /// Apply-time `seqTxn` stamped into the `_pm` footer's SEQ_TXN section.
 /// `-1` is the unset sentinel. Serde deserialization accepts only this sentinel
@@ -277,6 +302,13 @@ impl FooterFeatureFlags {
     /// that the values were checked. No section.
     pub const HEADER_ASCII_VALID_BIT: u64 = 1 << 2;
 
+    /// QuestDB's parquet writer wrote every row group the footer references, so every SQL NULL in
+    /// them is a Parquet null: NaN included, which other writers store as an ordinary value that
+    /// neither the null count nor the min/max statistics record. Derived from the parquet
+    /// `created_by`, which an update of the file keeps. A footer flag rather than a header flag so
+    /// that a footer appended to an existing `_pm` can record it without rewriting the file.
+    pub const WRITTEN_BY_QUESTDB_BIT: u64 = 1 << 3;
+
     pub const KNOWN_REQUIRED: u64 = Self::INDEX_ROW_MAP_BIT;
 
     pub const fn new() -> Self {
@@ -305,6 +337,14 @@ impl FooterFeatureFlags {
 
     pub const fn with_scratchpad(self) -> Self {
         Self(self.0 | Self::SCRATCHPAD_BIT)
+    }
+
+    pub const fn is_written_by_questdb(self) -> bool {
+        self.0 & Self::WRITTEN_BY_QUESTDB_BIT != 0
+    }
+
+    pub const fn with_written_by_questdb(self) -> Self {
+        Self(self.0 | Self::WRITTEN_BY_QUESTDB_BIT)
     }
 
     pub const fn has_header_ascii_valid(self) -> bool {
@@ -706,7 +746,10 @@ impl TryFrom<u8> for FieldRepetition {
 ///   under [`FooterFeatureFlags::HEADER_ASCII_VALID_BIT`]; it can be wrong, see there.
 /// - bits 2-3: FIELD_REPETITION (2 bits)
 /// - bit 4: DESCENDING (for sorted columns)
-/// - bits 5-31: reserved
+/// - bit 5: UNSIGNED_INT (parquet logical/converted type is UINT_8/16/32/64;
+///   used by `_pm` pruning to decline signed min/max comparisons on third-party
+///   unsigned integer columns)
+/// - bits 6-31: reserved
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 pub struct ColumnFlags(pub i32);
 
@@ -716,6 +759,7 @@ impl ColumnFlags {
     const REPETITION_SHIFT: u32 = 2;
     const REPETITION_MASK: i32 = 0b11 << Self::REPETITION_SHIFT;
     const DESCENDING_BIT: i32 = 1 << 4;
+    pub const UNSIGNED_INT_BIT: i32 = 1 << 5;
 
     pub const fn new() -> Self {
         Self(0)
@@ -738,6 +782,10 @@ impl ColumnFlags {
         self.0 & Self::DESCENDING_BIT != 0
     }
 
+    pub const fn is_unsigned_int(self) -> bool {
+        self.0 & Self::UNSIGNED_INT_BIT != 0
+    }
+
     pub const fn with_local_key_is_global(self) -> Self {
         Self(self.0 | Self::LOCAL_KEY_IS_GLOBAL_BIT)
     }
@@ -753,6 +801,10 @@ impl ColumnFlags {
 
     pub const fn with_descending(self) -> Self {
         Self(self.0 | Self::DESCENDING_BIT)
+    }
+
+    pub const fn with_unsigned_int(self) -> Self {
+        Self(self.0 | Self::UNSIGNED_INT_BIT)
     }
 }
 
@@ -963,6 +1015,7 @@ mod tests {
         assert!(!f.is_ascii());
         assert_eq!(f.repetition().unwrap(), FieldRepetition::Required);
         assert!(!f.is_descending());
+        assert!(!f.is_unsigned_int());
         assert_eq!(f.0, 0);
     }
 
@@ -987,6 +1040,11 @@ mod tests {
         let f = ColumnFlags::new().with_descending();
         assert!(f.is_descending());
         assert_eq!(f.0, 1 << 4);
+
+        let f = ColumnFlags::new().with_unsigned_int();
+        assert!(f.is_unsigned_int());
+        assert_eq!(f.0, ColumnFlags::UNSIGNED_INT_BIT);
+        assert_eq!(f.0, 1 << 5);
     }
 
     #[test]
@@ -994,11 +1052,13 @@ mod tests {
         let f = ColumnFlags::new()
             .with_local_key_is_global()
             .with_repetition(FieldRepetition::Optional)
-            .with_descending();
+            .with_descending()
+            .with_unsigned_int();
         assert!(f.is_local_key_global());
         assert!(!f.is_ascii());
         assert_eq!(f.repetition().unwrap(), FieldRepetition::Optional);
         assert!(f.is_descending());
+        assert!(f.is_unsigned_int());
     }
 
     #[test]

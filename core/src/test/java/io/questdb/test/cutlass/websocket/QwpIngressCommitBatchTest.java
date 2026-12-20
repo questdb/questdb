@@ -40,6 +40,9 @@ import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.client.cutlass.qwp.client.GlobalSymbolDictionary;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
+import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
+import io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol;
+import io.questdb.client.cutlass.qwp.protocol.QwpSchemaResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration;
@@ -51,6 +54,7 @@ import io.questdb.cutlass.qwp.server.QwpIngressUpgradeProcessor;
 import io.questdb.cutlass.qwp.websocket.WebSocketCloseCode;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.network.ServerDisconnectException;
 import io.questdb.std.Files;
@@ -115,6 +119,9 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     private static final int FUZZ_KINDS = 13;
     private static final int FUZZ_MALFORMED = 5;
     private static final int FUZZ_NEW_COLUMN_SECOND_BLOCK = 8;
+    // Seeds of testCommitBatchFuzzPinnedPendingLimitWriterFaultSeed: hasPinnedPendingLimitWriterFaultShape().
+    private static final long FUZZ_PINNED_PENDING_LIMIT_SEED0 = 761_724L;
+    private static final long FUZZ_PINNED_PENDING_LIMIT_SEED1 = 1_000_003L;
     // Seeds of testCommitBatchFuzzPinnedRewindSeed: four frames of fb, then a frame that
     // appends to fa and then cannot join on its second block, of fa.
     private static final long FUZZ_PINNED_SEED0 = 641_439L;
@@ -132,6 +139,17 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     private static final int FUZZ_TWO_BLOCKS = 4;
     // The index of fuzz table fc, which takes v as a VARCHAR of digits in every frame.
     private static final int FUZZ_VARCHAR_TABLE = 2;
+    // The index of an iteration's materialized view, see addViewFrames().
+    private static final int FUZZ_VIEW_TABLE = 3;
+    // Seeds of testCommitBatchFuzzViewRefusalsFire*'s draw of the iterations whose view gets its REFRESH LIMIT again,
+    // see markViewLimitPending(): they draw iterations whose view frames are frozen-zone frames, so the view seeds keep
+    // their managed-zone and server-stamped refusals.
+    private static final long FUZZ_VIEW_LIMIT_SEED0 = 300_922L;
+    private static final long FUZZ_VIEW_LIMIT_SEED1 = 104_729L;
+    // Seeds of testCommitBatchFuzzViewRefusalsFire*: the frames, then the view frames.
+    private static final long FUZZ_VIEW_SEED0 = 31_676L;
+    private static final long FUZZ_VIEW_SEED1 = 418_916L;
+    private static final String FUZZ_WRITER_FAULT_MESSAGE = "fuzz: writer acquisition fails";
     // The receive buffer of a connection that takes a frame of PAGED_ROWS rows.
     private static final int PAGED_RECV_BUFFER_SIZE;
     // Rows of a LONG column that fill its first page of pagedConfiguration() and start its second.
@@ -435,6 +453,41 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     }
 
     /**
+     * The ack-contract fuzz with a REFRESH LIMIT materialized view as a fourth table: some plain frames write the
+     * view instead, in its frozen zone, which commits like any table, or in its managed zone, which the view refuses
+     * until the boundary moves past the row, as a frame of the view alone or as a view block after a block of another
+     * table, or without a timestamp, which takes the server's time past the frozen zone at every replay, see
+     * addViewFrames(). A refused view frame is a data error: I3 holds for it as for any frame that fails on its own
+     * data, with WRITE_ERROR, which the client retries, for a managed-zone row, and SCHEMA_MISMATCH for a row without
+     * a timestamp.
+     */
+    @Test
+    public void testCommitBatchAckContractFuzzViewAdaptive() throws Exception {
+        assertCommitBatchAckContractFuzzWithView(CommitMode.ADAPTIVE, 50_000, 40);
+    }
+
+    @Test
+    public void testCommitBatchAckContractFuzzViewNosync() throws Exception {
+        assertCommitBatchAckContractFuzzWithView(CommitMode.NOSYNC, 50_000, 40);
+    }
+
+    /**
+     * Under ADAPTIVE, the view frames of fixed seeds put a managed-zone view row in a frame after a batch formed and
+     * after another table's block of the same frame appended, each NACKed with WRITE_ERROR, a view row without a
+     * timestamp in a frame, NACKed with SCHEMA_MISMATCH, and a view frame while the view's REFRESH LIMIT waits in its
+     * WAL, NACKed with WRITE_ERROR: a change that leaves the fuzz without those refusals fails this test.
+     */
+    @Test
+    public void testCommitBatchFuzzViewRefusalsFireAdaptive() throws Exception {
+        assertCommitBatchFuzzViewRefusalsFire(CommitMode.ADAPTIVE);
+    }
+
+    @Test
+    public void testCommitBatchFuzzViewRefusalsFireNosync() throws Exception {
+        assertCommitBatchFuzzViewRefusalsFire(CommitMode.NOSYNC);
+    }
+
+    /**
      * Under ADAPTIVE, prepare faults scripted into the fuzz iterations of fixed seeds fail commit prepares in
      * multi-table batches, transient and persistent ones: a fault trigger that no longer matches the prepare's
      * flush fails this test instead of leaving the fuzz without prepare faults.
@@ -484,6 +537,25 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         Assert.assertTrue("a writer acquisition fails with a CairoException in a pass with a rewind trigger", cairoWriterFaults > 0);
         Assert.assertTrue("a writer acquisition fails unexpectedly in a pass with a rewind trigger", unexpectedWriterFaults > 0);
         Assert.assertTrue("the pinned rewind shape", pinnedRewindShapes > 0);
+    }
+
+    /**
+     * A fuzz seed whose first frame writes the view, while its REFRESH LIMIT waits in its WAL, after a block of the
+     * table whose every writer acquisition fails: the writer fault refuses the frame before its view block.
+     */
+    @Test
+    public void testCommitBatchFuzzPinnedPendingLimitWriterFaultSeed() throws Exception {
+        assertMemoryLeak(() -> {
+            final Rnd rnd = new Rnd(FUZZ_PINNED_PENDING_LIMIT_SEED0, FUZZ_PINNED_PENDING_LIMIT_SEED1);
+            final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, 0);
+            addViewFrames(rnd, it);
+            markViewLimitPending(rnd, it);
+            Assert.assertTrue("test setup: the seed must generate the pinned shape [" + it + ']', it.hasPinnedPendingLimitWriterFaultShape());
+            final ObjList<FuzzIteration> iterations = new ObjList<>();
+            iterations.add(it);
+            runCommitBatchFuzz(iterations, CommitMode.fromString(Overrides.getTestCommitMode()), 50_000);
+            Assert.assertEquals("the writer fault refused the frame [" + it + ']', 1, it.viewPendingLimitWriterFaults);
+        });
     }
 
     /**
@@ -539,6 +611,44 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                     assertHookQuery(pinnedEngine, "SELECT v FROM " + b).expectSize().returns("v\n200\n");
                 }
             }
+        });
+    }
+
+    /**
+     * A batched frame holds its schema feedback until the batch commits, as a
+     * deferred frame holds it until its group commits. The ack that covers the
+     * batch carries it.
+     */
+    @Test
+    public void testCommitBatchCarriesSchemaFeedbackOfItsFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
+            execute("CREATE TABLE tab (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("tab");
+            final long txnBefore = engine.getTableSequencerAPI().lastTxn(token);
+            try (Connection connection = new Connection(
+                    engine,
+                    httpConfig,
+                    AllowAllSecurityContext.INSTANCE,
+                    false,
+                    createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(100L, 1_000_000L)),
+                    createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(200L, 2_000_000L))
+            )) {
+                connection.getState().setSchemaEnabled(true);
+                connection.deliverFrames(2);
+                final ObjList<byte[]> sent = connection.sentFrames();
+                Assert.assertEquals("both frames share one commit", 1, engine.getTableSequencerAPI().lastTxn(token) - txnBefore);
+                final ObjList<WebSocketResponse> responses = readResponses(sent);
+                Assert.assertEquals("one ack covers the batch", 1, responses.size());
+                final WebSocketResponse ack = responses.getQuick(0);
+                Assert.assertTrue(ack.isSuccess());
+                Assert.assertEquals(1, ack.getSequence());
+                Assert.assertFalse(ack.isSchemaInvalidation());
+                Assert.assertEquals(1, ack.getSchemaUpdateCount());
+                Assert.assertEquals("tab", ack.getSchemaUpdateTableName(0));
+            }
+            drainWalQueue();
+            assertQuery("SELECT v FROM tab").noLeakCheck().expectSize().returns("v\n100\n200\n");
         });
     }
 
@@ -2797,6 +2907,218 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     }
 
     /**
+     * The security context revokes a's insert permission while a's frames wait in the
+     * commit batch. The batch's commit fails, and its NACK carries the frames' schema
+     * feedback as an invalidation, because the client may no longer see a.
+     */
+    @Test
+    public void testRevokedBatchCommitNacksWithSchemaInvalidation() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables("a");
+            final AtomicReference<QwpIngressProcessorState> stateRef = new AtomicReference<>();
+            final AtomicBoolean isRevoked = new AtomicBoolean();
+            final SecurityContext revocableContext = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeInsert(TableToken tableToken) {
+                    if (isRevoked.get()) {
+                        throw CairoException.authorization().put("test: insert revoked");
+                    }
+                }
+            };
+            try (CairoEngine hookEngine = new CairoEngine(new DefaultTestCairoConfiguration(root)) {
+                @Override
+                public boolean isReadOnlyMode() {
+                    // Each frame's preparation checks the gate: revoke once a joined the batch.
+                    final QwpIngressProcessorState state = stateRef.get();
+                    if (state != null && state.getCommitBatchTableCount() == 1) {
+                        isRevoked.set(true);
+                    }
+                    return false;
+                }
+            }) {
+                final long aBefore = lastTxn(hookEngine, "a");
+                final ObjList<WebSocketResponse> responses;
+                try (Connection connection = new Connection(
+                        hookEngine,
+                        httpConfig,
+                        revocableContext,
+                        false,
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("a", 100L, 1_000_000L)),
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("a", 200L, 2_000_000L))
+                )) {
+                    stateRef.set(connection.getState());
+                    connection.getState().setSchemaEnabled(true);
+                    connection.deliverFrames(2);
+                    responses = readResponses(connection.sentFrames());
+                }
+                Assert.assertTrue("test setup: a's permission must have been revoked mid-batch", isRevoked.get());
+                Assert.assertEquals("a commits nothing", aBefore, lastTxn(hookEngine, "a"));
+                Assert.assertEquals("one NACK answers the whole batch", 1, responses.size());
+                final WebSocketResponse nack = responses.getQuick(0);
+                Assert.assertEquals(WebSocketResponse.STATUS_SECURITY_ERROR, nack.getStatus());
+                Assert.assertEquals("the NACK names the batch's first frame", 0, nack.getSequence());
+                TestUtils.assertContains(nack.getErrorMessage(), "test: insert revoked");
+                Assert.assertTrue(nack.isSchemaInvalidation());
+                Assert.assertEquals(0, nack.getSchemaUpdateCount());
+            }
+        });
+    }
+
+    @Test
+    public void testMidBatchFailuresAfterCommittedFrameReportSchemaFeedback() throws Exception {
+        for (String failure : new String[]{"drop", "rename", "revoke"}) {
+            assertMemoryLeak(() -> {
+                setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+                final String tableName = "mid_batch_" + failure;
+                execute("CREATE TABLE " + tableName + " (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final AtomicBoolean triggered = new AtomicBoolean();
+                final AtomicBoolean isRevoked = new AtomicBoolean();
+                final SecurityContext revocableContext = new AllowAllSecurityContext() {
+                    @Override
+                    public void authorizeInsert(TableToken tableToken) {
+                        if (isRevoked.get()) {
+                            throw CairoException.authorization().put("test: insert revoked");
+                        }
+                    }
+                };
+                final ObjList<WebSocketResponse> responses;
+                try (Connection connection = new Connection(
+                        engine,
+                        httpConfig,
+                        revocableContext,
+                        false,
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(tableName, 100L, 1_000_000L)),
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(tableName, 200L, 2_000_000L)),
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(tableName, 300L, 3_000_000L))
+                )) {
+                    connection.getState().setSchemaEnabled(true);
+                    connection.deliverFrames(1);
+                    final ObjList<WebSocketResponse> firstResponses = readResponses(connection.sentFrames());
+                    Assert.assertEquals(1, firstResponses.size());
+                    Assert.assertTrue(firstResponses.getQuick(0).isSuccess());
+                    Assert.assertEquals(1, firstResponses.getQuick(0).getSchemaUpdateCount());
+
+                    connection.getState().setAfterPreparePhaseHook(() -> {
+                        if (!triggered.get()) {
+                            triggered.set(true);
+                            try {
+                                switch (failure) {
+                                    case "drop" -> execute("DROP TABLE " + tableName);
+                                    case "rename" -> execute("RENAME TABLE " + tableName + " TO " + tableName + "_new");
+                                    case "revoke" -> isRevoked.set(true);
+                                    default -> Assert.fail("unexpected failure: " + failure);
+                                }
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
+                            }
+                        }
+                    });
+                    connection.deliverFrames(2);
+                    responses = readResponses(connection.sentFrames());
+                }
+                Assert.assertTrue("test setup: mid-batch hook must trigger", triggered.get());
+                Assert.assertEquals(2, responses.size());
+                final WebSocketResponse nack = responses.getQuick(1);
+                Assert.assertFalse(failure, nack.isSuccess());
+                if ("revoke".equals(failure)) {
+                    Assert.assertEquals(WebSocketResponse.STATUS_SECURITY_ERROR, nack.getStatus());
+                    Assert.assertTrue("mid-batch REVOKE must invalidate cache", nack.isSchemaInvalidation());
+                    Assert.assertEquals(0, nack.getSchemaUpdateCount());
+                } else {
+                    Assert.assertFalse(failure, nack.isSchemaInvalidation());
+                    Assert.assertEquals(failure, 1, nack.getSchemaUpdateCount());
+                    Assert.assertEquals(tableName, nack.getSchemaUpdateTableName(0));
+                    Assert.assertEquals(QwpSchemaProtocol.RESULT_MISSING, nack.getSchemaUpdate(0).getResult());
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testDeferredMaxUncommittedRowsRenameAfterCommittedFrameReportsMissing() throws Exception {
+        assertMemoryLeak(() -> {
+            final HttpFullFatServerConfiguration customConfig = httpConfigWithMaxUncommittedRows(2);
+            execute("CREATE TABLE cap_rename (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final ObjList<WebSocketResponse> responses;
+            try (Connection connection = new Connection(
+                    engine,
+                    customConfig,
+                    AllowAllSecurityContext.INSTANCE,
+                    false,
+                    createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("cap_rename", 100L, 1_000_000L)),
+                    createMaskedFrame(WebSocketOpcode.BINARY, deferred(oneRowMessage("cap_rename", 200L, 2_000_000L))),
+                    createMaskedFrame(WebSocketOpcode.BINARY, deferred(oneRowMessage("cap_rename", 300L, 3_000_000L)))
+            )) {
+                connection.getState().setSchemaEnabled(true);
+                connection.deliverFrames(1);
+                final ObjList<WebSocketResponse> first = readResponses(connection.sentFrames());
+                Assert.assertEquals(1, first.size());
+                Assert.assertTrue(first.getQuick(0).isSuccess());
+                Assert.assertEquals(1, first.getQuick(0).getSchemaUpdateCount());
+
+                // Pure RENAME keeps the cached TUD non-stale so frame 2 hits maxUncommittedRows=2.
+                connection.deliverFrames(1);
+                execute("RENAME TABLE cap_rename TO cap_rename_new");
+                connection.deliverFrames(1);
+                responses = readResponses(connection.sentFrames());
+            }
+            Assert.assertEquals(2, responses.size());
+            final WebSocketResponse nack = responses.getQuick(1);
+            Assert.assertFalse(nack.isSuccess());
+            Assert.assertFalse(nack.isSchemaInvalidation());
+            Assert.assertEquals(1, nack.getSchemaUpdateCount());
+            Assert.assertEquals("cap_rename", nack.getSchemaUpdateTableName(0));
+            Assert.assertEquals(QwpSchemaProtocol.RESULT_MISSING, nack.getSchemaUpdate(0).getResult());
+            drainWalQueue();
+            assertQuery("SELECT v FROM cap_rename_new").noLeakCheck().expectSize().returns("v\n100\n");
+        });
+    }
+
+    @Test
+    public void testMaxTablesNackSkipsInvalidAndMalformedTableNameFeedback() throws Exception {
+        for (String kind : new String[]{"invalid_chars", "dot_dot", "malformed_utf8"}) {
+            assertMemoryLeak(() -> {
+                final HttpFullFatServerConfiguration customConfig = httpConfigWithMaxTables(1);
+                final String validTable = "valid_" + kind;
+                execute("CREATE TABLE " + validTable + " (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final byte[] secondMessage = switch (kind) {
+                    case "invalid_chars" -> oneRowMessage("bad/name", 200L, 2_000_000L);
+                    case "dot_dot" -> oneRowMessage("..", 200L, 2_000_000L);
+                    case "malformed_utf8" -> {
+                        byte[] msg = oneRowMessage("bad_utf8", 200L, 2_000_000L);
+                        // Header (12 bytes) + 1-byte varint name length -> table name starts at byte 13.
+                        Assert.assertEquals('b', msg[13]);
+                        msg[13] = (byte) 0xff;
+                        yield msg;
+                    }
+                    default -> throw new AssertionError("unexpected kind: " + kind);
+                };
+                final ObjList<WebSocketResponse> responses;
+                try (Connection connection = new Connection(
+                        engine,
+                        customConfig,
+                        AllowAllSecurityContext.INSTANCE,
+                        false,
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(validTable, 100L, 1_000_000L)),
+                        createMaskedFrame(WebSocketOpcode.BINARY, secondMessage)
+                )) {
+                    connection.getState().setSchemaEnabled(true);
+                    connection.deliverFrames(1);
+                    connection.deliverFrames(1);
+                    responses = readResponses(connection.sentFrames());
+                }
+                Assert.assertEquals(kind, 2, responses.size());
+                final WebSocketResponse nack = responses.getQuick(1);
+                Assert.assertFalse(kind, nack.isSuccess());
+                Assert.assertEquals(kind, WebSocketResponse.STATUS_WRITE_ERROR, nack.getStatus());
+                TestUtils.assertContains(nack.getErrorMessage(), "too many distinct tables");
+                Assert.assertFalse(kind, nack.isSchemaInvalidation());
+                Assert.assertEquals(kind, 0, nack.getSchemaUpdateCount());
+            });
+        }
+    }
+
+    /**
      * Cap 4: three frames of a, then [b, a], whose block of a would reach the cap: b's row goes back out.
      */
     @Test
@@ -3188,6 +3510,69 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                 clientEncodedFrame(1, "a"),
                 createMaskedFrame(WebSocketOpcode.BINARY, qwpMessage(tableBlock("b"), tableBlock("a", 200, 2_000_000))),
                 clientEncodedFrame(1, "a"));
+    }
+
+    /**
+     * A schema control frame's reply send can block like an ack, so the receive loop
+     * commits a pending batch before the frame, as it does before a PING. The DESCRIBE
+     * therefore splits the batch: the frame before it commits and is acked on its own,
+     * the frame after it opens a new batch, and nothing is abandoned.
+     */
+    @Test
+    public void testSchemaControlFrameCommitsPendingBatchFirst() throws Exception {
+        assertMemoryLeak(() -> {
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
+            execute("CREATE TABLE tab (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("tab");
+            final long txnBefore = engine.getTableSequencerAPI().lastTxn(token);
+            try (Connection connection = new Connection(
+                    engine,
+                    httpConfig,
+                    AllowAllSecurityContext.INSTANCE,
+                    false,
+                    createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(100L, 1_000_000L)),
+                    createMaskedFrame(WebSocketOpcode.BINARY, QwpSchemaProtocol.encodeDescribe(7, "tab")),
+                    createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(200L, 2_000_000L))
+            )) {
+                connection.getState().setSchemaEnabled(true);
+                Assert.assertFalse(connection.deliverFrames(3));
+                final ObjList<byte[]> sent = connection.sentFrames();
+                Assert.assertEquals("the DESCRIBE splits the batch",
+                        2, engine.getTableSequencerAPI().lastTxn(token) - txnBefore);
+                // Each commit has its own ack: the DESCRIBE's reply flushes the first,
+                // the end of the pass the second.
+                final ObjList<WebSocketResponse> responses = readResponses(sent);
+                Assert.assertEquals(2, responses.size());
+                for (int i = 0; i < 2; i++) {
+                    Assert.assertTrue(responses.getQuick(i).isSuccess());
+                    Assert.assertEquals(i, responses.getQuick(i).getSequence());
+                }
+
+                QwpSchemaResponse reply = null;
+                for (int i = 0, n = sent.size(); i < n; i++) {
+                    final byte[] payload = framePayload(sent.getQuick(i));
+                    if (isSchemaControlReply(payload)) {
+                        Assert.assertNull("one DESCRIBE, one reply", reply);
+                        final long ptr = Unsafe.malloc(payload.length, MemoryTag.NATIVE_DEFAULT);
+                        try {
+                            for (int b = 0; b < payload.length; b++) {
+                                Unsafe.putByte(ptr + b, payload[b]);
+                            }
+                            reply = QwpSchemaProtocol.decodeResponse(ptr, payload.length);
+                        } finally {
+                            Unsafe.free(ptr, payload.length, MemoryTag.NATIVE_DEFAULT);
+                        }
+                    }
+                }
+                // The harness's HTTP context is not authenticated, so the reply is DENIED.
+                // The test checks only that the DESCRIBE is answered.
+                Assert.assertNotNull("the DESCRIBE must be answered", reply);
+                Assert.assertEquals(7, reply.getRequestId());
+                Assert.assertEquals(QwpSchemaProtocol.RESULT_DENIED, reply.getResult());
+            }
+            drainWalQueue();
+            assertQuery("SELECT v FROM tab").noLeakCheck().expectSize().returns("v\n100\n200\n");
+        });
     }
 
     @Test
@@ -3744,6 +4129,20 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         };
     }
 
+    // The offset of a server BINARY frame's payload: 2 when its length fits the header's 7 bits, 4 when it takes the
+    // 16 bits after them, as an error with a long message does, such as a materialized view's frozen-zone refusal;
+    // -1 for any other frame.
+    private static int binaryPayloadOffset(byte[] frame) {
+        if (frame.length < 11 || (frame[0] & 0x0F) != WebSocketOpcode.BINARY || (frame[1] & 0x80) != 0) {
+            return -1;
+        }
+        final int length = frame[1] & 0x7F;
+        if (length < 126) {
+            return 2;
+        }
+        return length == 126 && frame.length >= 13 ? 4 : -1;
+    }
+
     private static SecurityContext denyCommitTo(String tableName) {
         // On the QWP path authorizeInsert runs for rows to commit: when a table joins a commit
         // batch, and in each table's commit (TableUpdateDetails.authorizeCommit).
@@ -3790,12 +4189,13 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             return null;
         }
         final byte[] frame = frames.getQuick(index);
-        return new String(frame, 13, readLeShort(frame, 11), StandardCharsets.UTF_8);
+        final int payload = binaryPayloadOffset(frame);
+        return new String(frame, payload + 11, readLeShort(frame, payload + 9), StandardCharsets.UTF_8);
     }
 
     private static long errorStatusForSeq(ObjList<byte[]> frames, long seq) {
         final int index = indexOfErrorResponse(frames, seq);
-        return index < 0 ? -1 : frames.getQuick(index)[2];
+        return index < 0 ? -1 : frames.getQuick(index)[binaryPayloadOffset(frames.getQuick(index))];
     }
 
     private static SecurityContext failCommitAfterJoin(String tableName) {
@@ -3812,6 +4212,18 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                 }
             }
         };
+    }
+
+    // The payload of an unmasked server frame no larger than a 16-bit extended length.
+    private static byte[] framePayload(byte[] frame) {
+        int length = frame[1] & 0x7F;
+        Assert.assertNotEquals("unexpected 64-bit frame length", 127, length);
+        int offset = 2;
+        if (length == 126) {
+            length = ((frame[2] & 0xFF) << 8) | (frame[3] & 0xFF);
+            offset = 4;
+        }
+        return Arrays.copyOfRange(frame, offset, offset + length);
     }
 
     private static HttpFullFatServerConfiguration httpConfigWithMaxTables(int maxTables) {
@@ -3872,11 +4284,19 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     private static int indexOfErrorResponse(ObjList<byte[]> frames, long seq) {
         for (int i = 0, n = frames.size(); i < n; i++) {
             byte[] f = frames.getQuick(i);
-            if (isBinaryFrame(f) && f[2] != QwpConstants.STATUS_OK && readLeLong(f, 3) == seq) {
+            final int payload = binaryPayloadOffset(f);
+            if (payload > -1 && f[payload] != QwpConstants.STATUS_OK && readLeLong(f, payload + 1) == seq) {
                 return i;
             }
         }
         return -1;
+    }
+
+    private static boolean isSchemaControlReply(byte[] payload) {
+        return payload.length > QwpConstants.HEADER_OFFSET_FLAGS
+                && (readLeShort(payload, QwpConstants.HEADER_OFFSET_MAGIC)
+                | readLeShort(payload, QwpConstants.HEADER_OFFSET_MAGIC + 2) << 16) == QwpConstants.MAGIC_MESSAGE
+                && (payload[QwpConstants.HEADER_OFFSET_FLAGS] & QwpConstants.FLAG_CONTROL) != 0;
     }
 
     private static long lastTxn(CairoEngine engine, String table) {
@@ -3949,6 +4369,35 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                 return testMicrosClock;
             }
         };
+    }
+
+    // Decodes every ack and error frame the server sent with the pinned client's
+    // decoder, on a connection that negotiated schema support, so schema feedback
+    // is decoded too. Skips schema control replies, which carry the QWP header.
+    private static ObjList<WebSocketResponse> readResponses(ObjList<byte[]> frames) {
+        final ObjList<WebSocketResponse> responses = new ObjList<>();
+        for (int i = 0, n = frames.size(); i < n; i++) {
+            final byte[] frame = frames.getQuick(i);
+            if ((frame[0] & 0x0F) != WebSocketOpcode.BINARY) {
+                continue;
+            }
+            final byte[] payload = framePayload(frame);
+            if (isSchemaControlReply(payload)) {
+                continue;
+            }
+            final long ptr = Unsafe.malloc(payload.length, MemoryTag.NATIVE_DEFAULT);
+            try {
+                for (int b = 0; b < payload.length; b++) {
+                    Unsafe.putByte(ptr + b, payload[b]);
+                }
+                final WebSocketResponse response = new WebSocketResponse();
+                Assert.assertTrue(response.readFrom(ptr, payload.length, true));
+                responses.add(response);
+            } finally {
+                Unsafe.free(ptr, payload.length, MemoryTag.NATIVE_DEFAULT);
+            }
+        }
+        return responses;
     }
 
     /**
@@ -5536,6 +5985,7 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                     valueTables.add(tableIndex);
                 }
             }
+            it.frameWireIndexes.add(it.wireFrames.size());
             it.wireFrames.add(createMaskedFrame(WebSocketOpcode.BINARY, message));
             it.frameKinds.add(kind);
             it.frameBlocks.add(blocks);
@@ -5580,6 +6030,122 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         blocks.add(tableIndex);
         blocks.add(FUZZ_BLOCK_V_LONG);
         return tableBlock(it.tables[tableIndex], value, tsMicros);
+    }
+
+    // Teaches the iteration a REFRESH LIMIT materialized view, its fourth table fv: replaces some of its plain one-row
+    // frames with frames of the view. A frozen-zone row commits like any table's; a managed-zone row, which the view
+    // refuses until refreshes, base rows or the clock move the boundary past it, makes the frame fail on its own data
+    // with WRITE_ERROR, as the view's block alone or, at the cap of 1,000,000, as the frame's second block after the
+    // plain block appended (the shape of FUZZ_BAD_SECOND_BLOCK); a row in a view block without the designated
+    // timestamp column takes the server's time, past the frozen zone at every replay, and makes the frame fail with
+    // SCHEMA_MISMATCH. Only frames before the iteration's first bad frame change, up to the first refused one: the
+    // connection answers no frame after a frame that fails on its own data. The view's base holds rows at 09:10 and
+    // 12:00 on 2024-09-10, so the frozen zone ends at the 11:00 bucket; frozen rows keep the frame's 1970 timestamp,
+    // managed rows move to 12:00. Draws from viewRnd alone, so the iteration's own frames stay those of its seed.
+    private static void addViewFrames(Rnd viewRnd, FuzzIteration it) {
+        it.tables = Arrays.copyOf(it.tables, FUZZ_VIEW_TABLE + 1);
+        it.tables[FUZZ_VIEW_TABLE] = "fv" + it.iteration;
+        final String view = it.tables[FUZZ_VIEW_TABLE];
+        final long managedLo = parseFloorPartialTimestamp("2024-09-10T12:00");
+        it.kinds.append("view:");
+        final int firstBadFrame = it.firstBadFrame();
+        for (int s = 0, n = firstBadFrame < 0 ? it.frameKinds.size() : firstBadFrame; s < n; s++) {
+            if (it.frameKinds.getQuick(s) != FUZZ_PLAIN || it.frameValues.getQuick(s).size() != 1 || viewRnd.nextBoolean()) {
+                continue;
+            }
+            final long v = it.frameValues.getQuick(s).getQuick(0);
+            final int tableIndex = it.frameValueTables.getQuick(s).getQuick(0);
+            final long ts = 1_000_000L + s * 1_000L;
+            final IntList blocks = new IntList();
+            final byte[] message;
+            final int shape = viewRnd.nextInt(4);
+            if (shape == 0) {
+                message = qwpMessage(tableBlock(view, v, ts));
+                blocks.add(FUZZ_VIEW_TABLE);
+                blocks.add(FUZZ_BLOCK_V_LONG);
+                it.frameValueTables.getQuick(s).setQuick(0, FUZZ_VIEW_TABLE);
+                it.kinds.append(s).append('F').append(' ');
+            } else if (shape == 2 && it.cap == 1_000_000) {
+                message = qwpMessage(fuzzBlock(it, tableIndex, v, ts, blocks), tableBlock(view, v + 1, managedLo + s));
+                blocks.add(FUZZ_VIEW_TABLE);
+                blocks.add(FUZZ_BLOCK_V_LONG);
+                it.frameValues.getQuick(s).clear();
+                it.frameValueTables.getQuick(s).clear();
+                it.frameKinds.setQuick(s, FUZZ_BAD_SECOND_BLOCK);
+                it.frameErrorStatus.setQuick(s, QwpConstants.STATUS_WRITE_ERROR);
+                it.managedViewSecondBlockFrames.add(s);
+                it.kinds.append(s).append('B').append(' ');
+            } else if (shape == 3) {
+                message = qwpMessage(tableBlockWithoutTimestamp(view, v));
+                blocks.add(FUZZ_VIEW_TABLE);
+                blocks.add(FUZZ_BLOCK_V_LONG);
+                it.frameValues.getQuick(s).clear();
+                it.frameValueTables.getQuick(s).clear();
+                it.frameKinds.setQuick(s, FUZZ_SCHEMA_MISMATCH);
+                it.frameErrorStatus.setQuick(s, QwpConstants.STATUS_SCHEMA_MISMATCH);
+                it.serverStampedViewFrames.add(s);
+                it.kinds.append(s).append('N').append(' ');
+            } else {
+                message = qwpMessage(tableBlock(view, v, managedLo + s));
+                blocks.add(FUZZ_VIEW_TABLE);
+                blocks.add(FUZZ_BLOCK_V_LONG);
+                it.frameValues.getQuick(s).clear();
+                it.frameValueTables.getQuick(s).clear();
+                it.frameKinds.setQuick(s, FUZZ_SCHEMA_MISMATCH);
+                it.frameErrorStatus.setQuick(s, QwpConstants.STATUS_WRITE_ERROR);
+                it.managedViewFrames.add(s);
+                it.kinds.append(s).append('M').append(' ');
+            }
+            it.frameBlocks.setQuick(s, blocks);
+            it.wireFrames.setQuick(it.frameWireIndexes.getQuick(s), createMaskedFrame(WebSocketOpcode.BINARY, message));
+            if (shape > 0) {
+                break;
+            }
+        }
+    }
+
+    // Draws whether the iteration's view gets its REFRESH LIMIT removed and set again right before the iteration's
+    // ingest, see setViewLimitPending(): the new limit waits in the view's WAL until the iteration's end, so the frame
+    // with the iteration's first view block, whatever its rows, meets the backfill gate while the limit waits and fails
+    // on its own data with WRITE_ERROR, which the client retries; the connection answers no frame after it. Draws from
+    // limitRnd alone, so the view frames stay those of the view seed.
+    private static void markViewLimitPending(Rnd limitRnd, FuzzIteration it) {
+        if (limitRnd.nextInt(4) != 0) {
+            return;
+        }
+        for (int s = 0, n = it.frameBlocks.size(); s < n; s++) {
+            final IntList blocks = it.frameBlocks.getQuick(s);
+            boolean hasViewBlock = false;
+            for (int b = 0, m = blocks.size(); b < m; b += 2) {
+                hasViewBlock |= blocks.getQuick(b) == FUZZ_VIEW_TABLE;
+            }
+            if (!hasViewBlock) {
+                continue;
+            }
+            it.frameValues.getQuick(s).clear();
+            it.frameValueTables.getQuick(s).clear();
+            if (it.frameKinds.getQuick(s) == FUZZ_PLAIN) {
+                it.frameKinds.setQuick(s, FUZZ_SCHEMA_MISMATCH);
+            }
+            it.frameErrorStatus.setQuick(s, QwpConstants.STATUS_WRITE_ERROR);
+            it.managedViewFrames.remove(s);
+            it.managedViewSecondBlockFrames.remove(s);
+            it.serverStampedViewFrames.remove(s);
+            it.pendingLimitViewFrame = s;
+            it.kinds.append("pending:").append(s).append(' ');
+            return;
+        }
+    }
+
+    // Removes the view's REFRESH LIMIT, which the view's WAL applies, then sets it again on the engine that serves the
+    // iteration: the new limit waits in the view's WAL until the WAL apply after the iteration's ingest.
+    private static void setViewLimitPending(CairoEngine hookEngine, String viewName) throws Exception {
+        try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(hookEngine)) {
+            hookEngine.execute("ALTER MATERIALIZED VIEW " + viewName + " SET REFRESH LIMIT 0 HOUR", context);
+            drainWalQueue(hookEngine);
+            hookEngine.execute("ALTER MATERIALIZED VIEW " + viewName + " SET REFRESH LIMIT 1 HOUR", context);
+        }
+        Assert.assertFalse(hookEngine.isBackfillableMatView(hookEngine.verifyTableName(viewName)));
     }
 
     private void assertCommitBatchAckContractFuzz(int commitMode, long groupWindowUs, int iterationCount) throws Exception {
@@ -5658,6 +6224,78 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         });
     }
 
+    private void assertCommitBatchAckContractFuzzWithView(int commitMode, long groupWindowUs, int iterationCount) throws Exception {
+        assertMemoryLeak(() -> {
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            final Rnd viewRnd = TestUtils.generateRandom(LOG);
+            final Rnd viewLimitRnd = TestUtils.generateRandom(LOG);
+            final ObjList<FuzzIteration> iterations = new ObjList<>();
+            // A local run raises the budget, see CLAUDE.md's fuzzing rule.
+            final int budget = Integer.getInteger("questdb.fuzz.qwp.batch.iterations", iterationCount);
+            for (int iteration = 0; iteration < budget; iteration++) {
+                final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, iteration);
+                addViewFrames(viewRnd, it);
+                markViewLimitPending(viewLimitRnd, it);
+                iterations.add(it);
+            }
+            runCommitBatchFuzz(iterations, commitMode, groupWindowUs);
+            int afterBatch = 0;
+            int afterBlock = 0;
+            int serverStamped = 0;
+            int pendingLimit = 0;
+            for (int i = 0, n = iterations.size(); i < n; i++) {
+                afterBatch += iterations.getQuick(i).viewRefusalsAfterBatch;
+                afterBlock += iterations.getQuick(i).viewRefusalsAfterBlock;
+                serverStamped += iterations.getQuick(i).viewServerStampRefusals;
+                pendingLimit += iterations.getQuick(i).viewPendingLimitRefusals;
+            }
+            LOG.info().$("commit batch fuzz view refusals [commitMode=").$(commitMode)
+                    .$(", iterations=").$(iterations.size())
+                    .$(", afterBatch=").$(afterBatch)
+                    .$(", afterBlock=").$(afterBlock)
+                    .$(", serverStamped=").$(serverStamped)
+                    .$(", pendingLimit=").$(pendingLimit)
+                    .I$();
+        });
+    }
+
+    private void assertCommitBatchFuzzViewRefusalsFire(int commitMode) throws Exception {
+        assertMemoryLeak(() -> {
+            final Rnd rnd = new Rnd(FUZZ_SHAPES_SEED0, FUZZ_SHAPES_SEED1);
+            final Rnd viewRnd = new Rnd(FUZZ_VIEW_SEED0, FUZZ_VIEW_SEED1);
+            final Rnd viewLimitRnd = new Rnd(FUZZ_VIEW_LIMIT_SEED0, FUZZ_VIEW_LIMIT_SEED1);
+            final ObjList<FuzzIteration> iterations = new ObjList<>();
+            for (int iteration = 0; iteration < 40; iteration++) {
+                final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, iteration);
+                addViewFrames(viewRnd, it);
+                markViewLimitPending(viewLimitRnd, it);
+                iterations.add(it);
+            }
+            // No group window: the group flush runs at each commit, not on the clock, so every run takes the same paths.
+            runCommitBatchFuzz(iterations, commitMode, 0);
+            int afterBatch = 0;
+            int afterBlock = 0;
+            int serverStamped = 0;
+            int pendingLimit = 0;
+            for (int i = 0, n = iterations.size(); i < n; i++) {
+                afterBatch += iterations.getQuick(i).viewRefusalsAfterBatch;
+                afterBlock += iterations.getQuick(i).viewRefusalsAfterBlock;
+                serverStamped += iterations.getQuick(i).viewServerStampRefusals;
+                pendingLimit += iterations.getQuick(i).viewPendingLimitRefusals;
+            }
+            LOG.info().$("commit batch fuzz view refusals [commitMode=").$(commitMode)
+                    .$(", afterBatch=").$(afterBatch)
+                    .$(", afterBlock=").$(afterBlock)
+                    .$(", serverStamped=").$(serverStamped)
+                    .$(", pendingLimit=").$(pendingLimit)
+                    .I$();
+            Assert.assertTrue("a managed-zone view frame after a batch formed is NACKed with WRITE_ERROR", afterBatch > 0);
+            Assert.assertTrue("a managed-zone view block after another table's block is NACKed with WRITE_ERROR", afterBlock > 0);
+            Assert.assertTrue("a view row without a timestamp is NACKed with SCHEMA_MISMATCH", serverStamped > 0);
+            Assert.assertTrue("a view frame while the view's REFRESH LIMIT waits in its WAL is NACKed with WRITE_ERROR", pendingLimit > 0);
+        });
+    }
+
     /**
      * Runs the fuzz iterations through an engine of the commit mode and group window whose read-only checks, writer
      * acquisitions and commit prepares fail as scripted. A prepare fails at the flush of the table's WAL column file,
@@ -5665,10 +6303,34 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
      */
     private void runCommitBatchFuzz(ObjList<FuzzIteration> iterations, int commitMode, long groupWindowUs) throws Exception {
         // The hook engine below shares the root but cannot create tables: create them first.
+        boolean hasViews = false;
         for (int i = 0, n = iterations.size(); i < n; i++) {
-            for (String table : iterations.getQuick(i).tables) {
-                execute("CREATE TABLE " + table + " (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String[] tables = iterations.getQuick(i).tables;
+            for (int t = 0; t < tables.length; t++) {
+                if (t == FUZZ_VIEW_TABLE) {
+                    // the view's first column is v, as the other tables', and its base rows are negative, so they
+                    // never match a frame's value
+                    final String base = "fbase" + iterations.getQuick(i).iteration;
+                    execute("CREATE TABLE " + base + " (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + base + " VALUES (-10, '2024-09-10T09:10'), (-20, '2024-09-10T12:00')");
+                    execute("CREATE MATERIALIZED VIEW " + tables[t] + " AS (SELECT last(v) v, ts FROM " + base + " SAMPLE BY 1h)");
+                    hasViews = true;
+                } else {
+                    execute("CREATE TABLE " + tables[t] + " (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                }
             }
+        }
+        if (hasViews) {
+            drainWalAndMatViewQueues();
+            for (int i = 0, n = iterations.size(); i < n; i++) {
+                final String[] tables = iterations.getQuick(i).tables;
+                if (tables.length > FUZZ_VIEW_TABLE) {
+                    execute("ALTER MATERIALIZED VIEW " + tables[FUZZ_VIEW_TABLE] + " SET REFRESH LIMIT 1 HOUR");
+                }
+            }
+            drainWalAndMatViewQueues();
+            // the hook engine's WAL apply opens the views' table writers, which this engine's apply left in its pool
+            engine.releaseAllWriters();
         }
         final AtomicReference<FuzzIteration> current = new AtomicReference<>();
         final PrepareFaultFacade ff = new PrepareFaultFacade(current);
@@ -5680,9 +6342,9 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                     final long call = ++it.writerCalls;
                     if (it.isWriterFaultTransient ? call == it.writerFaultFromCall : call >= it.writerFaultFromCall) {
                         if (it.isWriterFaultUnexpected) {
-                            throw new IllegalStateException("fuzz: writer acquisition fails");
+                            throw new IllegalStateException(FUZZ_WRITER_FAULT_MESSAGE);
                         }
-                        throw CairoException.nonCritical().put("fuzz: writer acquisition fails");
+                        throw CairoException.nonCritical().put(FUZZ_WRITER_FAULT_MESSAGE);
                     }
                 }
                 return super.getWalWriter(tableToken);
@@ -5698,9 +6360,19 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                 return it.readOnlyFromCall > 0 && (it.isReadOnlyTransient ? call == it.readOnlyFromCall : call >= it.readOnlyFromCall);
             }
         }) {
+            if (hasViews) {
+                // as at boot: the views and their definitions, which the backfill gate and the frozen-zone check read
+                hookEngine.load();
+                hookEngine.buildViewGraphs();
+            }
             try {
                 for (int i = 0, n = iterations.size(); i < n; i++) {
                     final FuzzIteration it = iterations.getQuick(i);
+                    if (it.pendingLimitViewFrame > -1) {
+                        // with no iteration current, so that no scripted fault fires in the ALTERs
+                        current.set(null);
+                        setViewLimitPending(hookEngine, it.tables[FUZZ_VIEW_TABLE]);
+                    }
                     current.set(it);
                     runCommitBatchFuzzIteration(it, hookEngine);
                 }
@@ -5741,6 +6413,35 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             // a role-change CLOSE tells the dispatcher to drop the fd
         }
         drainWalQueue(hookEngine);
+        for (int i = 0, n = it.managedViewFrames.size(); i < n; i++) {
+            final int seq = it.managedViewFrames.getQuick(i);
+            if (errorStatusForSeq(sent, seq) == QwpConstants.STATUS_WRITE_ERROR && it.isBatchPendingAt(seq)) {
+                it.viewRefusalsAfterBatch++;
+            }
+        }
+        for (int i = 0, n = it.managedViewSecondBlockFrames.size(); i < n; i++) {
+            if (errorStatusForSeq(sent, it.managedViewSecondBlockFrames.getQuick(i)) == QwpConstants.STATUS_WRITE_ERROR) {
+                it.viewRefusalsAfterBlock++;
+            }
+        }
+        for (int i = 0, n = it.serverStampedViewFrames.size(); i < n; i++) {
+            if (errorStatusForSeq(sent, it.serverStampedViewFrames.getQuick(i)) == QwpConstants.STATUS_SCHEMA_MISMATCH) {
+                it.viewServerStampRefusals++;
+            }
+        }
+        if (it.pendingLimitViewFrame > -1 && errorStatusForSeq(sent, it.pendingLimitViewFrame) == QwpConstants.STATUS_WRITE_ERROR) {
+            final String message = errorMessageForSeq(sent, it.pendingLimitViewFrame);
+            if (FUZZ_WRITER_FAULT_MESSAGE.equals(message) && it.hasWriterFaultBeforeViewBlock(it.pendingLimitViewFrame)) {
+                // the scripted fault refused a block before the view's, so the frame never reached the view
+                it.viewPendingLimitWriterFaults++;
+            } else {
+                Assert.assertEquals(
+                        "cannot modify materialized view until its REFRESH LIMIT applies [view=" + tables[FUZZ_VIEW_TABLE] + ']',
+                        message
+                );
+                it.viewPendingLimitRefusals++;
+            }
+        }
         // Read after the ingest: a drawn prepare fault makes the iteration commit-faulty only once it fired.
         final boolean isCommitFaulty = it.isCommitFaulty();
 
@@ -6119,7 +6820,15 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
 
         @Override
         public long openRW(LPSZ name, int opts) {
-            final long fd = super.openRW(name, opts);
+            return trackPath(super.openRW(name, opts), name);
+        }
+
+        @Override
+        public long openRWExisting(LPSZ name) {
+            return trackPath(super.openRWExisting(name), name);
+        }
+
+        private long trackPath(long fd, LPSZ name) {
             if (fd > -1) {
                 paths.put(fd, Utf8s.stringFromUtf8BytesSafe(name));
             }
@@ -6141,7 +6850,18 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         final ObjList<IntList> frameValueTables = new ObjList<>();
         // Per frame with a sequence, the values it writes.
         final ObjList<LongList> frameValues = new ObjList<>();
+        // Per frame with a sequence, the index of its wire frame.
+        final IntList frameWireIndexes = new IntList();
         final StringBuilder kinds = new StringBuilder();
+        // The frames with a managed-zone view row: of the view's block alone, and of a view block after a block of
+        // another table, see addViewFrames().
+        final IntList managedViewFrames = new IntList();
+        final IntList managedViewSecondBlockFrames = new IntList();
+        // The frames with a view block without the designated timestamp column, see addViewFrames().
+        final IntList serverStampedViewFrames = new IntList();
+        // The frame with the iteration's first view block, which meets the view's REFRESH LIMIT waiting in its WAL, or -1,
+        // see markViewLimitPending().
+        int pendingLimitViewFrame = -1;
         final ObjList<byte[]> wireFrames = new ObjList<>();
         long cap;
         boolean isDataErrorsOnly;
@@ -6164,6 +6884,17 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         long readOnlyFromCall;
         int refusedInsertCall;
         String[] tables;
+        // The managed-zone view frames NACKed with WRITE_ERROR: of the view's block alone with a batch pending before
+        // it, and of a view block after a block of another table.
+        int viewRefusalsAfterBatch;
+        int viewRefusalsAfterBlock;
+        // The view frames NACKed with WRITE_ERROR while the view's REFRESH LIMIT waited in its WAL.
+        int viewPendingLimitRefusals;
+        // The view frames that a scripted writer fault refused before their view block while the view's REFRESH LIMIT
+        // waited in its WAL.
+        int viewPendingLimitWriterFaults;
+        // The frames with a view block without the designated timestamp column NACKed with SCHEMA_MISMATCH.
+        int viewServerStampRefusals;
         long writerCalls;
         long writerFaultFromCall;
         // The index of the table whose writer acquisitions fail, or -1.
@@ -6286,6 +7017,18 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                     && schemaBefore(bad, 0, frameBlocks.getQuick(bad).getQuick(0)) == -1;
         }
 
+        // The shape of testCommitBatchFuzzPinnedPendingLimitWriterFaultSeed: the first frame is the pending view frame,
+        // and the first writer acquisition of the table of a block before its view block fails, as all later ones.
+        boolean hasPinnedPendingLimitWriterFaultShape() {
+            return pendingLimitViewFrame == 0
+                    && hasWriterFaultBeforeViewBlock(0)
+                    && writerFaultFromCall == 1
+                    && !isWriterFaultTransient
+                    && readOnlyFromCall < 0
+                    && refusedInsertCall < 0
+                    && prepareFaultTable < 0;
+        }
+
         // The shape of testCommitBatchFuzzPinnedRewindSeed: hasBadSecondBlockAfterAppend(),
         // and a table written by more frames before the bad frame than I4 lets it commit.
         boolean hasPinnedRewindShape() {
@@ -6306,6 +7049,21 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                     }
                 }
                 if (frames >= 3 && commitBound(t) < frames) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Whether frame s has a block before its view block of the table whose writer acquisition fails as scripted,
+        // with the CairoException that the server answers with WRITE_ERROR.
+        boolean hasWriterFaultBeforeViewBlock(int s) {
+            if (writerFaultTable < 0 || isWriterFaultUnexpected) {
+                return false;
+            }
+            final IntList blocks = frameBlocks.getQuick(s);
+            for (int b = 0, n = blocks.size(); b < n && blocks.getQuick(b) != FUZZ_VIEW_TABLE; b += 2) {
+                if (blocks.getQuick(b) == writerFaultTable) {
                     return true;
                 }
             }

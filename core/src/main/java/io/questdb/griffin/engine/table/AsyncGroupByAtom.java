@@ -37,7 +37,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlException;
@@ -52,11 +52,9 @@ import io.questdb.griffin.engine.groupby.GroupByAllocatorFactory;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdaterFactory;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
-import io.questdb.jit.CompiledFilter;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.DirectLongLongSortedList;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -88,6 +86,8 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
     private final ObjList<DirectLongLongSortedList> perWorkerLongTopKLists;
     private final ObjList<RecordSink> perWorkerMapSinks;
     private final GroupByShardingContext shardingCtx;
+    // True from init() until clear() releases what the functions' init() built
+    private boolean isFunctionsInitialized;
     // Per-query native memory tracker captured from SqlExecutionContext on init.
     // Null when no per-query limit applies. Workers and operator code feed it to
     // tracker-aware Unsafe overloads to charge allocations to the active workload.
@@ -106,37 +106,21 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
             @Nullable ObjList<ObjList<GroupByFunction>> perWorkerGroupByFunctions,
             @NotNull ObjList<Function> ownerKeyFunctions,
             @Nullable ObjList<ObjList<Function>> perWorkerKeyFunctions,
-            @Nullable CompiledFilter compiledFilter,
-            @Nullable MemoryCARW bindVarMemory,
-            @Nullable ObjList<Function> bindVarFunctions,
-            @Nullable Function ownerFilter,
-            @Nullable IntHashSet filterUsedColumnIndexes,
-            @Nullable ObjList<Function> perWorkerFilters,
+            @NotNull AsyncFilterResources filterResources,
             int workerCount
     ) {
-        assert perWorkerFilters == null || perWorkerFilters.size() == workerCount;
-        assert perWorkerKeyFunctions == null || perWorkerKeyFunctions.size() == workerCount;
-        assert perWorkerGroupByFunctions == null || perWorkerGroupByFunctions.size() == workerCount;
-
         try {
             this.ownerKeyFunctions = ownerKeyFunctions;
             this.perWorkerKeyFunctions = perWorkerKeyFunctions;
             this.ownerGroupByFunctions = ownerGroupByFunctions;
             this.perWorkerGroupByFunctions = perWorkerGroupByFunctions;
+            // close() frees what the atom took when an assertion fails
+            assert GenerationFault.KEYED_ATOM.isClear();
+            assert filterResources.getPerWorkerFilters() == null || filterResources.getPerWorkerFilters().size() == workerCount;
+            assert perWorkerKeyFunctions == null || perWorkerKeyFunctions.size() == workerCount;
+            assert perWorkerGroupByFunctions == null || perWorkerGroupByFunctions.size() == workerCount;
 
-            this.filterCtx = new AsyncFilterContext(
-                    configuration,
-                    compiledFilter,
-                    bindVarMemory,
-                    bindVarFunctions,
-                    ownerFilter,
-                    filterUsedColumnIndexes,
-                    perWorkerFilters,
-                    workerCount,
-                    workerCount,
-                    0L,
-                    0L
-            );
+            this.filterCtx = new AsyncFilterContext(configuration, filterResources, workerCount, workerCount, 0L, 0L);
 
             final Class<? extends GroupByFunctionsUpdater> updaterClass = GroupByFunctionsUpdaterFactory.getInstanceClass(asm, ownerGroupByFunctions.size());
             final GroupByFunctionsUpdater ownerFunctionUpdater = GroupByFunctionsUpdaterFactory.getInstance(updaterClass, ownerGroupByFunctions);
@@ -242,6 +226,16 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
 
     @Override
     public void clear() {
+        Throwable cleanupFailure = null;
+        if (isFunctionsInitialized) {
+            isFunctionsInitialized = false;
+            // The page frame sequence clears the atom only once no task runs, so no worker still
+            // reads a function copy here.
+            cleanupFailure = Function.cursorClosed(null, ownerKeyFunctions);
+            cleanupFailure = Function.cursorClosed(cleanupFailure, ownerGroupByFunctions);
+            cleanupFailure = PerWorkerFunctionList.cursorClosedPerWorker(cleanupFailure, perWorkerKeyFunctions);
+            cleanupFailure = PerWorkerFunctionList.cursorClosedPerWorker(cleanupFailure, perWorkerGroupByFunctions);
+        }
         shardingCtx.clear();
         Misc.clearObjList(ownerGroupByFunctions);
         if (perWorkerGroupByFunctions != null) {
@@ -255,8 +249,9 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         Misc.clearObjList(perWorkerLongTopKLists);
         Misc.free(ownerBatchList);
         Misc.freeObjListAndKeepObjects(perWorkerBatchLists);
-        filterCtx.clear();
         memoryTracker = null;
+        cleanupFailure = Misc.clearBestEffort(cleanupFailure, filterCtx);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     @Override
@@ -282,31 +277,12 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, perWorkerAllocators);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownerLongTopKList);
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, perWorkerLongTopKLists);
-        cleanupFailure = closePerWorkerFunctions(cleanupFailure, perWorkerKeyFunctions);
-        cleanupFailure = closePerWorkerFunctions(cleanupFailure, perWorkerGroupByFunctions);
+        cleanupFailure = PerWorkerFunctionList.closePerWorker(cleanupFailure, perWorkerKeyFunctions);
+        cleanupFailure = PerWorkerFunctionList.closePerWorker(cleanupFailure, perWorkerGroupByFunctions);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownerBatchList);
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, perWorkerBatchLists);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, filterCtx);
         CairoException.rethrowCleanupFailure(cleanupFailure);
-    }
-
-    static Throwable closePerWorkerFunctions(Throwable cleanupFailure, ObjList<? extends ObjList<? extends Function>> perWorkerFunctions) {
-        if (perWorkerFunctions != null) {
-            for (int i = 0, n = perWorkerFunctions.size(); i < n; i++) {
-                final ObjList<? extends Function> functions = perWorkerFunctions.getQuick(i);
-                perWorkerFunctions.setQuick(i, null);
-                try {
-                    PerWorkerFunctionList.close(functions);
-                } catch (Throwable th) {
-                    if (cleanupFailure == null) {
-                        cleanupFailure = th;
-                    } else if (cleanupFailure != th) {
-                        cleanupFailure.addSuppressed(th);
-                    }
-                }
-            }
-        }
-        return cleanupFailure;
     }
 
     public DirectLongList getBatchList(int slotId) {
@@ -348,6 +324,20 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
             return ownerGroupByFunctions;
         }
         return perWorkerGroupByFunctions.getQuick(slotId);
+    }
+
+    /**
+     * Returns the function through which the thread that holds the given slot reads top-K values:
+     * the slot's own copy of the given owner function when it exists, the owner function otherwise.
+     */
+    public Function getLongTopKFunction(int slotId, Function ownerFunction) {
+        if (slotId != -1 && perWorkerGroupByFunctions != null) {
+            final int index = ownerGroupByFunctions.indexOf(ownerFunction);
+            if (index > -1) {
+                return perWorkerGroupByFunctions.getQuick(slotId).getQuick(index);
+            }
+        }
+        return ownerFunction;
     }
 
     public DirectLongLongSortedList getLongTopKList(int slotId, int order, int limit) {
@@ -416,6 +406,9 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         memoryTracker = executionContext.getMemoryTracker();
         filterCtx.initFilters(symbolTableSource, executionContext);
 
+        // set before the calls, so the next clear() also releases the functions that a failed init()
+        // left initialized
+        isFunctionsInitialized = true;
         if (ownerKeyFunctions != null) {
             Function.init(ownerKeyFunctions, symbolTableSource, executionContext, null);
         }
@@ -428,8 +421,8 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         // and every worker must observe the same state as the owner.
         Function.init(ownerGroupByFunctions, symbolTableSource, executionContext, null);
 
-        initPerWorkerFunctions(perWorkerKeyFunctions, ownerKeyFunctions, symbolTableSource, executionContext);
-        initPerWorkerFunctions(perWorkerGroupByFunctions, ownerGroupByFunctions, symbolTableSource, executionContext);
+        PerWorkerFunctionList.initPerWorker(perWorkerKeyFunctions, ownerKeyFunctions, symbolTableSource, executionContext);
+        PerWorkerFunctionList.initPerWorker(perWorkerGroupByFunctions, ownerGroupByFunctions, symbolTableSource, executionContext);
     }
 
     public boolean isSharded() {
@@ -483,6 +476,15 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         }
     }
 
+    /**
+     * Returns true if several threads can read top-K values of the given owner function at the same
+     * time: the function is thread-safe, or each worker slot holds its own copy of it.
+     */
+    public boolean supportsParallelLongTopK(Function ownerFunction) {
+        return ownerFunction.isThreadSafe()
+                || (perWorkerGroupByFunctions != null && ownerGroupByFunctions.indexOf(ownerFunction) > -1);
+    }
+
     @Override
     public void toPlan(PlanSink sink) {
         filterCtx.toPlan(sink);
@@ -503,29 +505,5 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
             totalCardinality += groupByFunctions.getQuick(i).getCardinalityStat();
         }
         return totalCardinality;
-    }
-
-    private void initPerWorkerFunctions(
-            ObjList<? extends ObjList<? extends Function>> functions,
-            ObjList<? extends Function> ownerFunctions,
-            SymbolTableSource symbolTableSource,
-            SqlExecutionContext executionContext
-    ) throws SqlException {
-        if (functions != null) {
-            final boolean current = executionContext.getCloneSymbolTables();
-            executionContext.setCloneSymbolTables(true);
-            try {
-                for (int i = 0, n = functions.size(); i < n; i++) {
-                    PerWorkerFunctionList.init(
-                            functions.getQuick(i),
-                            ownerFunctions,
-                            symbolTableSource,
-                            executionContext
-                    );
-                }
-            } finally {
-                executionContext.setCloneSymbolTables(current);
-            }
-        }
     }
 }

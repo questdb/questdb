@@ -25,18 +25,30 @@
 package io.questdb.griffin.engine.functions.regex;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.NullRejectingFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
-public class NotMatchCharFunctionFactory implements FunctionFactory {
+public class NotMatchCharFunctionFactory implements NullRejectingFunctionFactory {
+    @Override
+    public PatternMatch getPatternMatch() {
+        return PatternMatch.NOT_REGEX;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
     @Override
     public String getSignature() {
         return "!~(Sa)";
@@ -44,10 +56,12 @@ public class NotMatchCharFunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
-        return new MatchFunction(
+        final Function result = new MatchFunction(
                 args.getQuick(0),
                 args.getQuick(1).getChar(null)
         );
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static class MatchFunction extends BooleanFunction implements UnaryFunction {

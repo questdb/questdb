@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -37,6 +38,11 @@ import io.questdb.std.str.StringSink;
 
 public class CastByteToSymbolFunctionFactory implements FunctionFactory {
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.SYMBOL;
+    }
+
+    @Override
     public String getSignature() {
         return "cast(Bk)";
     }
@@ -47,8 +53,11 @@ public class CastByteToSymbolFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             final StringSink sink = Misc.getThreadLocalSink();
             sink.put(arg.getByte(null));
-            return SymbolConstant.newInstance(sink);
+            final Function result = SymbolConstant.newInstance(sink);
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(arg);
     }
 

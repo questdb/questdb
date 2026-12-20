@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.DelegatingRecordCursor;
 import io.questdb.cairo.sql.PageFrameAddressCache;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
@@ -45,6 +46,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
@@ -111,6 +113,13 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
         if (isOpen) {
             isOpen = false;
             forceClose();
+        }
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        if (baseCursor != null) {
+            baseCursor.collectFrameMemoryPools(out);
         }
     }
 
@@ -213,14 +222,34 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
     }
 
     @Override
+    public long resolveBaseRowId(long rowId) {
+        return baseCursor != null ? baseCursor.resolveBaseRowId(rowId) : rowId;
+    }
+
+    @Override
     public void setParquetDecodeHint(ParquetDecodeHint hint) {
         // We emit out of order, so of() pins the base to SCATTERED. An outer MONOTONIC push
         // (e.g. an ASOF light join slave) must not downgrade it and force base re-decodes.
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return baseCursor == null || baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return baseCursor != null ? baseCursor.sizeEstimate() : -1;
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
     }
 
     @Override
@@ -239,14 +268,10 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
             keyHeap.close();
         }
         // Pre-allocate if size is known
-        long estimatedSize = baseCursor.size();
         long maxEntries = SortKeyEncoder.maxEntries(keyCapBytes, valueCapBytes, keyType);
         long maxEntryMemBytes = maxEntries * entrySize;
-        if (estimatedSize > 0) {
-            if (estimatedSize > maxEntries) {
-                SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
-            }
-            entryMem.setCapacity(estimatedSize * longsPerEntry);
+        if (!SortKeyEncoder.presizeEntries(baseCursor, entryMem, maxEntries, longsPerEntry)) {
+            SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
         }
 
         // Collect (key, rowId) entries
@@ -265,14 +290,6 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
                 if (count * entrySize + keyHeap.getAppendOffset() > maxEntryMemBytes) {
                     SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
                 }
-            }
-        } else if (estimatedSize > 0) {
-            while (baseCursor.hasNext()) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                long addr = entryMem.getAppendAddress();
-                encoder.encode(baseRecord, addr, baseRecord.getRowId());
-                entryMem.skip(longsPerEntry);
-                count++;
             }
         } else {
             while (baseCursor.hasNext()) {

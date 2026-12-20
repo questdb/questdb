@@ -554,6 +554,10 @@ public class ArrayTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns("[]\nnull\n");
+            assertQuery("SELECT arr[CASE WHEN n = 1 THEN 1:2 END] FROM tango")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("[]\nnull\n");
             assertQuery("SELECT arr2[1, null::int] FROM tango")
                     .noLeakCheck()
                     .expectSize()
@@ -575,6 +579,21 @@ public class ArrayTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("[]\nnull\n");
         });
+    }
+
+    @Test
+    public void testAccessOrderedByDesignatedTimestamp() throws Exception {
+        assertQuery("SELECT arr[1], arr[2] x FROM tango ORDER BY timestamp DESC")
+                .ddl(
+                        "CREATE TABLE tango (arr DOUBLE[], timestamp TIMESTAMP) TIMESTAMP(timestamp)",
+                        "INSERT INTO tango VALUES (ARRAY[1.0, 2.0], '2025-01-01'), (ARRAY[3.0, 4.0], '2025-01-02')"
+                )
+                .expectSize()
+                .returns("""
+                        []	x
+                        3.0	4.0
+                        1.0	2.0
+                        """);
     }
 
     @Test
@@ -1599,6 +1618,29 @@ public class ArrayTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testArrayPositionNotFoundNull() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tango (arr DOUBLE[])");
+            execute("INSERT INTO tango VALUES (ARRAY[1.0, 2.0]), (ARRAY[1.0, null]), (ARRAY[]::DOUBLE[]), (null)");
+            assertQuery("SELECT array_position(arr, null) p FROM tango")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            p
+                            null
+                            2
+                            null
+                            null
+                            """);
+            // the transposed row has stride 2 over the flat [1.0, 2.0, null, 4.0]
+            assertQuery("SELECT array_position(transpose(ARRAY[[1.0, 2.0], [null, 4.0]])[1], null) p")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("p\n2\n");
+        });
+    }
+
+    @Test
     public void testArrayPositionNull() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango (arr DOUBLE[])");
@@ -1708,29 +1750,29 @@ public class ArrayTest extends AbstractCairoTest {
             assertSqlWithTypes("""
                             i\tarray_sum
                             [null,null]:DOUBLE[]\tnull:DOUBLE
+                            [null,null]:DOUBLE[]\tnull:DOUBLE
                             [null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE
                             [null,null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE
                             [null,null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE
-                            [null,null,null]:DOUBLE[]\tnull:DOUBLE
                             [null,null,null,null]:DOUBLE[]\tnull:DOUBLE
-                            [null,null,null,null,null,null,null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE
-                            [null,null]:DOUBLE[]\tnull:DOUBLE
-                            [null,null,null]:DOUBLE[]\tnull:DOUBLE
                             [null,null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE
+                            [null,null,null,null]:DOUBLE[]\tnull:DOUBLE
+                            [null,null,null]:DOUBLE[]\tnull:DOUBLE
+                            [null,null,null,null,null,null,null,null,null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE
                             """,
                     "select rnd_double_array(1,1) i, array_sum(i) from long_sequence(10);\n");
             assertSqlWithTypes("""
                             i\tarray_cum_sum
-                            [null,null]:DOUBLE[]\tnull:DOUBLE[]
+                            [null,null,null,null]:DOUBLE[]\tnull:DOUBLE[]
+                            [null,null,null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE[]
+                            [null,null,null,null,null,null,null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE[]
                             [null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE[]
                             [null,null]:DOUBLE[]\tnull:DOUBLE[]
-                            [null,null]:DOUBLE[]\tnull:DOUBLE[]
-                            [null,null,null]:DOUBLE[]\tnull:DOUBLE[]
-                            [null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE[]
-                            [null,null]:DOUBLE[]\tnull:DOUBLE[]
                             [null,null,null,null,null,null,null,null,null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE[]
-                            [null,null]:DOUBLE[]\tnull:DOUBLE[]
+                            [null,null,null]:DOUBLE[]\tnull:DOUBLE[]
                             [null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE[]
+                            [null,null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE[]
+                            [null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]:DOUBLE[]\tnull:DOUBLE[]
                             """,
                     "select rnd_double_array(1,1) i, array_cum_sum(i) from long_sequence(10);\n");
         });
@@ -2388,11 +2430,11 @@ public class ArrayTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns("ARRAY\n[]\n");
-            execute("CREATE TABLE tango AS (SELECT ARRAY[])");
+            execute("CREATE TABLE tango AS (SELECT ARRAY[]::DOUBLE[])");
             assertQuery("tango")
                     .noLeakCheck()
                     .expectSize()
-                    .returns("ARRAY\n[]\n");
+                    .returns("cast\n[]\n");
         });
     }
 
@@ -2404,16 +2446,41 @@ public class ArrayTest extends AbstractCairoTest {
             assertQuery("SELECT array_sum(a) FROM (SELECT ARRAY[] a)")
                     .noLeakCheck()
                     .fails(17, "argument type mismatch");
-            execute("CREATE TABLE tango AS (SELECT ARRAY[] a FROM long_sequence(1))");
-            assertQuery("SELECT array_sum(a) FROM tango")
-                    .noLeakCheck()
-                    .fails(17, "argument type mismatch");
-            assertQuery("SELECT a = a FROM tango")
+            assertQuery("SELECT a = a FROM (SELECT ARRAY[] a)")
                     .noLeakCheck()
                     .fails(9, "no matching operator");
-            assertQuery("SELECT a[1] FROM tango")
+            assertQuery("SELECT a[1] FROM (SELECT ARRAY[] a)")
                     .noLeakCheck()
                     .fails(8, "no matching function");
+        });
+    }
+
+    @Test
+    public void testEmptyArrayColumnRequiresCast() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("CREATE TABLE tango AS (SELECT ARRAY[] a FROM long_sequence(1))")
+                    .noLeakCheck()
+                    .fails(0, "cannot create untyped array column, please use type cast, e.g. a::DOUBLE[]");
+            assertQuery("CREATE TABLE tango AS (SELECT ARRAY[[]] a FROM long_sequence(1))")
+                    .noLeakCheck()
+                    .fails(0, "cannot create untyped array column, please use type cast, e.g. a::DOUBLE[][]");
+            assertQuery("CREATE VIEW tango AS (SELECT ARRAY[] a FROM long_sequence(1))")
+                    .noLeakCheck()
+                    .fails(0, "cannot create untyped array column, please use type cast, e.g. a::DOUBLE[]");
+            execute("CREATE TABLE src (ts TIMESTAMP, d DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            assertQuery("CREATE MATERIALIZED VIEW tango AS (SELECT ts, ARRAY[] a, max(d) m FROM src SAMPLE BY 1h)")
+                    .noLeakCheck()
+                    .fails(0, "cannot create untyped array column, please use type cast, e.g. a::DOUBLE[]");
+
+            execute("CREATE TABLE tango AS (SELECT ARRAY[]::DOUBLE[] a FROM long_sequence(1))");
+            execute("INSERT INTO tango VALUES (ARRAY[1.0])");
+            assertQuery("tango")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("a\n[]\n[1.0]\n");
+            assertQuery("INSERT INTO tango SELECT ARRAY[] FROM long_sequence(1)")
+                    .noLeakCheck()
+                    .fails(30, "inconvertible types: ARRAY -> DOUBLE[]");
         });
     }
 
@@ -2482,6 +2549,12 @@ public class ArrayTest extends AbstractCairoTest {
                             1970-01-01T00:00:00.000002Z\t[]
                             """);
         });
+    }
+
+    @Test
+    public void testEmptyArrayRoundTripOverParquet() throws Exception {
+        testEmptyArrayRoundTripOverParquet(true);
+        testEmptyArrayRoundTripOverParquet(false);
     }
 
     @Test
@@ -3520,7 +3593,7 @@ public class ArrayTest extends AbstractCairoTest {
         // to the shape header would read a different row's array, and one that fell through to
         // Record's ArrayView default would silently lose the O(1) shape read.
         //
-        // Reaching it needs all three: a parquet frame (AsyncFilterContext.shouldUseLateMaterialization
+        // Reaching it needs all three: a parquet frame (AsyncFilter.shouldUseLateMaterialization
         // returns false for native ones), an aggregate (the plain filter path uses the unfiltered
         // record), and a filter over a column the projection does not otherwise read. A WHERE over a
         // native table meets none of them.
@@ -3746,6 +3819,30 @@ public class ArrayTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMatrixMultiplyConstant1d() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("""
+                    SELECT
+                        matmul(ARRAY[1.0, 2.0], ARRAY[1.0, 2.0]) vv,
+                        matmul(ARRAY[[2.0, 3.0], [4.0, 5.0], [6.0, 7.0]], ARRAY[1.0, 2.0]) mv,
+                        matmul(ARRAY[1.0, 2.0], ARRAY[[1.0, 3.0], [2.0, 4.0]]) vm
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            vv\tmv\tvm
+                            [[5.0]]\t[[8.0],[14.0],[20.0]]\t[[5.0,11.0]]
+                            """);
+            assertExceptionNoLeakCheck("SELECT matmul(ARRAY[1.0], ARRAY[1.0, 2.0])",
+                    19, "left array row length doesn't match right array column length [leftRowLen=1, rightColLen=2]");
+            assertExceptionNoLeakCheck("SELECT matmul(ARRAY[[[1.0, 2.0]]], ARRAY[1.0, 2.0])",
+                    19, "left array is not one or two-dimensional");
+            assertExceptionNoLeakCheck("SELECT matmul(ARRAY[1.0], ARRAY[[[1.0]]])",
+                    31, "right array is not one or two-dimensional");
+        });
+    }
+
+    @Test
     public void testMatrixMultiplyInvalid() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango AS (SELECT " +
@@ -3936,6 +4033,19 @@ public class ArrayTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .expectSize()
                 .returns("arr\nnull\n");
+    }
+
+    @Test
+    public void testNullArrayCastOfEveryDimensionality() throws Exception {
+        // an array type keeps its dimensionality in the bits that hold the geohash flag of a geohash type, so a type
+        // of 5 to 8, 13 to 16, 21 to 24 or 29 to 32 dimensions must not read as a geohash
+        for (int nDims = 1; nDims <= ColumnType.ARRAY_NDIMS_LIMIT; nDims++) {
+            final String type = "DOUBLE" + "[]".repeat(nDims);
+            assertQuery("SELECT CAST(NULL AS " + type + ") a, NULL::" + type + " b, typeOf(CAST(NULL AS " + type + ")) t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("a\tb\tt\nnull\tnull\t" + type + "\n");
+        }
     }
 
     @Test
@@ -4192,6 +4302,72 @@ public class ArrayTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("rnd_double_array\n[null]\n");
         });
+    }
+
+    @Test
+    public void testRndDoubleArrayBindVariableArgs() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.setInt(0, 4);
+            assertQuery("SELECT dim_length(rnd_double_array(1, 0, $1), 1) <= 4 ok FROM long_sequence(5)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ok
+                            true
+                            true
+                            true
+                            true
+                            true
+                            """);
+
+            bindVariableService.setInt(0, 3);
+            try (RecordCursorFactory factory = select("SELECT dim_length(rnd_double_array(1, 0, 0, $1), 1) len FROM long_sequence(2)")) {
+                TestUtils.assertEquals("len\n3\n3\n", printOrError(factory));
+                bindVariableService.setInt(0, 5);
+                TestUtils.assertEquals("len\n5\n5\n", printOrError(factory));
+                bindVariableService.setInt(0, -1);
+                TestUtils.assertEquals("44: invalid dimLength [dimLength=-1]", printOrError(factory));
+            }
+
+            bindVariableService.setInt(0, 0);
+            assertExceptionNoLeakCheck(
+                    "SELECT rnd_double_array(1, 0, $1) FROM long_sequence(1)",
+                    30,
+                    "maxDimLength must be a positive integer [maxDimLength=0]"
+            );
+
+            bindVariableService.setInt(0, -1);
+            assertExceptionNoLeakCheck(
+                    "SELECT rnd_double_array(1, 0, $1) FROM long_sequence(1)",
+                    30,
+                    "invalid maxDimLength [maxDimLength=-1]"
+            );
+
+            bindVariableService.clear();
+            assertExceptionNoLeakCheck(
+                    "SELECT rnd_double_array(1, 0, $1) FROM long_sequence(1)",
+                    30,
+                    "invalid maxDimLength [maxDimLength=null]"
+            );
+
+            assertExceptionNoLeakCheck(
+                    "SELECT rnd_double_array(1, 0, x) FROM long_sequence(1)",
+                    30,
+                    "constant expected"
+            );
+        });
+    }
+
+    @Test
+    public void testRndDoubleArrayReleasesSubqueryArguments() throws Exception {
+        assertQuery("""
+                SELECT dim_length(rnd_double_array(1, CASE WHEN NOT (SELECT max(x) > 2 FROM long_sequence(3)) THEN 1 ELSE 2 END, 0, 2), 1) len
+                FROM long_sequence(1)
+                """)
+                .noRandomAccess()
+                .expectSize()
+                .returns("len\n2\n");
     }
 
     @Test
@@ -4496,6 +4672,7 @@ public class ArrayTest extends AbstractCairoTest {
 
             drainWalQueue();
 
+            sqlExecutionContext.setStreamGroupByEnabled(false);
             assertQuery("""
                     SELECT * FROM (DECLARE
                     \t@price := 1,
@@ -4695,6 +4872,12 @@ public class ArrayTest extends AbstractCairoTest {
             );
             assertExceptionNoLeakCheck("SELECT arr[(arr[1, 1] - 1)::int : 2] FROM tango",
                     32, "array slice bounds must be non-zero [dim=1, lowerBound=0]"
+            );
+            assertExceptionNoLeakCheck("SELECT arr[interval('2020-01-01'::TIMESTAMP, '2020-01-02'::TIMESTAMP)] FROM tango",
+                    11, "invalid type for array access [type=INTERVAL]"
+            );
+            assertExceptionNoLeakCheck("SELECT arr[1:2, NULL::INTERVAL] FROM tango",
+                    20, "invalid type for array access [type=INTERVAL]"
             );
         });
     }
@@ -5457,6 +5640,112 @@ public class ArrayTest extends AbstractCairoTest {
         }
     }
 
+    private void testEmptyArrayRoundTripOverParquet(boolean rawArrayEncoding) throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(rawArrayEncoding));
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tango_nd (ts TIMESTAMP, k INT, a1 DOUBLE[], a2 DOUBLE[][], a3 DOUBLE[][][]) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tango_nd VALUES
+                    ('1970-01-01T00:00:00.000000Z', 1, ARRAY[1.0, 2.0], ARRAY[[1.0, 2.0]], ARRAY[[[1.0]]]),
+                    ('1970-01-01T00:00:01.000000Z', 2, NULL, NULL, NULL),
+                    ('1970-01-01T00:00:02.000000Z', 3, ARRAY[], ARRAY[], ARRAY[]),
+                    ('1970-01-01T00:00:03.000000Z', 4, ARRAY[null], ARRAY[[null]], ARRAY[[[null]]]),
+                    ('1970-01-01T00:00:04.000000Z', 5, ARRAY[], ARRAY[[]], ARRAY[[], []]),
+                    ('1970-01-01T00:00:05.000000Z', 6, ARRAY[], ARRAY[[], []], ARRAY[[[1.0], [2.0], [3.0]], [[4.0], [5.0], [6.0]]][1:3, 1:4, 1:1]),
+                    ('1970-01-01T00:00:06.000000Z', 7, ARRAY[], ARRAY[[1.0, 2.0], [3.0, 4.0]][1:3, 1:1], ARRAY[]),
+                    ('1970-01-01T00:00:07.000000Z', 8, ARRAY[], ARRAY[[], [], []], ARRAY[]),
+                    ('1970-01-01T00:00:08.000000Z', 9, ARRAY[], ARRAY[[1.0, 2.0, 3.0]][1:1], ARRAY[]),
+                    ('1970-01-02T00:00:00.000000Z', 10, ARRAY[3.0], ARRAY[[3.0]], ARRAY[[[3.0]]])
+                    """);
+            execute("ALTER TABLE tango_nd CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+
+            final String expectedValues = """
+                    k\ta1\ta2\ta3
+                    1\t[1.0,2.0]\t[[1.0,2.0]]\t[[[1.0]]]
+                    2\tnull\tnull\tnull
+                    3\t[]\t[]\t[]
+                    4\t[null]\t[[null]]\t[[[null]]]
+                    5\t[]\t[]\t[]
+                    6\t[]\t[]\t[]
+                    7\t[]\t[]\t[]
+                    8\t[]\t[]\t[]
+                    9\t[]\t[]\t[]
+                    10\t[3.0]\t[[3.0]]\t[[[3.0]]]
+                    """;
+            // Parquet LIST encoding cannot store dimensions after a zero (e.g. [0, 3] normalizes to [0, 0]);
+            // raw array encoding preserves the original shape verbatim.
+            final int row9Dim2 = rawArrayEncoding ? 3 : 0;
+            final String expectedShapes = """
+                    k\ta2_d1\ta2_d2\ta2_row1\ta3_d1\ta3_d2\ta3_d3
+                    1\t1\t2\t[1.0,2.0]\t1\t1\t1
+                    2\tnull\tnull\tnull\tnull\tnull\tnull
+                    3\t0\t0\tnull\t0\t0\t0
+                    4\t1\t1\t[null]\t1\t1\t1
+                    5\t1\t0\t[]\t2\t0\t0
+                    6\t2\t0\t[]\t2\t3\t0
+                    7\t2\t0\t[]\t0\t0\t0
+                    8\t3\t0\t[]\t0\t0\t0
+                    9\t0\t""" + row9Dim2 + "\tnull\t0\t0\t0\n"
+                    + "10\t1\t1\t[3.0]\t1\t1\t1\n";
+
+            assertQuery("SELECT k, a1, a2, a3 FROM tango_nd")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedValues);
+            assertQuery("""
+                    SELECT k,
+                           dim_length(a2, 1) a2_d1,
+                           dim_length(a2, 2) a2_d2,
+                           a2[1] a2_row1,
+                           dim_length(a3, 1) a3_d1,
+                           dim_length(a3, 2) a3_d2,
+                           dim_length(a3, 3) a3_d3
+                    FROM tango_nd
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedShapes);
+
+            // Empty [2, 0] arrays remain equal to a native [2, 0] slice after Parquet conversion.
+            assertQuery("SELECT count() FROM tango_nd WHERE a2 = ARRAY[[1.0, 2.0], [3.0, 4.0]][1:3, 1:1]")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            count
+                            2
+                            """);
+
+            // Filtered scan selecting NULL and empty array rows.
+            assertQuery("SELECT k, a1, a2, dim_length(a2, 1) d1, dim_length(a2, 2) d2 FROM tango_nd WHERE k IN (2, 3, 5, 6)")
+                    .noLeakCheck()
+                    .returns("""
+                            k\ta1\ta2\td1\td2
+                            2\tnull\tnull\tnull\tnull
+                            3\t[]\t[]\t0\t0
+                            5\t[]\t[]\t1\t0
+                            6\t[]\t[]\t2\t0
+                            """);
+
+            // Shapes must survive a full Parquet -> Native round-trip as well.
+            execute("ALTER TABLE tango_nd CONVERT PARTITION TO NATIVE LIST '1970-01-01'");
+            assertQuery("""
+                    SELECT k,
+                           dim_length(a2, 1) a2_d1,
+                           dim_length(a2, 2) a2_d2,
+                           a2[1] a2_row1,
+                           dim_length(a3, 1) a3_d1,
+                           dim_length(a3, 2) a3_d2,
+                           dim_length(a3, 3) a3_d3
+                    FROM tango_nd
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedShapes);
+            execute("DROP TABLE tango_nd");
+        });
+    }
+
     private void testLengthOverParquetOneDimension(boolean rawArrayEncoding) throws Exception {
         // A 1D double array's length comes from the aux entry's data size rather than from its shape
         // header (see PageFrameMemoryRecord.getArrayDimLen0): the entry is Double.BYTES * (length + 1)
@@ -5467,12 +5756,6 @@ public class ArrayTest extends AbstractCairoTest {
         // while the levels one rebuilds it in the decoder, so only the latter could drift from the
         // layout the fast path assumes. The last row stays native, putting both frame types in one
         // scan.
-        // The empty array is pinned on a native frame below rather than here, because the levels
-        // encoding loses it: an ARRAY[] stored in a partition that also holds a NULL array reads back
-        // as a one-element [null]. That is the decoder writing a shape of 1, not this path
-        // misreading it - the fast path's assert agrees with the shape header, and plain SELECT arr
-        // reproduces it on an unmodified master without going near getArrayDimLen0() at all. The raw
-        // encoding, which is the default, round-trips ARRAY[] correctly.
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(rawArrayEncoding));
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango (ts TIMESTAMP, arr DOUBLE[]) TIMESTAMP(ts) PARTITION BY DAY");
@@ -5481,6 +5764,7 @@ public class ArrayTest extends AbstractCairoTest {
                     ('1970-01-01T00:00:00.000000Z', ARRAY[1.0, 2.0, 3.0]),
                     ('1970-01-01T00:00:01.000000Z', ARRAY[9.0]),
                     ('1970-01-01T00:00:02.000000Z', NULL),
+                    ('1970-01-01T00:00:03.000000Z', ARRAY[]),
                     ('1970-01-02T00:00:00.000000Z', ARRAY[4.0, 5.0])
                     """);
             execute("ALTER TABLE tango CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
@@ -5492,6 +5776,7 @@ public class ArrayTest extends AbstractCairoTest {
                             3\t1.0
                             1\t9.0
                             null\tnull
+                            0\tnull
                             2\t4.0
                             """);
 

@@ -25,23 +25,19 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
-import io.questdb.griffin.SqlCodeGenerator;
-import io.questdb.griffin.SqlCompiler;
-import io.questdb.griffin.SqlException;
-import io.questdb.griffin.model.ExecutionModel;
-import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.codegen.SqlCodeGenerator;
+import io.questdb.std.Chars;
 import io.questdb.std.Misc;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.engine.groupby.SampleByTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
-import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.List;
 
-import static io.questdb.griffin.SqlOptimiser.aliasAppearsInFuncArgs;
 import static org.junit.Assert.*;
 
 public class SqlOptimiserTest extends AbstractSqlParserTest {
@@ -89,20 +85,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int );");
             final String query = "select x1, sum(x1) from (select x x1 from y)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by x1, sum(x1) sum from (select-choose [x x1] x x1 from (select [x] from y))", model.toString0());
-            ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
-            assert aliasAppearsInFuncArgs(model, "x1", sqlNodeStack);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [x1, sum]
+                              Aggregate
+                                keys: [x1]
+                                values: [sum(x1) AS sum]
+                                Project
+                                  columns: [x AS x1]
+                                  Scan
+                                    table: y
+                                    columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
                             GroupBy vectorized: true workers: 1
-                              keys: [x1]
-                              values: [sum(x1)]
-                                SelectedRecord
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: y
+                              keys: [x]
+                              values: [sum(x)]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: y
                             """);
         });
     }
@@ -112,23 +117,31 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int );");
             final String query = "select concat(lpad(x1::string, 5)), x1, sum(x1) from (select x x1 from y)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals(
-                    "select-group-by concat(lpad(x1::string, 5)) concat, x1, sum(x1) sum from (select-choose [x x1] x x1 from (select [x] from y))",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [concat, x1, sum]
+                              Aggregate
+                                keys: [concat(lpad(cast(x1, STRING), 5)) AS concat, x1]
+                                values: [sum(x1) AS sum]
+                                Project
+                                  columns: [x AS x1]
+                                  Scan
+                                    table: y
+                                    columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
                             Async Group By workers: 1
                               keys: [concat,x1]
-                              keyFunctions: [concat([lpad(x1::string,5)])]
-                              values: [sum(x1)]
+                              keyFunctions: [concat([lpad(x::string,5)])]
+                              values: [sum(x)]
                               filter: null
-                                SelectedRecord
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: y
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: y
                             """);
         });
     }
@@ -138,22 +151,31 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int );");
             final String query = "select concat(lpad(x1::string, 5)), x1 from (select x x1 from y) group by x1";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-virtual concat(lpad(x1::string, 5)) concat, x1 from (select-group-by [x1] x1 from (select-choose [x x1] x x1 from (select [x] from y)))", model.toString0());
-            ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
-            assert aliasAppearsInFuncArgs(model, "x1", sqlNodeStack);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [concat(lpad(cast(x1, STRING), 5)) AS concat, x1]
+                              Aggregate
+                                keys: [x1]
+                                values: []
+                                Project
+                                  columns: [x AS x1]
+                                  Scan
+                                    table: y
+                                    columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
                             VirtualRecord
                               functions: [concat([lpad(x1::string,5)]),x1]
                                 GroupBy vectorized: true workers: 1
-                                  keys: [x1]
+                                  keys: [x]
                                   values: [count(*)]
-                                    SelectedRecord
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: y
                             """);
         });
     }
@@ -164,20 +186,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int );");
             final String query = "select x1, sum(x1), max(X1) from (select x X1 from y)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by x1, sum(x1) sum, max(x1) max from (select-choose [x X1] x X1 from (select [x] from y))", model.toString0());
-            ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
-            assert aliasAppearsInFuncArgs(model, "x1", sqlNodeStack);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [x1, sum, max]
+                              Aggregate
+                                keys: [X1 AS x1]
+                                values: [sum(X1) AS sum, max(X1) AS max]
+                                Project
+                                  columns: [x AS X1]
+                                  Scan
+                                    table: y
+                                    columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
                             GroupBy vectorized: true workers: 1
-                              keys: [X1]
-                              values: [sum(X1),max(X1)]
-                                SelectedRecord
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: y
+                              keys: [x]
+                              values: [sum(x),max(x)]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: y
                             """);
         });
     }
@@ -188,21 +219,30 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int );");
             final String query = "select sum(x1) from (select x x1 from y)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by sum(x1) sum from (select-choose [x x1] x x1 from (select [x] from y))", model.toString0());
-            ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
-            assert aliasAppearsInFuncArgs(model, "x1", sqlNodeStack);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [sum]
+                              Aggregate
+                                keys: []
+                                values: [sum(x1) AS sum]
+                                Project
+                                  columns: [x AS x1]
+                                  Scan
+                                    table: y
+                                    columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
-                              values: [sum(x1)]
+                              values: [sum(x)]
                               filter: null
-                                SelectedRecord
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: y
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: y
                             """);
         });
     }
@@ -213,10 +253,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int );");
             final String query = "select x1 from (select x x1 from y)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose x1 from (select-choose [x x1] x x1 from (select [x] from y))", model.toString0());
-            ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
-            assert !aliasAppearsInFuncArgs(model, "x1", sqlNodeStack);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [x AS x1]
+                              Scan
+                                table: y
+                                columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -233,13 +278,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(ts) as ts1 from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts1]
+                              Aggregate
+                                keys: []
+                                values: [first(ts) AS ts1]
+                                Limit
+                                  lo: 1
+                                  Scan
+                                    table: y
+                                    columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: first(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
@@ -252,13 +310,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select LAST(ts) as ts1 from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) order by ts1 desc limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts1]
+                              Aggregate
+                                keys: []
+                                values: [last(ts) AS ts1]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Scan
+                                      table: y
+                                      columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: last(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
@@ -271,13 +344,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MAX(ts) as ts1 from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) order by ts1 desc limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts1]
+                              Aggregate
+                                keys: []
+                                values: [max(ts) AS ts1]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Scan
+                                      table: y
+                                      columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: max(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
@@ -290,13 +378,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MIN(ts) as ts1 from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts1]
+                              Aggregate
+                                keys: []
+                                values: [min(ts) AS ts1]
+                                Limit
+                                  lo: 1
+                                  Scan
+                                    table: y
+                                    columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: min(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
@@ -440,16 +541,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         Window
                           functions: [rank() over (partition by [hostname])]
                             VirtualRecord
-                              functions: [hostname,ts,memoize(usage_system),usage_system1+10]
-                                SelectedRecord
-                                    Filter filter: t2.ts<t1.ts
-                                        Cross Join
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: cpu_ts
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: cpu_ts
+                              functions: [memoize(t2.usage_system),t1.usage_system+10,t1.hostname,t1.ts]
+                                Filter filter: t2.ts<t1.ts
+                                    Cross Join
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: cpu_ts
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: cpu_ts
                         """);
         assertQuery(q3)
                 .noLeakCheck()
@@ -463,17 +563,1426 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testFilterOnComputedOutputReadsNoColumnOfItsName() throws Exception {
+        // A filter on an output the SELECT computes filters the computed value, so the scan reads what the expression
+        // of the output reads, and not the column of the table named like the output.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a INT, b INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x VALUES (0, 'k1', 1, 20), (0, 'k2', 3, 0), (3_600_000_000, 'k1', 2, 10)");
+
+            final String groupByQuery = "SELECT * FROM (SELECT k, count() b FROM x GROUP BY k) WHERE b > 1";
+            assertQuery(groupByQuery)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [k, b]
+                              Filter
+                                predicate: b > 1
+                                Aggregate
+                                  keys: [k]
+                                  values: [count() AS b]
+                                  Scan
+                                    table: x
+                                    columns: [k]
+                            """);
+            assertQuery(groupByQuery)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tb
+                            k1\t2
+                            """);
+
+            final String sampleByQuery = "SELECT * FROM (SELECT ts, sum(a) b FROM x SAMPLE BY 1h) WHERE b > 3";
+            assertQuery(sampleByQuery)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts, b]
+                              Sort
+                                keys: [ts]
+                                Project
+                                  columns: [ts, b]
+                                  Filter
+                                    predicate: b > 3
+                                    Aggregate
+                                      keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
+                                      values: [sum(a) AS b]
+                                      Scan
+                                        table: x
+                                        columns: [ts, a]
+                            """);
+            assertQuery(sampleByQuery)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tb
+                            1970-01-01T00:00:00.000000Z\t4
+                            """);
+
+            final String virtualQuery = "SELECT * FROM (SELECT k, a * 10 b FROM x) WHERE b > 25";
+            assertQuery(virtualQuery)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [k, b]
+                              Filter
+                                predicate: b > 25
+                                Project
+                                  columns: [k, a * 10 AS b]
+                                  Scan
+                                    table: x
+                                    columns: [k, a]
+                            """);
+            assertQuery(virtualQuery)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tb
+                            k2\t30
+                            """);
+        });
+    }
+
+    @Test
+    public void testFilterOnJoinOutputReadsNoColumnOfOtherTable() throws Exception {
+        // A filter cannot move below LATEST ON over a join, so it stays with the SELECT above it and filters an output
+        // of that SELECT: a is the output that reads a of t2. The scans read that column, and not the column a of t1,
+        // which no output reads.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (ts TIMESTAMP, k SYMBOL, a INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t2 (k SYMBOL, a INT)");
+            // the latest row of k1 has a = 20 in t1 and a = 1 in t2, that of k2 a = 30 in t1 and a = 2 in t2
+            execute("INSERT INTO t1 VALUES (0, 'k1', 10), (3_600_000_000, 'k1', 20), (0, 'k2', 30)");
+            execute("INSERT INTO t2 VALUES ('k1', 1), ('k2', 2)");
+
+            final String latestQuery = "SELECT * FROM (SELECT t1.ts, t1.k, t2.a FROM t1 JOIN t2 ON (k) LATEST ON ts PARTITION BY k) WHERE a = 1";
+            assertQuery(latestQuery)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [t1.ts, t1.k, t2.a]
+                              Join
+                                Master t1
+                                  LatestBy
+                                    keys: [t1.k]
+                                    timestamp: t1.ts
+                                    Scan
+                                      table: t1
+                                      columns: [ts, k]
+                                INNER t2
+                                  keys: [t2.k = t1.k]
+                                  Filter
+                                    predicate: t2.a = 1
+                                    Scan
+                                      table: t2
+                                      columns: [k, a]
+                            """);
+            // The light INNER hash join hashes the input it finds smaller, and so keeps the order of neither: the query has
+            // no designated timestamp.
+            assertQuery(latestQuery)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tk\ta
+                            1970-01-01T01:00:00.000000Z\tk1\t1
+                            """);
+
+            // a = 2 drops the rows that the LEFT JOIN NULL-extends, so it runs as an INNER JOIN
+            final String leftQuery = "SELECT * FROM (SELECT t1.ts, t1.k, t2.a FROM t1 LEFT JOIN t2 ON (k) LATEST ON ts PARTITION BY k) WHERE a = 2";
+            assertQuery(leftQuery)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [t1.ts, t1.k, t2.a]
+                              Join
+                                Master t1
+                                  LatestBy
+                                    keys: [t1.k]
+                                    timestamp: t1.ts
+                                    Scan
+                                      table: t1
+                                      columns: [ts, k]
+                                INNER t2
+                                  keys: [t2.k = t1.k]
+                                  Filter
+                                    predicate: t2.a = 2
+                                    Scan
+                                      table: t2
+                                      columns: [k, a]
+                            """);
+            assertQuery(leftQuery)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tk\ta
+                            1970-01-01T00:00:00.000000Z\tk2\t2
+                            """);
+
+            final String cteQuery = "WITH l AS (SELECT t1.ts, t1.k, t2.a FROM t1 JOIN t2 ON (k) LATEST ON ts PARTITION BY k) SELECT k, a FROM l WHERE a = 1";
+            assertQuery(cteQuery)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [t1.k, t2.a]
+                              Join
+                                Master t1
+                                  LatestBy
+                                    keys: [t1.k]
+                                    timestamp: #0
+                                    Scan
+                                      table: t1
+                                      columns: [k]
+                                INNER t2
+                                  keys: [t2.k = t1.k]
+                                  Filter
+                                    predicate: t2.a = 1
+                                    Scan
+                                      table: t2
+                                      columns: [k, a]
+                            """);
+            assertQuery(cteQuery)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            k\ta
+                            k1\t1
+                            """);
+
+            // The output of the first table: the scans read a of t1, which the output reads, and not a of t2.
+            final String firstTableQuery = "SELECT * FROM (SELECT t1.ts, t1.k, t1.a FROM t1 JOIN t2 ON (k) LATEST ON ts PARTITION BY k) WHERE a = 20";
+            assertQuery(firstTableQuery)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [t1.ts, t1.k, t1.a]
+                              Join
+                                Master t1
+                                  Filter
+                                    predicate: t1.a = 20
+                                    LatestBy
+                                      keys: [t1.k]
+                                      timestamp: t1.ts
+                                      Scan
+                                        table: t1
+                                        columns: [ts, k, a]
+                                INNER t2
+                                  keys: [t2.k = t1.k]
+                                  Scan
+                                    table: t2
+                                    columns: [k]
+                            """);
+            assertQuery(firstTableQuery)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tk\ta
+                            1970-01-01T01:00:00.000000Z\tk1\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testFilterOnOutputThatReadsNoColumnKeepsSampleByFill() throws Exception {
+        // A SAMPLE BY with FILL fills its empty buckets with the fill values of the aggregates the query keeps of it. A
+        // filter on an output that reads no column of the SAMPLE BY leaves it every column, so it still returns the
+        // buckets it fills. Given only the one column its rows need, it would keep no aggregate and fill no bucket.
+        // The new planner keeps no aggregate of the SAMPLE BY, and its fill still returns every bucket.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            // rows in three of the six hourly buckets from the first one on
+            execute("INSERT INTO x VALUES ('2024-01-01T00:10:00.000000Z', 'k1', 1), ('2024-01-01T03:10:00.000000Z', 'k2', 2), ('2024-01-01T05:10:00.000000Z', 'k1', 3)");
+            final String sampleBy = "SELECT ts, sum(a) s, max(a) m FROM x SAMPLE BY 1h FILL(NULL, 0) ALIGN TO FIRST OBSERVATION";
+            execute("CREATE VIEW v AS (SELECT 'src' label, ts, s, m FROM (" + sampleBy + "))");
+            drainWalAndViewQueues();
+
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (" + sampleBy + ")) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Fill
+                                    values: []
+                                    SampleBy
+                                      period: 1h
+                                      keys: [ts]
+                                      values: []
+                                      Scan
+                                        table: x
+                                        columns: [ts]
+                            """);
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (" + sampleBy + ")) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n6\n");
+            // a filter on the count of the buckets
+            assertQuery("SELECT * FROM (SELECT count() n FROM (" + sampleBy + ")) WHERE n > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("n\n6\n");
+            // a key of the SAMPLE BY, which fills the buckets of each key
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (SELECT ts, k, sum(a) s, max(a) m FROM x SAMPLE BY 1h FILL(NULL, 0) ALIGN TO FIRST OBSERVATION)) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n12\n");
+            // LINEAR fills the buckets of a calendar-aligned SAMPLE BY too
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (SELECT ts, sum(a) s, max(a) m FROM x SAMPLE BY 1h FILL(LINEAR, 0))) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n6\n");
+            // the SAMPLE BY on a side of a join
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (SELECT * FROM (" + sampleBy + ") s CROSS JOIN long_sequence(2) l)) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n12\n");
+            // the SAMPLE BY on the right side of a join, and in a later branch of a set operation, which the sub-query
+            // reaches through a model other than the one it reads first
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (SELECT s.ts, s.s FROM long_sequence(2) l CROSS JOIN (" + sampleBy + ") s)) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n12\n");
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (SELECT ts, a FROM x UNION ALL SELECT ts, s FROM (" + sampleBy + "))) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n9\n");
+            // a read of a view that labels the buckets
+            assertQuery("SELECT label FROM v WHERE label = 'src'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("label\nsrc\nsrc\nsrc\nsrc\nsrc\nsrc\n");
+        });
+    }
+
+    @Test
+    public void testFilterOnOutputThatReadsNoColumnOfSetOperation() throws Exception {
+        // A branch of a set operation keeps the columns at the positions the first branch keeps. A filter on an output
+        // that reads no column of the set operation gives the first branch the narrowest column, i, whose counterpart
+        // a2 reads a1 of its own SELECT, so every branch keeps the column at the position of a1 too, in the order of
+        // the SELECT, which computes a1 ahead of a2.
+        // The new planner counts the rows of each branch without reading a column of it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE w (l LONG, i INT)");
+            execute("INSERT INTO w VALUES (1, 2)");
+            final String union = "SELECT l, i FROM w UNION ALL SELECT i + 1 AS a1, a1 + 1 AS a2 FROM w";
+            execute("CREATE VIEW labelled AS (SELECT 'all' src, l FROM (" + union + "))");
+            drainWalAndViewQueues();
+
+            final String query = "SELECT count() FROM (SELECT 'c' AS label FROM (" + union + ")) WHERE label = 'c'";
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: label = 'c'
+                                Project
+                                  columns: ['c' AS label]
+                                  Union All
+                                    Project
+                                      columns: []
+                                      Scan
+                                        table: w
+                                        columns: []
+                                    Project
+                                      columns: []
+                                      Scan
+                                        table: w
+                                        columns: []
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n2\n");
+            // the set operation under a SELECT of its outputs
+            assertQuery("SELECT count() FROM (SELECT 'c' AS label FROM (SELECT * FROM (" + union + "))) WHERE label = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n2\n");
+            assertQuery("SELECT count() FROM (SELECT 'c' AS label FROM (SELECT l, i FROM (" + union + "))) WHERE label = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n2\n");
+            // reads of a view that labels the rows of the set operation
+            assertQuery("SELECT count() FROM labelled WHERE src = 'all'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n2\n");
+            assertQuery("SELECT src FROM labelled WHERE src = 'all'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("src\nall\nall\n");
+            // a read that names the outputs, in either order
+            assertQuery("SELECT i FROM (" + union + ")")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("i\n2\n4\n");
+            assertQuery("SELECT i, l FROM (" + union + ")")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("i\tl\n2\t1\n4\t3\n");
+        });
+    }
+
+    @Test
+    public void testFilterOnOutputThatReadsNoColumnScansJoinColumnByItsTable() throws Exception {
+        // The column a sub-query over a join keeps for its rows has the type the table of the join that holds it gives
+        // it, and only the first table of the join holds the designated timestamp. A filter on a constant output named
+        // like a column of the sub-query once made the scan read that column, an INT here, so a VARCHAR column of the
+        // joined table would make the query slower than it was.
+        // The new planner counts the rows of the join without reading a column of it: the scans read the join keys
+        // alone.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE jx (ts TIMESTAMP, k SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO jx VALUES ('2024-01-01T00:00:00.000000Z', 'k1'), ('2024-01-02T00:00:00.000000Z', 'k2')");
+            execute("CREATE TABLE jy (k SYMBOL, v VARCHAR, ts VARCHAR, j INT)");
+            execute("INSERT INTO jy VALUES ('k1', 'v1', 't1', 1), ('k1', 'v2', 't2', 2), ('k2', 'v3', 't3', 3)");
+            // the INT of the joined table rather than the VARCHAR before it
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' j FROM (SELECT jy.v, jy.j FROM jx JOIN jy ON (k))) WHERE j = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: j = 'c'
+                                Project
+                                  columns: ['c' AS j]
+                                  Project
+                                    columns: []
+                                    Join
+                                      Master jx
+                                        Scan
+                                          table: jx
+                                          columns: [k]
+                                      INNER jy
+                                        keys: [jy.k = jx.k]
+                                        Scan
+                                          table: jy
+                                          columns: [k]
+                            """,
+                    3
+            );
+            // a VARCHAR of the joined table named like the designated timestamp of the first one is not that timestamp
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' j FROM (SELECT jy.ts, jy.j FROM jx JOIN jy ON (k))) WHERE j = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: j = 'c'
+                                Project
+                                  columns: ['c' AS j]
+                                  Project
+                                    columns: []
+                                    Join
+                                      Master jx
+                                        Scan
+                                          table: jx
+                                          columns: [k]
+                                      INNER jy
+                                        keys: [jy.k = jx.k]
+                                        Scan
+                                          table: jy
+                                          columns: [k]
+                            """,
+                    3
+            );
+            // the designated timestamp of the first table, which the SELECT renames
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' j FROM (SELECT jy.ts, jy.j, jx.ts ts1 FROM jx JOIN jy ON (k))) WHERE j = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: j = 'c'
+                                Project
+                                  columns: ['c' AS j]
+                                  Project
+                                    columns: []
+                                    Join
+                                      Master jx
+                                        Scan
+                                          table: jx
+                                          columns: [k]
+                                      INNER jy
+                                        keys: [jy.k = jx.k]
+                                        Scan
+                                          table: jy
+                                          columns: [k]
+                            """,
+                    3
+            );
+        });
+    }
+
+    @Test
+    public void testFilterOnOutputThatReadsNoColumnScansNarrowestColumn() throws Exception {
+        // The column a sub-query keeps for its rows is the narrowest one it takes as is, not the first: the scan reads
+        // every value of it, and an array or VARCHAR value can cost many times what a LONG does, most of all in a
+        // parquet partition. A filter on a constant output named like a column of the sub-query once made the scan read
+        // that column, a LONG here, so the first column, an array, would make the query slower than it was.
+        // The new planner counts the rows of the scan without reading a column of it, so the scan reads none.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE w (arr DOUBLE[], v VARCHAR, s STRING, bin BINARY, l256 LONG256, u UUID, l LONG, k SYMBOL, i INT, bo BOOLEAN, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO w VALUES
+                    (ARRAY[1.0, 2.0], 'v1', 's1', NULL, NULL, NULL, 1, 'k1', 1, true, '2024-01-01T00:00:00.000000Z'),
+                    (ARRAY[3.0], 'v2', 's2', NULL, NULL, NULL, 2, 'k2', 2, false, '2024-01-02T00:00:00.000000Z'),
+                    (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, '2024-01-03T00:00:00.000000Z')
+                    """);
+            // INT is narrower than LONG, and an array or a VARCHAR comes last
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, v, l, i FROM w)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
+                    3
+            );
+            // the output is named like the LONG, which the scan reads rather than the VARCHAR before it
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' l FROM (SELECT v, l, l256 FROM w)) WHERE l = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: l = 'c'
+                                Project
+                                  columns: ['c' AS l]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
+                    3
+            );
+            // the first of the columns that are as narrow: SYMBOL and INT take four bytes each
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT l256, k, i FROM w)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
+                    3
+            );
+            // when every column varies in size, a VARCHAR before a STRING, a BINARY and an array
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, bin, s, v FROM w)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
+                    3
+            );
+            // a STRING before a BINARY and an array
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, bin, s FROM w)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
+                    3
+            );
+            // a BINARY before an array
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, bin FROM w)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
+                    3
+            );
+            // the output is named like the VARCHAR, which the scan reads rather than the array before it
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' v FROM (SELECT arr, v FROM w)) WHERE v = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: v = 'c'
+                                Project
+                                  columns: ['c' AS v]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
+                    3
+            );
+            // the expression of the VARCHAR, rather than that of the array before it
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT array_sum(arr) a2, length(v) b FROM w)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
+                    3
+            );
+            // the designated timestamp when the sub-query selects it, even over a narrower column
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT bo, ts FROM w)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
+                    3
+            );
+            // the type of a column the sub-query takes from a sub-query of its own
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, u, l FROM (SELECT arr, v, u, l FROM w))) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
+                    3
+            );
+            // a column of a type the optimiser has not resolved, which a sub-query under a LIMIT computes, comes after
+            // one of a resolved type
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT x2, l FROM (SELECT i * 2 x2, l FROM w LIMIT 10))) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Limit
+                                    lo: 10
+                                    Scan
+                                      table: w
+                                      columns: []
+                            """,
+                    3
+            );
+            // swapped aliases across a SELECT_MODEL_NONE wrapper must not double-map column types:
+            // outer "wide" maps to inner "narrow" (BYTE), which is narrower than outer "narrow" (VARCHAR)
+            execute("CREATE TABLE swap_t (wide VARCHAR, narrow BYTE)");
+            execute("INSERT INTO swap_t VALUES ('hello', 1)");
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT wide, narrow FROM (SELECT narrow AS wide, wide AS narrow FROM swap_t))) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: swap_t
+                                    columns: []
+                            """,
+                    1
+            );
+        });
+    }
+
+    @Test
+    public void testFilterOnOutputThatReadsNoColumnScansNarrowestComputedColumn() throws Exception {
+        // A sub-query that takes no column as is keeps the column it computes from the fewest bytes of each row, rather
+        // than every column. A filter on a constant output named like a column of the sub-query once made it compute
+        // that column alone, a sum() of a LONG here, so computing every column, a max() of a VARCHAR included, would
+        // make the query slower than it was.
+        // The new planner computes no column of the sub-query, and counts the rows of the scan without reading a
+        // column of it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE w (v VARCHAR, l LONG, i INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO w VALUES
+                    ('v1', 1, 1, 'k1', '2024-01-01T00:00:00.000000Z'),
+                    ('v2', 2, 2, 'k2', '2024-01-02T00:00:00.000000Z'),
+                    (NULL, NULL, NULL, NULL, '2024-01-03T00:00:00.000000Z')
+                    """);
+            // the expression of the INT, rather than those of the VARCHAR and the LONG
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT concat(v, 'z') v2, l + 1 b, i * 2 i2 FROM w)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: w
+                                    columns: []
+                            """,
+                    3
+            );
+            // the aggregate of the LONG, rather than the max() of the VARCHAR
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' s FROM (SELECT max(v) m, sum(l) s FROM w)) WHERE s = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: s = 'c'
+                                Project
+                                  columns: ['c' AS s]
+                                  Aggregate
+                                    keys: []
+                                    values: []
+                                    Scan
+                                      table: w
+                                      columns: []
+                            """,
+                    1
+            );
+            // the sum() of the LONG, rather than the count_distinct() of the narrower INT, which hashes every value
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' s FROM (SELECT count_distinct(i) cd, sum(l) s FROM w)) WHERE s = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: s = 'c'
+                                Project
+                                  columns: ['c' AS s]
+                                  Aggregate
+                                    keys: []
+                                    values: []
+                                    Scan
+                                      table: w
+                                      columns: []
+                            """,
+                    1
+            );
+            // over a sub-query, which count() would leave every column, the aggregate that names a column
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' m FROM (SELECT count() n, max(v) m FROM (SELECT * FROM w))) WHERE m = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: m = 'c'
+                                Project
+                                  columns: ['c' AS m]
+                                  Aggregate
+                                    keys: []
+                                    values: []
+                                    Scan
+                                      table: w
+                                      columns: []
+                            """,
+                    1
+            );
+            // count() reads no column of the table, which gives its rows with no column
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' m FROM (SELECT max(v) m, count() n FROM w)) WHERE m = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: m = 'c'
+                                Project
+                                  columns: ['c' AS m]
+                                  Aggregate
+                                    keys: []
+                                    values: []
+                                    Scan
+                                      table: w
+                                      columns: []
+                            """,
+                    1
+            );
+            // the key, which every read computes, of a SAMPLE BY whose FILL fills no bucket, and no aggregate
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' s FROM (SELECT ts, sum(l) s, max(v) m FROM w SAMPLE BY 1d)) WHERE s = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: s = 'c'
+                                Project
+                                  columns: ['c' AS s]
+                                  Aggregate
+                                    keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                    values: []
+                                    Scan
+                                      table: w
+                                      columns: [ts]
+                            """,
+                    3
+            );
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' s FROM (SELECT ts, sum(l) s, max(v) m FROM w SAMPLE BY 1d FILL(NONE))) WHERE s = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: s = 'c'
+                                Project
+                                  columns: ['c' AS s]
+                                  Aggregate
+                                    keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
+                                    values: []
+                                    Scan
+                                      table: w
+                                      columns: [ts]
+                            """,
+                    3
+            );
+        });
+    }
+
+    @Test
+    public void testFilterOnOutputThatReadsNoColumnScansOneColumn() throws Exception {
+        // A filter on an output the SELECT computes from no column, such as a constant, stays with that SELECT, which
+        // then gives the sub-query under it no column. The sub-query still has to produce its rows, which one of its
+        // columns does: the designated timestamp when it selects it, or else the narrowest column it takes as is, see
+        // testFilterOnOutputThatReadsNoColumnScansNarrowestColumn(). The scan reads that column alone, and not every
+        // column of the table.
+        // The new planner counts the rows of the scan without reading a column of it, so the scan reads none.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a INT, b DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x VALUES (0, 'k1', 1, 1.5), (3_600_000_000, 'k1', 2, 2.5), (0, 'k2', 3, 3.5)");
+            // the designated timestamp comes last
+            execute("CREATE TABLE y (k SYMBOL, a INT, b DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO y VALUES ('k1', 1, 1.5, 0), ('k2', 2, 2.5, 0)");
+            // no designated timestamp
+            execute("CREATE TABLE z (k SYMBOL, a INT, b DOUBLE)");
+            execute("INSERT INTO z VALUES ('k1', 1, 1.5), ('k2', 2, 2.5)");
+            execute("CREATE VIEW o1 AS (SELECT k, 'c' b FROM (SELECT * FROM x))");
+
+            // the output b shadows b of x, which no output reads
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT k, 'c' b FROM (SELECT * FROM x)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
+                    3
+            );
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT * FROM x)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
+                    3
+            );
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT k, 'c' zz FROM (SELECT * FROM x)) WHERE zz = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: zz = 'c'
+                                Project
+                                  columns: ['c' AS zz]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
+                    3
+            );
+            // a filter that cannot match leaves no row to count
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT k, 'c' b FROM (SELECT * FROM x)) WHERE b = 'd'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'd'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
+                    0
+            );
+            // an aggregate that groups no keys computes its value from no column
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT count() b FROM (SELECT * FROM x)) WHERE b > 1",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b > 1
+                                Aggregate
+                                  keys: []
+                                  values: [count() AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
+                    1
+            );
+            assertOneColumnScan(
+                    "SELECT count() FROM o1 WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    view: o1
+                                    columns: []
+                            """,
+                    3
+            );
+            assertOneColumnScan(
+                    "WITH s AS (SELECT * FROM x) SELECT count() FROM (SELECT k, 'c' b FROM s) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
+                    3
+            );
+            // the designated timestamp, wherever the SELECT under the filtered one selects it
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT k, 'c' b FROM (SELECT * FROM y)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: y
+                                    columns: []
+                            """,
+                    2
+            );
+            // the narrowest column the SELECT takes as is, the first of k and a, when it does not select the designated
+            // timestamp
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT a * 2 a2, k, a FROM y)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: y
+                                    columns: []
+                            """,
+                    2
+            );
+            // the keys of a GROUP BY, whose rows are its groups
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT k, sum(a) s FROM x GROUP BY k)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Aggregate
+                                    keys: [k]
+                                    values: []
+                                    Scan
+                                      table: x
+                                      columns: [k]
+                            """,
+                    2
+            );
+            // the latest row of each key, which LATEST ON reads the key for
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT * FROM x LATEST ON ts PARTITION BY k)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  LatestBy
+                                    keys: [k]
+                                    timestamp: #0
+                                    Scan
+                                      table: x
+                                      columns: [k]
+                            """,
+                    2
+            );
+            // a window function no output needs
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT ts, k, row_number() OVER (PARTITION BY k ORDER BY ts) rn FROM x)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
+                    3
+            );
+            // every branch of the set operation scans the column at the same position
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT ts, k FROM x UNION ALL SELECT ts, k FROM y)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Union All
+                                    Project
+                                      columns: []
+                                      Scan
+                                        table: x
+                                        columns: []
+                                    Project
+                                      columns: []
+                                      Scan
+                                        table: y
+                                        columns: []
+                            """,
+                    5
+            );
+            // a value the statement declares
+            assertOneColumnScan(
+                    "DECLARE @z := 'c' SELECT count() FROM (SELECT k, @z b FROM (SELECT * FROM x)) WHERE b = @z",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
+                    3
+            );
+            // the designated timestamp a SELECT over a join takes from a table of the join
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT y.k, x.ts FROM x JOIN y ON (k))) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Project
+                                    columns: []
+                                    Join
+                                      Master x
+                                        Scan
+                                          table: x
+                                          columns: [k]
+                                      INNER y
+                                        keys: [y.k = x.k]
+                                        Scan
+                                          table: y
+                                          columns: [k]
+                            """,
+                    3
+            );
+            // the narrowest column the SELECT takes as is, the first of k and a, when the table has no designated
+            // timestamp
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT * FROM z)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: z
+                                    columns: []
+                            """,
+                    2
+            );
+            // The table itself gives its rows with no column, and a SELECT that computes every column it selects keeps
+            // the one it computes from the fewest bytes, see testFilterOnOutputThatReadsNoColumnScansNarrowestComputedColumn().
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM x) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
+                    3
+            );
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT a * 2 a2, b + 1 b1 FROM x)) WHERE b = 'c'",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Filter
+                                predicate: b = 'c'
+                                Project
+                                  columns: ['c' AS b]
+                                  Scan
+                                    table: x
+                                    columns: []
+                            """,
+                    3
+            );
+            // A filter that names no column stays with a model that only passes the rows of the sub-query on, and
+            // reads no output of a SELECT: it leaves the sub-query as a read without the filter does.
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT * FROM x) WHERE 1 = 1",
+                    """
+                            Aggregate
+                              keys: []
+                              values: [count() AS count]
+                              Scan
+                                table: x
+                                columns: []
+                            """,
+                    3
+            );
+        });
+    }
+
+    @Test
+    public void testFilterOnRenamedColumnAboveLatestOn() throws Exception {
+        // A filter cannot move below LATEST ON, so it stays with the SELECT above it and filters the output of that
+        // SELECT: a is the output that reads b. The scan reads b for it, and not the column a, which no output reads.
+        assertMemoryLeak(() -> {
+            for (String index : new String[]{"", ", INDEX(k)"}) {
+                execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a INT, b INT)" + index + " TIMESTAMP(ts) PARTITION BY DAY");
+                // the latest row of k1 has a = 2 and b = 1, that of k2 a = 1 and b = 2
+                execute("INSERT INTO x VALUES (0, 'k1', 1, 2), (3_600_000_000, 'k1', 2, 1), (0, 'k2', 2, 1), (3_600_000_000, 'k2', 1, 2)");
+
+                final String query = "SELECT * FROM (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k) WHERE a = 1";
+                assertQuery(query)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [ts, k, b AS a]
+                                  Filter
+                                    predicate: b = 1
+                                    LatestBy
+                                      keys: [k]
+                                      timestamp: ts
+                                      Scan
+                                        table: x
+                                        columns: [ts, k, b]
+                                """);
+                assertQuery(query)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tk\ta
+                                1970-01-01T01:00:00.000000Z\tk1\t1
+                                """);
+
+                final String subQueryQuery = "SELECT * FROM (SELECT ts, k, b AS a FROM (SELECT ts, k, a, b FROM x) s LATEST ON ts PARTITION BY k) WHERE a = 1";
+                assertQuery(subQueryQuery)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [ts, k, b AS a]
+                                  Filter
+                                    predicate: b = 1
+                                    LatestBy
+                                      keys: [k]
+                                      timestamp: ts
+                                      Project
+                                        columns: [ts, k, b]
+                                        Scan
+                                          table: x
+                                          columns: [ts, k, b]
+                                """);
+                // LATEST ON over a sub-query keeps no designated timestamp
+                assertQuery(subQueryQuery)
+                        .noLeakCheck()
+                        .returns("""
+                                ts\tk\ta
+                                1970-01-01T01:00:00.000000Z\tk1\t1
+                                """);
+
+                // The filter also names k, the output the SELECT takes from the column of the same name: the scan reads
+                // k for that output.
+                final String keyQuery = "SELECT * FROM (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k) WHERE a = 1 OR k = 'k2' ORDER BY k";
+                assertQuery(keyQuery)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [ts, k, a]
+                                  Sort
+                                    keys: [k]
+                                    Project
+                                      columns: [ts, k, b AS a]
+                                      Filter
+                                        predicate: or(b = 1, k = 'k2')
+                                        LatestBy
+                                          keys: [k]
+                                          timestamp: ts
+                                          Scan
+                                            table: x
+                                            columns: [ts, k, b]
+                                """);
+                assertQuery(keyQuery)
+                        .noLeakCheck()
+                        .returns("""
+                                ts\tk\ta
+                                1970-01-01T01:00:00.000000Z\tk1\t1
+                                1970-01-01T01:00:00.000000Z\tk2\t2
+                                """);
+
+                // A filter that a LIMIT keeps out of the SELECT stays with the model above it, which does not project:
+                // the filter names the columns of the SELECT, which takes a, the first, from b of its own model.
+                final String limitQuery = "SELECT * FROM (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k LIMIT 10) l WHERE a = 1";
+                assertQuery(limitQuery)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [ts, k, a]
+                                  Filter
+                                    predicate: a = 1
+                                    Limit
+                                      lo: 10
+                                      Project
+                                        columns: [ts, k, b AS a]
+                                        LatestBy
+                                          keys: [k]
+                                          timestamp: ts
+                                          Scan
+                                            table: x
+                                            columns: [ts, k, b]
+                                """);
+                assertQuery(limitQuery)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tk\ta
+                                1970-01-01T01:00:00.000000Z\tk1\t1
+                                """);
+
+                // The same for an output the SELECT computes: a reads b, and the scan reads no column a.
+                final String computedQuery = "SELECT * FROM (SELECT ts, k, b + 0 AS a FROM x LATEST ON ts PARTITION BY k) WHERE a = 1";
+                assertQuery(computedQuery)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [ts, k, a]
+                                  Filter
+                                    predicate: a = 1
+                                    Project
+                                      columns: [ts, k, b + 0 AS a]
+                                      LatestBy
+                                        keys: [k]
+                                        timestamp: ts
+                                        Scan
+                                          table: x
+                                          columns: [ts, k, b]
+                                """);
+                assertQuery(computedQuery)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tk\ta
+                                1970-01-01T01:00:00.000000Z\tk1\t1
+                                """);
+
+                // the output a reads b and the output b reads a: the filter reads the output a, so only k1 passes
+                assertQuery("SELECT * FROM (SELECT ts, k, b AS a, a AS b FROM x LATEST ON ts PARTITION BY k) WHERE a = 1")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tk\ta\tb
+                                1970-01-01T01:00:00.000000Z\tk1\t1\t2
+                                """);
+                final String cteQuery = "WITH l AS (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k) SELECT k, a FROM l WHERE a = 2";
+                assertQuery(cteQuery)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Project
+                                  columns: [k, b AS a]
+                                  Filter
+                                    predicate: b = 2
+                                    LatestBy
+                                      keys: [k]
+                                      timestamp: #0
+                                      Scan
+                                        table: x
+                                        columns: [k, b]
+                                """);
+                assertQuery(cteQuery)
+                        .noLeakCheck()
+                        .returns("""
+                                k\ta
+                                k2\t2
+                                """);
+                execute("DROP TABLE x");
+            }
+        });
+    }
+
+    @Test
     public void testFirstAggregateFunctionOnDesignatedTimestampColumn() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(ts) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-choose ts FIRST from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [FIRST]
+                              Aggregate
+                                keys: []
+                                values: [first(ts) AS FIRST]
+                                Limit
+                                  lo: 1
+                                  Scan
+                                    table: y
+                                    columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: first(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
@@ -486,8 +1995,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(x) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-group-by FIRST(x) FIRST from (select [x] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [FIRST]
+                              Aggregate
+                                keys: []
+                                values: [first(x) AS FIRST]
+                                Scan
+                                  table: y
+                                  columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -509,23 +2028,50 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             String queryTemplate = "select dateadd('m', -15, %s(ts)) from y";
             String[] functions = {"first", "last", "min", "max"};
             String[] scanDirection = {"forward", "backward", "forward", "backward"};
-            String modelTemplate = "select-virtual dateadd('m', -(15), %s) dateadd from (select-choose [ts %s] ts %s from (select [ts] from y timestamp (ts))%s limit 1)";
             String planTemplate = """
                     VirtualRecord
-                      functions: [dateadd('m',-15,%s)]
-                        Limit value: 1 skip-rows: 0 take-rows: 0
-                            SelectedRecord
+                      functions: [dateadd('m',-15,%1$s)]
+                        Timestamp Endpoint
+                          value: %1$s(ts)
+                            Limit value: 1 skip-rows: 0 take-rows: 0
                                 PageFrame
-                                    Row %s scan
-                                    Frame %s scan on: y
+                                    Row %2$s scan
+                                    Frame %2$s scan on: y
+                    """;
+            String ascLogicalPlanTemplate = """
+                    Project
+                      columns: [dateadd('m', -15, %1$s) AS dateadd]
+                      Aggregate
+                        keys: []
+                        values: [%1$s(ts) AS %1$s]
+                        Limit
+                          lo: 1
+                          Scan
+                            table: y
+                            columns: [ts]
+                    """;
+            String descLogicalPlanTemplate = """
+                    Project
+                      columns: [dateadd('m', -15, %1$s) AS dateadd]
+                      Aggregate
+                        keys: []
+                        values: [%1$s(ts) AS %1$s]
+                        Limit
+                          lo: 1
+                          Sort
+                            keys: [ts desc]
+                            Scan
+                              table: y
+                              columns: [ts]
                     """;
             for (int i = 0; i < functions.length; i++) {
                 String query = String.format(queryTemplate, functions[i]);
-                final IQueryModel model = compileModel(query);
-                TestUtils.assertEquals(String.format(modelTemplate, functions[i], functions[i], functions[i], i % 2 == 1 ? String.format(" order by %s desc", functions[i]) : ""), model.toString0());
                 assertQuery(query)
                         .noLeakCheck()
-                        .assertsPlan(String.format(planTemplate, functions[i], scanDirection[i], scanDirection[i]));
+                        .assertsLogicalPlan(String.format(i % 2 == 1 ? descLogicalPlanTemplate : ascLogicalPlanTemplate, functions[i]));
+                assertQuery(query)
+                        .noLeakCheck()
+                        .assertsPlan(String.format(planTemplate, functions[i], scanDirection[i]));
             }
         });
     }
@@ -628,10 +2174,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query4)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Filter filter: 10<a_alias
-                                VirtualRecord
-                                  functions: [b1,memoize(a+1)]
-                                    SelectedRecord
+                            SelectedRecord
+                                Filter filter: 10<a_alias
+                                    VirtualRecord
+                                      functions: [memoize(a+1),b]
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: x
@@ -743,21 +2289,64 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         INNER join (select LAST(ts) from y2) as y2\s
                         on y2.LAST = y1.ts""").replaceAll("#JOIN_TYPE", joinType);
                 String queryNew = query + " union \n" + query;
-                final IQueryModel model = compileModel(queryNew);
-                assertEquals(
-                        ("select-choose [y.x x, y.ts ts, y1.x x1, y1.ts ts1, y2.LAST LAST] y.x x, " +
-                                "y.ts ts, y1.x x1, y1.ts ts1, y2.LAST LAST from (select [x, ts] from y timestamp (ts) #JOIN_TYPE join " +
-                                "select [x, ts] from y1 timestamp (ts) on y1.x = y.x join select [LAST] from (select-choose " +
-                                "[ts LAST] ts LAST from (select [ts] from y2 timestamp (ts)) order by LAST desc limit 1) y2 on " +
-                                "y2.LAST = y1.ts) union select-choose [y.x x, y.ts ts, y1.x x1, y1.ts ts1, y2.LAST LAST] y.x x," +
-                                " y.ts ts, y1.x x1, y1.ts ts1, y2.LAST LAST from (select [x, ts] from y timestamp (ts) " +
-                                "#JOIN_TYPE join select [x, ts] from y1 timestamp (ts) on y1.x = y.x join select [LAST] from " +
-                                "(select-choose [ts LAST] ts LAST from (select [ts] from y2 timestamp (ts)) order by LAST desc " +
-                                "limit 1) y2 on y2.LAST = y1.ts)").replaceAll("#JOIN_TYPE", joinType),
-                        model.toString0()
-                );
-                // TODO: there's a forward scan on y2 whereas it should be a backward scan;
-                //       it could have something to do with SqlOptimiser.optimiseOrderBy()
+                assertQuery(queryNew)
+                        .noLeakCheck()
+                        .assertsLogicalPlan("""
+                                Union
+                                  Project
+                                    columns: [y.x, y.ts, y1.x AS x1, y1.ts AS ts1, y2.LAST]
+                                    Join
+                                      Master y
+                                        Scan
+                                          table: y
+                                          columns: [x, ts]
+                                      #JOIN_TYPE y1
+                                        keys: [y1.x = y.x]
+                                        Scan
+                                          table: y1
+                                          columns: [x, ts]
+                                      INNER y2
+                                        keys: [y2.LAST = y1.ts]
+                                        Project
+                                          columns: [LAST]
+                                          Aggregate
+                                            keys: []
+                                            values: [last(ts) AS LAST]
+                                            Limit
+                                              lo: 1
+                                              Sort
+                                                keys: [ts desc]
+                                                Scan
+                                                  table: y2
+                                                  columns: [ts]
+                                  Project
+                                    columns: [y.x, y.ts, y1.x AS x1, y1.ts AS ts1, y2.LAST]
+                                    Join
+                                      Master y
+                                        Scan
+                                          table: y
+                                          columns: [x, ts]
+                                      #JOIN_TYPE y1
+                                        keys: [y1.x = y.x]
+                                        Scan
+                                          table: y1
+                                          columns: [x, ts]
+                                      INNER y2
+                                        keys: [y2.LAST = y1.ts]
+                                        Project
+                                          columns: [LAST]
+                                          Aggregate
+                                            keys: []
+                                            values: [last(ts) AS LAST]
+                                            Limit
+                                              lo: 1
+                                              Sort
+                                                keys: [ts desc]
+                                                Scan
+                                                  table: y2
+                                                  columns: [ts]
+                                """.replace("#JOIN_TYPE", joinType.toUpperCase()));
+                // TODO: there's a forward scan on y2 whereas it should be a backward scan
                 assertQuery(query)
                         .noLeakCheck()
                         .assertsPlan("SelectedRecord\n" +
@@ -773,7 +2362,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 "                    Row forward scan\n" +
                                 "                    Frame forward scan on: y1\n" +
                                 "        Hash\n" +
-                                "            SelectedRecord\n" +
+                                "            Timestamp Endpoint\n" +
+                                "              value: last(ts)\n" +
                                 "                Async Top K lo: 1 workers: 1\n" +
                                 "                  filter: null\n" +
                                 "                  keys: [ts desc]\n" +
@@ -798,17 +2388,58 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     inner join (select count(distinct x) c from y1) as y1\s
                     on y.x = y1.c""";
 
-            String expectedModel = "select-choose y.x x, y.ts ts, y1.c c from (select [x, ts] from y timestamp (ts) " +
-                    "join select [c] from (select-group-by [count() c] count() c from (select-group-by x from " +
-                    "(select [x] from y1 timestamp (ts) where null != x))) y1 on y1.c = y.x)";
-            assertEquals(
-                    expectedModel,
-                    compileModel(queryA).toString0()
-            );
-            assertEquals(
-                    expectedModel,
-                    compileModel(queryB).toString0()
-            );
+            assertQuery(queryA)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [y.x, y.ts, y1.c]
+                              Join
+                                Master y
+                                  Scan
+                                    table: y
+                                    columns: [x, ts]
+                                INNER y1
+                                  keys: [y1.c = y.x]
+                                  Project
+                                    columns: [c]
+                                    Aggregate
+                                      keys: []
+                                      values: [count() AS c]
+                                      Aggregate
+                                        keys: [x]
+                                        values: []
+                                        Filter
+                                          predicate: null != x
+                                          Scan
+                                            table: y1
+                                            columns: [x]
+                            """);
+            assertQuery(queryB)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [y.x, y.ts, y1.c]
+                              Join
+                                Master y
+                                  Scan
+                                    table: y
+                                    columns: [x, ts]
+                                INNER y1
+                                  keys: [y1.c = y.x]
+                                  Project
+                                    columns: [c]
+                                    Aggregate
+                                      keys: []
+                                      values: [count() AS c]
+                                      Aggregate
+                                        keys: [x]
+                                        values: []
+                                        Filter
+                                          predicate: null != x
+                                          Scan
+                                            table: y1
+                                            columns: [x]
+                            """);
 
             String expectedPlan = """
                     SelectedRecord
@@ -840,13 +2471,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select LAST(ts) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-choose ts LAST from (select [ts] from y timestamp (ts)) order by LAST desc limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [LAST]
+                              Aggregate
+                                keys: []
+                                values: [last(ts) AS LAST]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Scan
+                                      table: y
+                                      columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: last(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
@@ -859,8 +2505,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select LAST(x) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-group-by LAST(x) LAST from (select [x] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [LAST]
+                              Aggregate
+                                keys: []
+                                values: [last(x) AS LAST]
+                                Scan
+                                  table: y
+                                  columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -880,13 +2536,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select max(ts) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-choose ts max from (select [ts] from y timestamp (ts)) order by max desc limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [max]
+                              Aggregate
+                                keys: []
+                                values: [max(ts) AS max]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Scan
+                                      table: y
+                                      columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: max(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
@@ -899,8 +2570,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MAX(x) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-group-by MAX(x) MAX from (select [x] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MAX]
+                              Aggregate
+                                keys: []
+                                values: [max(x) AS MAX]
+                                Scan
+                                  table: y
+                                  columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -920,13 +2601,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select min(ts) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-choose ts min from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [min]
+                              Aggregate
+                                keys: []
+                                values: [min(ts) AS min]
+                                Limit
+                                  lo: 1
+                                  Scan
+                                    table: y
+                                    columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: min(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
@@ -939,8 +2633,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MIN(x) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-group-by MIN(x) MIN from (select [x] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MIN]
+                              Aggregate
+                                keys: []
+                                values: [min(x) AS MIN]
+                                Scan
+                                  table: y
+                                  columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -957,22 +2661,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
     @Test
     public void testMoveClausesIncrementsPositionCounter() throws Exception {
-        // Regression test for a bug in SqlOptimiser.moveClauses() where the
-        // position counter 'p' was never incremented after matching a clause
-        // position. When swapJoinOrder0() called moveClauses() with multiple
-        // positions to steal, only the first clause was moved to the target
-        // context. The remaining clauses stayed in the source context, creating
-        // circular dependencies in the join graph and causing query compilation
-        // to fail.
+        // Regression test for a join-reordering bug: when a reorder moved
+        // several join clauses from one table to another, only the first one
+        // moved. The remaining clauses stayed behind, creating circular
+        // dependencies in the join graph and causing query compilation to fail.
+        // JoinOrderSolver owns join ordering now.
         //
         // The query uses three comma-joined tables with WHERE conditions:
         //   a.x = c.x AND b.y = c.y AND b.z = c.z
         //
-        // After analyseEquals, model c gets all three clauses. During
-        // reorderTables, swapJoinOrder0 tries to steal the two clauses
-        // referencing table b (b.y=c.y and b.z=c.z) from model c. With the
-        // bug, only b.y=c.y is moved; b.z=c.z stays on c, creating a cycle
-        // between models b and c that makes topological sort fail.
+        // Table c starts with all three clauses. Reordering moves the two
+        // clauses referencing table b (b.y=c.y and b.z=c.z) off c. With the
+        // bug, only b.y=c.y moved; b.z=c.z stayed on c, creating a cycle
+        // between b and c that made the topological sort fail.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab_a (x INT)");
             execute("CREATE TABLE tab_b (y INT, z INT)");
@@ -988,8 +2689,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     INSERT INTO tab_c VALUES (1, 10, 100), (2, 20, 200), (3, 10, 200), (1, 20, 200)
                     """);
 
-            // Cross join with WHERE conditions -- triggers reorderTables and
-            // swapJoinOrder0 with multiple clausesToSteal entries.
+            // Cross join with WHERE conditions -- reorders joins that carry
+            // multiple clauses.
             String implicitJoinQuery = """
                     SELECT tab_a.x, tab_b.y, tab_b.z, tab_c.x AS cx, tab_c.y AS cy, tab_c.z AS cz
                     FROM tab_a
@@ -1032,13 +2733,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select * from (select FIRST(ts) from y)";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-choose FIRST from (select-choose [ts FIRST] ts FIRST from (select [ts] from y timestamp (ts)) limit 1)", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [FIRST]
+                              Aggregate
+                                keys: []
+                                values: [first(ts) AS FIRST]
+                                Limit
+                                  lo: 1
+                                  Scan
+                                    table: y
+                                    columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: first(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
@@ -1051,17 +2765,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select * from (select LAST(ts) from y)";
-            final IQueryModel model = compileModel(query);
-            assertEquals(
-                    "select-choose LAST from " +
-                            "(select-choose [ts LAST] ts LAST from (select [ts] from y timestamp (ts)) order by LAST desc limit 1)",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [LAST]
+                              Aggregate
+                                keys: []
+                                values: [last(ts) AS LAST]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Scan
+                                      table: y
+                                      columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: last(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
@@ -1074,17 +2799,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select * from (select MAX(ts) from y)";
-            final IQueryModel model = compileModel(query);
-            assertEquals(
-                    "select-choose MAX from " +
-                            "(select-choose [ts MAX] ts MAX from (select [ts] from y timestamp (ts)) order by MAX desc limit 1)",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MAX]
+                              Aggregate
+                                keys: []
+                                values: [max(ts) AS MAX]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Scan
+                                      table: y
+                                      columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: max(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
@@ -1097,13 +2833,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select * from (select MIN(ts) from y)";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-choose MIN from (select-choose [ts MIN] ts MIN from (select [ts] from y timestamp (ts)) limit 1)", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MIN]
+                              Aggregate
+                                keys: []
+                                values: [min(ts) AS MIN]
+                                Limit
+                                  lo: 1
+                                  Scan
+                                    table: y
+                                    columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: min(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
@@ -1117,38 +2866,86 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select * from (select FIRST(ts) from y union select LAST(ts) from y union select min(ts) from y  " +
                     "union select max(ts) from y)";
-            final IQueryModel model = compileModel(query);
-            assertEquals(
-                    "select-choose FIRST from (select-choose [ts FIRST] ts FIRST from (select" +
-                            " [ts] from y timestamp (ts)) limit 1 union select-choose [ts LAST] ts LAST from (select " +
-                            "[ts] from y timestamp (ts)) order by LAST desc limit 1 union select-choose [ts min] ts min " +
-                            "from (select [ts] from y timestamp (ts)) limit 1 union select-choose [ts max] ts max from " +
-                            "(select [ts] from y timestamp (ts)) order by max desc limit 1)",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [FIRST]
+                              Union
+                                Union
+                                  Union
+                                    Project
+                                      columns: [FIRST]
+                                      Aggregate
+                                        keys: []
+                                        values: [first(ts) AS FIRST]
+                                        Limit
+                                          lo: 1
+                                          Scan
+                                            table: y
+                                            columns: [ts]
+                                    Project
+                                      columns: [LAST]
+                                      Aggregate
+                                        keys: []
+                                        values: [last(ts) AS LAST]
+                                        Limit
+                                          lo: 1
+                                          Sort
+                                            keys: [ts desc]
+                                            Scan
+                                              table: y
+                                              columns: [ts]
+                                  Project
+                                    columns: [min]
+                                    Aggregate
+                                      keys: []
+                                      values: [min(ts) AS min]
+                                      Limit
+                                        lo: 1
+                                        Scan
+                                          table: y
+                                          columns: [ts]
+                                Project
+                                  columns: [max]
+                                  Aggregate
+                                    keys: []
+                                    values: [max(ts) AS max]
+                                    Limit
+                                      lo: 1
+                                      Sort
+                                        keys: [ts desc]
+                                        Scan
+                                          table: y
+                                          columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
                             Union
                                 Union
                                     Union
-                                        Limit value: 1 skip-rows: 0 take-rows: 0
-                                            SelectedRecord
+                                        Timestamp Endpoint
+                                          value: first(ts)
+                                            Limit value: 1 skip-rows: 0 take-rows: 0
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: y
-                                        Limit value: 1 skip-rows: 0 take-rows: 0
-                                            SelectedRecord
+                                        Timestamp Endpoint
+                                          value: last(ts)
+                                            Limit value: 1 skip-rows: 0 take-rows: 0
                                                 PageFrame
                                                     Row backward scan
                                                     Frame backward scan on: y
-                                    Limit value: 1 skip-rows: 0 take-rows: 0
-                                        SelectedRecord
+                                    Timestamp Endpoint
+                                      value: min(ts)
+                                        Limit value: 1 skip-rows: 0 take-rows: 0
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: y
-                                Limit value: 1 skip-rows: 0 take-rows: 0
-                                    SelectedRecord
+                                Timestamp Endpoint
+                                  value: max(ts)
+                                    Limit value: 1 skip-rows: 0 take-rows: 0
                                         PageFrame
                                             Row backward scan
                                             Frame backward scan on: y
@@ -1402,10 +3199,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             VirtualRecord
                               functions: [1]
                                 Hash Left Outer Join Light
-                                  condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
+                                  condition: ep.CreateDate=el.CreateDate and ep.WorkflowEventId=el.Id
                                   filter: ep.ActionTypeId=8
                                     Hash Left Outer Join Light
-                                      condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
+                                      condition: ep0.CreateDate=el.CreateDate and ep0.WorkflowEventId=el.Id
                                       filter: (ep0.ActionTypeId=13 and ep0.Message='2')
                                         Async JIT Filter workers: 1
                                           filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
@@ -1447,21 +3244,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1]
-                                Filter filter: ((el.UserId=19 and el.TenantId=24024 and el.EventTypeId=1 and el.CreateDate>=2016-01-01T00:00:00.000000Z) and 2016-01-01T10:00:00.000000Z>=el.CreateDate)
-                                    Hash Right Outer Join Light
-                                      condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
-                                      filter: ep.ActionTypeId=8
-                                        Hash Right Outer Join Light
-                                          condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
-                                          filter: (ep0.ActionTypeId=13 and ep0.Message='2')
+                                Hash Join Light
+                                  condition: ep.CreateDate=el.CreateDate and ep.WorkflowEventId=el.Id
+                                    Hash Join Light
+                                      condition: ep0.CreateDate=el.CreateDate and ep0.WorkflowEventId=el.Id
+                                        Async JIT Filter workers: 1
+                                          filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: WorkflowEvent
-                                            Hash
+                                                Interval forward scan on: WorkflowEvent
+                                                  intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: (ActionTypeId=13 and Message='2')
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: WorkflowEventAction
-                                        Hash
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: ActionTypeId=8
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: WorkflowEventAction
@@ -1491,27 +3292,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1]
-                                Filter filter: ((el.UserId=19 and el.TenantId=24024 and el.EventTypeId=1 and el.CreateDate>=2016-01-01T00:00:00.000000Z) and 2016-01-01T10:00:00.000000Z>=el.CreateDate)
-                                    Hash Full Outer Join Light
-                                      condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
-                                      filter: ep.ActionTypeId=8
-                                        Hash Full Outer Join Light
-                                          condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
-                                          filter: (ep0.ActionTypeId=13 and ep0.Message='2')
+                                Hash Left Outer Join Light
+                                  condition: ep.CreateDate=el.CreateDate and ep.WorkflowEventId=el.Id
+                                  filter: ep.ActionTypeId=8
+                                    Hash Left Outer Join Light
+                                      condition: ep0.CreateDate=el.CreateDate and ep0.WorkflowEventId=el.Id
+                                      filter: (ep0.ActionTypeId=13 and ep0.Message='2')
+                                        Async JIT Filter workers: 1
+                                          filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: WorkflowEvent
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: WorkflowEventAction
+                                                Interval forward scan on: WorkflowEvent
+                                                  intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
                                         Hash
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: WorkflowEventAction
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: WorkflowEventAction
                             """);
 
-            assertQuery("select-virtual 1 1 from (select [Id, CreateDate, UserId, TenantId, EventTypeId] from WorkflowEvent el timestamp (CreateDate) join (select [WorkflowEventId, CreateDate, ActionTypeId, Message] from WorkflowEventAction ep0 timestamp (CreateDate) where ActionTypeId = 13 and Message = '2') ep0 on ep0.WorkflowEventId = el.Id and ep0.CreateDate = el.CreateDate join (select [WorkflowEventId, CreateDate, ActionTypeId] from WorkflowEventAction ep timestamp (CreateDate) where ActionTypeId = 8) ep on ep.WorkflowEventId = el.Id and ep.CreateDate = el.CreateDate where UserId = 19 and TenantId = 24024 and EventTypeId = 1 and CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU') and CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')) el", """
+            assertQuery("""
                     SELECT  1
                     FROM    WorkflowEvent el
                     
@@ -1530,7 +3333,33 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.TenantId = 24024
                       and   el.EventTypeId = 1
                       and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
-                      and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""");
+                      and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [1 AS 1]
+                              Join
+                                Master el
+                                  Filter
+                                    predicate: and(and(and(and(el.UserId = 19, el.TenantId = 24024), el.EventTypeId = 1), el.CreateDate >= 1451606400000000::TIMESTAMP), el.CreateDate <= 1451642400000000::TIMESTAMP)
+                                    Scan
+                                      table: WorkflowEvent
+                                      columns: [CreateDate, Id, TenantId, UserId, EventTypeId]
+                                INNER ep0
+                                  keys: [ep0.CreateDate = el.CreateDate, ep0.WorkflowEventId = el.Id]
+                                  Filter
+                                    predicate: and(ep0.ActionTypeId = 13, ep0.Message = '2')
+                                    Scan
+                                      table: WorkflowEventAction
+                                      columns: [CreateDate, WorkflowEventId, ActionTypeId, Message]
+                                INNER ep
+                                  keys: [ep.CreateDate = el.CreateDate, ep.WorkflowEventId = el.Id]
+                                  Filter
+                                    predicate: ep.ActionTypeId = 8
+                                    Scan
+                                      table: WorkflowEventAction
+                                      columns: [CreateDate, WorkflowEventId, ActionTypeId]
+                            """);
 
             assertQuery("""
                     SELECT  1
@@ -1605,16 +3434,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate <= '2016-01-01T10:00:00Z'""")
                     .noLeakCheck()
                     .noRandomAccess()
-                    // RIGHT nulls the master, so the same WHERE must stay a post-join Filter: el is
-                    // fully scanned (no interval pruning) and the bounds are applied after the join.
-                    .withPlanContaining("Filter filter:", "Frame forward scan on: WorkflowEvent\n")
+                    // WHERE drops the rows that RIGHT NULL-extends on el, so the join runs as an INNER join and the timestamp
+                    // bounds prune the el scan to an interval scan.
+                    .withPlanContaining("Hash Join Light", "Interval forward scan on: WorkflowEvent")
+                    .withPlanNotContaining("Filter filter:")
                     .returns("""
                             CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage
                             2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2
                             """);
 
-            // FULL nulls the master the same way RIGHT does: the master-only WHERE stays post-join
-            // and loses interval pruning. The single matched row is the only output (no NULL rows).
+            // FULL NULL-extends el as RIGHT does, and WHERE drops those rows, so the join runs as a LEFT join on the same
+            // interval scan. The single matched row is the only output (no NULL rows).
             assertQuery("""
                     SELECT  *
                     FROM    WorkflowEvent el
@@ -1632,7 +3462,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate <= '2016-01-01T10:00:00Z'""")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("Filter filter:", "Frame forward scan on: WorkflowEvent\n")
+                    .withPlanContaining("Hash Left Outer Join Light", "Interval forward scan on: WorkflowEvent")
+                    .withPlanNotContaining("Filter filter:")
                     .returns("""
                             CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage
                             2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2
@@ -1657,7 +3488,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY t1.s, t1.ts
                     LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) asof join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts in '2023-09-01T00:00:00.000Z' and ts <= '2023-09-01T01:00:00.000Z') order by s, ts limit 1000000", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [s, ts]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: and(in(t1.ts, '2023-09-01T00:00:00.000Z'), t1.ts <= '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    ASOF t2
+                                      keys: [t2.s = t1.s]
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -1701,7 +3553,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY t1.ts, t1.s
                     LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) asof join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts in '2023-09-01T00:00:00.000Z' and ts <= '2023-09-01T01:00:00.000Z') order by ts, s limit 1000000", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [ts, s]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: and(in(t1.ts, '2023-09-01T00:00:00.000Z'), t1.ts <= '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    ASOF t2
+                                      keys: [t2.s = t1.s]
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -1746,7 +3619,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         ORDER BY t1.s, t2.ts
                         LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) asof join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts in '2023-09-01T00:00:00.000Z' and ts <= '2023-09-01T01:00:00.000Z') order by s, ts1 limit 1000000", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [s, ts1]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: and(in(t1.ts, '2023-09-01T00:00:00.000Z'), t1.ts <= '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    ASOF t2
+                                      keys: [t2.s = t1.s]
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -1790,7 +3684,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY t2.s, t2.ts
                     LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) asof join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts in '2023-09-01T00:00:00.000Z' and ts <= '2023-09-01T01:00:00.000Z') order by s1, ts1 limit 1000000", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [s1, ts1]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: and(in(t1.ts, '2023-09-01T00:00:00.000Z'), t1.ts <= '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    ASOF t2
+                                      keys: [t2.s = t1.s]
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -1834,7 +3749,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY t1.s, t1.ts
                     LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) asof join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by s, ts limit 1000000", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [s, ts]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: between(t1.ts, '2023-09-01T00:00:00.000Z'::TIMESTAMP, '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    ASOF t2
+                                      keys: [t2.s = t1.s]
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -1869,8 +3805,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
     @Test
     public void testOrderByAdviceWorksWithCrossJoin1a() throws Exception {
-        // case when ordering by symbol, then timestamp - the scan cannot promise that order across page
-        // frames, so the sort sits above the join
+        // case when ordering by symbol, then timestamp - the symbol index scan walks each key across the page
+        // frames of the interval, so it delivers the order and no sort sits above the join
         assertMemoryLeak(() -> {
             execute(orderByAdviceDdl.replace(" t ", " t1 "));
             execute(orderByAdviceDdl.replace(" t ", " t2 "));
@@ -1885,16 +3821,36 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY t1.s, t1.ts
                     LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) cross join select [s, ts] from t2 timestamp (ts) where ts in '2023-09-01T00:00:00.000Z' and ts <= '2023-09-01T01:00:00.000Z') order by s, ts limit 1000000", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [s, ts]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: and(in(t1.ts, '2023-09-01T00:00:00.000Z'), t1.ts <= '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    CROSS t2
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort lo: 1000000
-                              keys: [s, ts]
+                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
                                 SelectedRecord
                                     Cross Join
-                                        PageFrame
-                                            Row forward scan
+                                        SortedSymbolIndex
+                                            Index forward scan on: s
+                                              symbolOrder: asc
                                             Interval forward scan on: t1
                                               intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T00:00:00.000000Z")]
                                         PageFrame
@@ -1903,7 +3859,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             """);
             assertQuery(query)
                     .noLeakCheck()
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             s\tts\ts1\tts1
                             a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
@@ -1921,8 +3877,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
     @Test
     public void testOrderByAdviceWorksWithCrossJoin1b() throws Exception {
-        // case when ordering by symbol, then timestamp - the scan cannot promise that order across page
-        // frames, so the sort sits above the join
+        // case when ordering by symbol, then timestamp - the symbol index scan walks each key across the page
+        // frames of the interval, so it delivers the order and no sort sits above the join
         assertMemoryLeak(() -> {
             execute(orderByAdviceDdl.replace(" t ", " t1 "));
             execute(orderByAdviceDdl.replace(" t ", " t2 "));
@@ -1937,23 +3893,43 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY t1.s, t1.ts
                     LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) cross join select [s, ts] from t2 timestamp (ts) where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by s, ts limit 1000000", query);
             assertQuery(query)
                     .noLeakCheck()
-                    .expectSize()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [s, ts]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: between(t1.ts, '2023-09-01T00:00:00.000Z'::TIMESTAMP, '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    CROSS t2
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
                     .withPlan("""
-                            Encode sort lo: 1000000
-                              keys: [s, ts]
+                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
                                 SelectedRecord
                                     Cross Join
-                                        PageFrame
-                                            Row forward scan
+                                        SortedSymbolIndex
+                                            Index forward scan on: s
+                                              symbolOrder: asc
                                             Interval forward scan on: t1
                                               intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t2
                             """)
+                    .noRandomAccess()
                     .returns("""
                             s\tts\ts1\tts1
                             a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
@@ -2040,7 +4016,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY t1.s, t1.ts, t2.ts, t2.s
                     LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) cross join select [s, ts] from t2 timestamp (ts) where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by s, ts, ts1, s1 limit 1000000", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [s, ts, ts1, s1]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: between(t1.ts, '2023-09-01T00:00:00.000Z'::TIMESTAMP, '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    CROSS t2
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -2130,8 +4126,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
     @Test
     public void testOrderByAdviceWorksWithCrossJoin2() throws Exception {
-        // case when ordering by just symbol - the scan cannot promise that order across page frames, so
-        // the sort sits above the join
+        // case when ordering by just symbol - the symbol index scan walks each key across the page frames of the
+        // interval, so it delivers the order and no sort sits above the join
         assertMemoryLeak(() -> {
             execute(orderByAdviceDdl.replace(" t ", " t1 "));
             execute(orderByAdviceDdl.replace(" t ", " t2 "));
@@ -2146,23 +4142,43 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY t1.s
                     LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) cross join select [s, ts] from t2 timestamp (ts) where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by s limit 1000000", query);
             assertQuery(query)
                     .noLeakCheck()
-                    .expectSize()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [s]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: between(t1.ts, '2023-09-01T00:00:00.000Z'::TIMESTAMP, '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    CROSS t2
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
                     .withPlan("""
-                            Encode sort lo: 1000000
-                              keys: [s]
+                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
                                 SelectedRecord
                                     Cross Join
-                                        PageFrame
-                                            Row forward scan
+                                        SortedSymbolIndex
+                                            Index forward scan on: s
+                                              symbolOrder: asc
                                             Interval forward scan on: t1
                                               intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t2
                             """)
+                    .noRandomAccess()
                     .returns("""
                             s\tts\ts1\tts1
                             a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
@@ -2249,7 +4265,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY t1.ts, t1.s
                     LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) cross join select [s, ts] from t2 timestamp (ts) where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by ts, s limit 1000000", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [ts, s]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: between(t1.ts, '2023-09-01T00:00:00.000Z'::TIMESTAMP, '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    CROSS t2
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -2355,7 +4391,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY t1.ts, t2.s, t1.s, t2.ts
                     LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) cross join select [s, ts] from t2 timestamp (ts) where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by ts, s1, s, ts1 limit 1000000", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [ts, s1, s, ts1]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: between(t1.ts, '2023-09-01T00:00:00.000Z'::TIMESTAMP, '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    CROSS t2
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -2461,7 +4517,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         ORDER BY t1.s, t2.ts
                         LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) lt join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by s, ts1 limit 1000000", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [s, ts1]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: between(t1.ts, '2023-09-01T00:00:00.000Z'::TIMESTAMP, '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    LT t2
+                                      keys: [t2.s = t1.s]
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -2511,7 +4588,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ORDER BY t1.s, t1.ts, t2.ts
                     LIMIT 1000000;""";
 
-            assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by s, ts, ts1 limit 1000000", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Sort
+                                keys: [s, ts, ts1]
+                                Project
+                                  columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
+                                  Join
+                                    Master t1
+                                      Filter
+                                        predicate: between(t1.ts, '2023-09-01T00:00:00.000Z'::TIMESTAMP, '2023-09-01T01:00:00.000Z'::TIMESTAMP)
+                                        Scan
+                                          table: t1
+                                          columns: [s, ts]
+                                    INNER t2
+                                      keys: [t2.s = t1.s]
+                                      Scan
+                                        table: t2
+                                        columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -2523,12 +4621,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                       symbolKeyJoin: true
                                         PageFrame
                                             Row forward scan
-                                            Interval forward scan on: t1
-                                              intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
+                                            Frame forward scan on: t2
                                         Hash
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: t2
+                                                Interval forward scan on: t1
+                                                  intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
                             """);
             assertQuery(query)
                     .noLeakCheck()
@@ -2572,7 +4670,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         ORDER BY t1.s, t1.ts
                         LIMIT 1000000;""";
 
-            assertQuery("select-choose s, ts from (select [s, ts] from t1 timestamp (ts)) order by s, ts limit 1000000", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: 1000000
+                              Project
+                                columns: [s, ts]
+                                Sort
+                                  keys: [s, ts]
+                                  Scan
+                                    table: t1
+                                    columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -2600,7 +4710,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         ORDER BY t1.s, t1.ts
                         LIMIT -10;""";
 
-            assertQuery("select-choose s, ts from (select [s, ts] from t1 timestamp (ts)) order by s, ts limit -(10)", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Limit
+                              lo: -10
+                              Project
+                                columns: [s, ts]
+                                Sort
+                                  keys: [s, ts]
+                                  Scan
+                                    table: t1
+                                    columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -2627,15 +4749,31 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         ORDER BY t1.ts, t1.s
                         LIMIT -10;""";
 
-            assertQuery("select-choose s, ts from (select [s, ts] from t1 timestamp (ts)) order by ts, s limit -(10)", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [s, ts]
+                              Sort
+                                keys: [ts, s]
+                                Limit
+                                  lo: 10
+                                  Sort
+                                    keys: [ts desc, s desc]
+                                    Scan
+                                      table: t1
+                                      columns: [s, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light lo: -10 partiallySorted: true
+                            Encode sort light
                               keys: [ts, s]
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: t1
+                                Encode sort light lo: 10 partiallySorted: true
+                                  keys: [ts desc, s desc]
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: t1
                             """);
 
             Misc.free(select(query, sqlExecutionContext));
@@ -2805,13 +4943,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(ts) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose ts FIRST from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [FIRST]
+                              Aggregate
+                                keys: []
+                                values: [first(ts) AS FIRST]
+                                Limit
+                                  lo: 1
+                                  Scan
+                                    table: y
+                                    columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: first(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
@@ -2824,8 +4975,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(x) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by FIRST(x) FIRST from (select [x] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [FIRST]
+                              Aggregate
+                                keys: []
+                                values: [first(x) AS FIRST]
+                                Scan
+                                  table: y
+                                  columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -2855,19 +5016,63 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     INNER join (select LAST(ts) from y2) as y2\s
                     on y2.LAST = y1.ts""";
             String queryNew = query + " union \n" + query;
-            final IQueryModel model = compileModel(queryNew);
-            TestUtils.assertEquals(
-                    "select-choose [y.x x, y.ts ts, y1.x x1, y1.ts ts1, y2.LAST LAST] y.x x, " +
-                            "y.ts ts, y1.x x1, y1.ts ts1, y2.LAST LAST from (select [x, ts] from y timestamp (ts) left join " +
-                            "select [x, ts] from y1 timestamp (ts) on y1.x = y.x join select [LAST] from (select-choose " +
-                            "[ts LAST] ts LAST from (select [ts] from y2 timestamp (ts)) order by LAST desc limit 1) y2 on " +
-                            "y2.LAST = y1.ts) union select-choose [y.x x, y.ts ts, y1.x x1, y1.ts ts1, y2.LAST LAST] y.x x," +
-                            " y.ts ts, y1.x x1, y1.ts ts1, y2.LAST LAST from (select [x, ts] from y timestamp (ts) " +
-                            "left join select [x, ts] from y1 timestamp (ts) on y1.x = y.x join select [LAST] from " +
-                            "(select-choose [ts LAST] ts LAST from (select [ts] from y2 timestamp (ts)) order by LAST desc " +
-                            "limit 1) y2 on y2.LAST = y1.ts)",
-                    model.toString0()
-            );
+            assertQuery(queryNew)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Union
+                              Project
+                                columns: [y.x, y.ts, y1.x AS x1, y1.ts AS ts1, y2.LAST]
+                                Join
+                                  Master y
+                                    Scan
+                                      table: y
+                                      columns: [x, ts]
+                                  LEFT y1
+                                    keys: [y1.x = y.x]
+                                    Scan
+                                      table: y1
+                                      columns: [x, ts]
+                                  INNER y2
+                                    keys: [y2.LAST = y1.ts]
+                                    Project
+                                      columns: [LAST]
+                                      Aggregate
+                                        keys: []
+                                        values: [last(ts) AS LAST]
+                                        Limit
+                                          lo: 1
+                                          Sort
+                                            keys: [ts desc]
+                                            Scan
+                                              table: y2
+                                              columns: [ts]
+                              Project
+                                columns: [y.x, y.ts, y1.x AS x1, y1.ts AS ts1, y2.LAST]
+                                Join
+                                  Master y
+                                    Scan
+                                      table: y
+                                      columns: [x, ts]
+                                  LEFT y1
+                                    keys: [y1.x = y.x]
+                                    Scan
+                                      table: y1
+                                      columns: [x, ts]
+                                  INNER y2
+                                    keys: [y2.LAST = y1.ts]
+                                    Project
+                                      columns: [LAST]
+                                      Aggregate
+                                        keys: []
+                                        values: [last(ts) AS LAST]
+                                        Limit
+                                          lo: 1
+                                          Sort
+                                            keys: [ts desc]
+                                            Scan
+                                              table: y2
+                                              columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -2884,7 +5089,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                                 Row forward scan
                                                 Frame forward scan on: y1
                                     Hash
-                                        SelectedRecord
+                                        Timestamp Endpoint
+                                          value: last(ts)
                                             Async Top K lo: 1 workers: 1
                                               filter: null
                                               keys: [ts desc]
@@ -2901,13 +5107,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select LAST(ts) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose ts LAST from (select [ts] from y timestamp (ts)) order by LAST desc limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [LAST]
+                              Aggregate
+                                keys: []
+                                values: [last(ts) AS LAST]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Scan
+                                      table: y
+                                      columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: last(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
@@ -2920,8 +5141,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select LAST(x) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by LAST(x) LAST from (select [x] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [LAST]
+                              Aggregate
+                                keys: []
+                                values: [last(x) AS LAST]
+                                Scan
+                                  table: y
+                                  columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -2942,13 +5173,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select max(ts) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose ts max from (select [ts] from y timestamp (ts)) order by max desc limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [max]
+                              Aggregate
+                                keys: []
+                                values: [max(ts) AS max]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Scan
+                                      table: y
+                                      columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: max(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
@@ -2961,8 +5207,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MAX(x) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by MAX(x) MAX from (select [x] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MAX]
+                              Aggregate
+                                keys: []
+                                values: [max(x) AS MAX]
+                                Scan
+                                  table: y
+                                  columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -2983,13 +5239,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select min(ts) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose ts min from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [min]
+                              Aggregate
+                                keys: []
+                                values: [min(ts) AS min]
+                                Limit
+                                  lo: 1
+                                  Scan
+                                    table: y
+                                    columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: min(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
@@ -3002,8 +5271,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MIN(x) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by MIN(x) MIN from (select [x] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MIN]
+                              Aggregate
+                                keys: []
+                                values: [min(x) AS MIN]
+                                Scan
+                                  table: y
+                                  columns: [x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -3024,13 +5303,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select * from (select FIRST(ts) from y)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose FIRST from (select-choose [ts FIRST] ts FIRST from (select [ts] from y timestamp (ts)) limit 1)", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [FIRST]
+                              Aggregate
+                                keys: []
+                                values: [first(ts) AS FIRST]
+                                Limit
+                                  lo: 1
+                                  Scan
+                                    table: y
+                                    columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: first(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
@@ -3043,13 +5335,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select * from (select LAST(ts) from y)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose LAST from (select-choose [ts LAST] ts LAST from (select [ts] from y timestamp (ts)) order by LAST desc limit 1)", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [LAST]
+                              Aggregate
+                                keys: []
+                                values: [last(ts) AS LAST]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Scan
+                                      table: y
+                                      columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: last(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
@@ -3062,13 +5369,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select * from (select MAX(ts) from y)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose MAX from (select-choose [ts MAX] ts MAX from (select [ts] from y timestamp (ts)) order by MAX desc limit 1)", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MAX]
+                              Aggregate
+                                keys: []
+                                values: [max(ts) AS MAX]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Scan
+                                      table: y
+                                      columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: max(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
@@ -3081,13 +5403,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select * from (select MIN(ts) from y)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose MIN from (select-choose [ts MIN] ts MIN from (select [ts] from y timestamp (ts)) limit 1)", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MIN]
+                              Aggregate
+                                keys: []
+                                values: [min(ts) AS MIN]
+                                Limit
+                                  lo: 1
+                                  Scan
+                                    table: y
+                                    columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: min(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
@@ -3101,35 +5436,86 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select * from (select FIRST(ts) from y union select LAST(ts) from y union select min(ts) from y  " +
                     "union select max(ts) from y)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose FIRST from (select-choose [ts FIRST] ts FIRST from (select" +
-                    " [ts] from y timestamp (ts)) limit 1 union select-choose [ts LAST] ts LAST from (select " +
-                    "[ts] from y timestamp (ts)) order by LAST desc limit 1 union select-choose [ts min] ts min " +
-                    "from (select [ts] from y timestamp (ts)) limit 1 union select-choose [ts max] ts max from " +
-                    "(select [ts] from y timestamp (ts)) order by max desc limit 1)", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [FIRST]
+                              Union
+                                Union
+                                  Union
+                                    Project
+                                      columns: [FIRST]
+                                      Aggregate
+                                        keys: []
+                                        values: [first(ts) AS FIRST]
+                                        Limit
+                                          lo: 1
+                                          Scan
+                                            table: y
+                                            columns: [ts]
+                                    Project
+                                      columns: [LAST]
+                                      Aggregate
+                                        keys: []
+                                        values: [last(ts) AS LAST]
+                                        Limit
+                                          lo: 1
+                                          Sort
+                                            keys: [ts desc]
+                                            Scan
+                                              table: y
+                                              columns: [ts]
+                                  Project
+                                    columns: [min]
+                                    Aggregate
+                                      keys: []
+                                      values: [min(ts) AS min]
+                                      Limit
+                                        lo: 1
+                                        Scan
+                                          table: y
+                                          columns: [ts]
+                                Project
+                                  columns: [max]
+                                  Aggregate
+                                    keys: []
+                                    values: [max(ts) AS max]
+                                    Limit
+                                      lo: 1
+                                      Sort
+                                        keys: [ts desc]
+                                        Scan
+                                          table: y
+                                          columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
                             Union
                                 Union
                                     Union
-                                        Limit value: 1 skip-rows: 0 take-rows: 0
-                                            SelectedRecord
+                                        Timestamp Endpoint
+                                          value: first(ts)
+                                            Limit value: 1 skip-rows: 0 take-rows: 0
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: y
-                                        Limit value: 1 skip-rows: 0 take-rows: 0
-                                            SelectedRecord
+                                        Timestamp Endpoint
+                                          value: last(ts)
+                                            Limit value: 1 skip-rows: 0 take-rows: 0
                                                 PageFrame
                                                     Row backward scan
                                                     Frame backward scan on: y
-                                    Limit value: 1 skip-rows: 0 take-rows: 0
-                                        SelectedRecord
+                                    Timestamp Endpoint
+                                      value: min(ts)
+                                        Limit value: 1 skip-rows: 0 take-rows: 0
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: y
-                                Limit value: 1 skip-rows: 0 take-rows: 0
-                                    SelectedRecord
+                                Timestamp Endpoint
+                                  value: max(ts)
+                                    Limit value: 1 skip-rows: 0 take-rows: 0
                                         PageFrame
                                             Row backward scan
                                             Frame backward scan on: y
@@ -3142,8 +5528,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select x, FIRST(ts) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by x, FIRST(ts) FIRST from (select [x, ts] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [x, FIRST]
+                              Aggregate
+                                keys: [x]
+                                values: [first(ts) AS FIRST]
+                                Scan
+                                  table: y
+                                  columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -3164,8 +5560,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select x, LAST(ts) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by x, LAST(ts) LAST from (select [x, ts] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [x, LAST]
+                              Aggregate
+                                keys: [x]
+                                values: [last(ts) AS LAST]
+                                Scan
+                                  table: y
+                                  columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -3186,8 +5592,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select x, MAX(ts) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by x, MAX(ts) MAX from (select [x, ts] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [x, MAX]
+                              Aggregate
+                                keys: [x]
+                                values: [max(ts) AS MAX]
+                                Scan
+                                  table: y
+                                  columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -3207,8 +5623,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select x, MIN(ts) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by x, MIN(ts) MIN from (select [x, ts] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [x, MIN]
+                              Aggregate
+                                keys: [x]
+                                values: [min(ts) AS MIN]
+                                Scan
+                                  table: y
+                                  columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -3228,35 +5654,84 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(ts) from y union select LAST(ts) from y union select min(ts) from y  union select max(ts) from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose [ts FIRST] ts FIRST from (select [ts] from y timestamp (ts))" +
-                    " limit 1 union select-choose [ts LAST] ts LAST from (select [ts] from y timestamp (ts)) order by " +
-                    "LAST desc limit 1 union select-choose [ts min] ts min from (select [ts] from y timestamp (ts)) " +
-                    "limit 1 union select-choose [ts max] ts max from (select [ts] from y timestamp (ts)) order by" +
-                    " max desc limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Union
+                              Union
+                                Union
+                                  Project
+                                    columns: [FIRST]
+                                    Aggregate
+                                      keys: []
+                                      values: [first(ts) AS FIRST]
+                                      Limit
+                                        lo: 1
+                                        Scan
+                                          table: y
+                                          columns: [ts]
+                                  Project
+                                    columns: [LAST]
+                                    Aggregate
+                                      keys: []
+                                      values: [last(ts) AS LAST]
+                                      Limit
+                                        lo: 1
+                                        Sort
+                                          keys: [ts desc]
+                                          Scan
+                                            table: y
+                                            columns: [ts]
+                                Project
+                                  columns: [min]
+                                  Aggregate
+                                    keys: []
+                                    values: [min(ts) AS min]
+                                    Limit
+                                      lo: 1
+                                      Scan
+                                        table: y
+                                        columns: [ts]
+                              Project
+                                columns: [max]
+                                Aggregate
+                                  keys: []
+                                  values: [max(ts) AS max]
+                                  Limit
+                                    lo: 1
+                                    Sort
+                                      keys: [ts desc]
+                                      Scan
+                                        table: y
+                                        columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
                             Union
                                 Union
                                     Union
-                                        Limit value: 1 skip-rows: 0 take-rows: 0
-                                            SelectedRecord
+                                        Timestamp Endpoint
+                                          value: first(ts)
+                                            Limit value: 1 skip-rows: 0 take-rows: 0
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: y
-                                        Limit value: 1 skip-rows: 0 take-rows: 0
-                                            SelectedRecord
+                                        Timestamp Endpoint
+                                          value: last(ts)
+                                            Limit value: 1 skip-rows: 0 take-rows: 0
                                                 PageFrame
                                                     Row backward scan
                                                     Frame backward scan on: y
-                                    Limit value: 1 skip-rows: 0 take-rows: 0
-                                        SelectedRecord
+                                    Timestamp Endpoint
+                                      value: min(ts)
+                                        Limit value: 1 skip-rows: 0 take-rows: 0
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: y
-                                Limit value: 1 skip-rows: 0 take-rows: 0
-                                    SelectedRecord
+                                Timestamp Endpoint
+                                  value: max(ts)
+                                    Limit value: 1 skip-rows: 0 take-rows: 0
                                         PageFrame
                                             Row backward scan
                                             Frame backward scan on: y
@@ -3270,20 +5745,33 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(ts) from (select * from y where x = 3)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by FIRST(ts) FIRST from (select-choose [ts] x, ts from " +
-                    "(select [ts, x] from y timestamp (ts) where x = 3))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [FIRST]
+                              Aggregate
+                                keys: []
+                                values: [first(ts) AS FIRST]
+                                Limit
+                                  lo: 1
+                                  Filter
+                                    predicate: x = 3
+                                    Scan
+                                      table: y
+                                      columns: [ts, x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
-                              values: [first(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                            Timestamp Endpoint
+                              value: first(ts)
+                                Async JIT Filter workers: 1
+                                  limit: 1
+                                  filter: x=3
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: y
                             """);
         });
     }
@@ -3293,20 +5781,35 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select LAST(ts) from (select * from y where x = 3)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by LAST(ts) LAST from (select-choose [ts] x, ts from " +
-                    "(select [ts, x] from y timestamp (ts) where x = 3))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [LAST]
+                              Aggregate
+                                keys: []
+                                values: [last(ts) AS LAST]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Filter
+                                      predicate: x = 3
+                                      Scan
+                                        table: y
+                                        columns: [ts, x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
-                              values: [last(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                            Timestamp Endpoint
+                              value: last(ts)
+                                Async JIT Filter workers: 1
+                                  limit: 1
+                                  filter: x=3
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: y
                             """);
         });
     }
@@ -3316,20 +5819,35 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MAX(ts) from (select * from y where x = 3)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by MAX(ts) MAX from (select-choose [ts] x, ts from " +
-                    "(select [ts, x] from y timestamp (ts) where x = 3))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MAX]
+                              Aggregate
+                                keys: []
+                                values: [max(ts) AS MAX]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Filter
+                                      predicate: x = 3
+                                      Scan
+                                        table: y
+                                        columns: [ts, x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
-                              values: [max(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                            Timestamp Endpoint
+                              value: max(ts)
+                                Async JIT Filter workers: 1
+                                  limit: 1
+                                  filter: x=3
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: y
                             """);
         });
     }
@@ -3339,20 +5857,33 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MIN(ts) from (select * from y where x = 3)";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-group-by MIN(ts) MIN from (select-choose [ts] x, ts from " +
-                    "(select [ts, x] from y timestamp (ts) where x = 3))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MIN]
+                              Aggregate
+                                keys: []
+                                values: [min(ts) AS MIN]
+                                Limit
+                                  lo: 1
+                                  Filter
+                                    predicate: x = 3
+                                    Scan
+                                      table: y
+                                      columns: [ts, x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
-                              values: [min(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                            Timestamp Endpoint
+                              value: min(ts)
+                                Async JIT Filter workers: 1
+                                  limit: 1
+                                  filter: x=3
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: y
                             """);
         });
     }
@@ -3362,13 +5893,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(ts) from y where x = 3";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose ts FIRST from " +
-                    "(select [ts, x] from y timestamp (ts) where x = 3) limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [FIRST]
+                              Aggregate
+                                keys: []
+                                values: [first(ts) AS FIRST]
+                                Limit
+                                  lo: 1
+                                  Filter
+                                    predicate: x = 3
+                                    Scan
+                                      table: y
+                                      columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
+                            Timestamp Endpoint
+                              value: first(ts)
                                 Async JIT Filter workers: 1
                                   limit: 1
                                   filter: x=3
@@ -3384,14 +5929,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select LAST(ts) from y where x = 3";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose ts LAST from " +
-                    "(select [ts, x] from y timestamp (ts) where x = 3) order " +
-                    "by LAST desc limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [LAST]
+                              Aggregate
+                                keys: []
+                                values: [last(ts) AS LAST]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Filter
+                                      predicate: x = 3
+                                      Scan
+                                        table: y
+                                        columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
+                            Timestamp Endpoint
+                              value: last(ts)
                                 Async JIT Filter workers: 1
                                   limit: 1
                                   filter: x=3
@@ -3407,14 +5967,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MAX(ts) from y where x = 3";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose ts MAX from " +
-                    "(select [ts, x] from y timestamp (ts) where x = 3) order " +
-                    "by MAX desc limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MAX]
+                              Aggregate
+                                keys: []
+                                values: [max(ts) AS MAX]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Filter
+                                      predicate: x = 3
+                                      Scan
+                                        table: y
+                                        columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
+                            Timestamp Endpoint
+                              value: max(ts)
                                 Async JIT Filter workers: 1
                                   limit: 1
                                   filter: x=3
@@ -3430,13 +6005,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MIN(ts) from y where x = 3";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose ts MIN from " +
-                    "(select [ts, x] from y timestamp (ts) where x = 3) limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MIN]
+                              Aggregate
+                                keys: []
+                                values: [min(ts) AS MIN]
+                                Limit
+                                  lo: 1
+                                  Filter
+                                    predicate: x = 3
+                                    Scan
+                                      table: y
+                                      columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
+                            Timestamp Endpoint
+                              value: min(ts)
                                 Async JIT Filter workers: 1
                                   limit: 1
                                   filter: x=3
@@ -3452,13 +6041,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(ts) as ts1 from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts1]
+                              Aggregate
+                                keys: []
+                                values: [first(ts) AS ts1]
+                                Limit
+                                  lo: 1
+                                  Scan
+                                    table: y
+                                    columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: first(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
@@ -3471,13 +6073,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select LAST(ts) as ts1 from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) order by ts1 desc limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts1]
+                              Aggregate
+                                keys: []
+                                values: [last(ts) AS ts1]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Scan
+                                      table: y
+                                      columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: last(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
@@ -3490,13 +6107,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MAX(ts) as ts1 from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) order by ts1 desc limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts1]
+                              Aggregate
+                                keys: []
+                                values: [max(ts) AS ts1]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Scan
+                                      table: y
+                                      columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: max(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
@@ -3509,13 +6141,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MIN(ts) as ts1 from y";
-            final IQueryModel model = compileModel(query);
-            TestUtils.assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts1]
+                              Aggregate
+                                keys: []
+                                values: [min(ts) AS ts1]
+                                Limit
+                                  lo: 1
+                                  Scan
+                                    table: y
+                                    columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Limit value: 1 skip-rows: 0 take-rows: 0
-                                SelectedRecord
+                            Timestamp Endpoint
+                              value: min(ts)
+                                Limit value: 1 skip-rows: 0 take-rows: 0
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
@@ -4041,7 +6686,6 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
-                    .timestamp("ts")
                     .noRandomAccess()
                     .returns("""
                             id\tts\tid0\tid1\tc
@@ -4099,7 +6743,6 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             assertQuery(query)
                     .noLeakCheck()
-                    .timestamp("ts")
                     .noRandomAccess()
                     .returns("""
                             id\tts\tid0\tid1\tid2\tc
@@ -4139,7 +6782,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 Encode sort light
                                   keys: [c desc, id0]
                                     VirtualRecord
-                                      functions: [memoize(id),id*2,c]
+                                      functions: [id,id*2,c]
                                         Async Group By workers: 1
                                           keys: [id]
                                           values: [count(*)]
@@ -4234,16 +6877,44 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             final String query = "select ts, avg(x) from fromto\n" +
                     "sample by 5d from '2017-12-20' to '2018-01-31' align to calendar with offset '10:00'";
-            final String model = "select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-20' and ts < '2018-01-31' from '2017-12-20' to '2018-01-31' offset '10:00' stride 5d) order by ts";
-            assertModel(model, query, ExecutionModel.QUERY);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [ts]
+                              Project
+                                columns: [ts, avg]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', null) AS ts]
+                                  values: [avg(x) AS avg]
+                                  Filter
+                                    predicate: and(ts >= '2017-12-20'::TIMESTAMP, ts < '2018-01-31'::TIMESTAMP)
+                                    Scan
+                                      table: fromto
+                                      columns: [ts, x]
+                            """);
 
             final String target = """
                     select ts, avg(x) from fromto
                     where ts >= '2017-12-20' and ts < '2018-01-31'
                     sample by 5d from '2017-12-20' to '2018-01-31' align to calendar with offset '10:00'""";
 
-            final String tmodel = "select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-20' and ts < '2018-01-31' and ts >= '2017-12-20' and ts < '2018-01-31' from '2017-12-20' to '2018-01-31' offset '10:00' stride 5d) order by ts";
-            assertModel(tmodel, target, ExecutionModel.QUERY);
+            assertQuery(target)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [ts]
+                              Project
+                                columns: [ts, avg]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', null) AS ts]
+                                  values: [avg(x) AS avg]
+                                  Filter
+                                    predicate: and(and(and(ts >= '2017-12-20'::TIMESTAMP, ts < '2018-01-31'::TIMESTAMP), ts >= '2017-12-20'::TIMESTAMP), ts < '2018-01-31'::TIMESTAMP)
+                                    Scan
+                                      table: fromto
+                                      columns: [ts, x]
+                            """);
         });
     }
 
@@ -4254,14 +6925,44 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select ts, avg(x) from fromto\n" +
                     "sample by 5d from '2017-12-20' align to calendar with offset '10:00'";
 
-            assertModel("select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-20' from '2017-12-20' offset '10:00' stride 5d) order by ts", query, ExecutionModel.QUERY);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [ts]
+                              Project
+                                columns: [ts, avg]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', null) AS ts]
+                                  values: [avg(x) AS avg]
+                                  Filter
+                                    predicate: ts >= '2017-12-20'::TIMESTAMP
+                                    Scan
+                                      table: fromto
+                                      columns: [ts, x]
+                            """);
 
             final String target = """
                     select ts, avg(x) from fromto
                     where ts >= '2017-12-20'
                     sample by 5d from '2017-12-20' align to calendar with offset '10:00'""";
 
-            assertModel("select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-20' and ts >= '2017-12-20' from '2017-12-20' offset '10:00' stride 5d) order by ts", target, ExecutionModel.QUERY);
+            assertQuery(target)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [ts]
+                              Project
+                                columns: [ts, avg]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', null) AS ts]
+                                  values: [avg(x) AS avg]
+                                  Filter
+                                    predicate: and(ts >= '2017-12-20'::TIMESTAMP, ts >= '2017-12-20'::TIMESTAMP)
+                                    Scan
+                                      table: fromto
+                                      columns: [ts, x]
+                            """);
         });
     }
 
@@ -4272,16 +6973,44 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select ts, avg(x) from fromto\n" +
                     "sample by 5d to '2018-01-31' align to calendar with offset '10:00'";
 
-            final String model = "select-group-by timestamp_floor_utc('5d', ts, null, '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts < '2018-01-31' to '2018-01-31' offset '10:00' stride 5d) order by ts";
-            assertModel(model, query, ExecutionModel.QUERY);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [ts]
+                              Project
+                                columns: [ts, avg]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('5d', ts, null, '10:00', null) AS ts]
+                                  values: [avg(x) AS avg]
+                                  Filter
+                                    predicate: ts < '2018-01-31'::TIMESTAMP
+                                    Scan
+                                      table: fromto
+                                      columns: [ts, x]
+                            """);
 
             final String target = """
                     select ts, avg(x) from fromto
                     where ts < '2018-01-31'
                     sample by 5d to '2018-01-31' align to calendar with offset '10:00'""";
 
-            final String targetModel = "select-group-by timestamp_floor_utc('5d', ts, null, '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts < '2018-01-31' and ts < '2018-01-31' to '2018-01-31' offset '10:00' stride 5d) order by ts";
-            assertModel(targetModel, target, ExecutionModel.QUERY);
+            assertQuery(target)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [ts]
+                              Project
+                                columns: [ts, avg]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('5d', ts, null, '10:00', null) AS ts]
+                                  values: [avg(x) AS avg]
+                                  Filter
+                                    predicate: and(ts < '2018-01-31'::TIMESTAMP, ts < '2018-01-31'::TIMESTAMP)
+                                    Scan
+                                      table: fromto
+                                      columns: [ts, x]
+                            """);
         });
     }
 
@@ -4294,14 +7023,44 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     where ts >= '2017-12-20'
                     sample by 5d from '2017-12-22' align to calendar with offset '10:00'""";
 
-            assertModel("select-group-by timestamp_floor_utc('5d', ts, '2017-12-22', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-22' and ts >= '2017-12-20' from '2017-12-22' offset '10:00' stride 5d) order by ts", fromNarrow, ExecutionModel.QUERY);
+            assertQuery(fromNarrow)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [ts]
+                              Project
+                                columns: [ts, avg]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('5d', ts, '2017-12-22'::TIMESTAMP, '10:00', null) AS ts]
+                                  values: [avg(x) AS avg]
+                                  Filter
+                                    predicate: and(ts >= '2017-12-20'::TIMESTAMP, ts >= '2017-12-22'::TIMESTAMP)
+                                    Scan
+                                      table: fromto
+                                      columns: [ts, x]
+                            """);
 
             final String toNarrow = """
                     select ts, avg(x) from fromto
                     where ts >= '2017-12-20'
                     sample by 5d TO '2017-12-22' align to calendar with offset '10:00'""";
 
-            assertModel("select-group-by timestamp_floor_utc('5d', ts, null, '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts < '2017-12-22' and ts >= '2017-12-20' to '2017-12-22' offset '10:00' stride 5d) order by ts", toNarrow, ExecutionModel.QUERY);
+            assertQuery(toNarrow)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [ts]
+                              Project
+                                columns: [ts, avg]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('5d', ts, null, '10:00', null) AS ts]
+                                  values: [avg(x) AS avg]
+                                  Filter
+                                    predicate: and(ts >= '2017-12-20'::TIMESTAMP, ts < '2017-12-22'::TIMESTAMP)
+                                    Scan
+                                      table: fromto
+                                      columns: [ts, x]
+                            """);
         });
     }
 
@@ -4315,9 +7074,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     sample by 5d from '2017-12-20' to '2018-01-31' align to calendar with offset '10:00'
                     """;
 
-            final String model = "select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x, s] from fromto timestamp (ts) where ts >= '2017-12-20' and ts < '2018-01-31' and s != '5' from '2017-12-20' to '2018-01-31' offset '10:00' stride 5d) order by ts";
 
-            assertModel(model, query, ExecutionModel.QUERY);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [ts]
+                              Project
+                                columns: [ts, avg]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', null) AS ts]
+                                  values: [avg(x) AS avg]
+                                  Filter
+                                    predicate: and(and(s != '5', ts >= '2017-12-20'::TIMESTAMP), ts < '2018-01-31'::TIMESTAMP)
+                                    Scan
+                                      table: fromto
+                                      columns: [ts, x, s]
+                            """);
         });
     }
 
@@ -4331,9 +7104,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     sample by 5d from '2017-12-20' align to calendar with offset '10:00'
                     """;
 
-            final String model = "select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x, s] from fromto timestamp (ts) where ts >= '2017-12-20' and s != '5' from '2017-12-20' offset '10:00' stride 5d) order by ts";
 
-            assertModel(model, query, ExecutionModel.QUERY);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [ts]
+                              Project
+                                columns: [ts, avg]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', null) AS ts]
+                                  values: [avg(x) AS avg]
+                                  Filter
+                                    predicate: and(s != '5', ts >= '2017-12-20'::TIMESTAMP)
+                                    Scan
+                                      table: fromto
+                                      columns: [ts, x, s]
+                            """);
         });
     }
 
@@ -4347,9 +7134,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     sample by 5d to '2018-01-31' align to calendar with offset '10:00'
                     """;
 
-            final String model = "select-group-by timestamp_floor_utc('5d', ts, null, '10:00', null) ts, avg(x) avg from (select [ts, x, s] from fromto timestamp (ts) where ts < '2018-01-31' and s != '5' to '2018-01-31' offset '10:00' stride 5d) order by ts";
 
-            assertModel(model, query, ExecutionModel.QUERY);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [ts]
+                              Project
+                                columns: [ts, avg]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('5d', ts, null, '10:00', null) AS ts]
+                                  values: [avg(x) AS avg]
+                                  Filter
+                                    predicate: and(s != '5', ts < '2018-01-31'::TIMESTAMP)
+                                    Scan
+                                      table: fromto
+                                      columns: [ts, x, s]
+                            """);
         });
     }
 
@@ -4449,15 +7250,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Limit value: 6 skip-rows-max: 0 take-rows-max: 6
-                                Async Stream Group By workers: 1
-                                  segmentKey: timestamp_floor_utc('5d',ts,'2018-01-01T00:00:00.000Z')
-                                  keys: [ts,s]
-                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2018-01-01T00:00:00.000Z')]
-                                  values: [count(*)]
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: fromto
-                                          intervals: [("2018-01-01T00:00:00.000000Z","2018-12-31T23:59:59.999999Z")]
+                                SelectedRecord
+                                    Async Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('5d',ts,'2018-01-01T00:00:00.000Z')
+                                      keys: [ts,s]
+                                      keyFunctions: [timestamp_floor_utc('5d',ts,'2018-01-01T00:00:00.000Z')]
+                                      values: [count(*)]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: fromto
+                                              intervals: [("2018-01-01T00:00:00.000000Z","2018-12-31T23:59:59.999999Z")]
                             """);
         });
     }
@@ -4513,6 +7315,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     SAMPLE BY (1m);
                     """)
                     .noLeakCheck()
+                    .noRandomAccess()
                     .timestamp("timestamp")
                     .returns("""
                             timestamp\textra_column\textra_column2\tfirst
@@ -4963,16 +7766,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   keys: [ts]
                                     GroupBy vectorized: false
                                       keys: [ts]
-                                      values: [avg(x)]
-                                        SelectedRecord
-                                            AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Interval forward scan on: fromto
-                                                      intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: fromto2
+                                      values: [avg(fromto.x)]
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: fromto
+                                                  intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: fromto2
                             """);
             assertQuery(query)
                     .noLeakCheck()
@@ -5555,16 +8357,78 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     SAMPLE BY 1m FILL(NONE) ALIGN TO CALENDAR""")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Async Stream Group By workers: 1
-                              segmentKey: timestamp_floor_utc('1m',timestamp)
-                              keys: [symbol,timestamp]
-                              keyFunctions: [timestamp_floor_utc('1m',timestamp)]
-                              values: [last(price)]
-                              filter: symbol ~ BTC-USD [state-shared]
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: trades
-                                      intervals: [("2024-08-11T10:13:00.000000Z","2024-08-11T10:15:59.999999Z")]
+                            SelectedRecord
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1m',timestamp)
+                                  keys: [symbol,timestamp]
+                                  keyFunctions: [timestamp_floor_utc('1m',timestamp)]
+                                  values: [last(price)]
+                                  filter: symbol ~ BTC-USD [state-shared]
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: trades
+                                          intervals: [("2024-08-11T10:13:00.000000Z","2024-08-11T10:15:59.999999Z")]
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByJoinSubqueryQuotedDottedAliasResolvesTimestampPrecision() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, ts TIMESTAMP)");
+            execute("CREATE TABLE y (id INT, ts TIMESTAMP_NS)");
+            execute("CREATE TABLE r_us (ts TIMESTAMP)");
+            execute("CREATE TABLE r_ns (ts TIMESTAMP_NS)");
+            execute("INSERT INTO x VALUES (1, '1970-01-01T00:01:00.000000Z')");
+            execute("INSERT INTO y VALUES (1, '1970-01-01T00:01:00.000000000Z')");
+            execute("INSERT INTO r_us VALUES ('1970-01-01T00:01:00.000000Z')");
+            execute("INSERT INTO r_ns VALUES ('1970-01-01T00:01:00.000000000Z')");
+
+            // Quoted dotted table alias "y.t".ts in a SAMPLE BY join subquery resolves y.ts as TIMESTAMP_NS:
+            // numeric filter 60_000_000_000 (1m in ns) matches r_us (60_000_000 us) when converted and
+            // pushes directly onto r_ns (TIMESTAMP_NS) without corrupting r_us as 60_000_000_000 us.
+            assertQuery("""
+                    SELECT a.ts, r_us.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT "y.t".ts AS ts FROM x JOIN y "y.t" ON x.id = "y.t".id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_us ON a.ts = r_us.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("""
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: r_us
+                            """)
+                    .returns("""
+                            ts\tts1
+                            1970-01-01T00:01:00.000000000Z\t1970-01-01T00:01:00.000000Z
+                            """);
+
+            assertQuery("""
+                    SELECT a.ts, r_ns.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT "y.t".ts AS ts FROM x JOIN y "y.t" ON x.id = "y.t".id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_ns ON a.ts = r_ns.ts
+                    WHERE a.ts = 60_000_000_000""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("""
+                                          filter: ts=60000000000L
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: r_ns
+                            """)
+                    .returns("""
+                            ts\tts1
+                            1970-01-01T00:01:00.000000000Z\t1970-01-01T00:01:00.000000000Z
                             """);
         });
     }
@@ -5580,14 +8444,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By
+                            Sample By Fill
+                              stride: '1d'
                               fill: null
-                              values: [avg(x)]
-                                Async JIT Filter workers: 1
-                                  filter: 4>=x
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: fromto
+                                Sample By
+                                  fill: none
+                                  values: [avg(x)]
+                                    Async JIT Filter workers: 1
+                                      filter: 4>=x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: fromto
                             """);
         });
     }
@@ -5596,11 +8463,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     public void testSampleByOnSubqueryWithFillFromTo() throws Exception {
         // Pins two related fixes for the subquery + SAMPLE BY + FROM/TO + FILL combination:
         //
-        // 1. SqlOptimiser.rewriteSampleByFromTo previously NPE'd on subquery
-        //    models because QueryModel.getTableName() returns null and the
-        //    timestamp prefixing path called Chars.indexOf(null, '.'). The
-        //    null-guard skips prefixing for subquery models (the timestamp
-        //    is already locally scoped through the nested model).
+        // 1. SAMPLE BY FROM/TO rewriting (SampleByBinder owns it now) used
+        //    to NPE on a sub-query source because the source has no table
+        //    name to prefix the timestamp with.
         //
         // 2. SampleByFillValueNotKeyedRecordCursor toggles record.current
         //    between functionsA (data) and functionsB (placeholder/NULL)
@@ -5639,7 +8504,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select ts, avg(x) from y\n" +
                     "sample by 5d from '2017-12-20' align to calendar time zone 'Europe/London' with offset '10:00'";
 
-            assertModel("select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', 'Europe/London') ts, avg(x) avg from (select [ts, x] from y timestamp (ts) where ts >= to_utc('2017-12-20', 'Europe/London') from '2017-12-20' stride 5d) order by ts", query, ExecutionModel.QUERY);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [ts]
+                              Project
+                                columns: [ts, avg]
+                                Aggregate
+                                  keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', 'Europe/London') AS ts]
+                                  values: [avg(x) AS avg]
+                                  Filter
+                                    predicate: ts >= 1513728000000000::TIMESTAMP
+                                    Scan
+                                      table: y
+                                      columns: [x, ts]
+                            """);
         });
     }
 
@@ -5678,8 +8558,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select x, LAST(ts) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-group-by x, LAST(ts) LAST from (select [x, ts] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [x, LAST]
+                              Aggregate
+                                keys: [x]
+                                values: [last(ts) AS LAST]
+                                Scan
+                                  table: y
+                                  columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -5699,8 +8589,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select x, MAX(ts) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-group-by x, MAX(ts) MAX from (select [x, ts] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [x, MAX]
+                              Aggregate
+                                keys: [x]
+                                values: [max(ts) AS MAX]
+                                Scan
+                                  table: y
+                                  columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -5719,8 +8619,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select x, MIN(ts) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-group-by x, MIN(ts) MIN from (select [x, ts] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [x, MIN]
+                              Aggregate
+                                keys: [x]
+                                values: [min(ts) AS MIN]
+                                Scan
+                                  table: y
+                                  columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -5739,8 +8649,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select x, FIRST(ts) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals("select-group-by x, FIRST(ts) FIRST from (select [x, ts] from y timestamp (ts))", model.toString0());
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [x, FIRST]
+                              Aggregate
+                                keys: [x]
+                                values: [first(ts) AS FIRST]
+                                Scan
+                                  table: y
+                                  columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
@@ -5756,16 +8676,44 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testSetOperationColumnTypeOfOperandWithFewerColumns() throws Exception {
+        // The optimiser types u.c for the filter after the RIGHT join before it checks that every operand of the
+        // union has as many columns as the first. The later operand has no c, so c has no type, and the query fails
+        // on the column count.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, c INT)");
+            execute("CREATE TABLE a (k INT)");
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM (SELECT k, c FROM t UNION ALL SELECT k FROM t) u RIGHT JOIN a ON a.k = u.k WHERE u.c > 0",
+                    44,
+                    "queries have different number of columns"
+            );
+        });
+    }
+
+    @Test
     public void testSingleCountDistinct() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table y (x int, ts timestamp) timestamp(ts) partition by day;");
             final String queryA = "select count_distinct(x) from y;";
             final String queryB = "select count(distinct x) from y;";
-            String expectedModel = "select-group-by count() count_distinct from (select-group-by x from (select [x] from y timestamp (ts) where null != x))";
-            assertEquals(
-                    expectedModel,
-                    compileModel(queryA).toString0()
-            );
+            assertQuery(queryA)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [count_distinct]
+                              Aggregate
+                                keys: []
+                                values: [count() AS count_distinct]
+                                Aggregate
+                                  keys: [x]
+                                  values: []
+                                  Filter
+                                    predicate: null != x
+                                    Scan
+                                      table: y
+                                      columns: [x]
+                            """);
             String expectedPlan = """
                     Count
                         Async JIT Group By workers: 1
@@ -5812,8 +8760,51 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testTimestampEndpointOverSubQueryMatchesTheTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE y AS (SELECT x::INT x, timestamp_sequence('2024-01-01', 3_600_000_000L) ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE VIEW v AS (SELECT * FROM y)");
+            execute("CREATE VIEW vf AS (SELECT * FROM y WHERE x > 10)");
+            for (String f : new String[]{"min", "max", "first", "last"}) {
+                final String[][] cases = {
+                        {f + "(ts) FROM y WHERE x > 10", f + "(ts) FROM (SELECT * FROM y WHERE x > 10)"},
+                        {f + "(ts) FROM y WHERE x > 10", f + "(ts) FROM (SELECT * FROM (SELECT * FROM y) WHERE x > 10)"},
+                        {f + "(ts) FROM y WHERE x > 10 AND x < 20", f + "(ts) FROM (SELECT * FROM (SELECT * FROM y WHERE x > 10) WHERE x < 20)"},
+                        {f + "(ts) FROM y WHERE x > 10", f + "(ts) FROM vf"},
+                        {f + "(ts) FROM y WHERE x > 10", f + "(ts) FROM v WHERE x > 10"},
+                        {f + "(ts) FROM y", f + "(ts) FROM (SELECT * FROM y)"},
+                        {f + "(ts) FROM y", f + "(ts) FROM v"},
+                        {f + "(ts) FROM y WHERE x = -1", f + "(ts) FROM (SELECT * FROM y WHERE x = -1)"},
+                };
+                for (String[] c : cases) {
+                    assertSqlCursors("SELECT " + c[0], "SELECT " + c[1]);
+                    final StringSink plan = new StringSink();
+                    printSql("EXPLAIN SELECT " + c[1], plan);
+                    Assert.assertTrue(plan.toString(), Chars.contains(plan, "Timestamp Endpoint"));
+                }
+                assertSqlCursors("SELECT " + f + "(ts) FROM y WHERE x > 10", "WITH c AS (SELECT * FROM y WHERE x > 10) SELECT " + f + "(ts) FROM c");
+            }
+            // the row each aggregate reads, from the 100 hours of the table
+            final String[][] values = {
+                    {"SELECT first(ts) FROM (SELECT * FROM y ORDER BY x DESC)", "first\n2024-01-05T03:00:00.000000Z\n"},
+                    {"SELECT last(ts) FROM (SELECT * FROM y ORDER BY x DESC)", "last\n2024-01-01T00:00:00.000000Z\n"},
+                    {"SELECT last(ts) FROM (SELECT * FROM y LIMIT 5)", "last\n2024-01-01T04:00:00.000000Z\n"},
+                    {"SELECT max(ts) FROM (SELECT * FROM y LIMIT 5)", "max\n2024-01-01T04:00:00.000000Z\n"},
+                    {"SELECT min(ts) FROM (SELECT * FROM y LIMIT -5)", "min\n2024-01-04T23:00:00.000000Z\n"},
+                    {"SELECT max(ts) FROM (SELECT dateadd('d', 1, ts) ts FROM y)", "max\n2024-01-06T03:00:00.000000Z\n"},
+                    {"SELECT max(ts) FROM (SELECT * FROM y WHERE x = -1)", "max\n\n"},
+                    {"SELECT max(t) FROM (SELECT ts t FROM y WHERE x < 3)", "max\n2024-01-01T01:00:00.000000Z\n"},
+            };
+            final StringSink sink = new StringSink();
+            for (String[] c : values) {
+                printSql(c[0], sink);
+                TestUtils.assertEquals(c[0], c[1], sink);
+            }
+        });
+    }
+
+    @Test
     public void testTimestampOffsetRewriteModelBasic() throws Exception {
-        // Test that and_offset wrapper appears in the model when pushing predicates through offset models
         assertMemoryLeak(() -> {
             execute("create table trades (price double, amount double, timestamp timestamp) timestamp(timestamp);");
 
@@ -5824,21 +8815,34 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ) WHERE ts in '2022'
                     """;
 
-            final IQueryModel model = compileModel(query);
-            String modelStr = model.toString0();
-
-            // Verify that and_offset is present in the nested model's WHERE clause
-            // The predicate should be pushed with and_offset wrapper
-            assertTrue("Expected and_offset in model: " + modelStr,
-                    modelStr.contains("and_offset"));
-            assertTrue("Expected timestamp column reference in and_offset: " + modelStr,
-                    modelStr.contains("timestamp in '2022'") || modelStr.contains("timestamp in \"2022\""));
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts, price, amount]
+                              Project
+                                columns: [dateadd('h', -1, timestamp) AS ts, price, amount]
+                                Filter
+                                  predicate: in(dateadd('h', -1, timestamp), '2022')
+                                  Scan
+                                    table: trades
+                                    columns: [timestamp, price, amount]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            VirtualRecord
+                              functions: [dateadd('h',-1,timestamp),price,amount]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: trades
+                                      intervals: [("2022-01-01T01:00:00.000000Z","2023-01-01T00:59:59.999999Z")]
+                            """);
         });
     }
 
     @Test
     public void testTimestampOffsetRewriteModelDaysUnit() throws Exception {
-        // Test and_offset with day units
         assertMemoryLeak(() -> {
             execute("create table trades (price double, amount double, timestamp timestamp) timestamp(timestamp);");
 
@@ -5849,25 +8853,37 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ) WHERE ts >= '2022-01-01' AND ts < '2022-12-31'
                     """;
 
-            final IQueryModel model = compileModel(query);
-            String modelStr = model.toString0();
-
-            // Verify and_offset with day unit
-            assertTrue("Expected and_offset in model: " + modelStr,
-                    modelStr.contains("and_offset"));
-            // The unit should be 'd' for days
-            assertTrue("Expected day unit 'd' in and_offset: " + modelStr,
-                    modelStr.contains("'d'") || modelStr.contains("d,"));
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts, price, amount]
+                              Project
+                                columns: [dateadd('d', -3, timestamp) AS ts, price, amount]
+                                Filter
+                                  predicate: and(dateadd('d', -3, timestamp) >= '2022-01-01'::TIMESTAMP, dateadd('d', -3, timestamp) < '2022-12-31'::TIMESTAMP)
+                                  Scan
+                                    table: trades
+                                    columns: [timestamp, price, amount]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            VirtualRecord
+                              functions: [dateadd('d',-3,timestamp),price,amount]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: trades
+                                      intervals: [("2022-01-04T00:00:00.000000Z","2023-01-02T23:59:59.999999Z")]
+                            """);
         });
     }
 
     @Test
     public void testTimestampOffsetRewriteModelNoOffsetNoPush() throws Exception {
-        // Test that without dateadd, predicates are NOT wrapped in and_offset
         assertMemoryLeak(() -> {
             execute("create table trades (price double, amount double, timestamp timestamp) timestamp(timestamp);");
 
-            // Query without dateadd - just column rename
             final String query = """
                     SELECT * FROM (
                         (SELECT timestamp as ts, price, amount FROM trades)
@@ -5875,22 +8891,34 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ) WHERE ts in '2022'
                     """;
 
-            final IQueryModel model = compileModel(query);
-            String modelStr = model.toString0();
-
-            // Should NOT have and_offset since there's no dateadd transformation
-            assertFalse("Should NOT have and_offset without dateadd: " + modelStr,
-                    modelStr.contains("and_offset"));
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [timestamp AS ts, price, amount]
+                              Filter
+                                predicate: in(timestamp, '2022')
+                                Scan
+                                  table: trades
+                                  columns: [timestamp, price, amount]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: trades
+                                      intervals: [("2022-01-01T00:00:00.000000Z","2022-12-31T23:59:59.999999Z")]
+                            """);
         });
     }
 
     @Test
     public void testTimestampOffsetRewriteModelNonConstantNotWrapped() throws Exception {
-        // Test that non-constant dateadd offsets do NOT get and_offset wrapper
         assertMemoryLeak(() -> {
             execute("create table trades (price double, amount double, offset_val int, timestamp timestamp) timestamp(timestamp);");
 
-            // Query with non-constant offset
             final String query = """
                     SELECT * FROM (
                         (SELECT dateadd('h', offset_val, timestamp) as ts, price, amount FROM trades)
@@ -5898,18 +8926,35 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ) WHERE ts in '2022'
                     """;
 
-            final IQueryModel model = compileModel(query);
-            String modelStr = model.toString0();
-
-            // Should NOT have and_offset since offset is not constant
-            assertFalse("Should NOT have and_offset with non-constant offset: " + modelStr,
-                    modelStr.contains("and_offset"));
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts, price, amount]
+                              Filter
+                                predicate: in(ts, '2022')
+                                Project
+                                  columns: [dateadd('h', offset_val, timestamp) AS ts, price, amount]
+                                  Scan
+                                    table: trades
+                                    columns: [offset_val, timestamp, price, amount]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: ts in [1640995200000000,1672531199999999]
+                                    VirtualRecord
+                                      functions: [memoize(dateadd('h',offset_val,timestamp)),price,amount]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trades
+                            """);
         });
     }
 
     @Test
     public void testTimestampOffsetRewriteModelWithPositiveOffset() throws Exception {
-        // Test and_offset with positive offset (+1 hour in dateadd means -1 in and_offset)
         assertMemoryLeak(() -> {
             execute("create table trades (price double, amount double, timestamp timestamp) timestamp(timestamp);");
 
@@ -5920,12 +8965,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ) WHERE ts >= '2022-01-01'
                     """;
 
-            final IQueryModel model = compileModel(query);
-            String modelStr = model.toString0();
-
-            // Verify and_offset with offset value -1 (inverse of +1)
-            assertTrue("Expected and_offset in model: " + modelStr,
-                    modelStr.contains("and_offset"));
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [ts, price, amount]
+                              Project
+                                columns: [dateadd('h', 1, timestamp) AS ts, price, amount]
+                                Filter
+                                  predicate: dateadd('h', 1, timestamp) >= '2022-01-01'::TIMESTAMP
+                                  Scan
+                                    table: trades
+                                    columns: [timestamp, price, amount]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            VirtualRecord
+                              functions: [dateadd('h',1,timestamp),price,amount]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: trades
+                                      intervals: [("2021-12-31T23:00:00.000000Z","MAX")]
+                            """);
         });
     }
 
@@ -6142,38 +9204,84 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(ts) from y union select LAST(ts) from y union select min(ts) from y  union select max(ts) from y";
-            final IQueryModel model = compileModel(query);
-            assertEquals(
-                    "select-choose [ts FIRST] ts FIRST from (select [ts] from y timestamp (ts))" +
-                            " limit 1 union select-choose [ts LAST] ts LAST from (select [ts] from y timestamp (ts)) order by " +
-                            "LAST desc limit 1 union select-choose [ts min] ts min from (select [ts] from y timestamp (ts)) " +
-                            "limit 1 union select-choose [ts max] ts max from (select [ts] from y timestamp (ts)) order by" +
-                            " max desc limit 1",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Union
+                              Union
+                                Union
+                                  Project
+                                    columns: [FIRST]
+                                    Aggregate
+                                      keys: []
+                                      values: [first(ts) AS FIRST]
+                                      Limit
+                                        lo: 1
+                                        Scan
+                                          table: y
+                                          columns: [ts]
+                                  Project
+                                    columns: [LAST]
+                                    Aggregate
+                                      keys: []
+                                      values: [last(ts) AS LAST]
+                                      Limit
+                                        lo: 1
+                                        Sort
+                                          keys: [ts desc]
+                                          Scan
+                                            table: y
+                                            columns: [ts]
+                                Project
+                                  columns: [min]
+                                  Aggregate
+                                    keys: []
+                                    values: [min(ts) AS min]
+                                    Limit
+                                      lo: 1
+                                      Scan
+                                        table: y
+                                        columns: [ts]
+                              Project
+                                columns: [max]
+                                Aggregate
+                                  keys: []
+                                  values: [max(ts) AS max]
+                                  Limit
+                                    lo: 1
+                                    Sort
+                                      keys: [ts desc]
+                                      Scan
+                                        table: y
+                                        columns: [ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
                             Union
                                 Union
                                     Union
-                                        Limit value: 1 skip-rows: 0 take-rows: 0
-                                            SelectedRecord
+                                        Timestamp Endpoint
+                                          value: first(ts)
+                                            Limit value: 1 skip-rows: 0 take-rows: 0
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: y
-                                        Limit value: 1 skip-rows: 0 take-rows: 0
-                                            SelectedRecord
+                                        Timestamp Endpoint
+                                          value: last(ts)
+                                            Limit value: 1 skip-rows: 0 take-rows: 0
                                                 PageFrame
                                                     Row backward scan
                                                     Frame backward scan on: y
-                                    Limit value: 1 skip-rows: 0 take-rows: 0
-                                        SelectedRecord
+                                    Timestamp Endpoint
+                                      value: min(ts)
+                                        Limit value: 1 skip-rows: 0 take-rows: 0
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: y
-                                Limit value: 1 skip-rows: 0 take-rows: 0
-                                    SelectedRecord
+                                Timestamp Endpoint
+                                  value: max(ts)
+                                    Limit value: 1 skip-rows: 0 take-rows: 0
                                         PageFrame
                                             Row backward scan
                                             Frame backward scan on: y
@@ -6187,17 +9295,68 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("create table y (x int, z int);");
             final String queryA = "select count_distinct(x) from y union select count_distinct(z) from y;";
             final String queryB = "select count(distinct x) from y union select count_distinct(z) from y;";
-            String expectedModel = "select-group-by [count() count_distinct] count() count_distinct from (select-group-by x from (select [x] from y where null != x)) " +
-                    "union " +
-                    "select-group-by [count() count_distinct] count() count_distinct from (select-group-by z from (select [z] from y where null != z))";
-            assertEquals(
-                    expectedModel,
-                    compileModel(queryA).toString0()
-            );
-            assertEquals(
-                    expectedModel,
-                    compileModel(queryB).toString0()
-            );
+            assertQuery(queryA)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Union
+                              Project
+                                columns: [count_distinct]
+                                Aggregate
+                                  keys: []
+                                  values: [count() AS count_distinct]
+                                  Aggregate
+                                    keys: [x]
+                                    values: []
+                                    Filter
+                                      predicate: null != x
+                                      Scan
+                                        table: y
+                                        columns: [x]
+                              Project
+                                columns: [count_distinct]
+                                Aggregate
+                                  keys: []
+                                  values: [count() AS count_distinct]
+                                  Aggregate
+                                    keys: [z]
+                                    values: []
+                                    Filter
+                                      predicate: null != z
+                                      Scan
+                                        table: y
+                                        columns: [z]
+                            """);
+            assertQuery(queryB)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Union
+                              Project
+                                columns: [count_distinct]
+                                Aggregate
+                                  keys: []
+                                  values: [count() AS count_distinct]
+                                  Aggregate
+                                    keys: [x]
+                                    values: []
+                                    Filter
+                                      predicate: null != x
+                                      Scan
+                                        table: y
+                                        columns: [x]
+                              Project
+                                columns: [count_distinct]
+                                Aggregate
+                                  keys: []
+                                  values: [count() AS count_distinct]
+                                  Aggregate
+                                    keys: [z]
+                                    values: []
+                                    Filter
+                                      predicate: null != z
+                                      Scan
+                                        table: y
+                                        columns: [z]
+                            """);
             String expectedPlan = """
                     Union
                         Count
@@ -6225,27 +9384,116 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testUnstableFilterStaysOverKeyedFillWindowAndFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE uf (s SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO uf VALUES
+                        ('a', 1, '2024-01-01'),
+                        ('b', 20, '2024-01-01T01'),
+                        ('a', 11, '2024-01-02'),
+                        ('c', 5, '2024-01-01T02'),
+                        ('b', 2, '2024-01-03')
+                    """);
+            // An unstable conjunct keeps the filter over the keyed fill, which fills every bucket of the rows it reads,
+            // the last one included, which only b reaches; rnd_int(0, 1, 0) never exceeds 1.
+            assertQuery("SELECT * FROM (SELECT ts, s, sum(v) sv FROM uf SAMPLE BY 1d FILL(NULL)) WHERE s = 'a' OR rnd_int(0, 1, 0) > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Filter filter: (s='a' or 1<rnd_int(0,1,0))", "Sample By Fill")
+                    .returns("""
+                            ts\ts\tsv
+                            2024-01-01T00:00:00.000000Z\ta\t1.0
+                            2024-01-02T00:00:00.000000Z\ta\t11.0
+                            2024-01-03T00:00:00.000000Z\ta\tnull
+                            """);
+            // The window partitions by s, but the unstable conjunct keeps the whole filter over it.
+            final String window = "SELECT * FROM (SELECT s, v, row_number() OVER (PARTITION BY s ORDER BY ts) rn FROM uf) WHERE s = 'a'";
+            assertQuery(window + " AND rnd_int(1, 2, 0) > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Filter filter: (s='a' and 0<rnd_int(1,2,0))", "Window")
+                    .returns("""
+                            s\tv\trn
+                            a\t1.0\t1
+                            a\t11.0\t2
+                            """);
+            assertSqlCursors(window, window + " AND rnd_int(1, 2, 0) > 0");
+            // The inner filter does not merge into an unstable outer one, which runs over its rows.
+            final String filtered = "SELECT * FROM (SELECT s, v, ts FROM uf WHERE v > 1) WHERE rnd_int(1, 2, 0) > 0";
+            assertQuery(filtered)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Filter filter: 0<rnd_int(1,2,0)", "filter: 1<v")
+                    .returns("""
+                            s\tv\tts
+                            b\t20.0\t2024-01-01T01:00:00.000000Z
+                            c\t5.0\t2024-01-01T02:00:00.000000Z
+                            a\t11.0\t2024-01-02T00:00:00.000000Z
+                            b\t2.0\t2024-01-03T00:00:00.000000Z
+                            """);
+            assertSqlCursors("SELECT s, v, ts FROM uf WHERE v > 1", filtered);
+            final String overUnstable = "SELECT * FROM (SELECT s, v, ts FROM uf WHERE rnd_int(1, 2, 0) > 0) WHERE v > 1";
+            assertQuery(overUnstable)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Filter filter: 1<v", "0<rnd_int(1,2,0)")
+                    .returns("""
+                            s\tv\tts
+                            b\t20.0\t2024-01-01T01:00:00.000000Z
+                            c\t5.0\t2024-01-01T02:00:00.000000Z
+                            a\t11.0\t2024-01-02T00:00:00.000000Z
+                            b\t2.0\t2024-01-03T00:00:00.000000Z
+                            """);
+            assertSqlCursors("SELECT s, v, ts FROM uf WHERE v > 1", overUnstable);
+            // A filter on a filled value stays over the keyed fill, which computes the values it reads.
+            assertQuery("SELECT * FROM (SELECT ts, s, sum(v) sv FROM uf SAMPLE BY 1d FILL(NULL)) WHERE sv IS NULL ORDER BY ts, s")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter: sv is null", "Sample By Fill")
+                    .returns("""
+                            ts\ts\tsv
+                            2024-01-02T00:00:00.000000Z\tb\tnull
+                            2024-01-02T00:00:00.000000Z\tc\tnull
+                            2024-01-03T00:00:00.000000Z\ta\tnull
+                            2024-01-03T00:00:00.000000Z\tc\tnull
+                            """);
+        });
+    }
+
+    @Test
     public void testWhereClauseOnNestedModelWithFirstAggregateFunctionOnParentModel() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(ts) from (select * from y where x = 3)";
-            final IQueryModel model = compileModel(query);
-            assertEquals(
-                    "select-group-by FIRST(ts) FIRST from (select-choose [ts] x, ts from " +
-                            "(select [ts, x] from y timestamp (ts) where x = 3))",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [FIRST]
+                              Aggregate
+                                keys: []
+                                values: [first(ts) AS FIRST]
+                                Limit
+                                  lo: 1
+                                  Filter
+                                    predicate: x = 3
+                                    Scan
+                                      table: y
+                                      columns: [ts, x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
-                              values: [first(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                            Timestamp Endpoint
+                              value: first(ts)
+                                Async JIT Filter workers: 1
+                                  limit: 1
+                                  filter: x=3
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: y
                             """);
         });
     }
@@ -6255,23 +9503,35 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select LAST(ts) from (select * from y where x = 3)";
-            final IQueryModel model = compileModel(query);
-            assertEquals(
-                    "select-group-by LAST(ts) LAST from (select-choose [ts] x, ts from " +
-                            "(select [ts, x] from y timestamp (ts) where x = 3))",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [LAST]
+                              Aggregate
+                                keys: []
+                                values: [last(ts) AS LAST]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Filter
+                                      predicate: x = 3
+                                      Scan
+                                        table: y
+                                        columns: [ts, x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
-                              values: [last(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                            Timestamp Endpoint
+                              value: last(ts)
+                                Async JIT Filter workers: 1
+                                  limit: 1
+                                  filter: x=3
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: y
                             """);
         });
     }
@@ -6281,23 +9541,35 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MAX(ts) from (select * from y where x = 3)";
-            final IQueryModel model = compileModel(query);
-            assertEquals(
-                    "select-group-by MAX(ts) MAX from (select-choose [ts] x, ts from " +
-                            "(select [ts, x] from y timestamp (ts) where x = 3))",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MAX]
+                              Aggregate
+                                keys: []
+                                values: [max(ts) AS MAX]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Filter
+                                      predicate: x = 3
+                                      Scan
+                                        table: y
+                                        columns: [ts, x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
-                              values: [max(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                            Timestamp Endpoint
+                              value: max(ts)
+                                Async JIT Filter workers: 1
+                                  limit: 1
+                                  filter: x=3
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: y
                             """);
         });
     }
@@ -6307,23 +9579,33 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MIN(ts) from (select * from y where x = 3)";
-            final IQueryModel model = compileModel(query);
-            assertEquals(
-                    "select-group-by MIN(ts) MIN from (select-choose [ts] x, ts from " +
-                            "(select [ts, x] from y timestamp (ts) where x = 3))",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MIN]
+                              Aggregate
+                                keys: []
+                                values: [min(ts) AS MIN]
+                                Limit
+                                  lo: 1
+                                  Filter
+                                    predicate: x = 3
+                                    Scan
+                                      table: y
+                                      columns: [ts, x]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
-                              values: [min(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                            Timestamp Endpoint
+                              value: min(ts)
+                                Async JIT Filter workers: 1
+                                  limit: 1
+                                  filter: x=3
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: y
                             """);
         });
     }
@@ -6333,16 +9615,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select FIRST(ts) from y where x = 3";
-            final IQueryModel model = compileModel(query);
-            assertEquals(
-                    "select-choose ts FIRST from " +
-                            "(select [ts, x] from y timestamp (ts) where x = 3) limit 1",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [FIRST]
+                              Aggregate
+                                keys: []
+                                values: [first(ts) AS FIRST]
+                                Limit
+                                  lo: 1
+                                  Filter
+                                    predicate: x = 3
+                                    Scan
+                                      table: y
+                                      columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
+                            Timestamp Endpoint
+                              value: first(ts)
                                 Async JIT Filter workers: 1
                                   limit: 1
                                   filter: x=3
@@ -6358,17 +9651,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select LAST(ts) from y where x = 3";
-            final IQueryModel model = compileModel(query);
-            assertEquals(
-                    "select-choose ts LAST from " +
-                            "(select [ts, x] from y timestamp (ts) where x = 3) order " +
-                            "by LAST desc limit 1",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [LAST]
+                              Aggregate
+                                keys: []
+                                values: [last(ts) AS LAST]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Filter
+                                      predicate: x = 3
+                                      Scan
+                                        table: y
+                                        columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
+                            Timestamp Endpoint
+                              value: last(ts)
                                 Async JIT Filter workers: 1
                                   limit: 1
                                   filter: x=3
@@ -6384,17 +9689,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MAX(ts) from y where x = 3";
-            final IQueryModel model = compileModel(query);
-            assertEquals(
-                    "select-choose ts MAX from " +
-                            "(select [ts, x] from y timestamp (ts) where x = 3) order " +
-                            "by MAX desc limit 1",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MAX]
+                              Aggregate
+                                keys: []
+                                values: [max(ts) AS MAX]
+                                Limit
+                                  lo: 1
+                                  Sort
+                                    keys: [ts desc]
+                                    Filter
+                                      predicate: x = 3
+                                      Scan
+                                        table: y
+                                        columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
+                            Timestamp Endpoint
+                              value: max(ts)
                                 Async JIT Filter workers: 1
                                   limit: 1
                                   filter: x=3
@@ -6405,25 +9722,32 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         });
     }
 
-    //
-    // Tests for verifying the and_offset rewrite in the query model
-    //
-
     @Test
     public void testWhereClauseWithMinAggregateFunctions() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table y ( x int, ts timestamp) timestamp(ts);");
             final String query = "select MIN(ts) from y where x = 3";
-            final IQueryModel model = compileModel(query);
-            assertEquals(
-                    "select-choose ts MIN from " +
-                            "(select [ts, x] from y timestamp (ts) where x = 3) limit 1",
-                    model.toString0()
-            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Project
+                              columns: [MIN]
+                              Aggregate
+                                keys: []
+                                values: [min(ts) AS MIN]
+                                Limit
+                                  lo: 1
+                                  Filter
+                                    predicate: x = 3
+                                    Scan
+                                      table: y
+                                      columns: [x, ts]
+                            """);
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
+                            Timestamp Endpoint
+                              value: min(ts)
                                 Async JIT Filter workers: 1
                                   limit: 1
                                   filter: x=3
@@ -6439,9 +9763,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         // This test verifies that when a window function appears first inside an expression
         // (e.g., abs(row_number() over(...))) and then as a top-level window column
         // (e.g., row_number() over(...)), they are properly deduplicated.
-        // Bug: replaceIfWindowFunction() (called via emitWindowFunctions) adds window functions
-        // to windowModel but doesn't register them in windowFunctionHashMap, causing
-        // findDuplicateWindowFunction() to miss them when processing later identical windows.
+        // The bug: a window function nested in an expression was not registered for
+        // deduplication, so a later identical top-level window was computed twice.
+        // WindowBinder owns window deduplication now.
         assertMemoryLeak(() -> {
             execute("create table t ( x int, ts timestamp) timestamp(ts);");
             execute("insert into t select x, x::timestamp from long_sequence(3)");
@@ -6610,12 +9934,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 .assertsPlan("""
                         Encode sort
                           keys: [ts1 desc]
-                            Limit value: 9223372036854775807L skip-rows: 0 take-rows: 10
-                                Window
-                                  functions: [max(usage_system) over (partition by [hostname] range between 3000000 preceding and current row)]
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: cpu_ts
+                            Window
+                              functions: [max(usage_system) over (partition by [hostname] range between 3000000 preceding and current row)]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: cpu_ts
                         """);
         assertQuery(q3)
                 .noLeakCheck()
@@ -6647,7 +9970,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         Encode sort light
                           keys: [ts1 desc]
                             SelectedRecord
-                                Encode sort lo: 9223372036854775807L
+                                Encode sort
                                   keys: [ts2]
                                     Window
                                       functions: [first_value(usage_system) over (partition by [hostname])]
@@ -6751,6 +10074,68 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         """);
     }
 
+    // The code generator widens DECIMAL with an array to VARCHAR, but has no cast from DECIMAL to VARCHAR: the query
+    // fails an assertion, or a NullPointerException without assertions. That is not the type the optimiser reads.
+    private static boolean isDecimalWithArray(String[] types, int... operands) {
+        boolean hasDecimal = false;
+        boolean hasArray = false;
+        for (int operand : operands) {
+            hasDecimal |= types[operand].startsWith("DECIMAL");
+            hasArray |= types[operand].endsWith("[]");
+        }
+        return hasDecimal && hasArray;
+    }
+
+    // Three nested set operations of the operation over the tables t<bottom>, t<middle> and t<top> of the types:
+    // the first operand of the bottom level casts k to x and computes y with a CASE over k that compares c with the
+    // operand, and the first operands of the middle and the top level compute x and y with a CASE over c, x and y
+    // of the level below. The later operand of the bottom level reads t<middle>, those of the middle and the top
+    // level read t<top>. The cast is in parentheses, as the parser reads the alias after a GEOHASH type as part
+    // of the type.
+    private static String nestedComputedSetOperation(String[] types, String operation, int bottom, int middle, int top, String operand) {
+        final String bottomLevel = "SELECT (k::" + types[bottom] + ") AS x, CASE WHEN c > " + operand + " THEN k ELSE k END AS y, c FROM t" + bottom
+                + ' ' + operation + " SELECT k, k, c FROM t" + middle;
+        final String middleLevel = "SELECT CASE WHEN c > 0 THEN x ELSE y END AS x, CASE WHEN c > 0 THEN y ELSE x END AS y, c FROM ("
+                + bottomLevel + ") " + operation + " SELECT k, k, c FROM t" + top;
+        return "SELECT CASE WHEN c > 0 THEN x ELSE y END AS x, CASE WHEN c > 0 THEN y ELSE x END AS y, c FROM ("
+                + middleLevel + ") " + operation + " SELECT k, k, c FROM t" + top;
+    }
+
+    // depth levels of UNION ALL over the table, whose columns a, b, c, e and k are INT, and ts TIMESTAMP when
+    // hasTimestamp. The first operand of each level computes a, b, c and e from a, b, c and e of the level below.
+    private static String nestedComputedUnion(int depth, String table, boolean hasTimestamp) {
+        if (depth == 0) {
+            return table;
+        }
+        return "SELECT a+b+c+e AS a, a-b+c-e AS b, a+b-c-e AS c, a-b-c+e AS e, k" + (hasTimestamp ? ", ts" : "")
+                + " FROM (" + nestedComputedUnion(depth - 1, table, hasTimestamp) + ") UNION ALL SELECT 1, 2, 3, 4, 5"
+                + (hasTimestamp ? ", '2020-01-01'::TIMESTAMP" : "") + " FROM long_sequence(1)";
+    }
+
+    // A UNION ALL whose first operand computes k from x of a UNION ALL of innerCount constants, and whose later
+    // outerCount operands are constants
+    private static String wideComputedUnion(int innerCount, int outerCount) {
+        final StringBuilder sb = new StringBuilder("SELECT x + 0 AS k FROM (SELECT 1 AS x FROM long_sequence(1)");
+        for (int i = 2; i <= innerCount; i++) {
+            sb.append(" UNION ALL SELECT ").append(i).append(" FROM long_sequence(1)");
+        }
+        sb.append(')');
+        for (int i = 1; i <= outerCount; i++) {
+            sb.append(" UNION ALL SELECT ").append(i).append(" FROM long_sequence(1)");
+        }
+        return sb.toString();
+    }
+
+    // Asserts the optimised logical plan of a query that counts the rows a filtered SELECT keeps, and the count.
+    private void assertOneColumnScan(String query, String expectedPlan, long expectedCount) throws Exception {
+        assertQuery(query).noLeakCheck().assertsLogicalPlan(expectedPlan);
+        assertQuery(query)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("count\n" + expectedCount + "\n");
+    }
+
     private void testRewriteTrivialExpressions(boolean aliasExpressionsEnabled) throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED, String.valueOf(aliasExpressionsEnabled));
         assertMemoryLeak(() -> {
@@ -6796,13 +10181,5 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "198.162.0.11\t198.162.0.10\t198.162.0.9\t198.162.0.8\t1\n" +
                             "198.162.0.12\t198.162.0.11\t198.162.0.10\t198.162.0.9\t1\n");
         });
-    }
-
-    protected IQueryModel compileModel(String query) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            ExecutionModel model = compiler.generateExecutionModel(query, sqlExecutionContext);
-            assertEquals(ExecutionModel.QUERY, model.getModelType());
-            return (IQueryModel) model;
-        }
     }
 }

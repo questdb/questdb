@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.orderby.EncodedSortLimitedLightRecordCursorFactory;
 import io.questdb.std.BytecodeAssembler;
@@ -463,19 +464,19 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("""
                             id\td
+                            8\tnull
+                            4\tnull
                             10\t0.0
                             5\t0.0
-                            6\t1.0
-                            1\t1.0
                             """);
             assertQuery("SELECT id, d FROM " + UNION + " ORDER BY d DESC LIMIT 3")
                     .noLeakCheck()
                     .expectSize()
                     .returns("""
                             id\td
-                            8\tnull
-                            4\tnull
                             9\t4.0
+                            3\t3.0
+                            7\t2.0
                             """);
             assertQuery("SELECT id, s, v FROM " + UNION + " ORDER BY s DESC, v LIMIT 5")
                     .noLeakCheck()
@@ -884,6 +885,34 @@ public class OrderByLimitTest extends AbstractCairoTest {
                         """);
     }
 
+    @Test
+    public void testEncodedSortLimitSubqueryHiFunctionNoLeak() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE e_t (id INT, v INT)");
+            execute("INSERT INTO e_t VALUES (5, 50), (2, 20), (4, 40), (1, 10), (3, 30)");
+            execute("CREATE TABLE e_a (id INT)");
+            execute("INSERT INTO e_a VALUES (1), (2)");
+            execute("CREATE TABLE e_b (id INT)");
+            execute("INSERT INTO e_b VALUES (1), (2)");
+
+            final String sql = """
+                    SELECT id, v FROM e_t
+                    ORDER BY id
+                    LIMIT 1, CASE WHEN NOT (SELECT count(*) = 0 FROM e_a CROSS JOIN e_b) THEN 4 ELSE 2 END
+                    """;
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Encode sort light", "lo: 1", "hi:")
+                    .returns("""
+                            id\tv
+                            2\t20
+                            3\t30
+                            4\t40
+                            """);
+        });
+    }
+
     private static void createGroupTable() throws SqlException {
         execute(
                 """
@@ -956,11 +985,10 @@ public class OrderByLimitTest extends AbstractCairoTest {
                         configuration,
                         base.getMetadata(),
                         base,
-                        new LongConstant(10),
-                        null,
-                        0,
+                        new LimitBounds(new LongConstant(10), null, 0),
                         sortColumnFilter,
                         -1,
+                        false,
                         sink,
                         configuration.getSqlSortValueMaxBytes()
                 );

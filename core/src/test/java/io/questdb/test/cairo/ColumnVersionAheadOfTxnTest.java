@@ -119,7 +119,7 @@ public class ColumnVersionAheadOfTxnTest extends AbstractCairoTest {
 
     @Test
     public void testDropTableAfterFailedApply() throws Exception {
-        // the purge of a dropped WAL table opens the table's writer, and destroys it rather than close it
+        // the purge of a dropped WAL table must not reopen a table whose failed commit left _cv ahead of _txn
         final ApplyFaultFacade ff = new ApplyFaultFacade();
         assertMemoryLeak(ff, () -> {
             setProperty(PropertyKey.CAIRO_COMMIT_MODE, commitMode);
@@ -132,8 +132,13 @@ public class ColumnVersionAheadOfTxnTest extends AbstractCairoTest {
             execute("DROP TABLE x");
             drainWalQueue();
             Assert.assertNull(engine.getTableTokenIfExists("x"));
-            // the purge opened the table's writer, which found nothing to roll back
-            Assert.assertEquals(cvOpenCount + 1, ff.cvOpenCount.get());
+            // the purge removed the table's files, _txn last
+            try (Path path = new Path().of(configuration.getDbRoot()).concat(token).concat(TXN_FILE_NAME)) {
+                Assert.assertFalse(Utf8s.toString(path), Files.exists(path.$()));
+            }
+            // the pool holds no writer of the suspended table, so the purge locked the writer entry rather than
+            // open a writer: _cv was not opened again and nothing rolled it back
+            Assert.assertEquals(cvOpenCount, ff.cvOpenCount.get());
             capture.drain();
             capture.assertNotLogged("rolling back column version change to match _txn file");
             capture.assertNotLogged("could not roll back column version of failed commit");

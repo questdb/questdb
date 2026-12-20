@@ -34,9 +34,13 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.vm.api.MemoryARW;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 /**
@@ -47,6 +51,24 @@ import io.questdb.std.ObjList;
  */
 public class NthValueTimestampWindowFunctionFactory extends AbstractWindowFunctionFactory {
     private static final String SIGNATURE = NthValueWindowFunctionFactoryHelper.NAME + "(NL)";
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        checkTimestampArg(NthValueWindowFunctionFactoryHelper.NAME, args.getQuick(0), argPositions.getQuick(0));
+        return NthValueWindowFunctionFactoryHelper.bindWindow(position, args, argPositions, windowContext, supportNullsDesc());
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return argTypes.getQuick(0);
+    }
 
     @Override
     public String getSignature() {
@@ -62,7 +84,7 @@ public class NthValueTimestampWindowFunctionFactory extends AbstractWindowFuncti
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         checkTimestampArg(NthValueWindowFunctionFactoryHelper.NAME, args.getQuick(0), argPositions.getQuick(0));
-        return NthValueWindowFunctionFactoryHelper.newInstance(
+        final Function result = NthValueWindowFunctionFactoryHelper.newInstance(
                 position,
                 args,
                 argPositions,
@@ -81,6 +103,9 @@ public class NthValueTimestampWindowFunctionFactory extends AbstractWindowFuncti
                 RowsUnboundedTimestamp::new,
                 RowsTimestamp::new
         );
+        // the function keeps the value of n
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     static final class CurrentRowTimestamp extends NthValueWindowFunctionFactoryHelper.NthValueOverCurrentRowBase implements WindowTimestampFunction {

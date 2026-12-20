@@ -26,7 +26,7 @@ package io.questdb.griffin;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -40,8 +40,10 @@ import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjStack;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.datetime.microtime.Micros;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.OperatorExpression.Operator.In;
 import static io.questdb.griffin.OperatorExpression.UNARY;
@@ -75,24 +77,25 @@ public class ExpressionParser {
     private static final Log LOG = LogFactory.getLog(ExpressionParser.class);
     private static final LowerCaseAsciiCharSequenceObjHashMap<CharSequence> allFunctions = new LowerCaseAsciiCharSequenceObjHashMap<>();
     private static final LowerCaseAsciiCharSequenceIntHashMap caseKeywords = new LowerCaseAsciiCharSequenceIntHashMap();
-    // columnTypes that an expression can be cast into, in addition to the range BOOLEAN…LONG256
-    private static final IntHashSet moreCastTargetTypes = new IntHashSet();
     private static final IntHashSet nonLiteralBranches = new IntHashSet(); // branches that can't be followed by constants
     private final OperatorRegistry activeRegistry;
     private final IntStack argStackDepthStack = new IntStack();
     private final CharacterStore characterStore;
     private final ObjectPool<ExpressionNode> expressionNodePool;
     private final ObjStack<ExpressionNode> opStack = new ObjStack<>();
-    private final IntStack paramCountStack = new IntStack();
+    private final IntStack paramCountStack;
     private final ObjStack<Scope> scopeStack = new ObjStack<>();
     private final OperatorRegistry shadowRegistry;
     private final SqlParser sqlParser;
-    private final WindowExprTreeBuilder windowExprTreeBuilder = new WindowExprTreeBuilder();
+    private final WindowExprTreeBuilder windowExprTreeBuilder;
     private final ObjectPool<WindowExpression> windowExpressionPool;
     // Gates the live-view-only ANCHOR clause. Off by default so a normal query
     // rejects ANCHOR instead of parsing and silently dropping it; SqlParser turns
     // it on for a CREATE LIVE VIEW body and for a live-view re-compile.
     private boolean anchorAllowed = false;
+    // set while a parseWindowExpr() call builds its tree with windowExprTreeBuilder
+    private boolean isWindowExprTreeBuilderInUse;
+    private int maxExpressionDepth;
     private boolean stopOnTopINOperator = false;
 
     ExpressionParser(
@@ -101,7 +104,9 @@ public class ExpressionParser {
             ObjectPool<ExpressionNode> expressionNodePool,
             SqlParser sqlParser,
             CharacterStore characterStore,
-            ObjectPool<WindowExpression> windowExpressionPool
+            ObjectPool<WindowExpression> windowExpressionPool,
+            IntStack paramCountStack,
+            int maxExpressionDepth
     ) {
         this.activeRegistry = activeRegistry;
         this.shadowRegistry = shadowRegistry;
@@ -109,6 +114,9 @@ public class ExpressionParser {
         this.sqlParser = sqlParser;
         this.characterStore = characterStore;
         this.windowExpressionPool = windowExpressionPool;
+        this.paramCountStack = paramCountStack;
+        this.maxExpressionDepth = maxExpressionDepth;
+        this.windowExprTreeBuilder = new WindowExprTreeBuilder(maxExpressionDepth);
     }
 
     public static int extractGeoHashSuffix(int position, CharSequence tok) throws SqlException {
@@ -158,12 +166,6 @@ public class ExpressionParser {
         this.stopOnTopINOperator = stopOnTop;
     }
 
-    private static boolean cannotCastTo(int targetTag, boolean isFromNull) {
-        return (targetTag < ColumnType.BOOLEAN || targetTag > ColumnType.LONG256) &&
-                (!isFromNull || (targetTag != ColumnType.BINARY && targetTag != ColumnType.INTERVAL)) &&
-                !moreCastTargetTypes.contains(targetTag);
-    }
-
     private static SqlException caseKeywordExpected(int position, int paramCount, boolean isElseValue) {
         if (paramCount == 0) {
             // after the operand of 'case x'
@@ -198,6 +200,12 @@ public class ExpressionParser {
 
     private static boolean isCaseScope(Scope scope) {
         return scope == Scope.CASE || scope == Scope.CASE_ELSE;
+    }
+
+    private static boolean isValueListOwner(ExpressionNode node) {
+        return node.type == ExpressionNode.LITERAL
+                || node.type == ExpressionNode.MEMBER_ACCESS
+                || node.type == ExpressionNode.SET_OPERATION;
     }
 
     private static SqlException missingArgs(int position) {
@@ -308,7 +316,7 @@ public class ExpressionParser {
             return tok;
         }
         tok = SqlUtil.fetchNext(lexer);
-        if (tok == null || !Chars.isOnlyDecimals(tok)) { // ranges are checked later by FunctionParser.createConstant
+        if (tok == null || !Chars.isOnlyDecimals(tok)) { // ranges are checked later by FunctionResolver.createConstant
             throw SqlException.$(lexer.lastTokenPosition(), "missing bits size for GEOHASH constant");
         }
         opStack.push(expressionNodePool.next().of(
@@ -357,6 +365,83 @@ public class ExpressionParser {
             node.paramCount = 2;
         }
         opStack.push(node);
+    }
+
+    /**
+     * The call an ANCHOR DAILY clause stands for, which the binder binds and the definition of a live view stores as
+     * text: the floor to a day of the window's ORDER BY column at the time of day, on the civil days of the time zone
+     * when the clause names one. Its nodes sit at the ANCHOR keyword, the time zone at its literal.
+     * <ul>
+     *     <li>UTC midnight, without a time zone or with {@code 'UTC'}: {@code timestamp_floor('1d', <ts>)}. A UTC zone
+     *     at the zero offset adds nothing, so both spellings give the same call.</li>
+     *     <li>Another time without a time zone:
+     *     {@code timestamp_floor('1d', <ts>, '1970-01-01THH:MM:00.000000Z'::timestamp)}.</li>
+     *     <li>With a time zone:
+     *     {@code timestamp_floor_utc('1d', <ts>, '1970-01-01THH:MM:00.000000Z'::timestamp, '+00:00', '<tz>')}, the
+     *     UTC-encoded variant, which keeps the buckets apart through a DST fall-back.</li>
+     * </ul>
+     * A day-or-larger period keeps the wall clock's highest reading through a DST fall-back, so the hour the fall-back
+     * repeats stays in the bucket it started in: under {@code ANCHOR DAILY '02:30' 'Europe/Berlin'} the rows that read
+     * 02:00 to 02:29 CET after the 03:00 CEST fall-back keep that day's anchor value. The floor never decreases, so a
+     * live view segment, one maximal run of adjacent rows sharing an anchor value, holds every row of its bucket, as a
+     * SAMPLE BY bucket over the same floor does.
+     *
+     * @param timeZone the time zone the clause names, unquoted, or null
+     */
+    private ExpressionNode dailyAnchor(
+            WindowExpression window,
+            long timeUs,
+            @Nullable CharSequence timeZone,
+            int timeZonePosition,
+            int position
+    ) throws SqlException {
+        if (window.getOrderBy().size() == 0) {
+            throw SqlException.$(position, "ANCHOR DAILY requires ORDER BY <timestamp column>");
+        }
+        final ExpressionNode order = window.getOrderBy().getQuick(0);
+        if (order.type != ExpressionNode.LITERAL) {
+            throw SqlException.$(order.position, "ANCHOR DAILY requires ORDER BY a base timestamp column");
+        }
+        final ExpressionNode unit = expressionNodePool.next().of(ExpressionNode.CONSTANT, "'1d'", 0, position);
+        final ExpressionNode timestamp = ExpressionNode.deepClone(expressionNodePool, order);
+        timestamp.position = position;
+        if (timeUs == 0 && (timeZone == null || Chars.equalsIgnoreCase("UTC", timeZone))) {
+            final ExpressionNode floor = expressionNodePool.next().of(ExpressionNode.FUNCTION, "timestamp_floor", 0, position);
+            floor.paramCount = 2;
+            floor.lhs = unit;
+            floor.rhs = timestamp;
+            return floor;
+        }
+        final long minutes = timeUs / Micros.MINUTE_MICROS;
+        final CharacterStoreEntry originEntry = characterStore.newEntry();
+        originEntry.put("'1970-01-01T").put(minutes / 600).put(minutes / 60 % 10).put(':')
+                .put(minutes % 60 / 10).put(minutes % 10).put(":00.000000Z'");
+        final ExpressionNode origin = expressionNodePool.next().of(ExpressionNode.FUNCTION, "cast", 0, position);
+        origin.paramCount = 2;
+        origin.lhs = expressionNodePool.next().of(ExpressionNode.CONSTANT, originEntry.toImmutable(), 0, position);
+        origin.rhs = expressionNodePool.next().of(ExpressionNode.CONSTANT, "timestamp", 0, position);
+        final ExpressionNode floor;
+        if (timeZone == null) {
+            floor = expressionNodePool.next().of(ExpressionNode.FUNCTION, "timestamp_floor", 0, position);
+            floor.paramCount = 3;
+        } else {
+            floor = expressionNodePool.next().of(ExpressionNode.FUNCTION, "timestamp_floor_utc", 0, position);
+            floor.paramCount = 5;
+            final CharacterStoreEntry timeZoneEntry = characterStore.newEntry();
+            timeZoneEntry.put('\'').put(timeZone).put('\'');
+            floor.args.add(expressionNodePool.next().of(ExpressionNode.CONSTANT, timeZoneEntry.toImmutable(), 0, timeZonePosition));
+            floor.args.add(expressionNodePool.next().of(ExpressionNode.CONSTANT, "'+00:00'", 0, position));
+        }
+        // the arguments of a call of more than two go last to first
+        floor.args.add(origin);
+        floor.args.add(timestamp);
+        floor.args.add(unit);
+        return floor;
+    }
+
+    private boolean isColonColonOnTop() {
+        final ExpressionNode en = opStack.peek();
+        return en != null && SqlKeywords.isColonColon(en.token);
     }
 
     private boolean isCompletedOperand(int branchTag) {
@@ -414,6 +499,9 @@ public class ExpressionParser {
             int prevBranch,
             boolean exprStackUnwind
     ) throws SqlException {
+        if (node.type == ExpressionNode.BIND_VARIABLE) {
+            sqlParser.checkLiveViewSelectBindVariable(node);
+        }
         if (node.type == ExpressionNode.OPERATION && Chars.equals(node.token, ':') &&
                 (argStackDepth == 1 || prevBranch == BRANCH_OPERATOR)
         ) {
@@ -430,6 +518,7 @@ public class ExpressionParser {
             if (exprStackUnwind) {
                 SqlKeywords.assertNameIsQuotedOrNotAKeyword(node.token, node.position);
             }
+            node.isQuoted = Chars.isQuoted(node.token);
             node.token = GenericLexer.unquote(node.token);
         }
         listener.onNode(node);
@@ -581,6 +670,12 @@ public class ExpressionParser {
      * Uses a separate tree builder to avoid state conflicts with the outer expression parsing.
      * Saves and restores parser state since we're calling parseExpr recursively.
      * {@code subQueryAllowed} lets the expression contain a sub-query; see {@link WindowExprTreeBuilder}.
+     * <p>
+     * A window function in the expression, or a sub-query with windows of its own, re-enters this method for the
+     * expressions of the inner window while {@link #windowExprTreeBuilder} still holds the operands of the
+     * enclosing expression, so the nested call builds its tree with a new builder. Only statements that fail to
+     * compile, and WINDOW definitions no window call reads, nest window expressions, so the method does not pool
+     * the nested builders.
      */
     private ExpressionNode parseWindowExpr(
             GenericLexer lexer,
@@ -600,15 +695,18 @@ public class ExpressionParser {
         int savedArgStackDepthStackBottom = argStackDepthStack.bottom();
         argStackDepthStack.setBottom(argStackDepthStack.sizeRaw());
 
-        final boolean savedSubQueryAllowed = windowExprTreeBuilder.subQueryAllowed;
+        final boolean isNested = isWindowExprTreeBuilderInUse;
+        final WindowExprTreeBuilder builder = isNested
+                ? new WindowExprTreeBuilder(maxExpressionDepth)
+                : windowExprTreeBuilder;
+        isWindowExprTreeBuilderInUse = true;
         try {
-            // Reuse the tree builder to avoid allocations
-            windowExprTreeBuilder.reset();
-            windowExprTreeBuilder.subQueryAllowed = subQueryAllowed;
-            parseExpr(lexer, windowExprTreeBuilder, sqlParserCallback, decls);
-            return windowExprTreeBuilder.getResult();
+            builder.reset();
+            builder.subQueryAllowed = subQueryAllowed;
+            parseExpr(lexer, builder, sqlParserCallback, decls);
+            return builder.getResult();
         } finally {
-            windowExprTreeBuilder.subQueryAllowed = savedSubQueryAllowed;
+            isWindowExprTreeBuilderInUse = isNested;
             // Restore stack bottoms. On an error unwind the inner parseExpr's catch already cleared
             // these stacks (bottom=0), so a saved bottom raised by an enclosing lambda frame can
             // exceed the emptied stack; clamp to avoid a masking IllegalStateException that would hide
@@ -998,7 +1096,7 @@ public class ExpressionParser {
         // validate is Query is allowed
         onNode(listener, node, argStackDepth, BRANCH_NONE);
         // we can compile query if all is well
-        node.queryModel = sqlParser.parseExpressionSubQuery(lexer, sqlParserCallback, decls);
+        node.queryModel = sqlParser.parseExpressionSubQuery(lexer, pos, sqlParserCallback, decls);
         argStackDepth = onNode(listener, node, argStackDepth, BRANCH_NONE);
 
         // pop our control node if sub-query hasn't done it
@@ -1014,7 +1112,6 @@ public class ExpressionParser {
 
     private int processPgTimestampCast(
             ExpressionParserListener listener,
-            boolean isCastingNull,
             CharSequence tok,
             int lastPos,
             int prevBranch,
@@ -1027,8 +1124,7 @@ public class ExpressionParser {
         // timestamp with time zone '2005-04-02 12:00:00-07'
 
         // validate type
-        final short columnType = ColumnType.tagOf(prevNode.token);
-        if (cannotCastTo(columnType, isCastingNull)) {
+        if (!SqlParser.isCastTarget(prevNode.token)) {
             throw SqlException.$(prevNode.position, "impossible type cast, invalid type");
         }
         ExpressionNode stringLiteral = SqlUtil.nextConstant(expressionNodePool, GenericLexer.immutableOf(tok), lastPos);
@@ -1111,6 +1207,7 @@ public class ExpressionParser {
         opStack.clear();
         paramCountStack.clear();
         scopeStack.clear();
+        windowExprTreeBuilder.clear();
     }
 
     void parseExpr(
@@ -1128,6 +1225,8 @@ public class ExpressionParser {
             int caseCount = 0;
             int argStackDepth = 0;
             int betweenStartScopeDepth = 0;
+            // the depth of the scope of the last BETWEEN while that scope stays open, -1 once it closes
+            int betweenOperandScopeDepth = -1;
             savedScopeStackBottom = scopeStack.getBottom();
             scopeStack.setBottom(scopeStack.sizeRaw());
             boolean parsedDeclaration = false;
@@ -1137,9 +1236,13 @@ public class ExpressionParser {
             char thisChar;
             int prevBranch = BRANCH_NONE;
             int thisBranch = BRANCH_NONE;
-            boolean isCastingNull = false;
+            int frameListPosition = -1;
             OUT:
             while ((tok = SqlUtil.fetchNext(lexer)) != null) {
+                if (scopeStack.size() < betweenOperandScopeDepth) {
+                    // the previous token closed the scope of the last BETWEEN
+                    betweenOperandScopeDepth = -1;
+                }
                 thisChar = tok.charAt(0);
                 prevBranch = thisBranch;
                 boolean processDefaultBranch = false;
@@ -1362,6 +1465,9 @@ public class ExpressionParser {
                         if (prevBranch == BRANCH_CONSTANT) {
                             throw SqlException.$(lastPos, "dangling expression");
                         }
+                        if (prevBranch == BRANCH_OPERATOR && isColonColonOnTop()) {
+                            throw SqlException.$(lastPos, "type definition is expected");
+                        }
 
                         thisBranch = BRANCH_LEFT_PARENTHESIS;
                         // entering parenthesised context, push stuff onto the stacks
@@ -1418,18 +1524,13 @@ public class ExpressionParser {
                                         continue;
                                     }
                                     if (thisWasCast && prevBranch != BRANCH_GEOHASH && prevBranch != BRANCH_DECIMAL) {
-                                        // validate type
-                                        final short castAsTag = ColumnType.tagOf(node.token);
-                                        if ((cannotCastTo(castAsTag, isCastingNull)) ||
-                                                (castAsTag == ColumnType.GEOHASH && node.type == ExpressionNode.LITERAL)
-                                        ) {
-                                            throw SqlException.$(node.position, "unsupported cast");
-                                        }
+                                        SqlParser.normalizeCastType(node);
                                         node.type = ExpressionNode.CONSTANT;
                                     }
                                     argStackDepth = onNode(listener, node, argStackDepth, prevBranch);
                                 }
 
+                                final int listPosition = node.position;
                                 if (argStackDepthStack.notEmpty()) {
                                     argStackDepth += argStackDepthStack.pop();
                                 }
@@ -1438,6 +1539,12 @@ public class ExpressionParser {
                                 }
 
                                 node = opStack.peek();
+                                frameListPosition = localParamCount > 1
+                                        && (node == null || node.type == ExpressionNode.CONTROL && Chars.equals(node.token, '|'))
+                                        ? listPosition : -1;
+                                if (frameListPosition != -1 && !listener.isValueListAllowed()) {
+                                    throw SqlException.$(listPosition, "value list is not allowed here");
+                                }
                                 if (node == null) {
                                     break;
                                 }
@@ -1454,6 +1561,9 @@ public class ExpressionParser {
                                         }
                                     }
                                     throw SqlException.$(lastPos, "no function or operator?");
+                                }
+                                if (localParamCount > 1 && frameListPosition == -1 && !isValueListOwner(node)) {
+                                    throw SqlException.$(listPosition, "value list is not allowed here");
                                 }
 
                                 // Check for window function OVER clause (including IGNORE/RESPECT NULLS)
@@ -1497,7 +1607,7 @@ public class ExpressionParser {
 
                         if (prevBranch != BRANCH_LITERAL && SqlKeywords.isDeclareKeyword(tok)) {
                             thisBranch = BRANCH_LAMBDA;
-                            if (betweenCount > 0) {
+                            if (scopeStack.size() == betweenOperandScopeDepth) {
                                 throw SqlException.$(lastPos, "constant expected");
                             }
                             argStackDepth = processLambdaQuery(lexer, listener, argStackDepth, sqlParserCallback, decls);
@@ -1594,10 +1704,7 @@ public class ExpressionParser {
                                 thisBranch = BRANCH_CAST_AS;
 
                                 // push existing args to the listener
-                                int nodeCount = 0;
                                 while ((node = opStack.pop()) != null && node.token.charAt(0) != '(') {
-                                    nodeCount++;
-                                    isCastingNull = nodeCount == 1 && SqlKeywords.isNullKeyword(node.token);
                                     argStackDepth = onNode(listener, node, argStackDepth, prevBranch);
                                 }
                                 if (node != null) {
@@ -1687,8 +1794,18 @@ public class ExpressionParser {
                             }
                             betweenCount++;
                             betweenStartScopeDepth = scopeStack.size();
+                            betweenOperandScopeDepth = betweenStartScopeDepth;
                         }
                         processDefaultBranch = true;
+                        break;
+                    case 'w':
+                    case 'W':
+                        if (prevBranch == BRANCH_LEFT_PARENTHESIS && SqlKeywords.isWithKeyword(tok)) {
+                            thisBranch = BRANCH_LAMBDA;
+                            argStackDepth = processLambdaQuery(lexer, listener, argStackDepth, sqlParserCallback, decls);
+                        } else {
+                            processDefaultBranch = true;
+                        }
                         break;
                     case 's':
                     case 'S':
@@ -1702,10 +1819,12 @@ public class ExpressionParser {
                             // A scalar subquery is a valid BETWEEN bound, e.g.
                             // `ts BETWEEN (select ...) AND (select ...)`. It is always parenthesised,
                             // so it lives at a deeper scope than the BETWEEN itself; only a bare
-                            // SELECT directly in the operand position (same scope) is rejected. The
-                            // AND separator is matched at betweenStartScopeDepth (see the 'a'/'A'
-                            // branch), so a subquery's own AND at a deeper scope is not miscounted.
-                            if (betweenCount > 0 && scopeStack.size() == betweenStartScopeDepth) {
+                            // SELECT directly in the operand position (same scope) is rejected. Once
+                            // that scope closes, a subquery in a later scope of the same depth is no
+                            // operand of the BETWEEN. The AND separator is matched at
+                            // betweenStartScopeDepth (see the 'a'/'A' branch), so a subquery's own AND
+                            // at a deeper scope is not miscounted.
+                            if (scopeStack.size() == betweenOperandScopeDepth) {
                                 throw SqlException.$(lastPos, "constant expected");
                             }
                             argStackDepth = processLambdaQuery(lexer, listener, argStackDepth, sqlParserCallback, decls);
@@ -1788,7 +1907,7 @@ public class ExpressionParser {
                                     break;
                                 } else {
                                     if (opStack.size() > 0 && prevBranch == BRANCH_LITERAL && thisChar == '\'') {
-                                        argStackDepth = processPgTimestampCast(listener, isCastingNull, tok, lastPos, prevBranch, argStackDepth);
+                                        argStackDepth = processPgTimestampCast(listener, tok, lastPos, prevBranch, argStackDepth);
                                         break;
                                     }
 
@@ -1870,6 +1989,9 @@ public class ExpressionParser {
                     OperatorExpression op;
                     if ((op = activeRegistry.map.get(tok)) != null && !(stopOnTopINOperator && op.operator == In && scopeStack.size() == 0)) {
 
+                        if (prevBranch == BRANCH_RIGHT_PARENTHESIS && frameListPosition != -1) {
+                            throw SqlException.$(frameListPosition, "value list is not allowed here");
+                        }
                         thisBranch = BRANCH_OPERATOR;
 
                         if (Chars.equals(tok, ":=")) {
@@ -2344,11 +2466,19 @@ public class ExpressionParser {
             }
 
             if (shadowParseMismatchFirstPosition != -1) {
+                CharSequence text = lexer.getContent();
+                int position = shadowParseMismatchFirstPosition;
+                if (text instanceof QueryVariablesText variablesText) {
+                    // A client's variables log as themselves, with the position in them. The
+                    // blanks their text holds ahead of them are no text, and there are a billion.
+                    text = variablesText.getVariables();
+                    position -= SqlParser.QUERY_VARIABLES_POSITION;
+                }
                 LOG.advisory()
                         .$("operator precedence compat mode: detected expression parsing behaviour change for query=[")
-                        .$(lexer.getContent())
+                        .$(text)
                         .$("] at position=")
-                        .$(shadowParseMismatchFirstPosition)
+                        .$(position)
                         .$();
             }
         } catch (SqlException e) {
@@ -2477,9 +2607,9 @@ public class ExpressionParser {
                 }
                 tok = SqlUtil.fetchNext(lexer);
 
-                int direction = IQueryModel.ORDER_DIRECTION_ASCENDING;
+                int direction = QueryModel.ORDER_DIRECTION_ASCENDING;
                 if (tok != null && SqlKeywords.isDescKeyword(tok)) {
-                    direction = IQueryModel.ORDER_DIRECTION_DESCENDING;
+                    direction = QueryModel.ORDER_DIRECTION_DESCENDING;
                     tok = SqlUtil.fetchNext(lexer);
                 } else if (tok != null && SqlKeywords.isAscKeyword(tok)) {
                     tok = SqlUtil.fetchNext(lexer);
@@ -2537,8 +2667,8 @@ public class ExpressionParser {
         // the closing ')'. Two forms:
         //   ANCHOR EXPRESSION <expr>
         //   ANCHOR DAILY '<HH:MM>' ['<tz>']
-        // CREATE LIVE VIEW validation enforces "ANCHOR + bounded frame is rejected",
-        // not here — the parser only captures the syntax.
+        // The binder applies the rules on an anchored window, such as the reject of
+        // a bounded frame; the parser only captures the syntax.
         if (tok != null && SqlKeywords.isAnchorKeyword(tok)) {
             int anchorPos = lexer.lastTokenPosition();
             if (!anchorAllowed) {
@@ -2570,13 +2700,15 @@ public class ExpressionParser {
                 long timeUs = parseDailyTimeOfDayUs(timeStr, timeUsPos);
                 tok = SqlUtil.fetchNext(lexer);
                 CharSequence tz = null;
+                int tzPos = 0;
                 if (tok != null && Chars.isQuoted(tok)) {
                     CharacterStoreEntry tzEntry = characterStore.newEntry();
                     tzEntry.put(GenericLexer.unquote(tok));
                     tz = tzEntry.toImmutable();
+                    tzPos = lexer.lastTokenPosition();
                     tok = SqlUtil.fetchNext(lexer);
                 }
-                windowCol.setAnchorDaily(timeUs, tz, anchorPos);
+                windowCol.setAnchorDaily(dailyAnchor(windowCol, timeUs, tz, tzPos, anchorPos), timeUs, tz, tzPos, anchorPos);
             } else {
                 throw SqlException.$(lexer.lastTokenPosition(), "'expression' or 'daily' expected after 'anchor'");
             }
@@ -2585,6 +2717,16 @@ public class ExpressionParser {
         if (tok == null || tok.charAt(0) != ')') {
             throw SqlException.$(lexer.lastTokenPosition(), "')' expected to close window specification");
         }
+    }
+
+    @TestOnly
+    int getWindowDepthLimitCapacity() {
+        return windowExprTreeBuilder.depthLimit.getCapacity();
+    }
+
+    void setMaxExpressionDepth(int maxExpressionDepth) {
+        this.maxExpressionDepth = maxExpressionDepth;
+        windowExprTreeBuilder.depthLimit.setMaxDepth(maxExpressionDepth);
     }
 
     /**
@@ -2620,10 +2762,16 @@ public class ExpressionParser {
      * Uses lhs/rhs for paramCount < 3, args for paramCount >= 3.
      */
     private static class WindowExprTreeBuilder implements ExpressionParserListener {
+        private final ExpressionTreeBuilder.DepthLimit depthLimit;
         private final ObjStack<ExpressionNode> stack = new ObjStack<>();
         private boolean subQueryAllowed;
 
+        WindowExprTreeBuilder(int maxDepth) {
+            this.depthLimit = new ExpressionTreeBuilder.DepthLimit(maxDepth);
+        }
+
         public ExpressionNode getResult() {
+            depthLimit.seal();
             return stack.peek();
         }
 
@@ -2645,27 +2793,41 @@ public class ExpressionParser {
             }
 
             // Match ExpressionTreeBuilder's behavior exactly
+            int operandDepth = -1;
             switch (node.paramCount) {
                 case 0:
                     break;
                 case 1:
+                    operandDepth = depthLimit.popOperand();
                     node.rhs = stack.pop();
                     break;
                 case 2:
+                    operandDepth = Math.max(depthLimit.popOperand(), depthLimit.popOperand());
                     node.rhs = stack.pop();
                     node.lhs = stack.pop();
                     break;
                 default:
                     for (int i = 0; i < node.paramCount; i++) {
+                        operandDepth = Math.max(operandDepth, depthLimit.popOperand());
                         node.args.add(stack.pop());
                     }
                     break;
             }
-            stack.push(node);
+            stack.push(depthLimit.push(node, operandDepth));
         }
 
         public void reset() {
+            depthLimit.reset();
             stack.clear();
+        }
+
+        /**
+         * Ends a statement: resets the builder and trims the lists of its depth limit, see
+         * {@link ExpressionTreeBuilder.DepthLimit#clear()}.
+         */
+        void clear() {
+            reset();
+            depthLimit.clear();
         }
     }
 
@@ -2677,16 +2839,11 @@ public class ExpressionParser {
         nonLiteralBranches.add(BRANCH_LAMBDA);
         nonLiteralBranches.add(BRANCH_ARRAY_TYPE_QUALIFIER_END);
         nonLiteralBranches.add(BRANCH_DECIMAL);
+        nonLiteralBranches.add(BRANCH_GEOHASH);
 
         caseKeywords.put("when", IDX_WHEN);
         caseKeywords.put("then", IDX_THEN);
         caseKeywords.put("else", IDX_ELSE);
-
-        moreCastTargetTypes.add(ColumnType.UUID);
-        moreCastTargetTypes.add(ColumnType.IPv4);
-        moreCastTargetTypes.add(ColumnType.VARCHAR);
-        moreCastTargetTypes.add(ColumnType.ARRAY);
-        moreCastTargetTypes.add(ColumnType.DECIMAL);
 
         allFunctions.put("<>", "<>all");
         allFunctions.put("!=", "<>all");

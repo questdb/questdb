@@ -55,6 +55,15 @@ public interface MemoryMA extends MemoryM, MemoryA {
 
     long getAppendAddressSize();
 
+    /**
+     * Moves the append position to {@code offset} without mapping a page or growing the file.
+     * The next put maps the page at {@code offset}, and a truncating {@link #close(boolean)}
+     * truncates to {@code offset}.
+     */
+    default void jumpToNoMap(long offset) {
+        jumpTo(offset);
+    }
+
     void of(FilesFacade ff, LPSZ name, long extendSegmentSize, int memoryTag, int opts);
 
     /**

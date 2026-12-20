@@ -62,6 +62,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.model.ExportModel;
@@ -116,7 +117,9 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
     static final int QUERY_SUFFIX = 7;
     private static final String FILE_EXTENSION_CSV = ".csv";
     private static final String FILE_EXTENSION_PARQUET = ".parquet";
-    private static final Log LOG = LogFactory.getLog(ExportQueryProcessor.class);
+    // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(ExportQueryProcessor.class);
     // Factory cache is thread local due to possibility of factory being
     // closed by another thread. Peer disconnect is a typical example of this.
     // Being asynchronous we may need to be able to return factory to the cache
@@ -170,10 +173,10 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                     circuitBreaker.of(context.getFd())
             );
             sqlExecutionContext.initNow();
-            state.recordCursorFactory = context.getSelectCache().poll(state.getSelectCacheKey(sqlExecutionContext.getSecurityContext()));
+            state.recordCursorFactory = context.getSelectCache().poll(state.getSelectCacheKey(sqlExecutionContext));
             if (state.recordCursorFactory == null) {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    CompiledQuery cc = compiler.compile(state.sqlText, sqlExecutionContext);
+                    CompiledQuery cc = compile(compiler, state, sqlExecutionContext);
                     if (cc.getType() == CompiledQuery.SELECT || cc.getType() == CompiledQuery.EXPLAIN) {
                         state.recordCursorFactory = cc.getRecordCursorFactory();
                     } else if (isExpRequest) {
@@ -264,7 +267,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                             state.recordCursorFactory = Misc.free(state.recordCursorFactory);
                             CompiledQuery cc;
                             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                                cc = compiler.compile(state.sqlText, sqlExecutionContext);
+                                cc = compile(compiler, state, sqlExecutionContext);
                                 if (cc.getType() != CompiledQuery.SELECT && cc.getType() != CompiledQuery.EXPLAIN && isExpRequest) {
                                     // Close CompiledQuery to prevent memory leak for INSERT/UPDATE/ALTER unsupported operations
                                     cc.closeAllButSelect();
@@ -402,6 +405,24 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         }
     }
 
+    // compiles the query with the variables the client declared, see QueryVariablesParameter, and qualifies the
+    // state's select cache key by it
+    private static CompiledQuery compile(
+            SqlCompiler compiler,
+            ExportQueryProcessorState state,
+            SqlExecutionContextImpl sqlExecutionContext
+    ) throws SqlException {
+        sqlExecutionContext.setQueryVariables(state.getQueryVariables(), state.sqlText);
+        final CompiledQuery cq;
+        try {
+            cq = compiler.compile(state.sqlText, sqlExecutionContext);
+        } finally {
+            sqlExecutionContext.setQueryVariables(null, null);
+        }
+        state.ofCompiled(cq);
+        return cq;
+    }
+
     private static boolean hasControlChar(CharSequence text) {
         for (int i = 0, n = text.length(); i < n; i++) {
             final char c = text.charAt(i);
@@ -424,6 +445,21 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                 && (tok.byteAt(i++) | 32) == 'e'
                 && (tok.byteAt(i++) | 32) == 'x'
                 && (tok.byteAt(i) | 32) == 'p';
+    }
+
+    // In TEMP_TABLE mode the exporter creates the temp table from the query's text, which reads
+    // the variables only while the context carries them.
+    private static void process(
+            HTTPSerialParquetExporter exporter,
+            ExportQueryProcessorState state,
+            SqlExecutionContextImpl sqlExecutionContext
+    ) throws Exception {
+        sqlExecutionContext.setQueryVariables(state.getQueryVariables(), state.sqlText);
+        try {
+            exporter.process();
+        } finally {
+            sqlExecutionContext.setQueryVariables(null, null);
+        }
     }
 
     private static void putDecimal128StringValue(HttpChunkedResponse response, Decimal128 decimal128, int type) {
@@ -572,16 +608,25 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                 String tableName = getTableName(state.copyID);
                 state.setParquetExportTableName(tableName);
                 var exportModel = state.getExportModel();
-                var createOp = copyExportContext.validateAndCreateParquetExportTableOp(
-                        sqlExecutionContext,
-                        state.sqlText,
-                        exportModel.getPartitionBy(),
-                        tableName,
-                        "",
-                        0,
-                        exportModel.getBloomFilterColumns(),
-                        exportModel.getBloomFilterColumnsPosition()
-                );
+                // The temp table is CREATE TABLE AS on the query's text, which the variables reach
+                // only while the context carries them: here, and when the exporter creates the
+                // table, see copyQueryToParquetFile().
+                final CreateTableOperation createOp;
+                sqlExecutionContext.setQueryVariables(state.getQueryVariables(), state.sqlText);
+                try {
+                    createOp = copyExportContext.validateAndCreateParquetExportTableOp(
+                            sqlExecutionContext,
+                            state.sqlText,
+                            exportModel.getPartitionBy(),
+                            tableName,
+                            "",
+                            0,
+                            exportModel.getBloomFilterColumns(),
+                            exportModel.getBloomFilterColumnsPosition()
+                    );
+                } finally {
+                    sqlExecutionContext.setQueryVariables(null, null);
+                }
                 state.setParquetTempTableCreate(createOp);
             }
         } catch (Throwable th) {
@@ -757,7 +802,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                 if (state.serialExporterInit) {
                     exporter.of(state.task);
                     exporter.setExportMode(state.parquetExportMode);
-                    exporter.process();
+                    process(exporter, state, sqlExecutionContext);
                     return;
                 }
                 state.initWriteCallback(this);
@@ -819,7 +864,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                     }
                 }
                 state.serialExporterInit = true;
-                exporter.process();
+                process(exporter, state, sqlExecutionContext);
             } catch (PeerIsSlowToReadException e) {
                 cleanup = false;
                 throw e;
@@ -855,7 +900,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                             sendException(response, e.getPosition(), e.getFlyweightMessage(), state);
                             break OUT;
                         } catch (Throwable e) {
-                            sendException(response, 0, e.getMessage(), state);
+                            sendException(response, 0, Misc.getMessageOrClassName(e), state);
                             break OUT;
                         }
                         state.queryState = QUERY_PARQUET_SEND_HEADER;
@@ -901,7 +946,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         } catch (PeerIsSlowToReadException | PeerDisconnectedException e) {
                             throw e;
                         } catch (Throwable e) {
-                            sendException(response, 0, e.getMessage(), state);
+                            sendException(response, 0, Misc.getMessageOrClassName(e), state);
                             break OUT;
                         }
                         state.queryState = QUERY_PARQUET_FILE_SEND_COMPLETE;
@@ -1167,6 +1212,16 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             sendException(response, 0, "Bad UTF8 encoding in query text", state);
             return false;
         }
+        try {
+            state.parseQueryVariables(request);
+        } catch (SqlException e) {
+            info(state).$("invalid variables [msg=").$safe(e.getFlyweightMessage()).I$();
+            state.storeVariablesError(e.getPosition(), e.getFlyweightMessage());
+            sendStoredError(response, state);
+            return false;
+        }
+        // for the log lines of the statements the request runs; the connection clears them
+        context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount).setRequestVariables(state.getQueryVariables());
         DirectUtf8Sequence fileName = request.getUrlParam(URL_PARAM_FILENAME);
         state.fileName.clear();
         if (fileName != null && fileName.size() > 0) {
@@ -1416,10 +1471,10 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             CharSequence errorMessage,
             ExportQueryProcessorState state
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        if (state.parquetFileOffset > 0) {
+        if (state.parquetFileOffset > 0 || state.getHttpConnectionContext().getLastRequestBytesSent() > 0) {
             // We already sent a partial response to the client.
             // Give up and close the connection.
-            LOG.error().$("partial parquet response sent, closing connection on error [fd=").$(state.getFd())
+            LOG.error().$("partial response sent, closing connection on error [fd=").$(state.getFd())
                     .$(", parquetFileOffset=").$(state.parquetFileOffset)
                     .$(", errorMessage=").$safe(errorMessage)
                     .I$();
@@ -1427,6 +1482,13 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         }
 
         state.storeError(errorPosition, errorMessage);
+        sendStoredError(response, state);
+    }
+
+    private void sendStoredError(
+            HttpChunkedResponse response,
+            ExportQueryProcessorState state
+    ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         response.status(400, CONTENT_TYPE_JSON);
         response.headers().setKeepAlive(configuration.getKeepAliveHeader());
         response.sendHeader();
@@ -1438,10 +1500,12 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             ExportQueryProcessorState state,
             FlyweightMessageContainer container
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        info(state).$("syntax-error [q=`").$safe(state.sqlText)
-                .$("`, at=").$(container.getPosition())
-                .$(", message=`").$safe(container.getFlyweightMessage()).$('`').I$();
-        sendException(response, container.getPosition(), container.getFlyweightMessage(), state);
+        final int position = container.getPosition();
+        final LogRecord log = info(state).$("syntax-error [q=`").$safe(state.sqlText).$('`');
+        // the variables, and the position the response reports, which lies in them for an error in them
+        state.putErrorLog(log, position);
+        log.$(", message=`").$safe(container.getFlyweightMessage()).$('`').I$();
+        sendException(response, position, container.getFlyweightMessage(), state);
     }
 
     protected void header(

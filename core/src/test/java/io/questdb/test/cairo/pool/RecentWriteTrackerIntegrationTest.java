@@ -25,12 +25,15 @@
 package io.questdb.test.cairo.pool;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.pool.RecentWriteTracker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.std.Numbers;
@@ -388,6 +391,59 @@ public class RecentWriteTrackerIntegrationTest extends AbstractCairoTest {
                             lag_outside_wal\t1002\t0
                             lag_reopen\t1003\t0
                             """);
+        });
+    }
+
+    @Test
+    public void testPendingWalRowsAfterWriteBeforeStartupScan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table startup_events (ts timestamp) timestamp(ts) partition by week wal");
+            execute("insert into startup_events select timestamp_sequence(0, 1) from long_sequence(10)");
+            engine.releaseInactive();
+            engine.releaseAllWriters();
+
+            try (
+                    CairoEngine restarted = new CairoEngine(configuration);
+                    ApplyWal2TableJob apply = new ApplyWal2TableJob(restarted, 0);
+                    CheckWalTransactionsJob check = new CheckWalTransactionsJob(restarted)
+            ) {
+                restarted.load();
+                TableToken token = restarted.verifyTableName("startup_events");
+                restarted.execute("insert into startup_events select timestamp_sequence(10, 1) from long_sequence(7)");
+                RecentWriteTracker.WriteStats stats = restarted.getRecentWriteTracker().getWriteStats(token);
+                Assert.assertEquals(7, stats.getWalRowCount());
+                Assert.assertEquals(1, stats.getFloorSeqTxn());
+                check.run();
+                apply.drain(0);
+                Assert.assertEquals(17, stats.getRowCount());
+                Assert.assertEquals(0, stats.getWalRowCount());
+            }
+        });
+    }
+
+    @Test
+    public void testPendingWalRowsAfterWriterBusyRetry() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table busy_events (ts timestamp) timestamp(ts) partition by week wal");
+            TableToken token = engine.verifyTableName("busy_events");
+            execute("insert into busy_events select timestamp_sequence(0, 1) from long_sequence(518)");
+            Assert.assertEquals(518, engine.getRecentWriteTracker().getWriteStats(token).getWalRowCount());
+
+            try (
+                    ApplyWal2TableJob apply = new ApplyWal2TableJob(engine, 0);
+                    CheckWalTransactionsJob check = new CheckWalTransactionsJob(engine)
+            ) {
+                try (TableWriter ignored = engine.getWriterUnsafe(token, "hold writer during WAL apply")) {
+                    Assert.assertTrue(apply.run());
+                }
+                check.run();
+                apply.drain(0);
+            }
+
+            assertQuery("select table_row_count, wal_pending_row_count from tables() where table_name = 'busy_events'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("table_row_count\twal_pending_row_count\n518\t0\n");
         });
     }
 

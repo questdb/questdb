@@ -24,17 +24,20 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.std.ObjList;
 
 /**
  * Symbol table source for multi-slave HORIZON JOIN queries that routes symbol table
- * lookups to the correct source (master or one of N slaves) based on column mappings.
+ * lookups to the correct source (master or one of N slaves) based on column mappings. A slave column holds NULL for a
+ * horizon that no row of its slave precedes, so its symbol table reports that it contains NULL.
  */
 public class MultiHorizonJoinSymbolTableSource implements SymbolTableSource {
     private final int[] columnIndices;
     private final int[] columnSources;
+    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
     private final ObjList<SymbolTableSource> slaveSources;
     private SymbolTableSource masterSource;
 
@@ -54,7 +57,7 @@ public class MultiHorizonJoinSymbolTableSource implements SymbolTableSource {
         }
         if (source >= MultiHorizonJoinRecord.SOURCE_SLAVE_BASE) {
             SymbolTableSource slaveSource = slaveSources.getQuick(source - MultiHorizonJoinRecord.SOURCE_SLAVE_BASE);
-            return slaveSource != null ? slaveSource.getSymbolTable(sourceColumnIndex) : null;
+            return slaveSource != null ? NullIncludingSymbolTable.wrapBorrowed(slaveSource.getSymbolTable(sourceColumnIndex), columnIndex, nullSymbolTables) : null;
         }
         // SOURCE_SEQUENCE columns (offset, timestamp) are non-symbol types,
         // so symbol table lookups should never reach here in practice.
@@ -71,7 +74,7 @@ public class MultiHorizonJoinSymbolTableSource implements SymbolTableSource {
         }
         if (source >= MultiHorizonJoinRecord.SOURCE_SLAVE_BASE) {
             SymbolTableSource slaveSource = slaveSources.getQuick(source - MultiHorizonJoinRecord.SOURCE_SLAVE_BASE);
-            return slaveSource != null ? slaveSource.newSymbolTable(sourceColumnIndex) : null;
+            return slaveSource != null ? NullIncludingSymbolTable.wrapOwned(slaveSource.newSymbolTable(sourceColumnIndex)) : null;
         }
         // SOURCE_SEQUENCE columns (offset, timestamp) are non-symbol types,
         // so symbol table lookups should never reach here in practice.

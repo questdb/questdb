@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.groupby.vect;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -64,6 +65,8 @@ public class GroupByVectorizedOomTest extends AbstractOomSweepTest {
 
     @Test
     public void testVectorizedGroupByCleansUpWhenCursorRunsOutOfMemory() throws Exception {
+        // Cursor open allocates the hash tables; keep them small enough for the sweep to cross the open.
+        setProperty(PropertyKey.CAIRO_SQL_GROUPBY_MAP_CAPACITY, 16);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab (k INT, v LONG)");
             execute("INSERT INTO tab SELECT (x % 16)::int, x FROM long_sequence(2000)");

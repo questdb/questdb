@@ -74,6 +74,7 @@ public class HashJoinGroupByCompositionTest extends AbstractCairoTest {
                         context,
                         "SELECT s.reading_ts, s.e, c.region FROM (" + SAMPLED + ") s ASOF JOIN c",
                         1,
+                        q -> q.noRandomAccess().timestamp("reading_ts"),
                         q -> q.noRandomAccess().expectSize().timestamp("reading_ts"),
                         """
                                 reading_ts\te\tregion
@@ -88,6 +89,7 @@ public class HashJoinGroupByCompositionTest extends AbstractCairoTest {
                         "SELECT s.reading_ts, s.country, s.e, c.region FROM (" + SAMPLED_BY_COUNTRY
                                 + ") s ASOF JOIN c ON (country) ORDER BY s.reading_ts, s.country",
                         1,
+                        q -> q.timestamp("reading_ts"),
                         q -> q.expectSize().timestamp("reading_ts"),
                         """
                                 reading_ts\tcountry\te\tregion
@@ -105,6 +107,7 @@ public class HashJoinGroupByCompositionTest extends AbstractCairoTest {
                         context,
                         "SELECT s.reading_ts, s.e, c.region FROM (" + SAMPLED + ") s LT JOIN c",
                         1,
+                        q -> q.noRandomAccess().timestamp("reading_ts"),
                         q -> q.noRandomAccess().expectSize().timestamp("reading_ts"),
                         """
                                 reading_ts\te\tregion
@@ -965,6 +968,7 @@ public class HashJoinGroupByCompositionTest extends AbstractCairoTest {
                                     lag(e) OVER (ORDER BY reading_ts) prev
                                 FROM (""" + SAMPLED + ") ORDER BY reading_ts",
                         1,
+                        q -> q.noRandomAccess().timestamp("reading_ts"),
                         q -> q.expectSize().timestamp("reading_ts"),
                         """
                                 reading_ts\te\tmoving\tprev
@@ -978,13 +982,27 @@ public class HashJoinGroupByCompositionTest extends AbstractCairoTest {
         });
     }
 
-    // Runs the query with the fused path off, then on. Both plans must return the expected rows and pass
-    // the same factory checks; the ordinary plan holds no fused node, and the fused one fusedNodes of them.
     private void assertComposed(
             SqlExecutionContextImpl context,
             String sql,
             int fusedNodes,
             UnaryOperator<QueryAssertion> properties,
+            String expected,
+            String... planFragments
+    ) throws Exception {
+        assertComposed(context, sql, fusedNodes, properties, properties, expected, planFragments);
+    }
+
+    // Runs the query with the fused path off, then on. Both plans must return the expected rows and pass the factory
+    // checks of their own: an ordinary GROUP BY over a join that yields the same rows on every evaluation streams
+    // them, so it may lack the size and random access of the fused one. The ordinary plan holds no fused node, and
+    // the fused one fusedNodes of them.
+    private void assertComposed(
+            SqlExecutionContextImpl context,
+            String sql,
+            int fusedNodes,
+            UnaryOperator<QueryAssertion> unfusedProperties,
+            UnaryOperator<QueryAssertion> fusedProperties,
             String expected,
             String... planFragments
     ) throws Exception {
@@ -999,7 +1017,8 @@ public class HashJoinGroupByCompositionTest extends AbstractCairoTest {
                         Assert.assertTrue(sql + '\n' + plan, plan.contains(fragment));
                     }
                 }
-                properties.apply(assertQuery(sql).withEngine(db).withContext(context).noLeakCheck()).returns(expected);
+                (isFused ? fusedProperties : unfusedProperties).apply(assertQuery(sql).withEngine(db).withContext(context).noLeakCheck())
+                        .returns(expected);
             } finally {
                 context.setParallelHashJoinGroupByEnabled(true);
             }

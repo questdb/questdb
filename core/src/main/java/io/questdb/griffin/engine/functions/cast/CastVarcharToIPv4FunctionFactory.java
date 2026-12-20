@@ -25,19 +25,52 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.IPv4Constant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 
 public class CastVarcharToIPv4FunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(0) instanceof ConstantExpression c) {
+            final Utf8Sequence value = c.getUtf8();
+            if (value == null || value.size() == 0) {
+                return bindContext.nullConstant(ColumnType.IPv4, position);
+            }
+            try {
+                return bindContext.nextConstant().ofIPv4(Numbers.parseIPv4(value), position);
+            } catch (NumericException e) {
+                throw SqlException.$(argPositions.getQuick(0), "invalid IPv4 constant");
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.IPv4;
+    }
 
     @Override
     public String getSignature() {
@@ -56,15 +89,19 @@ public class CastVarcharToIPv4FunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             final Utf8Sequence value = arg.getVarcharA(null);
             if (value == null || value.size() == 0) {
+                Misc.freeObjList(args);
                 return IPv4Constant.NULL;
             }
             try {
                 final int ip = Numbers.parseIPv4(value);
-                return IPv4Constant.newInstance(ip);
+                final Function result = IPv4Constant.newInstance(ip);
+                Misc.freeObjList(args);
+                return result;
             } catch (NumericException e) {
                 throw SqlException.$(argPositions.getQuick(0), "invalid IPv4 constant");
             }
         }
+        Misc.free(args.getQuick(1));
         return new Func(arg);
     }
 

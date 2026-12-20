@@ -30,7 +30,8 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
 
 /**
  * {@code CASE [operand] WHEN ... THEN ... [ELSE ...] END}. Without an operand this is the
- * searched form and each WHEN holds a condition; with one, each WHEN holds an INT literal key.
+ * searched form and each WHEN holds a condition; with one, each WHEN holds a literal key that
+ * {@code =} compares with the operand.
  * <p>
  * The plain spelling (see {@link BindContext#plainSpelling()}) writes the simple form as the
  * searched form, {@code CASE WHEN operand = key THEN ...}. The parser must tell the two forms

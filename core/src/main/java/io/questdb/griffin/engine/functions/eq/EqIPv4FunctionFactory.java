@@ -27,17 +27,18 @@ package io.questdb.griffin.engine.functions.eq;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 import static io.questdb.std.Numbers.IPv4_NULL;
 
-public class EqIPv4FunctionFactory implements FunctionFactory {
+public class EqIPv4FunctionFactory implements EqualityFunctionFactory {
 
     @Override
     public String getSignature() {
@@ -69,6 +70,7 @@ public class EqIPv4FunctionFactory implements FunctionFactory {
 
     private static Function createHalfConstantFunc(Function constFunc, Function varFunc) {
         int constValue = constFunc.getIPv4(null);
+        Misc.free(constFunc);
         if (constValue == IPv4_NULL) {
             return new NullCheckFunc(varFunc);
         }

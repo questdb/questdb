@@ -32,6 +32,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.CommonUtils;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -192,7 +193,9 @@ public class LoopingRecordSink implements RecordSink {
             case ColumnType.TIMESTAMP:
                 long ts = r.getTimestamp(idx);
                 if (tsNanos) {
-                    ts = RecordSinkFactory.widenMicrosToNanos(ts);
+                    ts = ColumnType.isTimestampNano(type)
+                            ? RecordSinkFactory.encodeNanosForMixedKey(ts)
+                            : RecordSinkFactory.encodeMicrosForMixedKey(ts);
                 }
                 w.putTimestamp(ts);
                 break;

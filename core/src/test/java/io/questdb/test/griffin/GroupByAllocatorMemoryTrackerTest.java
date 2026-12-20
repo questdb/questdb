@@ -25,11 +25,15 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -39,11 +43,15 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.columns.IntColumn;
 import io.questdb.griffin.engine.functions.groupby.CountLongConstGroupByFunction;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.vect.CountVectorAggregateFunction;
+import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunction;
 import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
@@ -231,6 +239,107 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeyedSharedCursorClosedByItsOpener() throws Exception {
+        assertMemoryLeak(() -> {
+            final OpenCountingFactory base = new OpenCountingFactory(select("SELECT (x % 3)::INT k FROM long_sequence(9)"));
+            final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+            final CountLongConstGroupByFunction count = new CountLongConstGroupByFunction();
+            count.initValueTypes(valueTypes);
+            final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+            groupByFunctions.add(count);
+            final ObjList<Function> recordFunctions = new ObjList<>();
+            recordFunctions.add(IntColumn.newInstance(valueTypes.getColumnCount()));
+            recordFunctions.add(count);
+            final ObjList<ObjList<Function>> sharedRecordFunctions = new ObjList<>();
+            for (int i = 0; i < 2; i++) {
+                final CountLongConstGroupByFunction sharedCount = new CountLongConstGroupByFunction();
+                sharedCount.initSharedFrom(count);
+                final ObjList<Function> shared = new ObjList<>();
+                shared.add(IntColumn.newInstance(valueTypes.getColumnCount()));
+                shared.add(sharedCount);
+                sharedRecordFunctions.add(shared);
+            }
+            final ListColumnFilter keyColumns = new ListColumnFilter();
+            keyColumns.add(1);
+            final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+            keyTypes.add(ColumnType.INT);
+            try (GroupByRecordCursorFactory factory = new GroupByRecordCursorFactory(
+                    new BytecodeAssembler(),
+                    configuration,
+                    base,
+                    keyColumns,
+                    keyTypes,
+                    valueTypes,
+                    groupMetadata(true),
+                    groupByFunctions,
+                    new ObjList<>(),
+                    recordFunctions,
+                    sharedRecordFunctions
+            )) {
+                assertClosedByOpener(factory, base, 1, 3);
+            }
+        });
+    }
+
+    @Test
+    public void testNotKeyedSharedCursorClosedByItsOpener() throws Exception {
+        assertMemoryLeak(() -> {
+            final OpenCountingFactory base = new OpenCountingFactory(select("SELECT (x % 3)::INT k FROM long_sequence(9)"));
+            final CountLongConstGroupByFunction count = new CountLongConstGroupByFunction();
+            count.initValueTypes(new ArrayColumnTypes());
+            final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+            groupByFunctions.add(count);
+            final ObjList<ObjList<Function>> sharedRecordFunctions = new ObjList<>();
+            for (int i = 0; i < 2; i++) {
+                final CountLongConstGroupByFunction sharedCount = new CountLongConstGroupByFunction();
+                sharedCount.initSharedFrom(count);
+                final ObjList<Function> shared = new ObjList<>();
+                shared.add(sharedCount);
+                sharedRecordFunctions.add(shared);
+            }
+            try (GroupByNotKeyedRecordCursorFactory factory = new GroupByNotKeyedRecordCursorFactory(
+                    new BytecodeAssembler(),
+                    configuration,
+                    base,
+                    groupMetadata(false),
+                    groupByFunctions,
+                    1,
+                    sharedRecordFunctions
+            )) {
+                assertClosedByOpener(factory, base, 0, 9);
+            }
+        });
+    }
+
+    @Test
+    public void testVectorisedSharedCursorClosedByItsOpener() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab AS (SELECT (x % 3)::INT k FROM long_sequence(9))");
+            final OpenCountingFactory base = new OpenCountingFactory(select("tab"));
+            final ArrayColumnTypes columnTypes = new ArrayColumnTypes();
+            columnTypes.add(ColumnType.INT);
+            final ObjList<VectorAggregateFunction> functions = new ObjList<>();
+            final CountVectorAggregateFunction count = new CountVectorAggregateFunction(VectorAggregateFunction.GKK_VANILLA_INT);
+            count.pushValueTypes(columnTypes);
+            functions.add(count);
+            try (io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory factory = new io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory(
+                    engine,
+                    configuration,
+                    base,
+                    groupMetadata(true),
+                    columnTypes,
+                    1,
+                    functions,
+                    0,
+                    0,
+                    null
+            )) {
+                assertClosedByOpener(factory, base, 1, 3);
+            }
+        });
+    }
+
+    @Test
     public void testNotKeyedSharedCursorIsUnsupportedWithoutFunctions() throws Exception {
         assertMemoryLeak(() -> {
             final GenericRecordMetadata baseMetadata = new GenericRecordMetadata();
@@ -356,6 +465,90 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
             cur = next;
         }
         Assert.fail("expected " + factoryClass.getSimpleName() + " in base chain of " + factory.getClass().getSimpleName());
+    }
+
+    /**
+     * The factory's first shared cursor opens the primary and owns it until getCursor() takes it over: a second shared
+     * cursor that closes first leaves the primary open, so getCursor() opens the base no second time, and the owner
+     * closes a primary nobody took over. Each cursor reads every group of the base, (x % 3) over 1..9, whose count
+     * column {@code countIndex} holds {@code groupCount} for each.
+     */
+    private static void assertClosedByOpener(RecordCursorFactory factory, OpenCountingFactory base, int countIndex, long groupCount) throws SqlException {
+        try (RecordCursor opener = factory.getSharedCursor(sqlExecutionContext, 1)) {
+            factory.getSharedCursor(sqlExecutionContext, 2).close();
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertEquals(1, base.openCount);
+                assertGroups(cursor, countIndex, groupCount);
+                assertGroups(opener, countIndex, groupCount);
+            }
+        }
+        Assert.assertEquals(1, base.openCount);
+        try (RecordCursor opener = factory.getSharedCursor(sqlExecutionContext, 1)) {
+            Assert.assertEquals(2, base.openCount);
+            assertGroups(opener, countIndex, groupCount);
+        }
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            Assert.assertEquals(3, base.openCount);
+            assertGroups(cursor, countIndex, groupCount);
+        }
+    }
+
+    private static void assertGroups(RecordCursor cursor, int countIndex, long groupCount) {
+        long rows = 0;
+        long total = 0;
+        while (cursor.hasNext()) {
+            Assert.assertEquals(groupCount, cursor.getRecord().getLong(countIndex));
+            total += groupCount;
+            rows++;
+        }
+        Assert.assertEquals(9, total);
+        Assert.assertEquals(9 / groupCount, rows);
+    }
+
+    private static GenericRecordMetadata groupMetadata(boolean isKeyed) {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        if (isKeyed) {
+            metadata.add(new TableColumnMetadata("k", ColumnType.INT));
+        }
+        metadata.add(new TableColumnMetadata("count", ColumnType.LONG));
+        return metadata;
+    }
+
+    private static class OpenCountingFactory extends AbstractRecordCursorFactory {
+        private final RecordCursorFactory base;
+        private int openCount;
+
+        private OpenCountingFactory(RecordCursorFactory base) {
+            super(base.getMetadata());
+            this.base = base;
+        }
+
+        @Override
+        public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+            openCount++;
+            return base.getCursor(executionContext);
+        }
+
+        @Override
+        public PageFrameCursor getPageFrameCursor(SqlExecutionContext executionContext, int order) throws SqlException {
+            openCount++;
+            return base.getPageFrameCursor(executionContext, order);
+        }
+
+        @Override
+        public boolean recordCursorSupportsRandomAccess() {
+            return base.recordCursorSupportsRandomAccess();
+        }
+
+        @Override
+        public boolean supportsPageFrameCursor() {
+            return base.supportsPageFrameCursor();
+        }
+
+        @Override
+        protected void _close() {
+            Misc.free(base);
+        }
     }
 
     // A GROUP BY function whose init() allocates state and then throws after the cursor has

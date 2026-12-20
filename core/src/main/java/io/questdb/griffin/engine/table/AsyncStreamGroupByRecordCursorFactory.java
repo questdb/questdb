@@ -44,24 +44,22 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameReduceTaskFactory;
 import io.questdb.cairo.sql.async.PageFrameSequence;
-import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.StreamGroupByMap;
-import io.questdb.jit.CompiledFilter;
-import io.questdb.mp.SCSequence;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
@@ -70,7 +68,6 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
 public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorFactory {
     private static final long CHAIN_SAMPLE_BYTES = 128 * 1024;
     private static final int GROUP_SAMPLE_SIZE = 4096;
-    private final SCSequence collectSubSeq = new SCSequence();
     private final int order;
     private final int workerCount;
     private RecordCursorFactory base;
@@ -95,12 +92,7 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
             ObjList<Function> keyFunctions,
             ObjList<ObjList<Function>> perWorkerKeys,
             ObjList<Function> recordFunctions,
-            CompiledFilter compiledFilter,
-            MemoryCARW bindVarMemory,
-            ObjList<Function> bindVarFunctions,
-            Function filter,
-            IntHashSet filterUsedColumnIndexes,
-            ObjList<Function> perWorkerFilters,
+            @NotNull AsyncFilterResources filterResources,
             PageFrameReduceTaskFactory reduceTaskFactory,
             int workerCount,
             boolean isDescending
@@ -110,26 +102,41 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
         this.recordFunctions = recordFunctions;
         this.workerCount = workerCount;
         order = isDescending ? ORDER_DESC : ORDER_ASC;
+        // The first window holds a frame for each worker, which the parallel filter limit counts, and one for the
+        // owner. The limit may be Integer.MAX_VALUE.
+        boolean isAtomEntered = false;
         try {
+            final int dispatchLimit = Math.max(1, configuration.getSqlParallelFilterDispatchLimit());
+            final int initialDispatchLimit = dispatchLimit < Integer.MAX_VALUE ? dispatchLimit + 1 : dispatchLimit;
+            final int maxDispatchLimit = messageBus.getPageFrameReduceQueue(0).getCycle();
+            final RecordMetadata baseMetadata = base.getMetadata();
+            isAtomEntered = true;
             frameSequence = new PageFrameSequence<>(
                     engine,
                     configuration,
                     messageBus,
-                    new AsyncStreamGroupByAtom(configuration, asm, base.getMetadata(), columnFilter, keyTypes, valueTypes, streamKeyIndex,
+                    new AsyncStreamGroupByAtom(configuration, asm, baseMetadata, columnFilter, keyTypes, valueTypes, streamKeyIndex,
                             keyFunction, keyFunctions, perWorkerKeys, groupByFunctions, perWorkerFunctions,
-                            compiledFilter, bindVarMemory, bindVarFunctions, filter, filterUsedColumnIndexes, perWorkerFilters, workerCount,
-                            isDescending, Math.max(1, configuration.getSqlParallelFilterDispatchLimit()) + 1,
-                            messageBus.getPageFrameReduceQueue(0).getCycle()),
+                            filterResources, workerCount,
+                            isDescending, initialDispatchLimit,
+                            maxDispatchLimit),
                     AsyncStreamGroupByRecordCursorFactory::aggregate,
                     reduceTaskFactory,
                     workerCount,
                     PageFrameReduceTask.TYPE_GROUP_BY
             );
+            frameSequence.setLaneCount(frameSequence.getAtom().getLaneCount());
             cursor = new AsyncStreamGroupByRecordCursor(engine, messageBus, frameSequence.getAtom().getStateTypes(), recordFunctions,
                     frameSequence.getAtom().getCollectorMap(),
                     configuration.getFactoryProvider().getWorkStealingStrategy(configuration, workerCount, frameSequence.getAtom()));
         } catch (Throwable th) {
+            if (!isAtomEntered) {
+                Misc.freeObjList(keyFunctions, th);
+                PerWorkerFunctionList.closePerWorker(th, perWorkerKeys);
+                PerWorkerFunctionList.closePerWorker(th, perWorkerFunctions);
+            }
             Misc.free(this, th);
+            Misc.free(filterResources, th);
             throw th;
         }
     }
@@ -150,15 +157,29 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
         return frameSequence.getDispatchedTaskCount();
     }
 
+    // The frames the owner reduced itself because it could not publish them to its shard.
+    @TestOnly
+    public int getLocallyReducedFrameCount() {
+        return frameSequence.getLocalReduceCount();
+    }
+
     @TestOnly
     public int getReducedFrameCount() {
         return frameSequence.getReducedTaskCount();
     }
 
+    // The frame staged on the lane, or -1: a task holds a single frame.
+    @TestOnly
+    public int getStagedFrame(int lane) {
+        return frameSequence.getStagedTask(lane);
+    }
+
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-        frameSequence.of(base, executionContext, collectSubSeq, order);
+        // Without a collect subscriber the sequence tracks completions, so a consumer that stops reading never holds
+        // the shard's queue. The atom keeps each frame's output until the cursor emits it.
+        frameSequence.of(base, executionContext, null, order);
         try {
             cursor.of(frameSequence, executionContext);
             return cursor;
@@ -176,6 +197,20 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
     @Override
     public boolean isRewindRecomputing() {
         return true;
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        final AsyncStreamGroupByAtom atom = frameSequence.getAtom();
+        final AsyncFilterContext filterCtx = atom.getFilterContext();
+        return RecordCursorFactory.isFunctionStableWithinExecution(atom.getKey(-1))
+                && RecordCursorFactory.areFunctionsStableWithinExecution(atom.getKeyFunctions())
+                && RecordCursorFactory.areFunctionsStableWithinExecution(atom.getFunctions(-1))
+                && RecordCursorFactory.areFunctionsStableWithinExecution(recordFunctions)
+                && (filterCtx == null
+                || (RecordCursorFactory.isFunctionStableWithinExecution(filterCtx.getFilter(-1))
+                && RecordCursorFactory.areFunctionsStableWithinExecution(filterCtx.getBindVarFunctions())))
+                && base.isStableAcrossRewinds();
     }
 
     @Override
@@ -236,7 +271,7 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
                 record.init(task.populateFrameMemory());
                 rows = null;
             } else {
-                record = filterContext.filter(record, sequence.getPageFrameAddressCache(), slot, task.getFrameIndex(), task.getFrameRowCount());
+                record = filterContext.filter(record, sequence.getPageFrameAddressCache(), slot, task.getFrameIndex());
                 rows = filterContext.getFilteredRows(slot);
             }
             final boolean isDescending = atom.isDescending();
@@ -251,6 +286,10 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
                 final RecordChain results = atom.getResultRecords(task);
                 long previous = -1;
                 long segmentCount = 0;
+                long firstSegmentKey = 0;
+                long lastSegmentKey = 0;
+                boolean isFirstSegmentKeyInSpan = false;
+                boolean isLastSegmentKeyInSpan = false;
                 long sampleRows = 0;
                 long sampleStartKey = 0;
                 long sampleStartOffset = 0;
@@ -272,14 +311,14 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
                     // Span maps merge shard by shard on the workers, while the owner merges chain rows one by one.
                     final boolean isSpan = (isFirst && isLast) || ((isFirst || isLast) && end - start > atom.getSpanRowThreshold());
                     if (isFirst) {
-                        task.setGroupByFirstKey(key);
-                        task.setGroupByFirstKeyInSpan(isSpan);
+                        firstSegmentKey = key;
+                        isFirstSegmentKeyInSpan = isSpan;
                     }
                     if (isLast) {
-                        task.setGroupByLastKeyInSpan(isSpan);
+                        isLastSegmentKeyInSpan = isSpan;
                     }
                     if (isSpan) {
-                        atom.acquireSpanMap(slot, key).aggregate(record, rows, start, end, baseRowId, batchRows, circuitBreaker);
+                        atom.acquireSpanMap(task.getFrameIndex(), slot, key).aggregate(map, record, rows, start, end, baseRowId, batchRows, circuitBreaker);
                     } else {
                         map.clear(key);
                         map.aggregate(record, rows, start, end, baseRowId, batchRows, circuitBreaker);
@@ -301,9 +340,9 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
                             }
                         }
                     }
-                    task.setGroupByLastKey(key);
+                    lastSegmentKey = key;
                 }
-                task.setGroupBySegmentCount(segmentCount);
+                atom.setSegments(task.getFrameIndex(), segmentCount, firstSegmentKey, isFirstSegmentKeyInSpan, lastSegmentKey, isLastSegmentKeyInSpan);
                 results.toTop();
                 return;
             }
@@ -347,13 +386,16 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
                 for (int i = 0, n = functions.size(); i < n; i++) {
                     final GroupByFunction function = functions.getQuick(i);
                     final int column = batchColumns[i];
-                    final long pageAddress = isBatch && column >= 0 ? record.getPageAddress(column) : 0;
-                    if (isBatch && isContiguous && column != AsyncGroupByNotKeyedAtom.BATCH_NOT_ELIGIBLE
-                            && (column < 0 || pageAddress != 0)) {
-                        final long address = column < 0 ? 0 : pageAddress
-                                                              + firstRow * ColumnType.sizeOf(function.getComputeBatchArgType());
-                        function.computeBatch(value, address, (int) (end - start), baseRowId + firstRow);
-                    } else if (isBatch && rows != null) {
+                    if (isContiguous && column != AsyncGroupByNotKeyedAtom.BATCH_NOT_ELIGIBLE) {
+                        final long address = column < 0
+                                ? 0
+                                : record.getBatchPageAddress(column, firstRow, start, ColumnType.sizeOf(function.getComputeBatchArgType()));
+                        if (column < 0 || address != 0) {
+                            function.computeBatch(value, address, (int) (end - start), baseRowId + firstRow);
+                            continue;
+                        }
+                    }
+                    if (isBatch && rows != null) {
                         if (!isEncoded) {
                             encodeBatch(rows, start, end);
                             isEncoded = true;
