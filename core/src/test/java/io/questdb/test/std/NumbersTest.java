@@ -2480,6 +2480,11 @@ public class NumbersTest {
         assertEquals(Long.MAX_VALUE, Numbers.saturatedAddNonNegative(1, Long.MAX_VALUE));
         assertEquals(Long.MAX_VALUE, Numbers.saturatedAddNonNegative(Long.MAX_VALUE, Long.MAX_VALUE));
 
+        assertEquals(-5, Numbers.saturatedAddNonNegative(0, -5));
+        assertEquals(Long.MAX_VALUE - 1, Numbers.saturatedAddNonNegative(Long.MAX_VALUE, -1));
+        assertEquals(Long.MIN_VALUE, Numbers.saturatedAddNonNegative(0, Long.MIN_VALUE));
+        assertEquals(-1, Numbers.saturatedAddNonNegative(Long.MAX_VALUE, Long.MIN_VALUE));
+
         Rnd rnd = new Rnd();
         for (int i = 0; i < 10_000; i++) {
             long a = rnd.nextLong() & Long.MAX_VALUE;

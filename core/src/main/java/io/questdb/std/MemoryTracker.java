@@ -467,6 +467,13 @@ public abstract class MemoryTracker implements Closeable {
 
     /**
      * Holds memory that the workload can do without, see {@link #addReclaimer(Reclaimer)}.
+     * <p>
+     * The owners of the reclaimers of a tracker are cursors of one query, which one fiber or thread drives at a time;
+     * workers that allocate against the tracker own no reclaimer. An owner holds its monitor only while it copies a
+     * row or frees its memory, and never yields, reads its input or waits on another thread meanwhile. A thread whose
+     * allocation asks the reclaimers to free their memory then waits at most for one such section of the one owner,
+     * and an owner that passes the limit in that section finds the monitors of its fellow owners free, as it drives
+     * them itself, so a reclaim never waits for an owner that waits in turn.
      */
     public interface Reclaimer {
         /**

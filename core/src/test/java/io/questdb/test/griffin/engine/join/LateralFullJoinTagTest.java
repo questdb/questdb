@@ -357,7 +357,7 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                             ORDER BY 1, 2, 3, 4, 5"""
             );
 
-            // collectCopyTag + cloneOuterRef silent-drop paths: FULL / RIGHT / INNER correlated subqueries & SPLICE JOIN
+            // collectCopyTag + cloneOuterRef silent-drop paths: FULL / RIGHT / INNER correlated subqueries & ASOF JOIN
             assertSqlCursors(
                     """
                             SELECT a.id aid, b_diff.other_id bid, lat.v1, lat.v2
@@ -424,7 +424,7 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                     CROSS JOIN LATERAL (
                         SELECT b.id bid2, ia.id aid2, ib.id sid
                         FROM ia JOIN ic ON ic.sid = ia.id + 11 AND a.id > 0
-                        SPLICE JOIN ib
+                        ASOF JOIN ib
                         WHERE ia.x = a.id
                     ) l
                     ORDER BY 1, 2, 3, 4, 5
@@ -2669,15 +2669,28 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                     .expectSize()
                     .returns(allUnmatchedRight);
 
-            final String outerColLimit = "SELECT o.k, sub.cnt FROM o CROSS JOIN LATERAL ("
-                    + "SELECT s.cnt FROM l "
-                    + "CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k LIMIT o.k) s "
-                    + "RIGHT JOIN r2 ON l.k = r2.k) sub";
-            assertException(
-                    outerColLimit,
-                    outerColLimit.indexOf("o.k)"),
-                    "LIMIT referencing an outer column is not supported over a scalar count in a correlated lateral sub-query; use a constant or bind variable"
-            );
+            // LIMIT that names an outer column: the count row is there when the limit lets it through
+            assertQuery("""
+                    SELECT o.k, sub.lv, sub.cnt, sub.r2v
+                    FROM o
+                    CROSS JOIN LATERAL (
+                        SELECT l.lv, s.cnt, r2.r2v
+                        FROM l
+                        CROSS JOIN (SELECT count() AS cnt FROM r WHERE r.k = o.k LIMIT o.k - 1) s
+                        RIGHT JOIN r2 ON l.k = r2.k
+                    ) sub
+                    ORDER BY o.k, sub.r2v
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tlv\tcnt\tr2v
+                            1\tnull\tnull\t1000
+                            1\tnull\tnull\t9900
+                            2\t10\t0\t1000
+                            2\tnull\tnull\t9900
+                            3\t10\t1\t1000
+                            3\tnull\tnull\t9900
+                            """);
 
             // Empty tables (o empty, l empty, r empty) and NULL outer key
             execute("CREATE TABLE o_empty (k INT)");
@@ -2822,7 +2835,7 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testScalarAggregateFromSubQueryEdgeCasesAndSpliceNonRegression() throws Exception {
+    public void testScalarAggregateFromSubQueryEdgeCasesAndTemporalJoins() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, n INT)");
             execute("INSERT INTO o VALUES (1, 1), (2, 1), (3, 1), (NULL, 1)");
@@ -3020,7 +3033,7 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                             2\t20\t0\t0
                             """);
 
-            // Correlated SPLICE JOIN ahead of RIGHT/FULL scalar-aggregate branch (non-tagged fallback preserves self-compensation)
+            // Correlated ASOF JOIN ahead of a RIGHT/FULL JOIN with a scalar aggregate
             execute("CREATE TABLE o_sp (k INT)");
             execute("INSERT INTO o_sp VALUES (1), (2)");
             execute("CREATE TABLE ts_a (ts TIMESTAMP, x LONG, k INT) TIMESTAMP(ts)");
@@ -3041,6 +3054,45 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
             execute("CREATE TABLE b_sp (k INT, v LONG)");
             execute("INSERT INTO b_sp VALUES (1, 10), (1, 20), (99, 99)");
 
+            assertQuery("""
+                    SELECT o_sp.k, lat.x, lat.y, lat.cnt
+                    FROM o_sp
+                    LEFT JOIN LATERAL (
+                        SELECT a.x, s.y, s2.cnt
+                        FROM (SELECT ts, x FROM ts_a WHERE ts_a.k = o_sp.k) a
+                        ASOF JOIN ts_s s
+                        FULL JOIN (SELECT count(*) AS cnt FROM b_sp WHERE b_sp.k = o_sp.k) s2 ON a.x = s2.cnt
+                    ) lat ON true
+                    ORDER BY o_sp.k, lat.x, lat.y, lat.cnt
+                    """)
+                    .returns("""
+                            k\tx\ty\tcnt
+                            1\t0\t100\tnull
+                            1\t2\t200\t2
+                            1\t5\t200\tnull
+                            2\t0\t100\t0
+                            2\t5\t200\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o_sp.k, lat.x, lat.y, lat.cnt
+                    FROM o_sp
+                    CROSS JOIN LATERAL (
+                        SELECT a.x, s.y, s2.cnt
+                        FROM (SELECT ts, x FROM ts_a WHERE ts_a.k = o_sp.k) a
+                        ASOF JOIN ts_s s
+                        RIGHT JOIN (SELECT count(*) AS cnt FROM b_sp WHERE b_sp.k = o_sp.k) s2 ON s2.cnt = a.x
+                    ) lat
+                    ORDER BY o_sp.k, lat.x, lat.y, lat.cnt
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tx\ty\tcnt
+                            1\t2\t200\t2
+                            2\t0\t100\t0
+                            """);
+
+            // Correlated SPLICE JOIN ahead of a RIGHT/FULL JOIN with a scalar aggregate: each outer row splices its own ts_a rows
             assertQuery("""
                     SELECT o_sp.k, lat.x, lat.y, lat.cnt
                     FROM o_sp
@@ -3079,23 +3131,31 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                             2\t0\t100\t0
                             """);
 
-            // Repeated failed compiles on scalar-aggregate FROM sub-query clean up rewriter state and subsequent queries stay exact
-            final String failingCorrelatedLimitSql = """
-                    SELECT o.id, l.c1, l.rv
-                    FROM o
+            // LIMIT that names an outer column, over the scalar count
+            execute("CREATE TABLE o_lim (id INT, n INT)");
+            execute("INSERT INTO o_lim VALUES (1, 1), (2, 1), (1, 0)");
+            assertQuery("""
+                    SELECT o_lim.id, o_lim.n, l.c1, l.rv
+                    FROM o_lim
                     LEFT JOIN LATERAL (
                         SELECT s1.c1, r.rv
-                        FROM (SELECT count() AS c1 FROM t1 WHERE t1.id = o.id LIMIT o.n) s1
+                        FROM (SELECT count() AS c1 FROM t1 WHERE t1.id = o_lim.id LIMIT o_lim.n) s1
                         RIGHT JOIN r ON true
                     ) l ON true
-                    """;
-            for (int i = 0; i < 5; i++) {
-                assertException(
-                        failingCorrelatedLimitSql,
-                        failingCorrelatedLimitSql.indexOf("o.n"),
-                        "LIMIT referencing an outer column is not supported over a scalar count in a correlated lateral sub-query; use a constant or bind variable"
-                );
-            }
+                    ORDER BY o_lim.id, o_lim.n, l.rv
+                    """)
+                    .returns("""
+                            id\tn\tc1\trv
+                            1\t0\tnull\t1000
+                            1\t0\tnull\t2000
+                            1\t0\tnull\t9000
+                            1\t1\t1\t1000
+                            1\t1\t1\t2000
+                            1\t1\t1\t9000
+                            2\t1\t0\t1000
+                            2\t1\t0\t2000
+                            2\t1\t0\t9000
+                            """);
             assertQuery("""
                     SELECT o.id, l.c1, l.c2
                     FROM o

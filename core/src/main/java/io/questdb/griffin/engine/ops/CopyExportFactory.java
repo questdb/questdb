@@ -181,7 +181,13 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
 
                 CairoEngine engine = executionContext.getCairoEngine();
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    CompiledQuery selectQuery = compiler.compile(resolvedSelectText, executionContext);
+                    final CompiledQuery selectQuery;
+                    executionContext.pushTimestampRequiredFlag(partitionBy != -1 && partitionBy != PartitionBy.NONE);
+                    try {
+                        selectQuery = compiler.compile(resolvedSelectText, executionContext);
+                    } finally {
+                        executionContext.popTimestampRequiredFlag();
+                    }
                     if (selectQuery.getType() != CompiledQuery.SELECT) {
                         selectQuery.closeAllButSelect();
                         throw SqlException.$(0, "Copy command only accepts SELECT queries");
@@ -208,7 +214,9 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
                             createOp.setTableKind(TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT);
                             createOp.setBatchSize(engine.getConfiguration().getParquetExportBatchSize());
                             createOp.validateAndUpdateMetadataFromSelect(
-                                    rcf.getMetadata(), rcf.getScanDirection()
+                                    rcf.getMetadata(),
+                                    rcf.getScanDirection(),
+                                    engine.getConfiguration().getMaxFileNameLength()
                             );
                             CopyExportRequestTask.validateBloomFilterColumns(
                                     bloomFilterColumns, rcf.getMetadata(), bloomFilterColumnsPosition - tableOrSelectTextPos

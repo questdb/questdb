@@ -24,10 +24,12 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.ParanoiaState;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
@@ -65,6 +67,230 @@ import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.result;
  */
 public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
     private static final String KEYED = "SELECT p.country, count(*) n, count(p.plant_id) matched, sum(r.energy_kwh) energy, sum(p.installed_kwp) capacity";
+
+    @Test
+    public void testProjectedConstantInAggregateArgument() throws Exception {
+        // Planning the fusion reads a constant that a projection over the join computes in place of the projected column,
+        // and builds each aggregate over it under plan paranoia: an aggregate keeps its state over the rows of its group,
+        // and a scalar call over the constant is constant, as the functions built from them report.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE r (id INT, g INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE p (id INT, w DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO r SELECT (x % 30)::INT, (x % 3)::INT, timestamp_sequence('2020-01-01', 60_000_000L) FROM long_sequence(300)");
+            execute("INSERT INTO p SELECT x::INT, x * 0.5, timestamp_sequence('2020-01-01', 600_000_000L) FROM long_sequence(20)");
+            final String[] values = {
+                    "count(#) n, sum(length(#)) m", "count() n, sum(w + length(#)) m", "count() n, max(length(concat(#, 'y'))) m"
+            };
+            final SqlExecutionContextImpl context = bindingContext();
+            for (String value : values) {
+                for (String join : new String[]{"JOIN", "LEFT JOIN"}) {
+                    final String sql = "SELECT g, " + value.replace("#", "s") + " FROM (SELECT r.g, p.w, 'x' s FROM r " + join
+                            + " p ON r.id = p.id) ORDER BY g";
+                    final String inPlace = "SELECT g, " + value.replace("#", "'x'") + " FROM (SELECT r.g, p.w FROM r " + join
+                            + " p ON r.id = p.id) ORDER BY g";
+                    final String expected;
+                    try (RecordCursorFactory factory = engine.select(inPlace, context)) {
+                        expected = result(factory, context);
+                    }
+                    try (RecordCursorFactory factory = engine.select(sql, context)) {
+                        Assert.assertEquals(sql, expected, result(factory, context));
+                        Assert.assertEquals(sql, expected, result(factory, context));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testProjectedConstantChangingBoundFunctionSemanticsDeclinesFusion() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, d DECIMAL(10,3), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE u (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, 1.234m, '2024-01-01T00:00:00Z'),
+                    (1, 2.345m, '2024-01-01T01:00:00Z'),
+                    (2, 3.456m, '2024-01-01T02:00:00Z')
+                    """);
+            execute("""
+                    INSERT INTO u VALUES
+                    (1, '2024-01-01T00:00:00Z'),
+                    (2, '2024-01-01T00:00:00Z')
+                    """);
+
+            final String[] queries = {
+                    "SELECT k, sum(round(d, s)) v FROM (SELECT t.k, t.d, 2 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT k, sum(floor(d, s)) v FROM (SELECT t.k, t.d, 1 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT k, sum(ceil(d, s)) v FROM (SELECT t.k, t.d, 1 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT k, sum(ceiling(d, s)) v FROM (SELECT t.k, t.d, 1 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT k, sum(round_half_even(d, s)) v FROM (SELECT t.k, t.d, 1 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT k, sum(round_down(d, s)) v FROM (SELECT t.k, t.d, 1 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT k, sum(round_up(d, s)) v FROM (SELECT t.k, t.d, 1 AS s FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k",
+                    "SELECT round(d, s) r, count() c FROM (SELECT t.k, t.d, 2 AS s FROM t JOIN u ON t.k = u.k) GROUP BY round(d, s) ORDER BY r",
+                    "SELECT k, count() c FROM (SELECT t.k, t.d, 2 AS s FROM t JOIN u ON t.k = u.k) WHERE round(d, s) > 2m GROUP BY k ORDER BY k",
+                    "SELECT k, sum(datediff(p, t_ts, u_ts)) v FROM (SELECT t.k, t.ts t_ts, u.ts u_ts, '!' AS p FROM t JOIN u ON t.k = u.k) GROUP BY k ORDER BY k"
+            };
+
+            final boolean savedParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+            final SqlExecutionContextImpl context = bindingContext();
+            try {
+                for (boolean paranoia : new boolean[]{true, false}) {
+                    ParanoiaState.PLAN_PARANOIA_MODE = paranoia;
+                    for (String sql : queries) {
+                        final String expected = ordinary(engine, sql, context);
+                        try (RecordCursorFactory factory = engine.select(sql, context)) {
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                            final String actualPlan = plan(factory, context);
+                            Assert.assertFalse("EXPLAIN must succeed for " + sql, actualPlan.isEmpty());
+                            Assert.assertFalse("must not fuse into Hash Join Group By for " + sql + "\n" + actualPlan, actualPlan.contains("Hash Join Group By"));
+                        }
+                    }
+                }
+            } finally {
+                ParanoiaState.PLAN_PARANOIA_MODE = savedParanoia;
+            }
+        });
+    }
+
+    @Test
+    public void testProjectedConstantSubstitutedConstnessAndSimplification() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO a VALUES
+                    (1, 10, '2024-01-01T00:00:00Z'),
+                    (1, 20, '2024-01-01T01:00:00Z'),
+                    (2, 30, '2024-01-01T02:00:00Z')
+                    """);
+            execute("""
+                    INSERT INTO b VALUES
+                    (1, '2024-01-01T00:00:00Z'),
+                    (2, '2024-01-01T00:00:00Z')
+                    """);
+
+            final String[] declinedQueries = {
+                    "SELECT a_k, sum(x + y) s FROM (SELECT a.k AS a_k, a.x, null::int AS y FROM a JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k",
+                    "SELECT a_k, sum(x + y) s FROM (SELECT a.k AS a_k, a.x, null::int AS y FROM a LEFT JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k"
+            };
+            final String[] fusedQueries = {
+                    "SELECT a_k, sum(CASE flg WHEN true THEN 1 WHEN false THEN 2 ELSE x END) s FROM (SELECT a.k AS a_k, a.x, true AS flg FROM a JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k",
+                    "SELECT a_k, sum(CASE flg WHEN true THEN 1 WHEN false THEN 2 ELSE x END) s FROM (SELECT a.k AS a_k, a.x, false AS flg FROM a JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k"
+            };
+            final String todayQuery = "SELECT a_k, sum(CASE WHEN ts IN '$today' THEN 1 ELSE 0 END) n FROM (SELECT a.k AS a_k, '2024-01-01'::timestamp AS ts FROM a JOIN b ON a.k = b.k) GROUP BY a_k ORDER BY a_k";
+            final String todayFilterQuery = "SELECT a_k, count() n FROM (SELECT a.k AS a_k, '2024-01-01'::timestamp AS ts FROM a JOIN b ON a.k = b.k) WHERE ts IN '$today' GROUP BY a_k ORDER BY a_k";
+
+            final boolean savedParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+            try (SqlExecutionContextImpl context = bindingContext()) {
+                for (boolean paranoia : new boolean[]{true, false}) {
+                    ParanoiaState.PLAN_PARANOIA_MODE = paranoia;
+                    for (String sql : declinedQueries) {
+                        final String expected = ordinary(engine, sql, context);
+                        try (RecordCursorFactory factory = engine.select(sql, context)) {
+                            final String actualPlan = plan(factory, context);
+                            Assert.assertFalse("EXPLAIN must succeed for " + sql, actualPlan.isEmpty());
+                            Assert.assertFalse("must not fuse into Hash Join Group By for " + sql + "\n" + actualPlan, actualPlan.contains("Hash Join Group By"));
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                        }
+                    }
+                    for (String sql : fusedQueries) {
+                        final String expected = ordinary(engine, sql, context);
+                        try (RecordCursorFactory factory = engine.select(sql, context)) {
+                            final String actualPlan = plan(factory, context);
+                            Assert.assertTrue("expected Hash Join Group By for " + sql + "\n" + actualPlan, actualPlan.contains("Hash Join Group By"));
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                            Assert.assertEquals(sql, expected, result(factory, context));
+                        }
+                    }
+                    for (int i = 0; i < 2; i++) {
+                        final String sql = i == 0 ? todayQuery : todayFilterQuery;
+                        final boolean isFused = i == 0;
+                        setNow(context, "2024-01-01T12:00:00.000000Z");
+                        try (RecordCursorFactory factory = engine.select(sql, context)) {
+                            final String actualPlan = plan(factory, context);
+                            Assert.assertFalse("EXPLAIN must succeed for " + sql, actualPlan.isEmpty());
+                            Assert.assertEquals(
+                                    (isFused ? "expected" : "must not fuse into") + " Hash Join Group By for " + sql + "\n" + actualPlan,
+                                    isFused,
+                                    actualPlan.contains("Hash Join Group By")
+                            );
+                            assertExecution(sql, factory, context);
+                            setNow(context, "2024-01-02T12:00:00.000000Z");
+                            assertExecution(sql, factory, context);
+                        }
+                    }
+                }
+            } finally {
+                ParanoiaState.PLAN_PARANOIA_MODE = savedParanoia;
+            }
+        });
+    }
+
+    @Test
+    public void testProjectedConstantTextComparesAsLiteral() throws Exception {
+        // The fused plan reads a text constant that a projection over the join computes in place of the projected
+        // column, and the plan the fusion is off for reads the column on every row; compared with a DATE, TIMESTAMP or
+        // TIMESTAMP_NS, the text reads in both as the same text written there as a literal, text finer than the column
+        // included, rather than truncated to the column's precision.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE r (id INT, g INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE p (id INT, d DATE, t2 TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO r SELECT (x % 30)::INT, (x % 3)::INT, timestamp_sequence('2020-01-01', 60_000_000L) FROM long_sequence(300)");
+            execute("""
+                    INSERT INTO p SELECT x::INT,
+                        CASE x % 3 WHEN 0 THEN '2024-01-02T00:00:00.000Z'::DATE WHEN 1 THEN '2024-01-02T00:00:00.001Z'::DATE END,
+                        CASE x % 3 WHEN 0 THEN '2024-01-02T00:00:00.000000Z'::TIMESTAMP WHEN 1 THEN '2024-01-02T00:00:00.000001Z'::TIMESTAMP END,
+                        CASE x % 3 WHEN 0 THEN '2024-01-02T00:00:00.000000000Z'::TIMESTAMP_NS WHEN 1 THEN '2024-01-02T00:00:00.000000001Z'::TIMESTAMP_NS END,
+                        timestamp_sequence('2020-01-01', 600_000_000L)
+                    FROM long_sequence(30)
+                    """);
+            // text between the first two values of each column, and months
+            final String[][] texts = {
+                    {"d", "2024-01-02T00:00:00.0005Z", "2024-01-02T00:00:00.0015Z"},
+                    {"t2", "2024-01-02T00:00:00.0000005Z", "2024-01-02T00:00:00.0000015Z"},
+                    {"tn", "2024-01-02T00:00:00.000000001Z", "2024-01-02T00:00:00.000000002Z"},
+                    {"d", "2024-01", "2024-02"}
+            };
+            final String[] predicates = {
+                    "# < :s", "# <= :s", "# > :s", "# >= :s", "# = :s", "# != :s", ":s < #", "# BETWEEN :s AND :e",
+                    "# BETWEEN :e AND :s", "# NOT BETWEEN :s AND :e", "# IN (:s, :e)"
+            };
+            final String[] joins = {"JOIN", "LEFT JOIN"};
+            final SqlExecutionContextImpl context = bindingContext();
+            for (boolean isFused : new boolean[]{true, false}) {
+                context.setParallelHashJoinGroupByEnabled(isFused);
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    context.setJitMode(jit);
+                    for (String[] text : texts) {
+                        final String start = "'" + text[1] + "'";
+                        final String end = "'" + text[2] + "'";
+                        for (String predicate : predicates) {
+                            final String condition = predicate.replace("#", text[0]);
+                            for (String join : joins) {
+                                final String query = "SELECT g, count() n, sum(CASE WHEN # THEN 1 ELSE 0 END) k FROM (SELECT r.g, p.d, p.t2, p.tn~ FROM r "
+                                        + join + " p ON r.id = p.id) ORDER BY g";
+                                final String literal = query.replace("~", "").replace("#", condition.replace(":s", start).replace(":e", end));
+                                final String expected;
+                                try (RecordCursorFactory factory = engine.select(literal, context)) {
+                                    expected = result(factory, context);
+                                }
+                                for (String cast : new String[]{"", "::VARCHAR"}) {
+                                    final String substituted = query.replace("~", ", " + start + cast + " s, " + end + cast + " e")
+                                            .replace("#", condition.replace(":s", "s").replace(":e", "e"));
+                                    try (RecordCursorFactory factory = engine.select(substituted, context)) {
+                                        Assert.assertEquals(substituted, isFused, plan(factory, context).contains("Hash Join Group By"));
+                                        Assert.assertEquals(substituted, expected, result(factory, context));
+                                        Assert.assertEquals(substituted, expected, result(factory, context));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     @Test
     public void testNowIntervalChoosesTheBuildOnEveryExecution() throws Exception {
@@ -336,6 +562,58 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeConstantGatesTheJoinInEveryPlacement() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // The fused plan gates both inputs on a runtime constant that gates the join, wherever the query states
+            // it, and runs an outer join's runtime-constant ON condition over the build rows: false, it keeps every
+            // probe row NULL-extended. Each spelling builds p, the smaller table, or the input the join NULL-extends.
+            final String[] froms = {
+                    " FROM r JOIN p ON r.plant_id = p.plant_id",
+                    " FROM r LEFT JOIN p ON r.plant_id = p.plant_id",
+                    " FROM p RIGHT JOIN r ON r.plant_id = p.plant_id"
+            };
+            final String[] keyedSelects = {
+                    "SELECT p.country, count(*) n, count(p.plant_id) m, sum(r.energy_kwh) e",
+                    "SELECT c, count(*) n, count(id) m, sum(e) e FROM (SELECT p.country c, p.plant_id id, r.energy_kwh e"
+            };
+            final String[] keylessSelects = {
+                    "SELECT count(*) n, count(p.plant_id) m, sum(r.energy_kwh) e",
+                    "SELECT count(*) n, count(id) m, sum(e) e FROM (SELECT p.country c, p.plant_id id, r.energy_kwh e"
+            };
+            try (SqlExecutionContextImpl context = bindingContext()) {
+                for (String from : froms) {
+                    final boolean isOuter = from != froms[0];
+                    for (int i = 0; i < 2; i++) {
+                        final boolean isNested = i == 1;
+                        for (String select : new String[]{keyedSelects[i], keylessSelects[i]}) {
+                            final String close = isNested ? ")" : "";
+                            final String order = select == keyedSelects[i] ? (isNested ? " ORDER BY c" : " ORDER BY country") : "";
+                            // The WHERE clause of the join and, nested, of the query over it, and the ON condition.
+                            assertGate(select + from + " WHERE $1 = 1" + close + order, false, context);
+                            if (isNested) {
+                                assertGate(select + from + close + " WHERE $1 = 1" + order, false, context);
+                            }
+                            assertGate(select + from + " AND $1 = 1" + close + order, isOuter, context);
+                        }
+                    }
+                }
+                // A FULL join has no fused operator, gated or not.
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 1);
+                final String full = keylessSelects[0] + " FROM r FULL JOIN p ON r.plant_id = p.plant_id WHERE $1 = 1";
+                try (RecordCursorFactory factory = engine.select(full, context)) {
+                    Assert.assertFalse(full, plan(factory, context).contains("Hash Join Group By"));
+                    for (int value : new int[]{1, 2, Numbers.INT_NULL}) {
+                        bindVariableService.setInt(0, value);
+                        assertExecution(full, factory, context);
                     }
                 }
             }
@@ -641,6 +919,33 @@ public class HashJoinGroupByRuntimeConstantTest extends AbstractCairoTest {
     }
 
     // Compares two reads of one execution with the ordinary plan's rows under the same values.
+    // The fused plan runs a gate over both inputs, or an outer join's ON condition over the build rows, and returns
+    // the ordinary plan's rows whether the gate holds, fails or reads NULL.
+    private void assertGate(String sql, boolean isBuildOnFilter, SqlExecutionContextImpl context) throws Exception {
+        bindVariableService.clear();
+        bindVariableService.setInt(0, 1);
+        try (RecordCursorFactory factory = engine.select(sql, context)) {
+            final String plan = assertFusedPlan(sql, factory, context);
+            if (isBuildOnFilter) {
+                Assert.assertTrue(sql + '\n' + plan, plan.contains("buildOnFilter: $0::int=1"));
+            } else {
+                Assert.assertEquals(sql + '\n' + plan, 2, occurrences(plan, "Filter filter: $0::int=1"));
+            }
+            for (int value : new int[]{1, 2, Numbers.INT_NULL, 1}) {
+                bindVariableService.setInt(0, value);
+                assertExecution(sql, factory, context);
+            }
+        }
+    }
+
+    private static int occurrences(String text, String part) {
+        int count = 0;
+        for (int i = text.indexOf(part); i >= 0; i = text.indexOf(part, i + 1)) {
+            count++;
+        }
+        return count;
+    }
+
     private String assertExecution(String sql, RecordCursorFactory factory, SqlExecutionContextImpl context) throws Exception {
         final String expected = ordinary(engine, sql, context);
         Assert.assertEquals(sql, expected, result(factory, context));

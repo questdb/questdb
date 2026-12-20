@@ -26,6 +26,7 @@ package io.questdb.test.cairo.security;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Function;
@@ -127,6 +128,7 @@ public class CursorFunctionVisibilityCoverageTest extends AbstractCairoTest {
             "io.questdb.griffin.engine.functions.table.ParquetScanFunctionFactory",
             "io.questdb.griffin.engine.functions.table.ReadParquetFunctionFactory",
             "io.questdb.griffin.engine.functions.table.TableWriterMetricsFunctionFactory",
+            "io.questdb.griffin.engine.functions.test.TestFiberSleepFunctionFactory",
             "io.questdb.griffin.engine.functions.test.TestOwnerCountingFunctionFactory",
             "io.questdb.griffin.engine.functions.test.TestTableReferenceOutOfDateFunctionFactory"
     );
@@ -327,6 +329,12 @@ public class CursorFunctionVisibilityCoverageTest extends AbstractCairoTest {
         CursorFunction create(RecordCursorFactory factory);
     }
 
+    private static final class CursorFunctionSource {
+        private static CursorFunction newFunction() {
+            return new CursorFunction(null);
+        }
+    }
+
     private abstract static class AbstractStubFactory implements FunctionFactory {
         @Override
         public String getSignature() {
@@ -366,7 +374,7 @@ public class CursorFunctionVisibilityCoverageTest extends AbstractCairoTest {
     private static final class CursorConsumerReferencingCursorFunctionFactory extends AbstractStubFactory {
         @SuppressWarnings("unused")
         private static boolean inspect(Function arg) {
-            return arg instanceof CursorFunction cursorFunction && cursorFunction.isShareableWithWorkers();
+            return arg instanceof CursorFunction cursorFunction && cursorFunction.getType() == ColumnType.CURSOR;
         }
     }
 
@@ -420,7 +428,7 @@ public class CursorFunctionVisibilityCoverageTest extends AbstractCairoTest {
                 CairoConfiguration configuration,
                 SqlExecutionContext sqlExecutionContext
         ) {
-            return CursorFunction.borrowed(null, null);
+            return CursorFunctionSource.newFunction();
         }
     }
 }

@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.orderby.EncodedSortLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortLimitedLightRecordCursorFactory;
@@ -507,11 +508,10 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
                         configuration,
                         base.getMetadata(),
                         base,
-                        new LongConstant(ids.length),
-                        null,
-                        0,
+                        new LimitBounds(new LongConstant(ids.length), null, 0),
                         filter,
                         -1,
+                        false,
                         null,
                         configuration.getSqlSortValueMaxBytes()
                 );

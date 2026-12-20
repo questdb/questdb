@@ -29,7 +29,6 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
 import io.questdb.jit.JitUtil;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.FaultInjectedException;
@@ -43,7 +42,7 @@ import org.junit.Test;
 /**
  * Pins the generator-side ownership of the LIMIT advice function on the async filter paths.
  * <p>
- * {@code SqlCodeGenerator} creates it with {@code getLimitLoFunctionOnly()} and owns it until a
+ * {@code FilterFactoryGenerator} instantiates it from the limit advice and owns it until a
  * factory constructor returns holding it; neither constructor frees its inputs on its own failure.
  * The JIT branch and the Java fallback each build one and each can still throw afterwards - from
  * the per-worker filter compile, from {@code deepClone}, or from the constructor itself - so both
@@ -54,14 +53,14 @@ import org.junit.Test;
  * constant of LONG type (so it satisfies the LIMIT type checks), and closing it closes the inner
  * {@code alloc_ts}, which holds a tracked 1 KiB native buffer.
  * <p>
- * Ahead of UNNEST, the filter takes the LIMIT advice as a fan-out limit, see
- * {@code SqlCodeGenerator.getFanOutLimitLoFunction()}, under the same ownership.
+ * Ahead of UNNEST, the filter takes a function over the bounds of the LIMIT, which counts the rows
+ * above the scan, under the same ownership.
  */
 public class AsyncFilterLimitAdviceLeakTest extends AbstractCairoTest {
     private static final String ALLOC_LIMIT = " LIMIT alloc_ts('2024-01-01T00:00:00.000000Z'::timestamp)::long";
     private static final String QUERY = "SELECT * FROM x WHERE i > 0" + ALLOC_LIMIT;
     private static final String UNNEST_QUERY = "SELECT t.i, u.v FROM x t, UNNEST(t.arr) u(v) WHERE t.i > 0" + ALLOC_LIMIT;
-    // a random array may change between two reads of a row, so the filter keeps a fan-out limit that it never uses
+    // a random array may change between two reads of a row, so the LIMIT over UNNEST alone takes the function
     private static final String UNNEST_RANDOM_QUERY = "SELECT t.i, u.v FROM x t, UNNEST(rnd_double_array(1, 0, 0, 3)) u(v) WHERE t.i > 0" + ALLOC_LIMIT;
 
     @Test
@@ -148,22 +147,11 @@ public class AsyncFilterLimitAdviceLeakTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = engine.select(query, context)) {
                     // Pin which twin actually ran: without this, a mode that silently declined the
                     // JIT would leave the other factory untested exactly as before.
-                    Assert.assertEquals(jitMode == SqlJitMode.JIT_MODE_ENABLED, usesCompiledFilter(factory));
+                    Assert.assertEquals(jitMode == SqlJitMode.JIT_MODE_ENABLED, TestUtils.findAsyncFilter(factory, context).usesCompiledFilter());
                     // closing the factory is the rest of the assertion
                 }
             }
         });
-    }
-
-    // whether the filter of x, under UNNEST or not, runs as a JIT filter
-    private static boolean usesCompiledFilter(RecordCursorFactory factory) {
-        for (RecordCursorFactory f = factory; f != null; ) {
-            if (f.usesCompiledFilter()) {
-                return true;
-            }
-            f = f instanceof UnnestRecordCursorFactory unnest ? unnest.getUnnestBaseFactory() : f.getBaseFactory();
-        }
-        return false;
     }
 
     private static void createTable(CairoEngine engine, SqlExecutionContext context) throws Exception {

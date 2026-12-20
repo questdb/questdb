@@ -443,6 +443,44 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTheWidestFrameEndFollowingFailsAsTheNarrowerOneDoes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (ts TIMESTAMP, j LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute(THREE_ROWS);
+
+            // Long.MAX_VALUE FOLLOWING is the UNBOUNDED FOLLOWING sentinel's width, so it used to
+            // compile as UNBOUNDED FOLLOWING. A frame end takes no number FOLLOWING, and this one
+            // fails exactly as the next width down does, at its FOLLOWING.
+            for (String frame : new String[]{
+                    "ROWS BETWEEN UNBOUNDED PRECEDING AND ",
+                    "ROWS BETWEEN 1 PRECEDING AND ",
+                    "RANGE BETWEEN UNBOUNDED PRECEDING AND ",
+                    "RANGE BETWEEN 1 PRECEDING AND "
+            }) {
+                for (String width : new String[]{"9_223_372_036_854_775_807", "9_223_372_036_854_775_806"}) {
+                    for (String exclusion : new String[]{"", " EXCLUDE CURRENT ROW"}) {
+                        final String sql = "SELECT ts, sum(j) OVER (ORDER BY ts " + frame + width + " FOLLOWING" + exclusion + ") FROM tab";
+                        assertQuery(sql)
+                                .noLeakCheck()
+                                .fails(sql.indexOf("FOLLOWING"), "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                    }
+                }
+            }
+
+            assertQuery("SELECT ts, sum(j) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM tab")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tsum
+                            1970-01-01T00:00:00.000000Z\t6.0
+                            1970-01-01T00:00:01.000000Z\t6.0
+                            1970-01-01T00:00:02.000000Z\t6.0
+                            """);
+        });
+    }
+
+    @Test
     public void testTheWidestFrameEndOnARowsFrameIsRejectedAtCompileTime() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab (ts TIMESTAMP, j LONG) TIMESTAMP(ts) PARTITION BY YEAR");

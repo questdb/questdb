@@ -26,7 +26,6 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.engine.join.SharedPrimary;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -47,9 +46,9 @@ public abstract class AbstractRecordCursorFactory implements RecordCursorFactory
      * The record metadata.
      */
     private RecordMetadata metadata;
-    // Set while a SharedPrimary owns this factory, see setSharedPrimary(): close() then reports to it that a place
-    // of the factory tree dropped the factory, instead of closing it.
-    private SharedPrimary sharedPrimary;
+    // Set while a shared owner holds this factory, see setSharedOwner(): close() then reports to it that a place of the
+    // factory tree dropped the factory, instead of closing it.
+    private SharedOwner sharedOwner;
 
     /**
      * Constructs a new record cursor factory.
@@ -62,9 +61,9 @@ public abstract class AbstractRecordCursorFactory implements RecordCursorFactory
 
     @Override
     public final void close() {
-        final SharedPrimary sharedPrimary = this.sharedPrimary;
-        if (sharedPrimary != null) {
-            sharedPrimary.releaseHome();
+        final SharedOwner sharedOwner = this.sharedOwner;
+        if (sharedOwner != null) {
+            sharedOwner.releaseHome();
             return;
         }
         if (!closed) {
@@ -84,25 +83,26 @@ public abstract class AbstractRecordCursorFactory implements RecordCursorFactory
         return metadata;
     }
 
-    /**
-     * Returns {@code true} while a {@link SharedPrimary} owns this factory because
-     * multiple places in the query plan share its materialized output.
-     *
-     * @return {@code true} if owned by a shared primary
-     */
-    public final boolean isSharedPrimary() {
-        return sharedPrimary != null;
+    public final boolean isClosed() {
+        return closed;
     }
 
     /**
-     * Hands the factory to the {@link SharedPrimary} that owns it while several places of a factory tree share it,
-     * or, with null, back to the place that holds it. While a SharedPrimary owns the factory, {@link #close()} does
-     * not close it.
-     *
-     * @param sharedPrimary the owner of the factory, or null
+     * Returns {@code true} while a {@link SharedOwner} holds this factory because several places of a factory tree
+     * share it. Only the legacy planner shares a factory this way.
      */
-    public final void setSharedPrimary(@Nullable SharedPrimary sharedPrimary) {
-        this.sharedPrimary = sharedPrimary;
+    public final boolean hasSharedOwner() {
+        return sharedOwner != null;
+    }
+
+    /**
+     * Hands the factory to the owner that holds it while several places of a factory tree share it, or, with null,
+     * back to the place that holds it. While a shared owner holds the factory, {@link #close()} does not close it.
+     *
+     * @param sharedOwner the owner of the factory, or null
+     */
+    public final void setSharedOwner(@Nullable SharedOwner sharedOwner) {
+        this.sharedOwner = sharedOwner;
     }
 
     /**
@@ -110,5 +110,16 @@ public abstract class AbstractRecordCursorFactory implements RecordCursorFactory
      */
     protected void _close() {
         // nothing to do
+    }
+
+    /**
+     * Holds a factory that several places of a factory tree share, until no place reads it.
+     */
+    public interface SharedOwner {
+
+        /**
+         * Reports that a place of the factory tree dropped the factory.
+         */
+        void releaseHome();
     }
 }
