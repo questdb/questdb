@@ -2735,7 +2735,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         assertOptionsHint("adouble > (0 - 2_147_483_647)", options, OptionsHint.SINGLE_SIZE);
 
         // The chain one level deeper, under a DOUBLE division rather than directly under the
-        // comparison. markWidthSemantics reaches it through the F8 arithmetic node's recursion.
+        // comparison. markWidthSemantics reaches it through the operands of the F8 arithmetic node.
         options = serialize("adouble = ((-1 - 2_147_483_647) / adouble)", false, false, true);
         assertIR("adouble = ((-1 - 2_147_483_647) / adouble)",
                 "(f64 adouble)(i32 2147483647L)(i32 -1L)(-)(/)(f64 adouble)(=)(ret)");
