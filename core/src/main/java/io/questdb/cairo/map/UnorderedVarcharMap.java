@@ -298,6 +298,11 @@ public class UnorderedVarcharMap implements Map, Reopenable {
         return memLimit - memStart + allocator.allocated();
     }
 
+    // The slots and the heap of the keys, see MapMemory.
+    long allocatedBytes() {
+        return memLimit - memStart + allocator.allocated();
+    }
+
     @Override
     public int getKeyCapacity() {
         return keyCapacity;
@@ -562,6 +567,13 @@ public class UnorderedVarcharMap implements Map, Reopenable {
 
     @Override
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        if (tracker != memoryTracker) {
+            long heldBytes = memStart != 0 ? memLimit - memStart : 0;
+            if (batchEmptyValueStart != 0) {
+                heldBytes += valueSize;
+            }
+            Unsafe.chargeHeldMemory(heldBytes, memoryTag, tracker);
+        }
         this.memoryTracker = tracker;
         // Bind the key-byte arena too -- for a high-cardinality GROUP BY <varchar>
         // it holds the dominant allocation. setMemoryTracker() precedes reopen(), so

@@ -30,6 +30,9 @@ import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkTemplate;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -41,34 +44,22 @@ import org.jetbrains.annotations.Nullable;
  * Mutable resources (maps, sinks, records, helpers, cursors) are created
  * by the respective cursor/atom implementations.
  * <p>
- * Owns the slave {@link RecordCursorFactory}, its filter and optional worker clones.
- * Async factories may detach the factory; {@link #close()} frees the remaining owners.
+ * Owns the slave {@link RecordCursorFactory}, its filter, its key check and their optional worker
+ * clones. Async factories may detach the factory; {@link #close()} frees the remaining owners.
  */
 public class HorizonJoinSlaveState implements QuietCloseable {
     private final @Nullable ColumnTypes asOfJoinKeyTypes;
+    private final ClonedFunction filter = new ClonedFunction();
     private final boolean isKeyed;
+    private final ClonedFunction keyCheck = new ClonedFunction();
     private final @Nullable RecordSinkTemplate masterAsOfJoinMapSinkTemplate;
     private final int masterColumnCount;
     private final int @Nullable [] masterSymbolKeyColumnIndices;
     private final long masterTsScale;
-    private final @Nullable HorizonJoinSharedKeyCheckTemplate sharedKeyCheckTemplate;
     private final @Nullable RecordSinkTemplate slaveAsOfJoinMapSinkTemplate;
     private final int @Nullable [] slaveSymbolKeyColumnIndices;
     private final long slaveTsScale;
     private RecordCursorFactory factory;
-    private @Nullable Function filter;
-    private @Nullable ObjList<Function> perWorkerFilters;
-
-    static Throwable cursorClosed(Throwable cleanupFailure, @Nullable Function filter) {
-        if (filter != null) {
-            try {
-                filter.cursorClosed();
-            } catch (Throwable th) {
-                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
-            }
-        }
-        return cleanupFailure;
-    }
 
     public HorizonJoinSlaveState(
             RecordCursorFactory factory,
@@ -79,10 +70,8 @@ public class HorizonJoinSlaveState implements QuietCloseable {
             @Nullable RecordSinkTemplate slaveAsOfJoinMapSinkTemplate,
             int masterColumnCount,
             int @Nullable [] masterSymbolKeyColumnIndices,
-            int @Nullable [] slaveSymbolKeyColumnIndices,
-            @Nullable HorizonJoinSharedKeyCheckTemplate sharedKeyCheckTemplate
+            int @Nullable [] slaveSymbolKeyColumnIndices
     ) {
-        this.sharedKeyCheckTemplate = sharedKeyCheckTemplate;
         this.factory = factory;
         this.masterTsScale = masterTsScale;
         this.slaveTsScale = slaveTsScale;
@@ -100,24 +89,18 @@ public class HorizonJoinSlaveState implements QuietCloseable {
     public void close() {
         final RecordCursorFactory factory = this.factory;
         this.factory = null;
-        final Function filter = this.filter;
-        this.filter = null;
-        final ObjList<Function> perWorkerFilters = this.perWorkerFilters;
-        this.perWorkerFilters = null;
         Throwable cleanupFailure = Misc.freeBestEffort(null, factory);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, filter);
-        cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, perWorkerFilters);
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, keyCheck);
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
+    /**
+     * Notifies the filter, the key check and their worker clones that the cursor has closed.
+     */
     Throwable cursorClosed(Throwable cleanupFailure) {
-        cleanupFailure = cursorClosed(cleanupFailure, filter);
-        if (perWorkerFilters != null) {
-            for (int i = 0, n = perWorkerFilters.size(); i < n; i++) {
-                cleanupFailure = cursorClosed(cleanupFailure, perWorkerFilters.getQuick(i));
-            }
-        }
-        return cleanupFailure;
+        cleanupFailure = filter.cursorClosed(cleanupFailure);
+        return keyCheck.cursorClosed(cleanupFailure);
     }
 
     void detachFactory() {
@@ -133,7 +116,31 @@ public class HorizonJoinSlaveState implements QuietCloseable {
     }
 
     public @Nullable Function getFilter() {
-        return filter;
+        return filter.getFunction();
+    }
+
+    /**
+     * The filter the worker in {@code slotId} evaluates: its clone, or the filter itself for the owner thread, slot
+     * -1, and when the filter has no clones.
+     */
+    public @Nullable Function getFilter(int slotId) {
+        return filter.get(slotId);
+    }
+
+    /**
+     * The predicate over the master row that a row of this slave can match it, or null when the join looks up every
+     * key of this slave.
+     */
+    public @Nullable Function getKeyCheck() {
+        return keyCheck.getFunction();
+    }
+
+    /**
+     * The key check the worker in {@code slotId} evaluates: its clone, or the key check itself for the owner thread,
+     * slot -1, and when the key check has no clones.
+     */
+    public @Nullable Function getKeyCheck(int slotId) {
+        return keyCheck.get(slotId);
     }
 
     public int getMasterColumnCount() {
@@ -148,18 +155,6 @@ public class HorizonJoinSlaveState implements QuietCloseable {
         return masterTsScale;
     }
 
-    public @Nullable ObjList<Function> getPerWorkerFilters() {
-        return perWorkerFilters;
-    }
-
-    /**
-     * Returns the template of the master key check, or null unless two key positions compare the
-     * same slave column. Each lookup helper creates its own check from it.
-     */
-    public @Nullable HorizonJoinSharedKeyCheckTemplate getSharedKeyCheckTemplate() {
-        return sharedKeyCheckTemplate;
-    }
-
     public int @Nullable [] getSlaveSymbolKeyColumnIndices() {
         return slaveSymbolKeyColumnIndices;
     }
@@ -168,8 +163,17 @@ public class HorizonJoinSlaveState implements QuietCloseable {
         return slaveTsScale;
     }
 
-    public boolean hasSharedKeyCheck() {
-        return sharedKeyCheckTemplate != null;
+    /**
+     * Initializes the filter over the slave's symbol tables and the key check over the master's, and their worker
+     * clones over clones of them. The caller notifies them through {@link #cursorClosed}.
+     */
+    public void init(
+            SymbolTableSource masterSymbolTableSource,
+            SymbolTableSource slaveSymbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        filter.init(slaveSymbolTableSource, executionContext);
+        keyCheck.init(masterSymbolTableSource, executionContext);
     }
 
     public boolean isKeyed() {
@@ -193,10 +197,26 @@ public class HorizonJoinSlaveState implements QuietCloseable {
     }
 
     public void setFilter(@Nullable Function filter) {
-        this.filter = filter;
+        this.filter.setFunction(filter);
+    }
+
+    public void setKeyCheck(@Nullable Function keyCheck) {
+        this.keyCheck.setFunction(keyCheck);
     }
 
     public void setPerWorkerFilters(@Nullable ObjList<Function> perWorkerFilters) {
-        this.perWorkerFilters = perWorkerFilters;
+        filter.setPerWorkerFunctions(perWorkerFilters);
+    }
+
+    public void setPerWorkerKeyChecks(@Nullable ObjList<Function> perWorkerKeyChecks) {
+        keyCheck.setPerWorkerFunctions(perWorkerKeyChecks);
+    }
+
+    /**
+     * Rewinds the filter, the key check and their worker clones.
+     */
+    public void toTop() {
+        filter.toTop();
+        keyCheck.toTop();
     }
 }

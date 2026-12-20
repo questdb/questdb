@@ -25,31 +25,75 @@
 package io.questdb.griffin.engine.functions.rnd;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.IPv4Function;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class RndIPv4CCFunctionFactory implements FunctionFactory {
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final CharSequence subnetStr = ((ConstantExpression) args.getQuick(0)).getStr();
+        if (subnetStr == null) {
+            throw SqlException.$(argPositions.getQuick(0), "subnet cannot be NULL");
+        }
+        try {
+            Numbers.getBroadcastAddress(subnetStr);
+        } catch (NumericException ne) {
+            throw SqlException.$(argPositions.getQuick(0), "invalid argument: ").put(subnetStr);
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.IPv4;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
-        return "rnd_ipv4(ii)";
+        return "rnd_ipv4(si)";
+    }
+
+    @Override
+    public boolean isRandom() {
+        return true;
     }
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        CharSequence subnetStr = args.getQuick(0).getStrA(null);
+        final CharSequence subnetStr = args.getQuick(0).getStrA(null);
+        if (subnetStr == null) {
+            throw SqlException.$(argPositions.getQuick(0), "subnet cannot be NULL");
+        }
         int nullRate = args.getQuick(1).getInt(null);
 
         try {

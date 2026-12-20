@@ -25,12 +25,12 @@
 package io.questdb.griffin.engine.groupby;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.std.Numbers;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 
-import static io.questdb.std.datetime.microtime.Micros.toMicros;
 
 public class MonthTimestampMicrosSampler implements TimestampSampler {
     // month index (12 * year + month - 1) of January 1970, the default grid anchor, as in Micros.floorMM()
@@ -85,29 +85,7 @@ public class MonthTimestampMicrosSampler implements TimestampSampler {
 
     @Override
     public long round(long value) {
-        // Returns the last bucket start at or before the value. A negative offset moves bucket starts into the
-        // previous month, so use the month of the value shifted by the offset; max() keeps the value as is when
-        // the shift overflows near Long.MAX_VALUE. The candidate bucket in that month starts after the value when
-        // the value lies earlier in its month than the grid's day and time. In that case, the bucket one stride
-        // back is the answer: setStart() keeps the time of day under a day, and setOffset() uses offsets far
-        // shorter than a month.
-        final long shifted = dayMod < 0 ? Math.max(value, value - dayMod) : value;
-        final int y = Micros.getYear(shifted);
-        final boolean isLeap = CommonUtils.isLeapYear(y);
-        final int m = Micros.getMonthOfYear(shifted, y, isLeap);
-        // Stride 1 uses the month itself, and other strides that divide 12 read the bucket month from the table,
-        // which skips the division. The remaining strides compute it from the month index, where
-        // 12 * y + m - 1 - anchorPhase fits an int for any timestamp year. bucketMonth < 1 means that the bucket
-        // starts in an earlier year.
-        final int bucketMonth = stepMonths == 1 ? m
-                : isYearAligned ? bucketMonths[m]
-                  : m - Math.floorMod(12 * y + m - 1 - anchorPhase, stepMonths);
-        if (bucketMonth > 0) {
-            final long bucketStart = toMicros(y, isLeap, bucketMonth, startDay > 0 ? startDay : 1) + dayMod;
-            // compare via subtraction, which stays correct when bucketStart overflows near Long.MAX_VALUE
-            return value - bucketStart < 0 ? bucketStart(12L * y + bucketMonth - 1 - stepMonths) : bucketStart;
-        }
-        return roundFromEarlierYear(value, 12L * y + bucketMonth - 1);
+        return bucketStart(bucketIndex(value));
     }
 
     @Override
@@ -138,53 +116,55 @@ public class MonthTimestampMicrosSampler implements TimestampSampler {
     }
 
     private long addMonth(long timestamp, int monthCount) {
+        if (timestamp == Numbers.LONG_NULL) {
+            // steps from the NULL bucket, which starts below the smallest timestamp
+            return bucketStart(bucketIndex(Long.MIN_VALUE + 1) + monthCount);
+        }
         // the calendar month of a bucket start that a negative offset moved into the previous month
-        final long shifted = timestamp - Math.min(dayMod, 0);
-        int y = Micros.getYear(shifted);
-        final boolean leap = CommonUtils.isLeapYear(y);
-        int m = Micros.getMonthOfYear(shifted, y, leap);
-
-        int _y;
-        int _m = m - 1 + monthCount;
-        if (_m > -1) {
-            _y = y + _m / 12;
-            _m = (_m % 12) + 1;
-        } else {
-            _y = y + _m / 12 - 1;
-            _m = -_m % 12;
-            if (_m == 0) {
-                _m = 12;
-            }
-            _m = 12 - _m + 1;
-            if (_m == 1) {
-                _y += 1;
-            }
-        }
-        int _d = startDay;
-        if (startDay == 0) {
-            _d = 1;
-        } else {
-            int maxDay = CommonUtils.getDaysPerMonth(_m, CommonUtils.isLeapYear(_y));
-            if (_d > maxDay) {
-                _d = maxDay;
-            }
-        }
-        return Micros.toMicros(_y, _m, _d) + dayMod;
+        final long shifted = dayMod < 0 ? Math.max(timestamp, timestamp - dayMod) : timestamp;
+        final int y = Micros.getYear(shifted);
+        return bucketStart(12L * y + Micros.getMonthOfYear(shifted, y, CommonUtils.isLeapYear(y)) - 1 + monthCount);
     }
 
-    // Returns the bucket start in the month with the given index (12 * year + month - 1). A start day past
-    // the end of the month is clamped to its last day, as in addMonth().
+    // Returns the bucket start in the month with the given index (12 * year + month - 1): NULL below the smallest
+    // timestamp and the largest timestamp above it.
     private long bucketStart(long monthIndex) {
         final int y = (int) Math.floorDiv(monthIndex, 12);
-        final int m = (int) Math.floorMod(monthIndex, 12) + 1;
-        return toMicros(y, CommonUtils.isLeapYear(y), m, startDay > 0 ? startDay : 1) + dayMod;
+        final boolean leap = CommonUtils.isLeapYear(y);
+        return Micros.atYearPosition(y, leap, bucketPosition(leap, (int) Math.floorMod(monthIndex, 12) + 1));
     }
 
-    // Returns the last bucket start at or before the value, given the month index (12 * year + month - 1)
-    // of the candidate bucket, which falls in an earlier year than the value.
-    private long roundFromEarlierYear(long value, long bucketMonthIndex) {
-        final long bucketStart = bucketStart(bucketMonthIndex);
-        return value - bucketStart < 0 ? bucketStart(bucketMonthIndex - stepMonths) : bucketStart;
+    private long bucketIndex(long value) {
+        // Returns the month index (12 * year + month - 1) of the last bucket start at or before the value. A negative
+        // offset moves bucket starts into the previous month, so use the month of the value shifted by the offset; max()
+        // keeps the value as is when the shift overflows near Long.MAX_VALUE. The candidate bucket in that month starts
+        // after the value when the value lies earlier in its month than the grid's day and time. In that case, the
+        // bucket one stride back is the answer: setStart() keeps the time of day under a day, and setOffset() uses
+        // offsets far shorter than a month.
+        final long shifted = dayMod < 0 ? Math.max(value, value - dayMod) : value;
+        final int y = Micros.getYear(shifted);
+        final boolean isLeap = CommonUtils.isLeapYear(y);
+        final int m = Micros.getMonthOfYear(shifted, y, isLeap);
+        // Stride 1 uses the month itself, and other strides that divide 12 read the bucket month from the table,
+        // which skips the division. The remaining strides compute it from the month index, where
+        // 12 * y + m - 1 - anchorPhase fits an int for any timestamp year. bucketMonth < 1 means that the bucket
+        // starts in an earlier year.
+        final int bucketMonth = stepMonths == 1 ? m
+                : isYearAligned ? bucketMonths[m]
+                  : m - Math.floorMod(12 * y + m - 1 - anchorPhase, stepMonths);
+        final long index = 12L * y + bucketMonth - 1;
+        if (bucketMonth > 0) {
+            // compare positions in the year, which stay exact where the bucket start passes a bound of a LONG
+            return bucketPosition(isLeap, bucketMonth) > Micros.yearPosition(value, y, isLeap) ? index - stepMonths : index;
+        }
+        return bucketStart(index) > value ? index - stepMonths : index;
+    }
+
+    // Returns the position of the bucket start in the given month from the start of its year. A start day past the
+    // end of the month is clamped to its last day.
+    private long bucketPosition(boolean leap, int month) {
+        final int day = startDay > 0 ? Math.min(startDay, CommonUtils.getDaysPerMonth(month, leap)) : 1;
+        return Micros.monthOfYearMicros(month, leap) + (day - 1) * Micros.DAY_MICROS + dayMod;
     }
 
     // The only writer of anchorPhase. It rebuilds bucketMonths along with it, so the table never goes stale.

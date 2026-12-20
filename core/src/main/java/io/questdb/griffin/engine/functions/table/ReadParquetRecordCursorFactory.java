@@ -32,7 +32,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -45,7 +45,7 @@ import org.jetbrains.annotations.Nullable;
 public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFactory {
     private ReadParquetRecordCursor cursor;
     private Path path;
-    private @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions;
+    private @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
 
     public ReadParquetRecordCursorFactory(@Transient Path path, RecordMetadata metadata) {
         super(metadata);
@@ -65,6 +65,17 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
             cursor.close();
             throw th;
         }
+    }
+
+    /**
+     * The designated timestamp of the file. The rows inside each row group follow its order because the file declares
+     * it, by QuestDB's designated-timestamp flag or by the ascending first {@code sorting_columns} entry of every row
+     * group, and nothing reads the rows to check it. Only the order between the row groups is checked, from their
+     * statistics, and {@link ReadParquetFunctionFactory} keeps the timestamp only when it holds.
+     */
+    @Override
+    public int getOrderedColumnIndex() {
+        return getMetadata().getTimestampIndex();
     }
 
     // An already-open ReadParquetRecordCursor keeps its mmap/fd across toTop() without
@@ -92,7 +103,7 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
     }
 
     @Override
-    public void setPushdownFilterCondition(ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions) {
+    public void setPushdownFilterCondition(ObjList<PushdownFilterCondition> pushdownFilterConditions) {
         assert cursor == null && this.pushdownFilterConditions == null;
         this.pushdownFilterConditions = pushdownFilterConditions;
     }
@@ -109,7 +120,7 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
         this.cursor = null;
         final Path path = this.path;
         this.path = null;
-        final ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions = this.pushdownFilterConditions;
+        final ObjList<PushdownFilterCondition> pushdownFilterConditions = this.pushdownFilterConditions;
         this.pushdownFilterConditions = null;
         Throwable failure = Misc.freeBestEffort(null, cursor);
         failure = Misc.freeBestEffort(failure, path);

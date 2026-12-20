@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.model;
 
-import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
@@ -42,7 +41,6 @@ import io.questdb.std.Interval;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
-import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 
@@ -50,15 +48,19 @@ import static io.questdb.griffin.model.IntervalUtils.STATIC_LONGS_PER_DYNAMIC_IN
 
 public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     private static final Log LOG = LogFactory.getLog(RuntimeIntervalModel.class);
-    // Parse positions of cursor functions, in cursor encounter order. Only cursor scalar functions
-    // consume these positions when reporting a multi-row error.
-    private final IntList cursorFunctionPositions;
+    private final ComparedInstant comparedInstant = new ComparedInstant();
+    // Parse positions of cursor functions and interval text, in encounter order: a cursor scalar
+    // function reports a multi-row error at its position, and text one that spells no interval.
+    private final IntList functionPositions;
     private final ObjList<Function> dynamicRangeList;
     // These 2 are incoming model
     private final LongList intervals;
     private final int partitionBy;
     private final StringSink sink = new StringSink();
     private final TimestampDriver timestampDriver;
+    // the first and the last value not before and not after the dynamic bound read last, see readDynamicBound()
+    private long dynamicCeil;
+    private long dynamicFloor;
     private SqlExecutionContext intervalPlanContext;
     private long intervalPlanGeneration;
     // This used to assemble the result
@@ -77,18 +79,35 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
             int partitionBy,
             LongList staticIntervals,
             ObjList<Function> dynamicRangeList,
-            IntList cursorFunctionPositions
+            IntList functionPositions
     ) {
         this.intervals = staticIntervals;
-        this.cursorFunctionPositions = cursorFunctionPositions;
+        this.functionPositions = functionPositions;
         this.dynamicRangeList = dynamicRangeList;
         this.timestampDriver = timestampDriver;
         this.partitionBy = partitionBy;
     }
 
+    /**
+     * Whether a model with these intervals reads at most one partition; a model with dynamic intervals never claims it.
+     */
+    public static boolean allIntervalsHitOnePartition(TimestampDriver timestampDriver, int partitionBy, LongList intervals, boolean isStatic) {
+        if (!PartitionBy.isPartitioned(partitionBy)) {
+            return true;
+        }
+        if (!isStatic) {
+            return false;
+        }
+        if (intervals.size() == 0) {
+            return true;
+        }
+        final TimestampDriver.TimestampFloorMethod floorMethod = timestampDriver.getPartitionFloorMethod(partitionBy);
+        return floorMethod.floor(intervals.getQuick(0)) == floorMethod.floor(intervals.getLast());
+    }
+
     @Override
     public boolean allIntervalsHitOnePartition() {
-        return !PartitionBy.isPartitioned(partitionBy) || allIntervalsHitOnePartition(timestampDriver.getPartitionFloorMethod(partitionBy));
+        return allIntervalsHitOnePartition(timestampDriver, partitionBy, intervals, isStatic());
     }
 
     @Override
@@ -169,20 +188,6 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     }
 
     @Override
-    public boolean isStableWithinExecution() {
-        if (isStatic()) {
-            return true;
-        }
-        for (int i = 0, n = dynamicRangeList.size(); i < n; i++) {
-            final Function function = dynamicRangeList.getQuick(i);
-            if (function != null && !function.isStableWithinExecution()) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    @Override
     public boolean isStatic() {
         return dynamicRangeList == null || dynamicRangeList.size() == 0;
     }
@@ -234,7 +239,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     private void addEvaluateDynamicIntervals(LongList outIntervals, SqlExecutionContext sqlExecutionContext) throws SqlException {
         int size = intervals.size();
         int dynamicStart = size - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
-        int cursorFunctionIndex = 0;
+        int positionIndex = 0;
         int dynamicIndex = 0;
         boolean firstFuncApplied = false;
         // Start index of a pending run of batched UNION leaves, or -1 when no run is open.
@@ -278,10 +283,9 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                     }
                 }
                 case CompiledTickExpression compiled -> {
-                    // Compiled tick expression with date variables ($now, $today, etc.)
-                    // Re-evaluates the expression with the current "now" timestamp
-                    compiled.init(null, sqlExecutionContext);
-                    compiled.evaluate(outIntervals);
+                    // Compiled tick expression with date variables ($now, $today, etc.), which an interval search may
+                    // share: re-evaluates it with the current "now" without changing it
+                    compiled.evaluate(outIntervals, sqlExecutionContext.getNow(timestampDriver.getTimestampType()));
                     if (operation == IntervalOperation.SUBTRACT_INTERVALS) {
                         if (outIntervals.size() == divider) {
                             // Subtracting an empty range preserves the accumulated set.
@@ -305,10 +309,13 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                     final int functionType = dynamicFunction.getType();
 
                     if (operation != IntervalOperation.INTERSECT_INTERVALS && operation != IntervalOperation.SUBTRACT_INTERVALS) {
-                        long dynamicValue = getTimestamp(dynamicFunction, functionType, sqlExecutionContext, cursorFunctionIndex);
+                        readDynamicBound(dynamicFunction, functionType, sqlExecutionContext, positionIndex);
                         if (functionType == ColumnType.CURSOR) {
-                            cursorFunctionIndex++;
+                            positionIndex++;
                         }
+                        final long dynamicValue = dynamicFloor;
+                        final long ceil = dynamicCeil;
+                        final long floor = dynamicFloor;
                         long dynamicValue2 = 0;
                         if (dynamicHiLo == IntervalDynamicIndicator.IS_LO_SEPARATE_DYNAMIC) {
                             // Both ends of BETWEEN are dynamic and different values. Take the next dynamic point.
@@ -317,26 +324,28 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                             dynamicIndex++;
                             dynamicFunction.init(null, sqlExecutionContext);
                             final int functionType2 = dynamicFunction.getType();
-                            dynamicValue2 = hi = getTimestamp(
-                                    dynamicFunction,
-                                    functionType2,
-                                    sqlExecutionContext,
-                                    cursorFunctionIndex
-                            );
+                            readDynamicBound(dynamicFunction, functionType2, sqlExecutionContext, positionIndex);
                             if (functionType2 == ColumnType.CURSOR) {
-                                cursorFunctionIndex++;
+                                positionIndex++;
                             }
-                            lo = dynamicValue;
+                            dynamicValue2 = dynamicFloor;
+                            lo = Math.min(ceil, dynamicCeil);
+                            hi = Math.max(floor, dynamicFloor);
+                        } else if (operation == IntervalOperation.INTERSECT_BETWEEN || operation == IntervalOperation.SUBTRACT_BETWEEN) {
+                            // The static end of BETWEEN sits in lo and hi, rounded up and down; the dynamic
+                            // end may lie on either side of it.
+                            lo = Math.min(lo, ceil);
+                            hi = Math.max(hi, floor);
                         } else {
                             if ((dynamicHiLo & IntervalDynamicIndicator.IS_HI_DYNAMIC) != 0) {
-                                hi = dynamicValue + adjustment;
+                                hi = (adjustment < 0 ? ceil : floor) + adjustment;
                             }
                             if ((dynamicHiLo & IntervalDynamicIndicator.IS_LO_DYNAMIC) != 0) {
-                                lo = dynamicValue + adjustment;
+                                lo = (adjustment > 0 ? floor : ceil) + adjustment;
                             }
                         }
 
-                        if (dynamicValue == Numbers.LONG_NULL || dynamicValue2 == Numbers.LONG_NULL) {
+                        if (dynamicValue == Numbers.LONG_NULL || dynamicValue2 == Numbers.LONG_NULL || lo > hi) {
                             // functions evaluated to null
                             if (operation == IntervalOperation.UNION) {
                                 // A NULL/empty bound under UNION is the empty-set identity: it
@@ -364,7 +373,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                             }
                         }
 
-                        if (adjustment > 0 && dynamicValue == Long.MAX_VALUE) {
+                        if (adjustment > 0 && floor == Long.MAX_VALUE) {
                             // a strict bound just past the timestamp domain matches nothing;
                             // the adjustment would wrap around to Long.MIN_VALUE and select every row
                             if (!negated) {
@@ -374,12 +383,6 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                                 negatedNothing(outIntervals, divider, firstFuncApplied);
                                 continue;
                             }
-                        }
-
-                        if (operation == IntervalOperation.INTERSECT_BETWEEN || operation == IntervalOperation.SUBTRACT_BETWEEN) {
-                            long tempHi = Math.max(hi, lo);
-                            lo = Math.min(hi, lo);
-                            hi = tempHi;
                         }
 
                         outIntervals.extendAndSet(divider + 1, hi);
@@ -400,23 +403,22 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                                 IntervalUtils.invert(outIntervals, divider);
                             }
                         } else {
-                            // This is subtraction or intersection with a string interval (not a single timestamp)
+                            // Subtraction or intersection with text that spells intervals, read as the filter reads it,
+                            // see IntervalSearch.parseIntervals(), which fails at the text's position as the filter does;
+                            // NULL text matches no designated timestamp.
                             final CharSequence strInterval = dynamicFunction.getStrA(null);
-                            final CairoConfiguration configuration = sqlExecutionContext.getCairoEngine().getConfiguration();
-                            if (operation == IntervalOperation.INTERSECT_INTERVALS) {
-                                // This is an intersection
-                                if (tryParseInterval(outIntervals, strInterval, configuration)) {
-                                    // return an empty set
+                            final int position = getFunctionPosition(positionIndex++);
+                            if (strInterval == null) {
+                                if (operation == IntervalOperation.INTERSECT_INTERVALS) {
                                     outIntervals.clear();
                                     return;
                                 }
-                            } else {
-                                // This is a subtraction
-                                if (tryParseInterval(outIntervals, strInterval, configuration)) {
-                                    // full set
-                                    negatedNothing(outIntervals, divider, firstFuncApplied);
-                                    continue;
-                                }
+                                negatedNothing(outIntervals, divider, firstFuncApplied);
+                                continue;
+                            }
+                            IntervalSearch.parseIntervals(timestampDriver.getTimestampType(), sqlExecutionContext.getCairoEngine().getConfiguration(),
+                                    strInterval, position, comparedInstant, outIntervals, sink);
+                            if (operation == IntervalOperation.SUBTRACT_INTERVALS) {
                                 IntervalUtils.invert(outIntervals, divider);
                             }
                         }
@@ -454,62 +456,39 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         }
     }
 
-    private boolean allIntervalsHitOnePartition(TimestampDriver.TimestampFloorMethod floorMethod) {
-        if (!isStatic()) {
-            return false;
-        }
-        if (intervals.size() == 0) {
-            return true;
-        }
-
-        return floorMethod.floor(intervals.getQuick(0)) == floorMethod.floor(intervals.getLast());
-    }
-
     private void applyInterval(LongList outIntervals, Interval interval) {
         IntervalUtils.encodeInterval(interval, IntervalOperation.INTERSECT, outIntervals);
         IntervalUtils.applyLastEncodedInterval(timestampDriver, outIntervals);
     }
 
-    private int getCursorFunctionPosition(int cursorFunctionIndex) {
-        return cursorFunctionPositions != null && cursorFunctionIndex < cursorFunctionPositions.size()
-                ? cursorFunctionPositions.getQuick(cursorFunctionIndex)
+    private int getFunctionPosition(int positionIndex) {
+        return functionPositions != null && positionIndex < functionPositions.size()
+                ? functionPositions.getQuick(positionIndex)
                 : 0;
     }
 
-    private long getTimestamp(
-            Function dynamicFunction,
-            int functionType,
-            SqlExecutionContext sqlExecutionContext,
-            int cursorFunctionIndex
-    ) throws SqlException {
-        if (ColumnType.isString(functionType)) {
-            final CharSequence value = dynamicFunction.getStrA(null);
-            if (value != null) {
-                try {
-                    return timestampDriver.parseFloorLiteral(value);
-                } catch (NumericException e) {
-                    return Numbers.LONG_NULL;
-                }
-            }
-            return Numbers.LONG_NULL;
-        } else if (functionType == ColumnType.CURSOR) {
+    /**
+     * Reads a dynamic bound at the precision of the intervals into {@link #dynamicCeil} and {@link #dynamicFloor}, the
+     * first and the last value of that precision not before and not after the instant the bound spells: a sub-query's
+     * timestamp, or a function's from its ceiling to its value, see {@link TimestampDriver#ceilOf}, as text a comparison
+     * reads at the precision of the designated timestamp spells them.
+     */
+    private void readDynamicBound(Function dynamicFunction, int functionType, SqlExecutionContext sqlExecutionContext, int positionIndex)
+            throws SqlException {
+        if (functionType == ColumnType.CURSOR) {
             // special case for ts = (<subquery>) and similar cases
             final RecordCursorFactory factory = dynamicFunction.getRecordCursorFactory();
             assert factory != null;
-            final long value = ScalarSubQueryUtils.readTimestamp(
-                    factory,
-                    sqlExecutionContext,
-                    getCursorFunctionPosition(cursorFunctionIndex)
-            );
-            return value == Numbers.LONG_NULL
-                    ? Numbers.LONG_NULL
-                    : timestampDriver.from(
-                    value,
-                    ColumnType.getTimestampType(factory.getMetadata().getColumnType(0))
-            );
-        } else {
-            return timestampDriver.from(dynamicFunction.getTimestamp(null), ColumnType.getTimestampType(functionType));
+            final int valueType = ColumnType.getTimestampType(factory.getMetadata().getColumnType(0));
+            final long value = ScalarSubQueryUtils.readTimestamp(factory, sqlExecutionContext, getFunctionPosition(positionIndex));
+            dynamicCeil = timestampDriver.ceilFrom(value, valueType);
+            dynamicFloor = timestampDriver.floorFrom(value, valueType);
+            return;
         }
+        final int valueType = ColumnType.getTimestampType(functionType);
+        final long value = dynamicFunction.getTimestamp(null);
+        dynamicCeil = timestampDriver.ceilOf(dynamicFunction, value, valueType);
+        dynamicFloor = timestampDriver.floorFrom(value, valueType);
     }
 
     /**
@@ -541,17 +520,5 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
             outIntervals.extendAndSet(1, Long.MAX_VALUE);
             outIntervals.extendAndSet(0, Long.MIN_VALUE);
         }
-    }
-
-    private boolean tryParseInterval(LongList outIntervals, CharSequence strInterval, CairoConfiguration configuration) {
-        if (strInterval != null) {
-            try {
-                IntervalUtils.parseTickExprAndIntersect(timestampDriver, configuration, strInterval, outIntervals, 0, sink);
-            } catch (SqlException e) {
-                return true;
-            }
-            return false;
-        }
-        return true;
     }
 }

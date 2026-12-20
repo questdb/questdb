@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -33,24 +34,25 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
-import io.questdb.griffin.engine.groupby.SharedCursorOwnership;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
     private final ObjList<GroupByFunction> groupByFunctions;
     private final VirtualRecord recordA;
+    private final SharedCursorHandover handover = new SharedCursorHandover();
     private SqlExecutionCircuitBreaker circuitBreaker;
     private UnorderedPageFrameSequence<AsyncGroupByNotKeyedAtom> frameSequence;
     private boolean isExhausted;
     private boolean isOpen;
     private boolean isValueBuilt;
-    private SharedCursorOwnership sharedCursorOwnership;
 
     public AsyncGroupByNotKeyedRecordCursor(ObjList<GroupByFunction> groupByFunctions) {
         this.groupByFunctions = groupByFunctions;
@@ -72,19 +74,8 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
 
     @Override
     public void close() {
-        if (sharedCursorOwnership != null && !sharedCursorOwnership.releasePrimary()) {
-            return;
-        }
-        if (isOpen) {
-            try {
-                if (frameSequence != null) {
-                    frameSequence.await();
-                    frameSequence.reset();
-                }
-            } finally {
-                Misc.clearObjList(groupByFunctions);
-                isOpen = false;
-            }
+        if (handover.releasePrimary()) {
+            closeUnderlying();
         }
     }
 
@@ -112,6 +103,32 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
         if (!isValueBuilt) {
             buildValue();
         }
+    }
+
+    void closeUnderlying() {
+        CairoException.rethrowCleanupFailure(closeUnderlyingBestEffort(null));
+    }
+
+    @Nullable Throwable closeUnderlyingBestEffort(@Nullable Throwable failure) {
+        if (isOpen) {
+            isOpen = false;
+            isValueBuilt = false;
+            if (frameSequence != null) {
+                try {
+                    frameSequence.await();
+                    frameSequence.reset();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+            failure = Misc.clearObjListBestEffort(failure, groupByFunctions);
+        }
+        return failure;
+    }
+
+    @Nullable Throwable forceCloseBestEffort(@Nullable Throwable failure) {
+        handover.clear();
+        return closeUnderlyingBestEffort(failure);
     }
 
     @Override
@@ -170,6 +187,13 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
         return isOpen;
     }
 
+    /**
+     * The hand-over of this cursor when a shared cursor opens it before the factory hands it out.
+     */
+    SharedCursorHandover getHandover() {
+        return handover;
+    }
+
     void of(UnorderedPageFrameSequence<AsyncGroupByNotKeyedAtom> frameSequence, SqlExecutionContext executionContext) throws SqlException {
         final AsyncGroupByNotKeyedAtom atom = frameSequence.getAtom();
         // Assign before reopen() so close() can drain a partially reopened atom on a breach.
@@ -186,9 +210,5 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
         // here would re-run stateful initialization, such as a cursor comparison re-executing its
         // scalar sub-query, and could diverge from the state the workers observe.
         toTop();
-    }
-
-    void setSharedCursorOwnership(SharedCursorOwnership sharedCursorOwnership) {
-        this.sharedCursorOwnership = sharedCursorOwnership;
     }
 }

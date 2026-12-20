@@ -27,6 +27,7 @@ package io.questdb.test.std;
 
 import io.questdb.cairo.TableToken;
 import io.questdb.std.Chars;
+import io.questdb.std.Hash;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Rnd;
 import io.questdb.test.tools.TestUtils;
@@ -39,6 +40,30 @@ import java.util.List;
 import java.util.Map;
 
 public class LowerCaseCharSequenceObjHashMapTest {
+
+    @Test
+    public void testClear() {
+        final LowerCaseCharSequenceObjHashMap<Integer> map = new LowerCaseCharSequenceObjHashMap<>();
+        map.clear();
+        Assert.assertEquals(0, map.size());
+        for (int i = 0; i < 100; i++) {
+            map.put("k" + i, i);
+        }
+        map.clear();
+        Assert.assertEquals(0, map.size());
+        Assert.assertEquals(0, map.keys().size());
+        for (int i = 0; i < 100; i++) {
+            Assert.assertNull(map.get("K" + i));
+        }
+        map.put("a", 1);
+        map.remove("A");
+        map.clear();
+        map.clear();
+        Assert.assertNull(map.get("a"));
+        map.put("A", 2);
+        Assert.assertEquals(Integer.valueOf(2), map.get("a"));
+        Assert.assertEquals(1, map.size());
+    }
 
     @Test
     public void testKeyIndexWithLowerCaseHashCode() {
@@ -211,7 +236,7 @@ public class LowerCaseCharSequenceObjHashMapTest {
     private static void assertKeyIndexWithLowerCaseHashCode(LowerCaseCharSequenceObjHashMap<Integer> map, String mapKey, String key, boolean isEqual) {
         final int hashCode = Chars.lowerCaseHashCode(mapKey);
         final int mask = map.getKeyCount() - 1;
-        final int slot = hashCode & mask;
+        final int slot = (int) Hash.hashInt64(hashCode) & mask;
         // a key that is equal is found in the slot of mapKey, any other is absent, with the empty slot after it
         final int expectedKeyIndex = isEqual ? -slot - 1 : (slot + 1) & mask;
         final String message = "mapKey=" + mapKey + ", key=" + key;

@@ -27,67 +27,47 @@ package io.questdb.griffin.engine.join;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.cairo.sql.RecordFanOut;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.table.RecordFanOut;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
 
 /**
- * Counts the rows that UNNEST returns for a row of the scan below it, as UnnestRecordCursorFactory.getFanOut()
- * does, on a thread that filters the page frames of the scan: a worker, or a thread that steals work, see
- * io.questdb.griffin.engine.table.AsyncFilterFanOut. Each such thread counts with a copy of its own: the sources
- * keep the state of the row that they read, and a function can keep state of its own, as json_extract() keeps
- * its parser. The copy owns its functions, which SqlCodeGenerator compiles from the UNNEST expressions once per
- * copy, and its sources.
+ * Counts the rows UNNEST returns for a row of the scan below it. The sources and the functions keep the state of the
+ * row they read, so each thread counts with an instance of its own, which owns them.
  */
-public class UnnestFanOut implements RecordFanOut, QuietCloseable {
+public class UnnestFanOut implements RecordFanOut {
+    private static final long MAX_RETAINED_BUFFER_BYTES = 2 * 1024 * 1024L;
+    // Under a tight memory limit, the buffers shrink between frames rather than starve the Parquet decoder and the
+    // other threads.
+    private static final long MIN_RETAINED_BUFFER_BYTES = 64 * 1024L;
+    // A source retains up to 3 buffers, so all the instances of a query retain about 3/32 of its memory limit.
+    private static final long RETENTION_LIMIT_DIVISOR = 32L;
     private final ObjList<Function> functions;
     private final ObjList<UnnestSource> sources;
-    private int initializedFunctionCount;
-    private long maxRetainedBufferBytes = UnnestRecordCursorFactory.DEFAULT_MAX_RETAINED_FAN_OUT_BUFFER_BYTES;
+    private boolean isInitialized;
+    private long maxRetainedBufferBytes = MAX_RETAINED_BUFFER_BYTES;
 
+    /**
+     * {@code functions}: the arguments of UNNEST, which {@code sources} read, one source for each.
+     */
     public UnnestFanOut(ObjList<Function> functions, ObjList<UnnestSource> sources) {
         this.functions = functions;
         this.sources = sources;
     }
 
-    /**
-     * Releases cursor-scoped runtime buffers of the sources and notifies initialized functions
-     * that the cursor closed, leaving this copy reusable for the next execution.
-     */
+    @Override
     public void clear() {
-        Throwable failure = null;
-        for (int i = 0, n = sources.size(); i < n; i++) {
-            try {
-                sources.getQuick(i).clear();
-            } catch (Throwable th) {
-                failure = addFailure(failure, th);
-            }
-        }
-        final int initialized = initializedFunctionCount;
-        initializedFunctionCount = 0;
-        for (int i = 0; i < initialized; i++) {
-            try {
-                functions.getQuick(i).cursorClosed();
-            } catch (Throwable th) {
-                failure = addFailure(failure, th);
-            }
-        }
-        CairoException.rethrowCleanupFailure(failure);
+        CairoException.rethrowCleanupFailure(clear(null));
     }
 
     @Override
     public void close() {
-        Throwable failure = null;
-        try {
-            clear();
-        } catch (Throwable th) {
-            failure = th;
-        }
+        Throwable failure = clear(null);
         failure = Misc.freeObjListIfCloseableBestEffort(failure, sources);
         failure = Misc.freeObjListBestEffort(failure, functions);
         CairoException.rethrowCleanupFailure(failure);
@@ -98,53 +78,42 @@ public class UnnestFanOut implements RecordFanOut, QuietCloseable {
         return UnnestRecordCursorFactory.countSources(sources, scanRecord);
     }
 
-    /**
-     * Initializes the functions and binds the query's memory tracker to the sources for a read.
-     * The caller clones the symbol tables, as the copy reads them on another thread than the query.
-     */
+    @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         final MemoryTracker memoryTracker = executionContext.getMemoryTracker();
-        maxRetainedBufferBytes = UnnestRecordCursorFactory.maxRetainedFanOutBufferBytes(
-                memoryTracker,
-                executionContext.getSharedQueryWorkerCount() + 1
-        );
-        for (int i = 0, n = sources.size(); i < n; i++) {
-            sources.getQuick(i).setMemoryTracker(memoryTracker);
-        }
-        initializedFunctionCount = 0;
+        maxRetainedBufferBytes = maxRetainedBufferBytes(memoryTracker, executionContext.getSharedQueryWorkerCount() + 1);
+        isInitialized = true;
         try {
-            for (int i = 0, n = functions.size(); i < n; i++) {
-                functions.getQuick(i).init(symbolTableSource, executionContext);
-                initializedFunctionCount = i + 1;
+            for (int i = 0, n = sources.size(); i < n; i++) {
+                sources.getQuick(i).setMemoryTracker(memoryTracker);
             }
+            Function.init(functions, symbolTableSource, executionContext, null);
         } catch (Throwable th) {
-            try {
-                clear();
-            } catch (Throwable cleanupTh) {
-                if (cleanupTh != th) {
-                    th.addSuppressed(cleanupTh);
-                }
-            }
+            clear(th);
             throw th;
         }
     }
 
     @Override
     public void releaseOversizedBuffers() {
-        UnnestRecordCursorFactory.releaseOversizedSourcesAndFunctions(
-                sources,
-                functions,
-                initializedFunctionCount,
-                maxRetainedBufferBytes
-        );
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            sources.getQuick(i).releaseOversizedBuffers(maxRetainedBufferBytes);
+        }
+        Function.releaseOversizedBuffers(functions, maxRetainedBufferBytes);
     }
 
-    private static Throwable addFailure(Throwable failure, Throwable th) {
-        if (failure == null) {
-            return th;
-        }
-        if (failure != th) {
-            failure.addSuppressed(th);
+    private static long maxRetainedBufferBytes(@Nullable MemoryTracker memoryTracker, int instanceCount) {
+        final long limit = memoryTracker != null ? memoryTracker.getEffectiveLimit() : 0;
+        return limit > 0
+                ? Math.clamp(limit / (RETENTION_LIMIT_DIVISOR * instanceCount), MIN_RETAINED_BUFFER_BYTES, MAX_RETAINED_BUFFER_BYTES)
+                : MAX_RETAINED_BUFFER_BYTES;
+    }
+
+    private Throwable clear(@Nullable Throwable failure) {
+        if (isInitialized) {
+            isInitialized = false;
+            failure = UnnestRecordCursorFactory.clearSourcesBestEffort(failure, sources);
+            failure = Function.cursorClosedBestEffort(failure, functions);
         }
         return failure;
     }

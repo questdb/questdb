@@ -71,6 +71,7 @@ public class CommonUtils {
     public static final String WEEK_PATTERN = "YYYY-Www";
     public static final int YEAR_MONTHS = 12;
     public static final String YEAR_PATTERN = "yyyy";
+    private static final int DAYS_0000_TO_1970 = 719527;
 
     public static void assembleCheckTail(
             int assertNoTailIndex,
@@ -275,6 +276,97 @@ public class CommonUtils {
     }
 
     /**
+     * Returns the first point of the grid {@code k * width} after {@code value}, or {@link Long#MAX_VALUE} when
+     * that point lies beyond it. The value must not be NULL.
+     */
+    public static long ceilToGrid(long value, long width) {
+        return ceilWithStep(value, width - Math.floorMod(value, width));
+    }
+
+    /**
+     * Returns the first point of the grid {@code origin + k * width} after {@code value}, or
+     * {@link Long#MAX_VALUE} when that point lies beyond it, so the result never wraps and never falls
+     * below the value. The value must not be NULL.
+     */
+    public static long ceilToGrid(long value, long width, long origin) {
+        return ceilWithStep(value, width - gridRemainder(value, width, origin));
+    }
+
+    /**
+     * Returns {@code value + step} for a positive {@code step}, or {@link Long#MAX_VALUE} when the sum
+     * lies beyond it.
+     */
+    public static long ceilWithStep(long value, long step) {
+        return Numbers.saturatedAddNonNegative(step, value);
+    }
+
+    /**
+     * Returns the latest point at or before {@code value} of the grid {@code origin + k * width}, or of the grid
+     * {@code gridOrigin + k * width} for a NULL origin. A value below the origin floors to the origin. NULL when
+     * that point lies below the smallest non-NULL value.
+     */
+    public static long floorFromOrigin(long value, long width, long gridOrigin, long origin) {
+        if (origin == Numbers.LONG_NULL) {
+            return floorToGrid(value, width, gridOrigin);
+        }
+        return value < origin ? origin : floorToGrid(value, width, origin);
+    }
+
+    /**
+     * Returns the UTC start of the bucket at a local grid line of a {@code timestamp_floor_utc} grid. A sub-day
+     * stride converts with the zone's standard offset. A longer stride starts its bucket at the first instant at
+     * which the local wall clock reads the line or later: the line itself on a normal day, the transition when
+     * the line falls in a spring-forward gap, and its first occurrence when a fall-back repeats it.
+     */
+    public static long floorLocalToUtc(TimeZoneRules tzRules, long localGridLine, char unit) {
+        if (localGridLine == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        if (isSubDayUnit(unit)) {
+            return shiftWithinRange(localGridLine, -tzRules.getStandardOffset());
+        }
+        return tzRules.getFirstInstantAtOrAfter(localGridLine);
+    }
+
+    /**
+     * Returns the latest point of the grid {@code k * width} at or before {@code value}, or NULL when that
+     * point lies below the smallest non-NULL value, so the result never wraps.
+     */
+    public static long floorToGrid(long value, long width) {
+        return floorWithRemainder(value, Math.floorMod(value, width));
+    }
+
+    /**
+     * Returns the latest point of the grid {@code origin + k * width} at or before {@code value}, or NULL when
+     * that point lies below the smallest non-NULL value. Neither the shift by the origin nor the subtraction
+     * overflows.
+     */
+    public static long floorToGrid(long value, long width, long origin) {
+        return floorWithRemainder(value, gridRemainder(value, width, origin));
+    }
+
+    /**
+     * Returns {@code value - remainder} for a non-negative {@code remainder}, or NULL when the difference lies
+     * below the smallest non-NULL value.
+     */
+    public static long floorWithRemainder(long value, long remainder) {
+        return value < Long.MIN_VALUE + 1 + remainder ? Numbers.LONG_NULL : value - remainder;
+    }
+
+    /**
+     * Returns the local time a {@code timestamp_floor_utc} grid floors for a UTC timestamp, so that the timestamp
+     * belongs to the latest bucket start, see {@link #floorLocalToUtc}, at or before it. A sub-day stride reads
+     * the zone's standard time. A longer stride reads the latest wall-clock time the zone has shown up to the
+     * timestamp: the interval a fall-back repeats keeps the reading from just before the transition.
+     */
+    public static long floorUtcToLocal(TimeZoneRules tzRules, long utcTimestamp, char unit) {
+        if (isSubDayUnit(unit)) {
+            return shiftWithinRange(utcTimestamp, tzRules.getStandardOffset());
+        }
+        return tzRules.getWallClockHighWater(utcTimestamp);
+    }
+
+    /**
      * Find the end of the interval token in the input string. The interval token is expected to be an optional sign,
      * followed by a number, followed by a single letter qualifier. Supports negative and zero values.
      *
@@ -293,12 +385,8 @@ public class CommonUtils {
             throw SqlException.$(position, "expected interval qualifier");
         }
 
-        // look for end of digits (with optional leading sign)
-        int k = -1;
-        int start = 0;
-        boolean atLeastOneDigit = false;
-
         // Handle optional leading sign
+        int start = 0;
         if (cs.charAt(0) == '-' || cs.charAt(0) == '+') {
             start = 1;
             if (len == 1) {
@@ -306,20 +394,12 @@ public class CommonUtils {
             }
         }
 
-        for (int i = start; i < len; i++) {
-            char c = cs.charAt(i);
-            if (c < '0' || c > '9') {
-                k = i;
-                break;
-            }
-            atLeastOneDigit = true;
-        }
-
-        if (!atLeastOneDigit) {
+        final int k = digitRunEnd(cs, start, '9');
+        if (k == start) {
             throw SqlException.$(position, "expected numeric value");
         }
 
-        if (k == -1) {
+        if (k == len) {
             // Allow unitless zero ("0", "+0", "-0") as a special case.
             // Return -1 as a sentinel value; the caller must handle this.
             if (len - start == 1 && cs.charAt(start) == '0') {
@@ -338,7 +418,8 @@ public class CommonUtils {
 
     /**
      * Find the end of the interval token in the input string. The interval token is expected to be a number followed by
-     * a single letter qualifier.
+     * a single letter qualifier. The number may separate its digits with underscores, which
+     * {@link #parsePositiveInterval} validates as {@link Numbers#parseInt} does.
      *
      * @param cs       input string
      * @param position position in SQL text to report error against
@@ -356,31 +437,16 @@ public class CommonUtils {
             throw SqlException.$(position, "expected interval qualifier");
         }
 
-        // look for end of digits
-        int k = -1;
-        boolean allZeros = true;
-        boolean atLeastOneDigit = false;
-        for (int i = 0; i < len; i++) {
-            char c = cs.charAt(i);
-            if (c < '0' || c > '9') {
-                k = i;
-                break;
-            }
-            atLeastOneDigit = true;
-            if (c != '0') {
-                allZeros = false;
-            }
-        }
-
+        final int k = digitRunEnd(cs, 0, '9');
         if (k == 0 && cs.charAt(0) == '-') {
             throw SqlException.$(position, "negative interval is not allowed");
         }
 
-        if (allZeros && atLeastOneDigit) {
+        if (k > 0 && digitRunEnd(cs, 0, '0') == k) {
             throw SqlException.$(position, "zero is not a valid ").put(kind).put(" value");
         }
 
-        if (k == -1) {
+        if (k == len) {
             throw SqlException.$(position + len, "expected interval qualifier");
         }
 
@@ -401,27 +467,6 @@ public class CommonUtils {
      */
     public static int getDaysPerMonth(int m, boolean leap) {
         return leap & m == 2 ? 29 : DAYS_PER_MONTH[m - 1];
-    }
-
-    /**
-     * Returns the timezone offset to use when converting a UTC timestamp to
-     * local time for floor/round bucket computations. Sub-day units use the
-     * standard (non-DST) offset to keep bucket widths uniform across DST
-     * transitions. Super-day units use the actual offset at the given instant.
-     * <p>
-     * Both {@code timestamp_floor_utc} (SAMPLE BY query path) and the mat view
-     * refresh iterator MUST call this method to ensure bucket boundaries agree.
-     * <p>
-     * Typical usage (zero-allocation, no closures):
-     * <pre>
-     *   long tzOff = CommonUtils.getFloorUtcTzOffset(tzRules, utcTs, unit);
-     *   long local = utcTs + tzOff;
-     *   long floored = ... // caller's own floor/round
-     *   long utcResult = CommonUtils.offsetFlooredUtcResult(floored, tzOff, offset, tzRules, unit);
-     * </pre>
-     */
-    public static long getFloorUtcTzOffset(TimeZoneRules tzRules, long utcTimestamp, char unit) {
-        return isSubDayUnit(unit) ? tzRules.getStandardOffset() : tzRules.getOffset(utcTimestamp);
     }
 
     /**
@@ -476,6 +521,18 @@ public class CommonUtils {
     }
 
     /**
+     * Returns {@code floorMod(value - origin, width)} without overflowing when the value and the origin lie
+     * further apart than the long range.
+     */
+    public static long gridRemainder(long value, long width, long origin) {
+        final long shifted = value - origin;
+        if (((value ^ origin) & (value ^ shifted)) < 0) {
+            return Math.floorMod(Math.floorMod(value, width) - Math.floorMod(origin, width), width);
+        }
+        return Math.floorMod(shifted, width);
+    }
+
+    /**
      * Calculates if year is leap year using following algorithm:
      * <p>
      * <a href="http://en.wikipedia.org/wiki/Leap_year">...</a>
@@ -517,23 +574,38 @@ public class CommonUtils {
         }
     }
 
+    /**
+     * Returns the month of the year, from 1 to 12, at {@code millis} milliseconds from the start of the year.
+     */
+    public static int monthOfYearPosition(long millis, boolean leap) {
+        final int i = (int) (millis >> 10);
+        return leap
+                ? ((i < 182 * 84375)
+                   ? ((i < 91 * 84375)
+                      ? ((i < 31 * 84375) ? 1 : (i < 60 * 84375) ? 2 : 3)
+                      : ((i < 121 * 84375) ? 4 : (i < 152 * 84375) ? 5 : 6))
+                   : ((i < 274 * 84375)
+                      ? ((i < 213 * 84375) ? 7 : (i < 244 * 84375) ? 8 : 9)
+                      : ((i < 305 * 84375) ? 10 : (i < 335 * 84375) ? 11 : 12)))
+                : ((i < 181 * 84375)
+                   ? ((i < 90 * 84375)
+                      ? ((i < 31 * 84375) ? 1 : (i < 59 * 84375) ? 2 : 3)
+                      : ((i < 120 * 84375) ? 4 : (i < 151 * 84375) ? 5 : 6))
+                   : ((i < 273 * 84375)
+                      ? ((i < 212 * 84375) ? 7 : (i < 243 * 84375) ? 8 : 9)
+                      : ((i < 304 * 84375) ? 10 : (i < 334 * 84375) ? 11 : 12)));
+    }
+
     public static long nanosToMicros(long nanos) {
         return nanos == Numbers.LONG_NULL ? Numbers.LONG_NULL : nanos / 1000L;
     }
 
     /**
-     * Converts a floored local timestamp back to UTC and applies the user
-     * offset. Must be paired with {@link #getFloorUtcTzOffset} — the
-     * {@code tzOff} parameter must come from that method for the same
-     * input timestamp. Pass {@code offset = 0} when the caller's floor
-     * operation already incorporates the offset (e.g. TimestampSampler).
+     * Returns the origin of the floor grid that an offset from the epoch anchors: the offset itself, or
+     * {@link Numbers#LONG_NULL}, the calendar grid, for a zero offset.
      */
-    public static long offsetFlooredUtcResult(long flooredLocal, long tzOff, long offset, TimeZoneRules tzRules, char unit) {
-        if (isSubDayUnit(unit)) {
-            return flooredLocal - tzOff + offset;
-        }
-        final long resultTzOff = tzRules.getOffset(flooredLocal - tzOff);
-        return flooredLocal - resultTzOff + offset;
+    public static long originFromOffset(long offset) {
+        return offset != 0 ? offset : Numbers.LONG_NULL;
     }
 
     public static void parseDigits(int assertRemainingIndex, int parseIntIndex, int digitCount, BytecodeAssembler asm, int localPos, int pHi, int pInputStr) {
@@ -620,6 +692,21 @@ public class CommonUtils {
         };
     }
 
+    /**
+     * Returns {@code value + shift}: NULL for a NULL value and where the sum lies below the smallest non-NULL value,
+     * and {@link Long#MAX_VALUE} where it lies beyond it, so the shift never wraps.
+     */
+    public static long shiftWithinRange(long value, long shift) {
+        if (value == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        final long sum = value + shift;
+        if (((value ^ sum) & (shift ^ sum)) < 0) {
+            return shift < 0 ? Numbers.LONG_NULL : Long.MAX_VALUE;
+        }
+        return sum;
+    }
+
     public static int tenPow(int i) throws NumericException {
         return switch (i) {
             case 0 -> 1;
@@ -689,6 +776,38 @@ public class CommonUtils {
         }
         final char next = sequence.charAt(p + 1);
         return next >= '0' && next <= '9';
+    }
+
+    /**
+     * Returns the count of days from 1970-01-01 to the start of the year.
+     */
+    public static long yearDays(int year, boolean leap) {
+        int leapYears = year / 100;
+        if (year < 0) {
+            leapYears = ((year + 3) >> 2) - leapYears + ((leapYears + 3) >> 2) - 1;
+        } else {
+            leapYears = (year >> 2) - leapYears + (leapYears >> 2);
+            if (leap) {
+                leapYears--;
+            }
+        }
+
+        return year * 365L + (leapYears - DAYS_0000_TO_1970);
+    }
+
+    /**
+     * The end, exclusive, of the run of digits from '0' to {@code maxDigit} that starts at {@code lo}, where an
+     * underscore after a digit of the run continues it; {@code lo} when no such digit is at {@code lo}.
+     */
+    private static int digitRunEnd(CharSequence cs, int lo, char maxDigit) {
+        final int len = cs.length();
+        for (int i = lo; i < len; i++) {
+            final char c = cs.charAt(i);
+            if ((c < '0' || c > maxDigit) && (c != '_' || i == lo)) {
+                return i;
+            }
+        }
+        return len;
     }
 
     @FunctionalInterface

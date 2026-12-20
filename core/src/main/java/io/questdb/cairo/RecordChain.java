@@ -27,11 +27,14 @@ package io.questdb.cairo;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.BorrowedArray;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.WindowSPI;
+import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.std.BinarySequence;
@@ -66,6 +69,7 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
     protected final RecordSink recordSink;
     protected final long varOffset;
     private final long[] columnOffsets;
+    private final ObjList<SymbolTable> symbolTables = new ObjList<>(0);
     protected long recordOffset;
     protected long varAppendOffset = 0L;
     private long nextRecordOffset = -1L;
@@ -95,6 +99,20 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
             String maxPagesConfigKey
     ) {
         this(columnTypes, recordSink, Vm.getCARWInstance(pageSize, maxPages, MemoryTag.NATIVE_RECORD_CHAIN, maxPagesConfigKey));
+    }
+
+    /**
+     * A chain whose memory starts at {@code initialSize} bytes and doubles up to {@code pageSize}, so it takes memory
+     * in proportion to the records it holds, see {@link MemoryCARWImpl}.
+     */
+    public RecordChain(
+            @Transient @NotNull ColumnTypes columnTypes,
+            @NotNull RecordSink recordSink,
+            long initialSize,
+            long pageSize,
+            int maxPages
+    ) {
+        this(columnTypes, recordSink, new MemoryCARWImpl(pageSize, maxPages, MemoryTag.NATIVE_RECORD_CHAIN, null, initialSize));
     }
 
     protected RecordChain(@Transient @NotNull ColumnTypes columnTypes, @Nullable RecordSink recordSink, MemoryCARW mem) {
@@ -159,6 +177,7 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
         Misc.free(mem);
         nextRecordOffset = -1L;
         varAppendOffset = 0L;
+        symbolTables.clear();
     }
 
     @Override
@@ -405,6 +424,14 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
     }
 
     /**
+     * Reserves the memory that records of {@code bytes} bytes in all take, so that appending them to an empty chain
+     * does not grow its memory again.
+     */
+    public void reserve(long bytes) {
+        mem.extend(bytes);
+    }
+
+    /**
      * Binds the per-query native memory tracker. The chain is lazy by design
      * (the inner MemoryCARW does not allocate native memory until the first
      * write), so factories can safely set the tracker between cursors as long
@@ -415,12 +442,9 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
         mem.setMemoryTracker(tracker);
     }
 
-    public void reserve(long bytes) {
-        mem.extend(bytes);
-    }
-
     public void setSymbolTableResolver(SymbolTableSource resolver) {
         this.symbolTableResolver = resolver;
+        this.symbolTables.clear();
     }
 
     @Override
@@ -453,6 +477,21 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
     private void putNull() {
         mem.putLong(rowToDataOffset(recordOffset), TableUtils.NULL_LEN);
         recordOffset += 8;
+    }
+
+    private SymbolTable resolveSymbolTable(int col) {
+        SymbolTable st = symbolTables.getQuiet(col);
+        if (st != null) {
+            return st;
+        }
+        st = symbolTableResolver.getSymbolTable(col);
+        while (st instanceof NullIncludingSymbolTable wrapped) {
+            st = wrapped.getDelegate();
+        }
+        if (st != null) {
+            symbolTables.extendAndSet(col, st);
+        }
+        return st;
     }
 
     protected RecordChainRecord newChainRecord() {
@@ -676,12 +715,12 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
 
         @Override
         public CharSequence getSymA(int col) {
-            return symbolTableResolver.getSymbolTable(col).valueOf(getInt(col));
+            return resolveSymbolTable(col).valueOf(getInt(col));
         }
 
         @Override
         public CharSequence getSymB(int col) {
-            return symbolTableResolver.getSymbolTable(col).valueBOf(getInt(col));
+            return resolveSymbolTable(col).valueBOf(getInt(col));
         }
 
         @Override

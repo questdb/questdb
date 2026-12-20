@@ -29,12 +29,14 @@ import java.util.Arrays;
 public abstract class AbstractIntHashSet implements Mutable {
     protected static final int MIN_INITIAL_CAPACITY = 16;
     protected static final int noEntryKey = -1;
+    protected final int initialCapacity;
     protected final double loadFactor;
     protected final int noEntryKeyValue;
     protected int capacity;
     protected int free;
     protected int[] keys;
     protected int mask;
+    private int peakSize;
 
     public AbstractIntHashSet(int initialCapacity, double loadFactor) {
         this(initialCapacity, loadFactor, noEntryKey);
@@ -46,16 +48,30 @@ public abstract class AbstractIntHashSet implements Mutable {
         }
         this.noEntryKeyValue = noKeyValue;
         free = this.capacity = Math.max(initialCapacity, MIN_INITIAL_CAPACITY);
+        this.initialCapacity = this.capacity;
         this.loadFactor = loadFactor;
         int len = Numbers.ceilPow2((int) (this.capacity / loadFactor));
         keys = new int[len];
+        Arrays.fill(keys, noEntryKeyValue);
         mask = len - 1;
+    }
+
+    /**
+     * Returns how many keys the set holds before it grows.
+     */
+    public int capacity() {
+        return capacity;
     }
 
     @Override
     public void clear() {
-        Arrays.fill(keys, noEntryKeyValue);
-        free = capacity;
+        if (free != capacity) {
+            if (size() > peakSize) {
+                peakSize = size();
+            }
+            Arrays.fill(keys, noEntryKeyValue);
+            free = capacity;
+        }
     }
 
     public boolean excludes(int key) {
@@ -84,6 +100,9 @@ public abstract class AbstractIntHashSet implements Mutable {
 
     public void removeAt(int index) {
         if (index < 0) {
+            if (size() > peakSize) {
+                peakSize = size();
+            }
             int from = -index - 1;
             erase(from);
             free++;
@@ -122,6 +141,16 @@ public abstract class AbstractIntHashSet implements Mutable {
         return capacity - free;
     }
 
+    /**
+     * Returns the most keys the set held at once since the previous call, or since it was created, and starts counting
+     * again, see {@link Trimmable#takePeakSize()}.
+     */
+    public int takePeakSize() {
+        final int peak = Math.max(peakSize, size());
+        peakSize = 0;
+        return peak;
+    }
+
     private int probe(int key, int index) {
         do {
             index = (index + 1) & mask;
@@ -137,4 +166,19 @@ public abstract class AbstractIntHashSet implements Mutable {
     abstract protected void erase(int index);
 
     abstract protected void move(int from, int to);
+
+    /**
+     * Empties the keys and gives them back the capacity the set was created with. It leaves alone what a subclass keeps
+     * alongside the keys, which the subclass gives back itself, see {@link Trimmable#restoreInitialCapacity()}.
+     */
+    protected final void restoreInitialKeys() {
+        if (size() > peakSize) {
+            peakSize = size();
+        }
+        free = capacity = initialCapacity;
+        final int len = Numbers.ceilPow2((int) (capacity / loadFactor));
+        keys = new int[len];
+        Arrays.fill(keys, noEntryKeyValue);
+        mask = len - 1;
+    }
 }

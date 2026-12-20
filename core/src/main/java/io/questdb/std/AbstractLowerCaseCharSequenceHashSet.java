@@ -29,11 +29,13 @@ import java.util.Arrays;
 public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
     protected static final int MIN_INITIAL_CAPACITY = 16;
     protected static final CharSequence noEntryKey = null;
+    protected final int initialCapacity;
     protected final double loadFactor;
     protected int capacity;
     protected int free;
     protected CharSequence[] keys;
     protected int mask;
+    private int peakSize;
 
     public AbstractLowerCaseCharSequenceHashSet(int initialCapacity, double loadFactor) {
         if (loadFactor <= 0d || loadFactor >= 1d) {
@@ -41,15 +43,28 @@ public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
         }
 
         free = this.capacity = Math.max(initialCapacity, MIN_INITIAL_CAPACITY);
+        this.initialCapacity = this.capacity;
         this.loadFactor = loadFactor;
         keys = new CharSequence[Numbers.ceilPow2((int) (this.capacity / loadFactor))];
         mask = keys.length - 1;
     }
 
+    /**
+     * Returns how many keys the set holds before it grows.
+     */
+    public int capacity() {
+        return capacity;
+    }
+
     @Override
     public void clear() {
-        Arrays.fill(keys, noEntryKey);
-        free = capacity;
+        if (free != capacity) {
+            if (size() > peakSize) {
+                peakSize = size();
+            }
+            Arrays.fill(keys, noEntryKey);
+            free = capacity;
+        }
     }
 
     public boolean contains(CharSequence key) {
@@ -77,7 +92,7 @@ public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
     }
 
     public int keyIndex(CharSequence key) {
-        int index = Chars.lowerCaseHashCode(key) & mask;
+        int index = (int) Hash.hashInt64(Chars.lowerCaseHashCode(key)) & mask;
 
         if (keys[index] == noEntryKey) {
             return index;
@@ -97,7 +112,7 @@ public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
      * keys of the map through {@link String#charAt(int)}, which the JIT inlines.
      */
     public int keyIndex(CharSequence key, int lowerCaseHashCode) {
-        int index = lowerCaseHashCode & mask;
+        int index = (int) Hash.hashInt64(lowerCaseHashCode) & mask;
         CharSequence mapKey;
         while ((mapKey = keys[index]) != noEntryKey) {
             if (keyEquals(key, mapKey)) {
@@ -109,7 +124,7 @@ public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
     }
 
     public int keyIndex(CharSequence key, int lo, int hi) {
-        int index = Chars.lowerCaseHashCode(key, lo, hi) & mask;
+        int index = (int) Hash.hashInt64(Chars.lowerCaseHashCode(key, lo, hi)) & mask;
 
         if (keys[index] == noEntryKey) {
             return index;
@@ -133,6 +148,9 @@ public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
 
     public void removeAt(int index) {
         if (index < 0) {
+            if (size() > peakSize) {
+                peakSize = size();
+            }
             int from = -index - 1;
             erase(from);
             free++;
@@ -150,7 +168,7 @@ public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
                     key != noEntryKey;
                     from = (from + 1) & mask, key = keys[from]
             ) {
-                int idealHit = Chars.lowerCaseHashCode(key) & mask;
+                int idealHit = (int) Hash.hashInt64(Chars.lowerCaseHashCode(key)) & mask;
                 if (idealHit != from) {
                     int to;
                     if (keys[idealHit] != noEntryKey) {
@@ -169,6 +187,16 @@ public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
 
     public int size() {
         return capacity - free;
+    }
+
+    /**
+     * Returns the most keys the set held at once since the previous call, or since it was created, and starts counting
+     * again, see {@link Trimmable#takePeakSize()}.
+     */
+    public int takePeakSize() {
+        final int peak = Math.max(peakSize, size());
+        peakSize = 0;
+        return peak;
     }
 
     // Chars.equalsIgnoreCase(), with a loop of its own for two Strings: String.charAt() inlines, where charAt() through
@@ -232,4 +260,18 @@ public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
     abstract protected void erase(int index);
 
     abstract protected void move(int from, int to);
+
+    /**
+     * Empties the keys and gives them back the capacity the set was created with. It leaves alone what a subclass keeps
+     * alongside the keys, which the subclass gives back itself, see {@link Trimmable#restoreInitialCapacity()}.
+     */
+    protected final void restoreInitialKeys() {
+        if (size() > peakSize) {
+            peakSize = size();
+        }
+        free = capacity = initialCapacity;
+        final int len = Numbers.ceilPow2((int) (capacity / loadFactor));
+        keys = new CharSequence[len];
+        mask = len - 1;
+    }
 }
