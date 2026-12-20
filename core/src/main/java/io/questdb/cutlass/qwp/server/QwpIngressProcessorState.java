@@ -1134,6 +1134,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         if (closeEchoDeadline == -1) {
             closeEchoDeadline = configuration.getMicrosecondClock().getTicks()
                     + CLOSE_ECHO_WAIT_GRACE_MICROS;
+            releaseManagedSessionAndWritersForPostCloseWait();
         }
     }
 
@@ -1208,6 +1209,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         if (closeDrainDeadline == -1) {
             closeDrainDeadline = configuration.getMicrosecondClock().getTicks()
                     + CLOSE_DRAIN_TIMEOUT_MICROS;
+            releaseManagedSessionAndWritersForPostCloseWait();
         }
     }
 
@@ -1981,18 +1983,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         this.durableAckTiers = tiers;
     }
 
-    public void setManagedSession(QwpManagedUpgradeValidator.ManagedQwpSession managedSession) {
-        final boolean suppliesWatermarks = managedSession != null && managedSession.suppliesDurableWatermarks();
-        if (this.managedSession != managedSession) {
-            closeManagedSession();
-        }
-        this.managedSession = managedSession;
-        this.managedSessionSuppliesWatermarks = suppliesWatermarks;
-        if (this.tudCache != null) {
-            this.tudCache.setManagedSession(managedSession);
-        }
-    }
-
     public int getDurableAckTiers() {
         return durableAckTiers;
     }
@@ -2057,6 +2047,18 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
         this.highestProcessedSequence = highestProcessedSequence;
         tudCache.clearCommittedMatViewRows();
+    }
+
+    public void setManagedSession(QwpManagedUpgradeValidator.ManagedQwpSession managedSession) {
+        final boolean suppliesWatermarks = managedSession != null && managedSession.suppliesDurableWatermarks();
+        if (this.managedSession != managedSession) {
+            closeManagedSession();
+        }
+        this.managedSession = managedSession;
+        this.managedSessionSuppliesWatermarks = suppliesWatermarks;
+        if (this.tudCache != null) {
+            this.tudCache.setManagedSession(managedSession);
+        }
     }
 
     public void setNegotiatedVersion(byte negotiatedVersion) {
@@ -2150,36 +2152,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             return Status.PARSE_ERROR;
         }
         return e.isCritical() ? Status.INTERNAL_ERROR : Status.NOT_ACCEPTING_WRITES;
-    }
-
-    private long readFrontier(DurableAckRegistry registry, boolean isReplicatedTier, CharSequence tableDirName, int tableId) {
-        if (isReplicatedTier) {
-            final QwpManagedUpgradeValidator.ManagedQwpSession session = managedSession;
-            if (session != null && managedSessionSuppliesWatermarks) {
-                final long managedTxn = session.durableUploadedTxn(tableDirName, tableId);
-                if (managedTxn != QwpManagedUpgradeValidator.ManagedQwpSession.DELEGATE_TO_REGISTRY) {
-                    return managedTxn;
-                }
-            }
-            return registry.getReplicatedDurableSeqTxn(tableDirName);
-        }
-        return registry.getLocalDurableSeqTxn(tableDirName);
-    }
-
-    private void closeManagedSession() {
-        final QwpManagedUpgradeValidator.ManagedQwpSession session = managedSession;
-        managedSessionSuppliesWatermarks = false;
-        if (session != null) {
-            managedSession = null;
-            if (tudCache != null) {
-                tudCache.setManagedSession(null);
-            }
-            try {
-                session.close();
-            } catch (Throwable th) {
-                LOG.error().$('[').$(fd).$("] failed to close managed QWP session: ").$(th).$();
-            }
-        }
     }
 
     /**
@@ -2554,6 +2526,22 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         deferredErrorStatus = 0;
     }
 
+    private void closeManagedSession() {
+        final QwpManagedUpgradeValidator.ManagedQwpSession session = managedSession;
+        managedSessionSuppliesWatermarks = false;
+        if (session != null) {
+            managedSession = null;
+            if (tudCache != null) {
+                tudCache.setManagedSession(null);
+            }
+            try {
+                session.close();
+            } catch (Throwable th) {
+                LOG.error().$('[').$(fd).$("] failed to close managed QWP session: ").$(th).$();
+            }
+        }
+    }
+
     private void ensureCapacity(int required) {
         if (required > bufferSize) {
             int cappedDoubling = (int) Math.min(bufferSize * 2L, Integer.MAX_VALUE);
@@ -2571,6 +2559,20 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         stagedFrameCapacity = 0;
         stagedFrameCopied = 0;
         stagedFrameSize = 0;
+    }
+
+    private long readFrontier(DurableAckRegistry registry, boolean isReplicatedTier, CharSequence tableDirName, int tableId) {
+        if (isReplicatedTier) {
+            final QwpManagedUpgradeValidator.ManagedQwpSession session = managedSession;
+            if (session != null && managedSessionSuppliesWatermarks) {
+                final long managedTxn = session.durableUploadedTxn(tableDirName, tableId);
+                if (managedTxn != QwpManagedUpgradeValidator.ManagedQwpSession.DELEGATE_TO_REGISTRY) {
+                    return managedTxn;
+                }
+            }
+            return registry.getReplicatedDurableSeqTxn(tableDirName);
+        }
+        return registry.getLocalDurableSeqTxn(tableDirName);
     }
 
     /**
@@ -2740,6 +2742,20 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             incarnationPool.add(retiredIncarnations.getQuick(i).clear());
         }
         retiredIncarnations.clear();
+    }
+
+    // Releases checked-out WalWriters and the managed ExecutionGate work token once a
+    // fatal/role-change CLOSE has already been flushed and no further writes or durable-ACK
+    // polls can run, so a silent/partitioned peer cannot pin the drain barrier until idle timeout.
+    private void releaseManagedSessionAndWritersForPostCloseWait() {
+        if (managedSession != null) {
+            try {
+                clear();
+                tudCache.reset();
+            } finally {
+                closeManagedSession();
+            }
+        }
     }
 
     // Drops the retired incarnations of tableName that a sent durable ack of reportedSeqTxn covered.

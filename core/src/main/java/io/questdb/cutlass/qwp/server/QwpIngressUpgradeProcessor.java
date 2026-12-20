@@ -180,6 +180,8 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
     @SuppressWarnings("FieldMayBeFinal")
     private static Log LOG = LogFactory.getLog(QwpIngressUpgradeProcessor.class);
     private static final LocalValue<QwpIngressProcessorState> LV = new LocalValue<>();
+    private static final byte[] MANAGED_FORMAT_MC1_BYTES =
+            QwpManagedUpgradeValidator.FORMAT_MC1.getBytes(StandardCharsets.US_ASCII);
     // Worst-case WebSocket frame header size (2-byte base + 8-byte 64-bit
     // extended length + 4-byte mask for client->server frames). Subtracted
     // from the recv buffer when computing the effective batch cap so the
@@ -556,7 +558,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                     );
                     return;
                 }
-                managedFormatBytes = canonicalFormat.getBytes(StandardCharsets.US_ASCII);
+                managedFormatBytes = MANAGED_FORMAT_MC1_BYTES;
                 managedBindingBytes = canonicalBinding.getBytes(StandardCharsets.US_ASCII);
 
                 role = engine.getQwpServerInfoProvider().role();
@@ -1157,6 +1159,14 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         return textResponseSize(BAD_REQUEST_PREFIX, reasonByteCount);
     }
 
+    private static void closeManagedSessionQuietly(long fd, QwpManagedUpgradeValidator.ManagedQwpSession session) {
+        try {
+            session.close();
+        } catch (Throwable th) {
+            LOG.error().$("failed to close managed QWP session [fd=").$(fd).$(", error=").$(th).I$();
+        }
+    }
+
     private static void finalizeHandshake(HttpConnectionContext context, QwpIngressProcessorState state) {
         state.setWsHandshakeSent(true);
         state.setHandshakeFlushPending(false);
@@ -1217,6 +1227,21 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                 .$(", firstSeq=").$(firstSeq)
                 .$(", seq=").$(seq)
                 .$(", error=").$safe(errorMessage).I$();
+    }
+
+    private static String managedStatusPhrase(int status) {
+        return switch (status) {
+            case 400 -> "Bad Request";
+            case 401 -> "Unauthorized";
+            case 403 -> "Forbidden";
+            case 409 -> "Conflict";
+            case 413 -> "Payload Too Large";
+            case 421 -> "Misdirected Request";
+            case 422 -> "Unprocessable Entity";
+            case 500 -> "Internal Server Error";
+            case 503 -> "Service Unavailable";
+            default -> "Error";
+        };
     }
 
     private static byte[] precomputeBadRequestResponse(String reason) {
@@ -1331,27 +1356,15 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         }
     }
 
-    private static void closeManagedSessionQuietly(long fd, QwpManagedUpgradeValidator.ManagedQwpSession session) {
-        try {
-            session.close();
-        } catch (Throwable th) {
-            LOG.error().$("failed to close managed QWP session [fd=").$(fd).$(", error=").$(th).I$();
+    // Stages a 403 Forbidden upgrade rejection with reason as its body. Allocates, which only a rejected upgrade
+    // pays for.
+    private static void stageForbiddenReject(HttpConnectionContext context, long bufferAddr, int bufferSize, String reason) {
+        final byte[] reasonBytes = reason.getBytes(StandardCharsets.UTF_8);
+        final int requiredSize = textResponseSize(FORBIDDEN_PREFIX, reasonBytes.length);
+        if (requiredSize > bufferSize) {
+            throw responseDoesNotFitSendBuffer(context.getFd(), "403 forbidden response", bufferSize, requiredSize);
         }
-    }
-
-    private static String managedStatusPhrase(int status) {
-        return switch (status) {
-            case 400 -> "Bad Request";
-            case 401 -> "Unauthorized";
-            case 403 -> "Forbidden";
-            case 409 -> "Conflict";
-            case 413 -> "Payload Too Large";
-            case 421 -> "Misdirected Request";
-            case 422 -> "Unprocessable Entity";
-            case 500 -> "Internal Server Error";
-            case 503 -> "Service Unavailable";
-            default -> "Error";
-        };
+        stageReject(context, writeTextResponse(bufferAddr, FORBIDDEN_PREFIX, reasonBytes));
     }
 
     private static void stageManagedReject(
@@ -1388,17 +1401,6 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         Unsafe.copyMemory(headerBytes, Unsafe.BYTE_OFFSET, null, bufferAddr, headerBytes.length);
         Unsafe.copyMemory(reasonBytes, Unsafe.BYTE_OFFSET, null, bufferAddr + headerBytes.length, reasonBytes.length);
         stageReject(context, requiredSize);
-    }
-
-    // Stages a 403 Forbidden upgrade rejection with reason as its body. Allocates, which only a rejected upgrade
-    // pays for.
-    private static void stageForbiddenReject(HttpConnectionContext context, long bufferAddr, int bufferSize, String reason) {
-        final byte[] reasonBytes = reason.getBytes(StandardCharsets.UTF_8);
-        final int requiredSize = textResponseSize(FORBIDDEN_PREFIX, reasonBytes.length);
-        if (requiredSize > bufferSize) {
-            throw responseDoesNotFitSendBuffer(context.getFd(), "403 forbidden response", bufferSize, requiredSize);
-        }
-        stageReject(context, writeTextResponse(bufferAddr, FORBIDDEN_PREFIX, reasonBytes));
     }
 
     private static void stageReject(HttpConnectionContext context, int bytesWritten) {
