@@ -1612,7 +1612,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         if ((hasUnresolvedSequence() || isRoleChangeCloseDeferred())
                 && !hasPendingDurableWork()
                 && managedSession != null) {
-            closeManagedSession();
+            releaseWritersAndDelegatingManagedSessionForClosing();
         }
     }
 
