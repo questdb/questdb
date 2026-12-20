@@ -305,6 +305,27 @@ public class AsyncFilter implements QuietCloseable {
             DirectLongList filteredRows,
             long frameRowCount
     ) {
+        final long filteredRowCount = filterFrameRows(slotId, frameMemory, record, pageAddressCache, dataAddresses, auxAddresses, filteredRows, frameRowCount);
+        if (frameMemory.getFrameFormat() == PartitionFormat.PARQUET) {
+            getSelectivityStats(slotId).update(filteredRowCount, frameRowCount);
+        }
+        return filteredRowCount;
+    }
+
+    /**
+     * Filters the frame as {@link #filterFrame(int, PageFrameMemory, PageFrameMemoryRecord, PageFrameAddressCache, DirectLongList, DirectLongList, DirectLongList, long)}
+     * does, without updating the selectivity statistics of {@code slotId}, for a caller that tracks them itself.
+     */
+    protected long filterFrameRows(
+            int slotId,
+            PageFrameMemory frameMemory,
+            PageFrameMemoryRecord record,
+            PageFrameAddressCache pageAddressCache,
+            DirectLongList dataAddresses,
+            DirectLongList auxAddresses,
+            DirectLongList filteredRows,
+            long frameRowCount
+    ) {
         filteredRows.clear();
         if (isCompiledFilterApplicable(frameMemory)) {
             AsyncFilterUtils.applyCompiledFilter(
@@ -324,11 +345,7 @@ public class AsyncFilter implements QuietCloseable {
         } else {
             AsyncFilterUtils.applyFilter(filter.get(slotId), filteredRows, record, frameRowCount);
         }
-        final long filteredRowCount = filteredRows.size();
-        if (frameMemory.getFrameFormat() == PartitionFormat.PARQUET) {
-            getSelectivityStats(slotId).update(filteredRowCount, frameRowCount);
-        }
-        return filteredRowCount;
+        return filteredRows.size();
     }
 
     /**

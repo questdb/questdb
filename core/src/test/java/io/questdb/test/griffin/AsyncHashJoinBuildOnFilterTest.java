@@ -32,19 +32,16 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
-import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
@@ -294,15 +291,16 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
             TestUtils.assertContains(scoringPlan, "buildOnFilter: ");
             Assert.assertFalse(scoringPlan, scoringPlan.contains(PUSHDOWN_RULE));
 
-            // Deep nested unary abs(...) (D = 1200) over a column with NULLs.
-            final String nestedAbs1200 = nestedUnary("abs", "d.k", 1200) + " > 0";
-            final String unarySql = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND " + nestedAbs1200;
+            // Deep nested unary abs(...) (D = 900, within cairo.sql.expression.max.depth) over a column
+            // with NULLs.
+            final String nestedAbs900 = nestedUnary("abs", "d.k", 900) + " > 0";
+            final String unarySql = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND " + nestedAbs900;
             final String unaryPlan = assertParallelHashJoin(unarySql, sqlExecutionContext);
             TestUtils.assertContains(unaryPlan, "buildOnFilter: ");
             Assert.assertFalse(unaryPlan, unaryPlan.contains(PUSHDOWN_RULE));
 
-            // GROUP BY LEFT JOIN with deep nested unary abs: D = 60 fused (buildRows > probeRows)
-            // and D = 400 fallback to parallel hash join.
+            // GROUP BY LEFT JOIN with deep nested unary abs, D = 60 and D = 400, which the fused hash
+            // join GROUP BY takes.
             execute("CREATE TABLE tp AS (SELECT (x % 5)::INT k, x v FROM long_sequence(10))");
             final String fusedSql = "SELECT tp.k, count() FROM tp LEFT JOIN d ON tp.k = d.k AND "
                     + nestedUnary("abs", "d.k", 60) + " > 0 GROUP BY tp.k ORDER BY tp.k";
@@ -313,10 +311,14 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
             }
             final String fallbackSql = "SELECT tp.k, count() FROM tp LEFT JOIN d ON tp.k = d.k AND "
                     + nestedUnary("abs", "d.k", 400) + " > 0 GROUP BY tp.k ORDER BY tp.k";
-            final String fallbackPlan = assertParallelHashJoin(fallbackSql, sqlExecutionContext);
-            TestUtils.assertContains(fallbackPlan, "buildOnFilter: ");
-            Assert.assertFalse(fallbackPlan, fallbackPlan.contains("Hash Join Group By"));
-            Assert.assertFalse(fallbackPlan, fallbackPlan.contains(PUSHDOWN_RULE));
+            final String fallbackExpected = ordinary(fallbackSql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(fallbackSql)) {
+                final String fallbackPlan = plan(factory, sqlExecutionContext);
+                TestUtils.assertContains(fallbackPlan, "Hash Join Group By");
+                TestUtils.assertContains(fallbackPlan, "buildOnFilter: ");
+                Assert.assertFalse(fallbackPlan, fallbackPlan.contains(PUSHDOWN_RULE));
+                Assert.assertEquals(fallbackExpected, result(factory, sqlExecutionContext));
+            }
         });
     }
 
@@ -374,18 +376,18 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
                     Assert.assertEquals(stackedExpected, result(factory, sqlExecutionContext));
                 }
 
-                // (d) GROUP BY LEFT JOIN past depth 128 falls back to parallel hash join without quadratic re-parsing.
+                // (d) GROUP BY over such a LEFT JOIN, which the fused hash join GROUP BY takes, compiles
+                // the residual once, as its build ON filter, which holds every conjunct.
                 final String groupByFallbackSql = "SELECT t.sym, count() FROM t LEFT JOIN d ON t.k = d.k AND "
                         + nestedUnary("test_id", "d.k", depth) + " > 0 GROUP BY t.sym ORDER BY t.sym";
                 final String groupByExpected = ordinary(groupByFallbackSql, sqlExecutionContext);
                 idCount.set(0);
                 try (RecordCursorFactory factory = select(groupByFallbackSql)) {
                     final String plan = plan(factory, sqlExecutionContext);
-                    TestUtils.assertContains(plan, "Async Hash Join");
+                    TestUtils.assertContains(plan, "Async Hash Join Group By");
                     TestUtils.assertContains(plan, "buildOnFilter: ");
-                    Assert.assertFalse(plan, plan.contains("Hash Join Group By"));
                     Assert.assertFalse(plan, plan.contains(PUSHDOWN_RULE));
-                    Assert.assertEquals(2 * depth, idCount.get());
+                    Assert.assertEquals(depth, idCount.get());
                     Assert.assertEquals(groupByExpected, result(factory, sqlExecutionContext));
                 }
             } finally {
@@ -418,8 +420,7 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "ABC");
 
             // Cheap cases (isSized = false): constant/bind-only var-size intermediates, direct var-size
-            // comparisons, computed var-size passed only to comparisons, flattened || chains, and
-            // cheap + non-cheap multi-conjunct combinations without var-size arguments.
+            // comparisons, computed var-size passed only to comparisons, and flattened || chains.
             final String[] cheapResiduals = {
                     "d.w > length(lower('ABC'))",
                     "d.w > length(lower($1))",
@@ -432,8 +433,6 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
                     "d.arr != d.arr2",
                     "(d.s || 'a') || 'b' = 's1ab'",
                     "(d.s || 'a') || d.s = 's1as1'",
-                    "d.vch = 'v1' AND d.w % 2 = 0",
-                    "d.w % 2 = 0 AND d.vch = 'v1'",
             };
             for (String residual : cheapResiduals) {
                 assertPushdown("t", "dv", "t.k = d.k", residual, residual, false, 0);
@@ -441,7 +440,8 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
 
             // Expensive cases (isSized = true): var-size column in non-comparison, computed var-size
             // passed to non-boolean consumer (regex, length, array_sum, CASE, concat), unflattened
-            // nested concat, and OR mixing var-size column with non-comparison.
+            // nested concat, and AND or OR mixing a var-size column with more than a comparison of
+            // columns and constants.
             final String[] expensiveResiduals = {
                     "lower(d.s) ~ 's[12]'",
                     "d.w::VARCHAR ~ '[12]'",
@@ -458,6 +458,8 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
                     "d.vch = 'v1' AND d.w % 2 = 0 AND lower(d.s) ~ 's1'",
                     "true AND lower(d.s) ~ 's1'",
                     "(d.vch = 'v1' OR d.w % 2 = 0)",
+                    "d.vch = 'v1' AND d.w % 2 = 0",
+                    "d.w % 2 = 0 AND d.vch = 'v1'",
             };
             for (String residual : expensiveResiduals) {
                 assertPushdown("t", "dv", "t.k = d.k", residual, residual, true, 0);
@@ -466,15 +468,22 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCircuitBreakerDuringBuildOnFilterCompile() throws Exception {
+    public void testCancellationDuringBuildOnFilterCompile() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
-            final AtomicBoolean armOnFirstCompile = new AtomicBoolean();
+            // The residual compiles first as the ON filter, then its leading conjuncts as the build ON
+            // filter; a cancellation that the second compile of test_trip_cb() raises fails the query's
+            // compile, which releases what it compiled before.
+            final AtomicBoolean isArmed = new AtomicBoolean();
             final AtomicInteger constructCount = new AtomicInteger();
             final var factories = engine.getFunctionFactoryCache().getFactories();
             final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
             descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+                @Override
+                public int getResultType(IntList argTypes) {
+                    return ColumnType.LONG;
+                }
+
                 @Override
                 public String getSignature() {
                     return "test_trip_cb(L)";
@@ -488,8 +497,8 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
                         CairoConfiguration configuration,
                         SqlExecutionContext executionContext
                 ) {
-                    if (constructCount.incrementAndGet() == 1 && armOnFirstCompile.get()) {
-                        breaker.cancel();
+                    if (constructCount.incrementAndGet() == 2 && isArmed.get()) {
+                        throw CairoException.queryCancelled();
                     }
                     final Function arg = args.getQuick(0);
                     return new LongFunction() {
@@ -507,7 +516,6 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
             }));
             Assert.assertNull(factories.get("test_trip_cb"));
             factories.put("test_trip_cb", descriptors);
-            final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
             try {
                 final String[] sqls = {
                         "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND test_trip_cb(d.w) > 0 AND d.w < 30",
@@ -516,21 +524,18 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
                 };
                 for (String sql : sqls) {
                     final String expected = ordinary(sql, sqlExecutionContext);
-                    breaker.reset();
                     constructCount.set(0);
-                    armOnFirstCompile.set(true);
-                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                    isArmed.set(true);
                     try (RecordCursorFactory ignored = select(sql)) {
-                        Assert.fail("expected circuit breaker interruption during buildOnFilter compile: " + sql);
+                        Assert.fail("expected a cancellation during the buildOnFilter compile: " + sql);
                     } catch (CairoException e) {
                         Assert.assertTrue(e.getMessage(), e.isInterruption());
                         Assert.assertTrue(e.getMessage(), e.isCancellation());
                     } finally {
-                        armOnFirstCompile.set(false);
-                        ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+                        isArmed.set(false);
                     }
-                    // Interrupted before compileBooleanFilter(pushed, ...) ran.
-                    Assert.assertEquals(sql, 1, constructCount.get());
+                    // Interrupted in the build ON filter's compile.
+                    Assert.assertEquals(sql, 2, constructCount.get());
 
                     // Subsequent compile and execution succeed without leaking.
                     constructCount.set(0);
@@ -541,7 +546,6 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
                     }
                 }
             } finally {
-                ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
                 factories.remove("test_trip_cb");
             }
         });
@@ -770,15 +774,15 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
             isBuildFailing.set(true);
             assertSideCalls("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.y = pb.k AND test_latched_counter() AND pa.id > 0", counters, false, 1, 4, 10);
             isBuildFailing.set(false);
-            // A bind variable may take another value in each execution, so the serial join runs a
-            // residual that holds one over each pair, and so does the operator: the build runs $1, and
-            // the pairs run the rest, nine of them when $1 holds, none when it fails.
+            // A bind variable holds one value within an execution: the build runs $1, and the rest of
+            // the residual runs once per row of pa with a match, as above, four times when $1 holds,
+            // and never when it fails, which empties the build.
             final String bound = "SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.y = pb.k AND $1 AND pa.id > 0 AND test_latched_counter()";
             for (boolean value : new boolean[]{true, false}) {
                 bindVariableService.clear();
                 bindVariableService.setBoolean(0, value);
                 TestUtils.assertContains(assertParallelHashJoin(bound, sqlExecutionContext), "buildOnFilter: $0::boolean");
-                assertSideCalls(bound, counters, true, 0, value ? 9 : 0, value ? 10 : 5);
+                assertSideCalls(bound, counters, true, 0, value ? 4 : 0, value ? 10 : 5);
             }
         });
     }
@@ -1830,10 +1834,10 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
                     isFailingClose.set(false);
                 }
                 Assert.assertEquals(sql, 2 * copies, inits.get());
-                // An AND closes its left operand before its right one, so the first call of each
-                // copy of the whole residual throws and its second call never closes: one call per
-                // copy, and none of the copies of the build ON filter or of the rest of the residual.
-                Assert.assertEquals(sql, copies, closes.get());
+                // An AND closes each of its operands, past one whose close throws, so both calls of
+                // each copy of the whole residual close, and none of the copies of the build ON
+                // filter or of the rest of the residual.
+                Assert.assertEquals(sql, 2 * copies, closes.get());
                 Assert.assertEquals(sql, 0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
                 assertVariantCounts(factory, context, sql, counters, 2 * copies, 2, false);
                 Assert.assertEquals(sql, expected, result(factory, context));

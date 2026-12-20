@@ -209,9 +209,10 @@ public class AsyncFilterContext extends AsyncFilter implements Mutable {
 
     /**
      * Filters the frame, see
-     * {@link AsyncFilter#filterFrame(int, PageFrameMemory, PageFrameMemoryRecord, PageFrameAddressCache, DirectLongList, DirectLongList, DirectLongList, long)},
+     * {@link AsyncFilter#filterFrameRows(int, PageFrameMemory, PageFrameMemoryRecord, PageFrameAddressCache, DirectLongList, DirectLongList, DirectLongList, long)},
      * into {@code filteredRows} with the column address lists of {@code slotId}, for a caller that keeps the rows past
-     * the slot's next frame, such as a task's own list.
+     * the slot's next frame, such as a task's own list, and that updates the slot's selectivity statistics itself, by
+     * the rows it passes on rather than those the filter keeps.
      */
     public long filterFrame(
             int slotId,
@@ -221,7 +222,7 @@ public class AsyncFilterContext extends AsyncFilter implements Mutable {
             DirectLongList filteredRows,
             long frameRowCount
     ) {
-        return filterFrame(
+        return filterFrameRows(
                 slotId,
                 frameMemory,
                 record,

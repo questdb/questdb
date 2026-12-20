@@ -97,8 +97,9 @@ public class AsyncHashJoinTaskCancellationTest extends AbstractCairoTest {
     private static final String PLAIN_JOIN = "SELECT t.v, d.w FROM t JOIN d ON t.k = d.k";
     // An ON residual over the probe row alone, which runs once per probe row with a match.
     private static final String PROBE_ROW_RESIDUAL = "(test_latched_counter() OR t.v < 0)";
-    // A WHERE conjunct of t and d's key, which the swapped join runs once per row of t that it streams.
-    private static final String RIGHT_ROW_FILTER = "(test_latched_counter() OR t.v < d.k)";
+    // A WHERE conjunct of t and d's key, which the swapped join runs once per row of t that it streams;
+    // the cast, which may fail on a value as the optimiser judges a cast, keeps it out of t's scan.
+    private static final String RIGHT_ROW_FILTER = "(test_latched_counter() OR t.v < d.k::DOUBLE)";
     // A conjunct that stays after RIGHT_ROW_FILTER, which runs over each pair, so that the swapped
     // join's first stage walks its matches.
     private static final String RIGHT_ROW_FILTER_AND_KEPT = RIGHT_ROW_FILTER + " AND t.v + d.w > 0";
