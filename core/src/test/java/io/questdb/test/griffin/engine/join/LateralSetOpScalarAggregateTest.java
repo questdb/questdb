@@ -27,10 +27,14 @@ package io.questdb.test.griffin.engine.join;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.Plannable;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rosti;
 import io.questdb.std.RostiAllocFacadeImpl;
 import io.questdb.std.Unsafe;
@@ -1902,6 +1906,8 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
                         Assert.assertEquals(Numbers.ceilPow2(GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE) - 1, Rosti.getCapacity(pRosti));
                         tableMemory += Rosti.getAllocMemory(pRosti);
                     }
+                    // Each vectorized GROUP BY also holds the map of its NULL key, at the minimized capacity.
+                    tableMemory += nullKeyMapMemory(factory);
                     Assert.assertEquals(rostiBefore + tableMemory, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
                 }
             }
@@ -2011,5 +2017,38 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
                             1\t7
                             """);
         });
+    }
+
+    // The memory of the maps of the NULL key that the vectorized GROUP BYs of the query hold, each counted
+    // once, as the plan names them, also as the build side of a join.
+    private static long nullKeyMapMemory(RecordCursorFactory factory) {
+        final ObjList<GroupByRecordCursorFactory> groupBys = new ObjList<>();
+        final TextPlanSink sink = new TextPlanSink() {
+            @Override
+            public PlanSink child(Plannable p) {
+                collect(p);
+                return super.child(p);
+            }
+
+            @Override
+            public PlanSink child(CharSequence outer, Plannable inner) {
+                collect(inner);
+                return super.child(outer, inner);
+            }
+
+            private void collect(Plannable p) {
+                if (p instanceof GroupByRecordCursorFactory groupBy && groupBys.indexOf(groupBy) < 0) {
+                    groupBys.add(groupBy);
+                }
+            }
+        };
+        sink.of(factory, sqlExecutionContext);
+        Assert.assertTrue(groupBys.size() > 0);
+        // A GROUP BY whose cursor never opened holds no map.
+        long memory = 0;
+        for (int i = 0, n = groupBys.size(); i < n; i++) {
+            memory += groupBys.getQuick(i).getNullKeyMapMemory();
+        }
+        return memory;
     }
 }

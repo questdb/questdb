@@ -24,9 +24,11 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.PropertyKey;
 import io.questdb.griffin.SqlException;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.ArrayList;
@@ -112,6 +114,15 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
     };
     // the outer rows: id, k, m (row 4 has no match in ta/tb/tc/te to exercise LEFT JOIN NULL-extension)
     private static final int[][] OUTER = {{1, 1, 10}, {2, 2, 20}, {3, 3, 55}, {4, 4, 10}};
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testBodyMatchesPerOuterRowReference() throws Exception {

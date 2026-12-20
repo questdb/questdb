@@ -45,6 +45,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -102,6 +103,15 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
     private static final AtomicLong evaluationCount = new AtomicLong();
     private static final AtomicLong keyReadCount = new AtomicLong();
     private static volatile long failAt = -1;
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testBuildDecidedBeforeSizeAndSkip() throws Exception {

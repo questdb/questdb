@@ -47,6 +47,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -62,6 +63,15 @@ public class CrossJoinCountTest extends AbstractCairoTest {
     // the 100 rows of t0 with c = 1, through a filter that is not stable within the execution
     private static final String UNSTABLE_T0 = "(SELECT * FROM t0 WHERE counted(c) = 1 AND rnd_double() >= 0)";
     private static final AtomicLong evaluationCount = new AtomicLong();
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testCachedSlaveCopiedFromSecondMasterRow() throws Exception {
