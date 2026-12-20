@@ -517,12 +517,6 @@ public class WalUpdateFilterValidationTest extends AbstractCairoTest {
         }
     }
 
-    /**
-     * Asserts that the statement fails with the same synchronous error in both modes, that it
-     * changed nothing, and - on WAL - that it never reached the sequencer and left the table
-     * healthy. The sequencer transaction count is the load-bearing part: an error raised after the
-     * statement was sequenced would leave the count at 2 and the table suspended.
-     */
     @Test
     public void testCancelDuringValidationLeavesTableUnchanged() throws Exception {
         // The registry cancels the UPDATE while the probe of its client plan runs, the only registration of the
@@ -591,6 +585,10 @@ public class WalUpdateFilterValidationTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * Runs the UPDATE and asserts that it rewrote every row of the target table and, on WAL, that
+     * applying it left the table healthy rather than suspended.
+     */
     private void assertWrappedTimestampUpdateApplies(String updateSql) throws Exception {
         update(updateSql);
         if (walEnabled) {

@@ -4049,8 +4049,8 @@ public class CompiledFilterIRSerializer implements Mutable {
             markCmpOperandWidenedToI64(lhs(node));
             markCmpOperandWidenedToI64(rhs(node));
         }
-        // Not gated on a FLOAT operand: an out-of-INT-range constant compared against a narrow
-        // arithmetic subtree has to widen whatever else the predicate contains. markNarrowConstCmp-
+        // Asked for every comparison, whatever else the predicate contains: an out-of-INT-range
+        // constant compared against a narrow arithmetic subtree has to widen regardless. markNarrowConstCmp-
         // WidenPair covers only a bare LITERAL / BIND_VARIABLE leaf, so a unary-minus-wrapped column
         // (-i < 2147483649) fell through both and the constant was emitted as a lossy F4 immediate.
         // The scalar and vectorized backends then disagreed with each other, which made the answer
@@ -4118,7 +4118,7 @@ public class CompiledFilterIRSerializer implements Mutable {
             // narrow-int leaf takes an SX_I64, which visit()'s i64WidenLeaves gate turns into
             // forceScalarMode outside wide-lane mode, and an 8-byte peer means the observer already
             // reports 8 bytes, where hasWidthChangingI64WidenConstant() answers false whatever this
-            // flag holds. The two NULL-element sites in markWidthSemantics - the IN args loop and
+            // flag holds. The two NULL-element sites in markWidthSemanticsNode - the IN args loop and
             // the two-operand IN form - widen a constant on the same footing and omit the flag for
             // the same reason. Measured over a 2,128-shape sweep through serialize(): 600 of the
             // 1,084 shapes that serialize reach these three sites, and setting the flag at all
