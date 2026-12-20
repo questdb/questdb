@@ -1422,6 +1422,128 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
                 Assert.assertEquals(1, clientCloseBlockCount.get());
             }
 
+            // 8. Standalone onFatalCloseBlocked() (without prior deferRoleChangeClose) must release
+            //    checked-out WalWriters immediately and close delegating managed sessions immediately.
+            final AtomicInteger busyAtFatalBlocked = new AtomicInteger(-1);
+            final AtomicInteger fatalBlockedCloseCount = new AtomicInteger();
+            try (QwpIngressProcessorState state8 = new QwpIngressProcessorState(
+                    RECV_BUFFER_SIZE,
+                    httpConfig.getSendBufferSize(),
+                    engine,
+                    httpConfig.getLineHttpProcessorConfiguration()
+            )) {
+                state8.of(-1, AllowAllSecurityContext.INSTANCE);
+                state8.setManagedSession(new QwpManagedUpgradeValidator.ManagedQwpSession() {
+                    @Override
+                    public @NotNull String canonicalBindingHeader() {
+                        return SAMPLE_BINDING_B64;
+                    }
+
+                    @Override
+                    public @NotNull String canonicalFormatHeader() {
+                        return QwpManagedUpgradeValidator.FORMAT_MC1;
+                    }
+
+                    @Override
+                    public void close() {
+                        busyAtFatalBlocked.set(engine.getBusyWalWriterCount());
+                        fatalBlockedCloseCount.incrementAndGet();
+                    }
+
+                    @Override
+                    public boolean isWriteAdmitted() {
+                        return true;
+                    }
+                });
+                feedMessage(state8, deferred(oneRowMessage("drain_disc_tab", 8L, 8_000_000L)));
+                state8.prepareMessage();
+                state8.processPreparedMessage();
+                Assert.assertEquals(1, engine.getBusyWalWriterCount());
+
+                state8.onDurableAckBlocked();
+                state8.onFatalCloseBlocked(1012, "demote");
+                Assert.assertEquals("onFatalCloseBlocked must release WalWriters before session.close()", 0, busyAtFatalBlocked.get());
+                Assert.assertEquals("onFatalCloseBlocked must close delegating session immediately", 1, fatalBlockedCloseCount.get());
+                Assert.assertEquals(0, engine.getBusyWalWriterCount());
+                state8.onDisconnected();
+                Assert.assertEquals(1, fatalBlockedCloseCount.get());
+            }
+
+            // 9. markSequenceUnresolved() and onErrorBlocked() must release WalWriters immediately and
+            //    close delegating sessions immediately; isManagedWriteRevoked() reflects gate revocation
+            //    for direct-watermark sessions.
+            final AtomicInteger busyAtUnresolved = new AtomicInteger(-1);
+            final AtomicInteger unresolvedCloseCount = new AtomicInteger();
+            try (QwpIngressProcessorState state9 = new QwpIngressProcessorState(
+                    RECV_BUFFER_SIZE,
+                    httpConfig.getSendBufferSize(),
+                    engine,
+                    httpConfig.getLineHttpProcessorConfiguration()
+            )) {
+                state9.of(-1, AllowAllSecurityContext.INSTANCE);
+                state9.setManagedSession(new QwpManagedUpgradeValidator.ManagedQwpSession() {
+                    @Override
+                    public @NotNull String canonicalBindingHeader() {
+                        return SAMPLE_BINDING_B64;
+                    }
+
+                    @Override
+                    public @NotNull String canonicalFormatHeader() {
+                        return QwpManagedUpgradeValidator.FORMAT_MC1;
+                    }
+
+                    @Override
+                    public void close() {
+                        busyAtUnresolved.set(engine.getBusyWalWriterCount());
+                        unresolvedCloseCount.incrementAndGet();
+                    }
+
+                    @Override
+                    public boolean isWriteAdmitted() {
+                        return true;
+                    }
+                });
+                feedMessage(state9, deferred(oneRowMessage("drain_disc_tab", 9L, 9_000_000L)));
+                state9.prepareMessage();
+                state9.processPreparedMessage();
+                Assert.assertEquals(1, engine.getBusyWalWriterCount());
+
+                state9.markSequenceUnresolved(1L);
+                state9.releaseManagedResourcesForBrokenPipeline();
+                Assert.assertEquals("releaseManagedResourcesForBrokenPipeline must release WalWriters before session.close()", 0, busyAtUnresolved.get());
+                Assert.assertEquals("releaseManagedResourcesForBrokenPipeline must close delegating session immediately", 1, unresolvedCloseCount.get());
+                Assert.assertEquals(0, engine.getBusyWalWriterCount());
+                state9.onDisconnected();
+                Assert.assertEquals(1, unresolvedCloseCount.get());
+            }
+
+            final AtomicBoolean directUnresolvedAdmitted = new AtomicBoolean(true);
+            final AtomicInteger directUnresolvedCloseCount = new AtomicInteger();
+            try (QwpIngressProcessorState state10 = new QwpIngressProcessorState(
+                    RECV_BUFFER_SIZE,
+                    httpConfig.getSendBufferSize(),
+                    engine,
+                    httpConfig.getLineHttpProcessorConfiguration()
+            )) {
+                state10.of(-1, AllowAllSecurityContext.INSTANCE);
+                state10.setManagedSession(new StubManagedSession(
+                        SAMPLE_BINDING_B64, directUnresolvedAdmitted, directUnresolvedCloseCount, new AtomicLong(0L)
+                ));
+                feedMessage(state10, deferred(oneRowMessage("drain_disc_tab", 10L, 10_000_000L)));
+                state10.prepareMessage();
+                state10.processPreparedMessage();
+                Assert.assertEquals(1, engine.getBusyWalWriterCount());
+
+                state10.onErrorBlocked((byte) 1, 1L, "parse error");
+                Assert.assertEquals("onErrorBlocked must release WalWriters immediately", 0, engine.getBusyWalWriterCount());
+                Assert.assertEquals(0, directUnresolvedCloseCount.get());
+                Assert.assertFalse(state10.isManagedWriteRevoked());
+                directUnresolvedAdmitted.set(false);
+                Assert.assertTrue(state10.isManagedWriteRevoked());
+                state10.onDisconnected();
+                Assert.assertEquals(1, directUnresolvedCloseCount.get());
+            }
+
             drainWalQueue();
             assertQuery("SELECT v FROM drain_disc_tab").noLeakCheck().expectSize().returns("v\n6\n");
         });

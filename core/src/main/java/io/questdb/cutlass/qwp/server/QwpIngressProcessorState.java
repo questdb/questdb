@@ -1285,6 +1285,14 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         return true;
     }
 
+    /**
+     * True when this connection carries a managed session whose execution gate
+     * has revoked write admission (primary demote / fence closure).
+     */
+    public boolean isManagedWriteRevoked() {
+        return managedSession != null && !managedSession.isWriteAdmitted();
+    }
+
     public boolean isSendReady() {
         return sendState == SEND_STATE_READY;
     }
@@ -1307,6 +1315,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         if (firstUnresolvedSequence == -1 || seq < firstUnresolvedSequence) {
             firstUnresolvedSequence = seq;
         }
+    }
+
+    /**
+     * Releases checked-out {@code WalWriter}s and any registry-delegating managed
+     * session once the connection pipeline is permanently broken by an error frame
+     * (no subsequent writes can execute on this connection).
+     */
+    public void releaseManagedResourcesForBrokenPipeline() {
+        releaseWritersAndDelegatingManagedSessionForClosing();
     }
 
     // Survives per-message clear(); reset only on onDisconnected().
@@ -1689,6 +1706,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         } else {
             sendState = SEND_STATE_RESUME_ERROR;
         }
+        releaseWritersAndDelegatingManagedSessionForClosing();
     }
 
     public void onErrorSent() {

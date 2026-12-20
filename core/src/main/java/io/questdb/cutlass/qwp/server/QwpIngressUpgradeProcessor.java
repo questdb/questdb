@@ -1961,6 +1961,9 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             LOG.debug().$("WebSocket frame refused, connection pipeline broken by a prior error [fd=").$(context.getFd())
                     .$(", seq=").$(seq).I$();
             state.markSequenceUnresolved(seq);
+            if (state.isManagedWriteRevoked()) {
+                roleChangeCloseWithUploadGrace(context, state, "managed execution gate revoked");
+            }
             return;
         }
 
@@ -1969,6 +1972,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                 // Before any flush that may defer, so a blocked error frame still
                 // clamps the watermark and refuses the pipelined tail.
                 state.markSequenceUnresolved(seq);
+                state.releaseManagedResourcesForBrokenPipeline();
                 // Same ordering as the error arm at the tail of this method, and
                 // for the same reason: up to ACK_BATCH_SIZE - 1 frames can sit
                 // committed but unacked when this fires. Letting the error reach
@@ -2295,6 +2299,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         // Before any flush that may defer, so a blocked error frame still
         // clamps the watermark and refuses the pipelined tail.
         state.markSequenceUnresolved(seq);
+        state.releaseManagedResourcesForBrokenPipeline();
         // Error - first ACK all successful messages (if in READY state), then send error
         if (state.hasPendingAck()) {
             try {
@@ -2481,6 +2486,9 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                 );
                 return;
             }
+        } else if (state.isManagedWriteRevoked()) {
+            roleChangeCloseWithUploadGrace(context, state, "managed execution gate revoked");
+            return;
         }
 
         // Can only send pong when the response sink is clear. If a prior ACK
