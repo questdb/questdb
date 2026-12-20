@@ -959,8 +959,12 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
             }
             // The stack answers a parent's questions about its order as the factory the ordinary plan
             // builds in its place does: the filter over the serial joins, or the last serial join.
-            assertOrderAnswers("SELECT t.k, t.ts, d1.w, d2.w2 FROM t LEFT JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk WHERE d2.w2 IS NULL ORDER BY t.ts DESC");
-            assertOrderAnswers("SELECT t.k, t.ts, d1.w, d2.w2 FROM t LEFT JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk ORDER BY t.ts DESC");
+            for (String sql : new String[]{
+                    "SELECT t.k, t.ts, d1.w, d2.w2 FROM t LEFT JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk WHERE d2.w2 IS NULL ORDER BY t.ts DESC",
+                    "SELECT t.k, t.ts, d1.w, d2.w2 FROM t LEFT JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk ORDER BY t.ts DESC",
+            }) {
+                Assert.assertEquals(sql, RecordCursorFactory.SCAN_DIRECTION_BACKWARD, assertOrderAnswers(sql, sqlExecutionContext));
+            }
         });
     }
 
@@ -1238,35 +1242,6 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
 
     // The query runs a stack of the given stages, whose rows equal the ordinary plan's, in order;
     // returns the operator's plan.
-    // Asserts that the query's operator answers a parent's questions about its order, its scan
-    // direction and whether it followed the order advice, as the factory under the ordinary plan's
-    // outermost projection, which stands in its place, does.
-    private static void assertOrderAnswers(String sql) throws SqlException {
-        final boolean isEnabledBefore = sqlExecutionContext.isParallelHashJoinEnabled();
-        try {
-            sqlExecutionContext.setParallelHashJoinEnabled(false);
-            final boolean isAdviceFollowed;
-            final int scanDirection;
-            try (RecordCursorFactory factory = select(sql)) {
-                final RecordCursorFactory serial = factory.getBaseFactory().getBaseFactory();
-                Assert.assertNotNull(sql, serial);
-                isAdviceFollowed = serial.followedOrderByAdvice();
-                scanDirection = serial.getScanDirection();
-            }
-            sqlExecutionContext.setParallelHashJoinEnabled(true);
-            try (RecordCursorFactory factory = select(sql)) {
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
-                Assert.assertNotNull(sql, join);
-                Assert.assertSame(sql, join, factory.getBaseFactory().getBaseFactory());
-                Assert.assertEquals(sql, isAdviceFollowed, join.followedOrderByAdvice());
-                Assert.assertEquals(sql, scanDirection, join.getScanDirection());
-                Assert.assertEquals(sql, RecordCursorFactory.SCAN_DIRECTION_BACKWARD, join.getScanDirection());
-            }
-        } finally {
-            sqlExecutionContext.setParallelHashJoinEnabled(isEnabledBefore);
-        }
-    }
-
     private static String assertStack(String sql, int stageCount) throws SqlException {
         final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
         Assert.assertEquals(sql + '\n' + plan, stageCount, getStageCount(plan));

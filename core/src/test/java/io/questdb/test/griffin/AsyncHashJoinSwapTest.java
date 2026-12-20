@@ -45,7 +45,6 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
-import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
 import io.questdb.griffin.engine.table.AsyncFilterResources;
@@ -1646,7 +1645,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
     // the one the serial light hash join of the ordinary plan takes.
     private static void assertExecution(RecordCursorFactory factory, AsyncHashJoinRecordCursorFactory join, String sql, boolean isSwapped) throws SqlException {
         Assert.assertEquals(sql, ordinary(sql, sqlExecutionContext), result(factory, sqlExecutionContext));
-        Assert.assertEquals(sql + ", the serial join", isSwapped, isMasterHashedSerially(sql));
+        Assert.assertEquals(sql + ", the serial join", isSwapped, isMasterHashedSerially(sql, sqlExecutionContext));
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             Assert.assertEquals(sql, isSwapped, join.getAtom().isSwapped());
             //noinspection StatementWithEmptyBody
@@ -1663,26 +1662,6 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             }
         }
         return false;
-    }
-
-    // Whether an execution of the ordinary plan of the query, whose one serial light hash join stands
-    // for the parallel one, hashes the join's master, the left input.
-    private static boolean isMasterHashedSerially(String sql) throws SqlException {
-        final boolean isEnabledBefore = sqlExecutionContext.isParallelHashJoinEnabled();
-        sqlExecutionContext.setParallelHashJoinEnabled(false);
-        try (RecordCursorFactory factory = select(sql)) {
-            // A LEFT join hashes its slave, through another factory.
-            final ObjList<HashJoinLightRecordCursorFactory> joins = findAll(factory, sqlExecutionContext, HashJoinLightRecordCursorFactory.class);
-            Assert.assertTrue(sql, joins.size() < 2);
-            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                //noinspection StatementWithEmptyBody
-                while (cursor.hasNext()) {
-                }
-            }
-            return joins.size() > 0 && joins.getQuick(0).isMasterHashed();
-        } finally {
-            sqlExecutionContext.setParallelHashJoinEnabled(isEnabledBefore);
-        }
     }
 
     // Asserts that the query runs the operator, with the ordinary plan's result, and that an

@@ -914,9 +914,8 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
     public void testOrderByOverPostFilteredJoin() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // The serial filter over a join answers followedOrderByAdvice() with false, without asking
-            // the join, and the operator that absorbed it answers so too; a parent that asks then
-            // plans its sort as over the serial filter, which keeps the scan direction of the join.
+            // The operator that absorbed the filter over a join keeps the order of the serial join and
+            // that filter: it sorts where the ordinary plan sorts.
             final String[] orderBys = {"t.ts DESC", "t.ts", "d.w, t.v", "t.v DESC"};
             for (String orderBy : orderBys) {
                 for (String sql : new String[]{
@@ -929,15 +928,13 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
                     Assert.assertEquals(sql + '\n' + plan + '\n' + ordinaryPlan, ordinaryPlan.contains("Sort"), plan.contains("Sort"));
                 }
             }
-            // The left input scans backward and follows the advice, which the join without a post-join
-            // filter reports, and the join with one does not.
-            try (RecordCursorFactory factory = select("SELECT t.k, t.ts, d.w FROM t LEFT JOIN d ON t.k = d.k ORDER BY t.ts DESC")) {
-                Assert.assertTrue(find(factory).followedOrderByAdvice());
-            }
-            try (RecordCursorFactory factory = select("SELECT t.k, t.ts, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE d.w IS NULL ORDER BY t.ts DESC")) {
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
-                Assert.assertFalse(join.followedOrderByAdvice());
-                Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_BACKWARD, join.getScanDirection());
+            // The left input scans backward, and the join answers a parent's questions about its order
+            // as the ordinary plan's join, or its filter over the join, does.
+            for (String sql : new String[]{
+                    "SELECT t.k, t.ts, d.w FROM t LEFT JOIN d ON t.k = d.k ORDER BY t.ts DESC",
+                    "SELECT t.k, t.ts, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE d.w IS NULL ORDER BY t.ts DESC",
+            }) {
+                Assert.assertEquals(sql, RecordCursorFactory.SCAN_DIRECTION_BACKWARD, assertOrderAnswers(sql, sqlExecutionContext));
             }
         });
     }
@@ -1006,6 +1003,7 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
                                     Build
                                       joinType: inner
                                       condition: d2.k=t.k
+                                      inputSwap: when the left input is smaller
                                       buildPayload: copied when the probe is large enough
                                       postJoinFilter: d2.w<t.v
                                       buildFilter: 3<w

@@ -107,8 +107,8 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
             "SELECT t.v, d1.w, d2.w2 FROM t JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk WHERE d2.w2 > t.v",
             "SELECT d1.w, t.v, d3.w3 FROM d1 JOIN t ON d1.k = t.k LEFT JOIN d3 ON d1.s = d3.s",
             "SELECT t.v, e.w FROM t JOIN (SELECT * FROM d1 WHERE w < 0) e ON t.k = e.k",
-            "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE d1.k + 20 < t.v",
-            "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE d1.k + 20 < t.v AND t.v + d1.w > 0",
+            "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE (d1.k + 20)::DOUBLE < t.v",
+            "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE (d1.k + 20)::DOUBLE < t.v AND t.v + d1.w > 0",
     };
 
     @Override
@@ -884,9 +884,9 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
                         }
                     }
                     // The fused GROUP BY takes count(*) over one join without a residual or a post-join
-                    // filter, or with a residual of the build alone, which it runs on the build, while
-                    // it is on.
-                    final boolean hasJoinFilter = sql.contains("%") || sql.contains("d1.k + 20 < t.v");
+                    // filter, or with a residual of the build alone, which it runs on the build, or with
+                    // WHERE conjuncts of one input and the other's key, while it is on.
+                    final boolean hasJoinFilter = sql.contains("%") || sql.contains("t.v + d1.w > 0");
                     Assert.assertEquals(count, isFusedGroupBy && isSingleJoin(sql) && (!hasJoinFilter || sql.equals(PUSHED)), isFused);
                     if (!isFused) {
                         assertCountStar(sql);

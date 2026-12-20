@@ -122,12 +122,15 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             // One factory, whose LIMIT decides each execution's reach: 4,999 rows translate through the
-            // slots, 5,000 open the build map, and 4,999 go back to the slots.
-            final String limitSql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym LIMIT $1";
+            // slots, 5,000 open the build map, and 4,999 go back to the slots. The LIMIT reaches the join
+            // of each branch of a UNION ALL; directly over the join, it may read the last rows of f,
+            // which the serial join does.
+            final String branch = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym";
+            final String limitSql = branch + " UNION ALL " + branch + " LIMIT $1";
             bindVariableService.clear();
             bindVariableService.setLong(0, BUILD_MAP_PROBE_ROWS - 1);
             try (RecordCursorFactory factory = select(limitSql)) {
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                final AsyncHashJoinRecordCursorFactory join = findAll(factory, sqlExecutionContext).getQuick(0);
                 Assert.assertNotNull(join);
                 for (long limit : new long[]{BUILD_MAP_PROBE_ROWS - 1, BUILD_MAP_PROBE_ROWS, BUILD_MAP_PROBE_ROWS - 1}) {
                     bindVariableService.setLong(0, limit);
@@ -500,7 +503,8 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             // which the shared cache covers with no byte: 0 rows reach it.
             execute("CREATE TABLE fnull AS (SELECT NULL::SYMBOL sym, x v, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
             assertProbeKeyCount("fnull", 0);
-            Assert.assertEquals(100, rowCount(assertTranslation("SELECT fnull.ts, fnull.v, d.w FROM fnull JOIN dp d ON fnull.sym = d.sym WHERE fnull.ts IN '2024-01-01'",
+            // A LEFT join keeps fnull the probe, whose NULL keys each meet d's NULL row.
+            Assert.assertEquals(100, rowCount(assertTranslation("SELECT fnull.ts, fnull.v, d.w FROM fnull LEFT JOIN dp d ON fnull.sym = d.sym WHERE fnull.ts IN '2024-01-01'",
                     join -> assertSharedCache(join.getAtom().getStage(0), 0, 0))));
             // An INNER join whose build has no row returns none and binds nothing; a LEFT one translates
             // its probe's keys, all of which miss.

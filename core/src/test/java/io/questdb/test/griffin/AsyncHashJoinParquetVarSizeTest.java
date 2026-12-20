@@ -282,7 +282,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                 // 2. Column-duplicating subquery: equality, IS NULL, and INNER JOIN cross-table WHERE.
                 final String duplicated = "(SELECT k, k AS k2, w, vc FROM " + build + ") d";
                 for (String sql : new String[]{
-                        "SELECT t.v, d.k2, d.vc FROM t LEFT JOIN " + duplicated + " ON t.k = d.k WHERE d.vc = 'n1'",
+                        "SELECT t.v, d.k2, d.vc FROM t LEFT JOIN " + duplicated + " ON t.k = d.k WHERE d.vc = 'n1' OR d.vc IS NULL",
                         "SELECT t.v, d.k2, d.vc FROM t LEFT JOIN " + duplicated + " ON t.k = d.k WHERE d.vc IS NULL",
                         "SELECT t.v, d.k2, d.vc FROM t JOIN " + duplicated + " ON t.k = d.k WHERE d.vc <> t.note",
                 }) {
@@ -298,7 +298,8 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                         SelectedRecordCursorFactory.class
                 );
 
-                // 3. Single and chained CTEs (nested SelectedRecordCursorFactory).
+                // 3. Single and chained CTEs; the planner merges the chained projections into one
+                // SelectedRecordCursorFactory.
                 final String singleCte = "WITH v AS (SELECT k AS dk, w, vc FROM " + build + ") "
                         + "SELECT t.v, v.vc FROM t LEFT JOIN v ON t.k = v.dk WHERE v.vc <> t.note";
                 final String chainedCte = "WITH v1 AS (SELECT k AS dk1, w, vc FROM " + build + "), "
@@ -309,12 +310,12 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                         + "SELECT t.v, v2.vc FROM t LEFT JOIN v2 ON t.k = v2.dk AND v2.w > t.v";
                 if (isParquet) {
                     assertOrdinaryPlanWithWrapper(singleCte, "SelectedRecord", SelectedRecordCursorFactory.class);
-                    assertOrdinaryPlanWithWrapper(chainedCte, "SelectedRecord", SelectedRecordCursorFactory.class, 2);
+                    assertOrdinaryPlanWithWrapper(chainedCte, "SelectedRecord", SelectedRecordCursorFactory.class);
                 } else {
                     assertParallelHashJoinWithWrapper(singleCte, "SelectedRecord", SelectedRecordCursorFactory.class);
-                    assertParallelHashJoinWithWrapper(chainedCte, "SelectedRecord", SelectedRecordCursorFactory.class, 2);
+                    assertParallelHashJoinWithWrapper(chainedCte, "SelectedRecord", SelectedRecordCursorFactory.class);
                 }
-                assertParallelHashJoinWithWrapper(chainedCteFixed, "SelectedRecord", SelectedRecordCursorFactory.class, 2);
+                assertParallelHashJoinWithWrapper(chainedCteFixed, "SelectedRecord", SelectedRecordCursorFactory.class);
 
                 // 4. Stolen filter over wrapped build: predicate references both the spliced NULL
                 // column sw and w, so SqlOptimiser cannot push it below ExtraNullColumnRecord and
@@ -331,15 +332,13 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                             + "ON t.k = d.dk AND d.w > t.v";
                     if (isParquet) {
                         assertOrdinaryPlanWithWrapper(filteredWrapped, "ExtraNullColumnRecord", ExtraNullColumnCursorFactory.class);
-                        assertWrapperPresent(filteredWrapped, "SelectedRecord", SelectedRecordCursorFactory.class);
                     } else {
+                        // The operator reads the projection's columns off the build's frames itself.
                         final String plan = assertParallelHashJoinWithWrapper(filteredWrapped, "ExtraNullColumnRecord", ExtraNullColumnCursorFactory.class);
                         Assert.assertTrue(filteredWrapped + "\nmissing buildFilter in:\n" + plan, plan.contains("buildFilter:"));
-                        assertWrapperPresent(filteredWrapped, "SelectedRecord", SelectedRecordCursorFactory.class);
                     }
                     final String fixedPlan = assertParallelHashJoinWithWrapper(filteredWrappedFixed, "ExtraNullColumnRecord", ExtraNullColumnCursorFactory.class);
                     Assert.assertTrue(filteredWrappedFixed + "\nmissing buildFilter in:\n" + fixedPlan, fixedPlan.contains("buildFilter:"));
-                    assertWrapperPresent(filteredWrappedFixed, "SelectedRecord", SelectedRecordCursorFactory.class);
                 }
             }
 
@@ -349,7 +348,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             for (String view : new String[]{"vn", "vp"}) {
                 final boolean isParquet = view.equals("vp");
                 for (String sql : new String[]{
-                        "SELECT t.v, v.vc FROM t LEFT JOIN " + view + " v ON t.k = v.dk WHERE v.vc = 'n1'",
+                        "SELECT t.v, v.vc FROM t LEFT JOIN " + view + " v ON t.k = v.dk WHERE v.vc = 'n1' OR v.vc IS NULL",
                         "SELECT t.v, v.vc FROM t LEFT JOIN " + view + " v ON t.k = v.dk WHERE v.vc IS NULL",
                         "SELECT t.v, v.vc FROM t LEFT JOIN " + view + " v ON t.k = v.dk AND v.vc <> t.note",
                         "SELECT t.v, v.vc FROM t JOIN " + view + " v ON t.k = v.dk WHERE v.vc <> t.note",
@@ -376,7 +375,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                     RuntimeConstGateRecordCursorFactory.class
             );
             assertOrdinaryPlanWithWrapper(
-                    "SELECT t.v, d.vc FROM t LEFT JOIN " + gatedReadParquet + " ON t.k = d.k WHERE d.vc = 'n1'",
+                    "SELECT t.v, d.vc FROM t LEFT JOIN " + gatedReadParquet + " ON t.k = d.k WHERE d.vc = 'n1' OR d.vc IS NULL",
                     "Filter",
                     RuntimeConstGateRecordCursorFactory.class
             );
@@ -504,7 +503,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             sqlExecutionContext.changePageFrameSizes(5, 5);
             execute("CREATE VIEW vp AS SELECT k AS dk, w, vc FROM dp");
 
-            final String viewSql = "SELECT t.v, v.vc FROM t LEFT JOIN vp v ON t.k = v.dk WHERE v.vc = 'n1'";
+            final String viewSql = "SELECT t.v, v.vc FROM t LEFT JOIN vp v ON t.k = v.dk WHERE v.vc = 'n1' OR v.vc IS NULL";
             final String cteSql = "WITH v AS (SELECT k AS dk, w, vc FROM dp) "
                     + "SELECT t.v, v.vc FROM t LEFT JOIN v ON t.k = v.dk AND v.vc <> t.note";
 
@@ -565,9 +564,15 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                 } else {
                     assertSwapped(postFiltered, 1);
                 }
-                // A filtered left input never swaps, so its frames are the probe's, whatever they hold.
-                assertParallelHashJoin("SELECT l.v, r.w FROM (SELECT * FROM " + l + " WHERE v > 1) l JOIN r ON l.k = r.k WHERE length(l.vc) > r.w % 4", sqlExecutionContext);
-                assertParallelHashJoin("SELECT l.v, r.w, e.ew FROM (SELECT * FROM " + l + " WHERE v > 1) l JOIN r ON l.k = r.k JOIN e ON l.vc = e.vc", sqlExecutionContext);
+                // A filtered left input swaps too, as l's table holds fewer rows than r's, so the
+                // filters over its var-size columns and the later keys that read them do as above.
+                final String filteredPostFiltered = "SELECT l.v, r.w FROM (SELECT * FROM " + l + " WHERE v > 1) l JOIN r ON l.k = r.k WHERE length(l.vc) > r.w % 4";
+                if (isParquet) {
+                    assertOrdinaryPlan(filteredPostFiltered, sqlExecutionContext);
+                } else {
+                    assertSwapped(filteredPostFiltered, 1);
+                }
+                assertLaterJoin("SELECT l.v, r.w, e.ew FROM (SELECT * FROM " + l + " WHERE v > 1) l JOIN r ON l.k = r.k JOIN e ON l.vc = e.vc", isParquet ? 1 : 2, true);
             }
         });
     }
@@ -699,8 +704,9 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
         // are the same, and a swapped execution checks it once per row of a; o.id + a.id > 0 stays
         // and reads o.id over each pair, which the stage then walks. The readers of o's payload then
         // decode o.id alone. FLOAT and DOUBLE keys match by their bits, so the comparison stays with
-        // the pairs and reads o.k there; a VARCHAR or STRING key, which the comparison reads as
-        // written, keeps the ordinary plan over a Parquet build.
+        // the pairs and reads o.k there. An execution that keeps the inputs' roles runs the comparison
+        // as written, over o's probe rows and a's payload, so a VARCHAR or STRING key reads no
+        // var-size column of the Parquet build.
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
         assertMemoryLeak(() -> {
             for (String[] type : AsyncHashJoinTest.KEY_TYPES) {
@@ -710,19 +716,18 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                 execute("ALTER TABLE o CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-03'");
                 execute("CREATE TABLE a AS (SELECT x::INT id, " + AsyncHashJoinTest.keyValue(type, "x % 6") + " k, " + AsyncHashJoinTest.keyValue(type, "(x / 6) % 6") + " k2 " +
                         "FROM long_sequence(90))");
-                final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.k = a.k WHERE a.k2 != o.k AND o.id + a.id > 0";
-                if (keyType.equals("VARCHAR") || keyType.equals("STRING")) {
-                    assertOrdinaryPlan(sql, sqlExecutionContext);
+                // The cast to DOUBLE may fail on a value, as the optimiser judges a cast, so the
+                // comparison stays on the join rather than move into a's scan; it holds whenever
+                // a.k2 != o.k does, the ids being positive.
+                final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.k = a.k WHERE CASE WHEN a.id::DOUBLE >= 0 THEN a.k2 != o.k ELSE false END AND o.id + a.id > 0";
+                final boolean isMoved = !keyType.equals("FLOAT") && !keyType.equals("DOUBLE");
+                final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
+                Assert.assertEquals(keyType + '\n' + plan, isMoved, plan.contains("rightRowFilter: "));
+                TestUtils.assertContains(plan, "postJoinFilter: ");
+                if (isMoved) {
+                    assertProbeProjection(sql, 0, true, "id");
                 } else {
-                    final boolean isMoved = !keyType.equals("FLOAT") && !keyType.equals("DOUBLE");
-                    final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
-                    Assert.assertEquals(keyType + '\n' + plan, isMoved, plan.contains("rightRowFilter: "));
-                    TestUtils.assertContains(plan, "postJoinFilter: ");
-                    if (isMoved) {
-                        assertProbeProjection(sql, 0, true, "id");
-                    } else {
-                        assertProbeProjection(sql, 0, true, "id", "k");
-                    }
+                    assertProbeProjection(sql, 0, true, "id", "k");
                 }
                 execute("DROP TABLE o");
                 execute("DROP TABLE a");
@@ -744,39 +749,39 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createWideParquetTables();
             // The moved conjunct alone leaves the stage no match to walk: its readers decode nothing.
-            final String moved = "SELECT b.v, a.id FROM b JOIN a ON b.k = a.k WHERE a.y > b.k % 10";
-            assertQuery(moved).noLeakCheck().assertsPlanContaining("rightRowFilter: a.k%10<a.y");
+            final String moved = "SELECT b.v, a.id FROM b JOIN a ON b.k = a.k WHERE a.y > (b.k % 10)::DOUBLE";
+            assertQuery(moved).noLeakCheck().assertsPlanContaining("rightRowFilter: a.k%10::double<a.y");
             assertProbeDecodeBounds(moved, true, 0, 1, 350 * 1024, false);
             // A conjunct that stays reads b.x over each pair, which the stage walks: the readers decode
             // b.x alone, in every context of the query.
             final String walked = moved + " AND b.x + a.y > 3";
-            assertQuery(walked).noLeakCheck().assertsPlanContaining("rightRowFilter: a.k%10<a.y", "postJoinFilter: 3<b.x+a.y");
+            assertQuery(walked).noLeakCheck().assertsPlanContaining("rightRowFilter: a.k%10::double<a.y", "postJoinFilter: 3<b.x+a.y");
             assertProbeDecodeBounds(walked, true, 8, 8 * 200 + 1, 350 * 1024, false, "x");
             assertProbeDecodeBounds(walked + " LIMIT 10", true, 8, 8 * 200 + 1, 0, false, "x");
             assertProbeDecodeBounds(
-                    "SELECT count(*) FROM b JOIN a ON b.k = a.k WHERE a.y > b.k % 10 AND b.x + a.y > 3",
+                    "SELECT count(*) FROM b JOIN a ON b.k = a.k WHERE a.y > (b.k % 10)::DOUBLE AND b.x + a.y > 3",
                     true, 8, 8 * 200 + 1, 0, true, "x"
             );
             assertProbeDecodeBounds(
-                    "SELECT s.v, a.id FROM (SELECT v, x, k, lk FROM b) s JOIN a ON s.k = a.k WHERE a.y > s.k % 10 AND s.x + a.y > 3",
+                    "SELECT s.v, a.id FROM (SELECT v, x, k, lk FROM b) s JOIN a ON s.k = a.k WHERE a.y > (s.k % 10)::DOUBLE AND s.x + a.y > 3",
                     true, 8, 8 * 200 + 1, 350 * 1024, false, "x"
             );
             assertProbeDecodeBounds(
-                    "WITH s AS (SELECT v, k AS k2, x, k FROM b) SELECT s.v, a.id FROM s JOIN a ON s.k = a.k WHERE a.y > s.k % 10 AND s.x + a.y > 3",
+                    "WITH s AS (SELECT v, k AS k2, x, k FROM b) SELECT s.v, a.id FROM s JOIN a ON s.k = a.k WHERE a.y > (s.k % 10)::DOUBLE AND s.x + a.y > 3",
                     true, 8, 8 * 200 + 1, 350 * 1024, false, "x"
             );
             sqlExecutionContext.getBindVariableService().clear();
             sqlExecutionContext.getBindVariableService().setInt(0, 10);
             try {
                 assertProbeDecodeBounds(
-                        "SELECT b.v, a.id FROM b JOIN a ON b.k = a.k WHERE a.y > b.k % $1 AND b.x + a.y > 3",
+                        "SELECT b.v, a.id FROM b JOIN a ON b.k = a.k WHERE a.y > (b.k % $1)::DOUBLE AND b.x + a.y > 3",
                         true, 8, 8 * 200 + 1, 350 * 1024, false, "x"
                 );
             } finally {
                 sqlExecutionContext.getBindVariableService().clear();
             }
             // A later join's key reads b.lk off the first stage's payload, and its post-join filter b.x.
-            final String stacked = "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.lk = c.lk WHERE a.y > b.k % 10";
+            final String stacked = "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.lk = c.lk WHERE a.y > (b.k % 10)::DOUBLE";
             assertProbeDecodeBounds(stacked, true, 8, 8 * 200 + 1, 350 * 1024, false, "lk");
             final String stackedWalked = stacked + " AND b.x > c.ew";
             assertProbeDecodeBounds(stackedWalked, true, 8, 2 * 8 * 200 + 1, 350 * 1024, false, "lk", "x");
@@ -784,25 +789,25 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
 
             // The readers keep b.k when a filter that stays reads it, or a later join's key or filter.
             assertProbeDecodeBounds(
-                    "SELECT b.v, a.id FROM b JOIN a ON b.k = a.k WHERE a.y > b.k % 10 AND b.k + b.x > a.y",
+                    "SELECT b.v, a.id FROM b JOIN a ON b.k = a.k WHERE a.y > (b.k % 10)::DOUBLE AND b.k + b.x > a.y",
                     true, 8, 2 * 8 * 200 + 1, 350 * 1024, false, "k", "x"
             );
             assertProbeDecodeBounds(
-                    "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.k = c.lk WHERE a.y > b.k % 10",
+                    "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.k = c.lk WHERE a.y > (b.k % 10)::DOUBLE",
                     true, 8, 8 * 200 + 1, 0, false, "k"
             );
-            final String laterFilter = "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.lk = c.lk WHERE a.y > b.k % 10 AND b.k > c.ew";
+            final String laterFilter = "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.lk = c.lk WHERE a.y > (b.k % 10)::DOUBLE AND b.k > c.ew";
             assertProbeDecodeBounds(laterFilter, true, 8, 2 * 8 * 200 + 1, 350 * 1024, false, "k", "lk");
             assertProbeProjection(laterFilter, 1, true, "ew");
             // An execution that keeps the inputs' roles runs the conjunct as written over each pair:
             // it reads b.z off the build's payload and a's key off the probe row, where the rewritten
             // form reads b.k.
             assertProbeDecodeBounds(
-                    "SELECT a.id, b.v FROM a JOIN b ON a.k = b.k WHERE b.z > a.k % 10",
+                    "SELECT a.id, b.v FROM a JOIN b ON a.k = b.k WHERE b.z > (a.k % 10)::DOUBLE",
                     false, 8, 8 * 200 + 1, 350 * 1024, false, "z"
             );
             assertProbeDecodeBounds(
-                    "SELECT a.id, b.v FROM a JOIN b ON a.k = b.k WHERE b.z > a.k % 10 AND b.x + a.y > 3",
+                    "SELECT a.id, b.v FROM a JOIN b ON a.k = b.k WHERE b.z > (a.k % 10)::DOUBLE AND b.x + a.y > 3",
                     false, 8, 2 * 8 * 200 + 1, 350 * 1024, false, "x", "z"
             );
 
@@ -816,13 +821,13 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                     "SELECT x id, ((x * 53) % 400 + 1)::INT k, (((x * 53) % 400 + 1) % 7)::INT k2, (x % 10)::INT y, " +
                     "timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(800)) TIMESTAMP(ts) PARTITION BY DAY");
             assertProbeDecodeBounds(
-                    "SELECT l.v, r.id FROM l JOIN r ON l.k = r.k AND l.k2 = r.k2 WHERE r.y > (l.k + l.k2) % 10 AND l.x + r.y > 3",
+                    "SELECT l.v, r.id FROM l JOIN r ON l.k = r.k AND l.k2 = r.k2 WHERE r.y > ((l.k + l.k2) % 10)::DOUBLE AND l.x + r.y > 3",
                     true, 8, 8 * 200 + 1, 350 * 1024, false, "x"
             );
 
             // Native frames: bn, a native copy of b.
             execute("CREATE TABLE bn AS (SELECT * FROM b) TIMESTAMP(bts) PARTITION BY DAY");
-            assertProbeProjection("SELECT bn.v, a.id FROM bn JOIN a ON bn.k = a.k WHERE a.y > bn.k % 10 AND bn.x + a.y > 3", 0, true, "x");
+            assertProbeProjection("SELECT bn.v, a.id FROM bn JOIN a ON bn.k = a.k WHERE a.y > (bn.k % 10)::DOUBLE AND bn.x + a.y > 3", 0, true, "x");
 
             // A key column that bt adds after its first partition became Parquet, which reads NULL
             // there and joins no row of a; the rows of the partition after, which turns Parquet once
@@ -836,7 +841,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                     "timestamp_sequence('2024-01-02', 432_000_000), x::INT FROM long_sequence(201)");
             execute("ALTER TABLE bt CONVERT PARTITION TO PARQUET WHERE bts >= '2024-01-02' AND bts < '2024-01-03'");
             assertProbeDecodeBounds(
-                    "SELECT bt.v, a.id FROM bt JOIN a ON bt.tk = a.k WHERE a.y > bt.tk % 10 AND bt.x + a.y > 3",
+                    "SELECT bt.v, a.id FROM bt JOIN a ON bt.tk = a.k WHERE a.y > (bt.tk % 10)::DOUBLE AND bt.x + a.y > 3",
                     true, 9, 9 * 200 + 1, 0, false, "x"
             );
 

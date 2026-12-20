@@ -97,14 +97,15 @@ public class AsyncHashJoinModesTest extends AbstractCairoTest {
                 insertBuild(100, "2024-01-01T01");
                 assertExecution(innerFactory, inner, true);
                 assertExecution(leftFactory, left, false);
-                // An empty d reports a size of zero, which the swap rule does not swap by.
+                // An empty table holds no more rows than the other one, so the INNER join hashes its
+                // input, as the serial join does: d once TRUNCATE empties it, and t then.
                 execute("TRUNCATE TABLE d");
                 assertExecution(innerFactory, inner, false);
                 assertExecution(leftFactory, left, false);
                 assertFactory(innerFactory).withContext(sqlExecutionContext).noRandomAccess().returns("k\tv\tsym\tw\ts\n");
                 insertBuild(5, "2024-01-02");
                 execute("TRUNCATE TABLE t");
-                assertExecution(innerFactory, inner, false);
+                assertExecution(innerFactory, inner, true);
                 assertExecution(leftFactory, left, false);
                 assertFactory(leftFactory).withContext(sqlExecutionContext).noRandomAccess().returns("k\tv\tsym\tw\ts\n");
                 insertProbe(3, "2024-01-02", "sym");

@@ -103,6 +103,7 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
                                     Build
                                       joinType: inner
                                       condition: d.k=t.k
+                                      inputSwap: when the left input is smaller
                                       buildPayload: copied when the probe is large enough
                                         PageFrame
                                             Row forward scan
@@ -155,6 +156,7 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
                                             "Node Type": "Build",
                                             "joinType": "inner",
                                             "condition": "d.k=t.k",
+                                            "inputSwap": "when the left input is smaller",
                                             "buildPayload": "copied when the probe is large enough",
                                             "Plans": [
                                             {
@@ -340,7 +342,7 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRejectedReadParquetInnerJoin() throws Exception {
+    public void testReadParquetJoins() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
             sqlExecutionContext.setParallelReadParquetEnabled(true);
@@ -354,10 +356,10 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
                 PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
                 PartitionEncoder.encode(descriptor, path);
             }
-            // read_parquet() answers its cursor's size itself, so the serial INNER join may swap over it
-            // by a size the operator does not reproduce: the join keeps the ordinary plan.
-            assertOrdinaryPlan("SELECT t.k, p.w FROM t JOIN read_parquet('d.parquet') p ON t.k = p.k", sqlExecutionContext);
-            // A LEFT join never swaps.
+            // read_parquet() serves page frames, so the operator reads it, an INNER join's input that it
+            // may hash in either orientation, as the serial join does, and a LEFT join's build.
+            TestUtils.assertContains(assertParallelHashJoin("SELECT t.k, p.w FROM t JOIN read_parquet('d.parquet') p ON t.k = p.k", sqlExecutionContext),
+                    "inputSwap: when the left input is smaller");
             assertParallelHashJoin("SELECT t.k, p.w FROM t LEFT JOIN read_parquet('d.parquet') p ON t.k = p.k", sqlExecutionContext);
         });
     }

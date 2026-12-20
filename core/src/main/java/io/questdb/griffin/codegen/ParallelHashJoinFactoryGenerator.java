@@ -70,6 +70,7 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
@@ -380,8 +381,8 @@ final class ParallelHashJoinFactoryGenerator {
     }
 
     /**
-     * The table scan the frame source reads, under the plans over it that read one input each, or null for a source
-     * that reads no table, such as a function source.
+     * The table scan the frame source reads, under the plans over it that read one input each and the WINDOW JOINs
+     * that serve the page frames of their master, or null for a source that reads no table, such as a function source.
      */
     private static @Nullable ScanPlan tableScan(LogicalPlan source) {
         final ScanPlan scan = HashJoinAggregationPlanning.frameScan(source);
@@ -389,8 +390,8 @@ final class ParallelHashJoinFactoryGenerator {
             return scan;
         }
         LogicalPlan plan = source;
-        while (plan.inputCount() == 1) {
-            plan = plan.inputAt(0);
+        while (plan.inputCount() == 1 || plan instanceof WindowJoinPlan) {
+            plan = plan instanceof WindowJoinPlan windowJoin ? windowJoin.getMaster() : plan.inputAt(0);
             if (plan instanceof ScanPlan tableScan) {
                 return tableScan;
             }

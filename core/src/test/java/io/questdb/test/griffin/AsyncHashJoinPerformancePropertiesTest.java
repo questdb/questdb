@@ -725,13 +725,13 @@ public class AsyncHashJoinPerformancePropertiesTest extends AbstractCairoTest {
             execute("CREATE TABLE f AS (SELECT 1 k, x v FROM long_sequence(1_000))");
             execute("CREATE TABLE d AS (SELECT 1 k, x w FROM long_sequence(100_000))");
             sqlExecutionContext.changePageFrameSizes(1_000, 1_000);
-            final String sql = "SELECT f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > f.k";
+            final String sql = "SELECT f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > f.k::DOUBLE";
             final int frameCount = 100;
             final int passCheckCount = 1;
             try (RecordCursorFactory factory = select(sql)) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
                 Assert.assertNotNull(join);
-                TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: d.k<d.w");
+                TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: d.k::double<d.w");
                 for (int prefix = 0; prefix < 2; prefix++) {
                     final CountCheckBreaker breaker = new CountCheckBreaker(frameCount + 16, frameCount + passCheckCount + 16);
                     final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
@@ -775,19 +775,19 @@ public class AsyncHashJoinPerformancePropertiesTest extends AbstractCairoTest {
             execute("CREATE TABLE f AS (SELECT 1 k, x v FROM long_sequence(10))");
             execute("CREATE TABLE d AS (SELECT 1 k, x w FROM long_sequence(1_000))");
             sqlExecutionContext.changePageFrameSizes(100, 100);
-            // d.w > f.k + 500 holds for d's rows 502 to 1_000, each of which meets f's 10 rows. The
+            // d.w > (f.k + 500)::DOUBLE holds for d's rows 502 to 1_000, each of which meets f's 10 rows. The
             // swapped first stage checks the moved conjunct once per row of d and hands a passing row's
             // chain to the consumer in one tuple, so no frame's tuples pass the cap; with a conjunct
             // that stays, which runs over each pair, the stage walks its matches and writes a tuple per
             // pair, ten per passing row, and the consumer continues the frames past the cap.
-            final String moved = "SELECT f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > f.k + 500";
+            final String moved = "SELECT f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > (f.k + 500)::DOUBLE";
             for (String sql : new String[]{moved, moved + " AND d.w + f.v > 0"}) {
                 final boolean isWalked = sql.contains("f.v > 0");
                 Assert.assertEquals(sql, isWalked, assertParallelHashJoin(sql, sqlExecutionContext).contains("postJoinFilter: "));
                 try (RecordCursorFactory factory = select(sql)) {
                     final AsyncHashJoinRecordCursorFactory join = find(factory);
                     Assert.assertNotNull(sql, join);
-                    TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: d.k+500<d.w");
+                    TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: d.k+500::double<d.w");
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         long rows = 0;
                         while (cursor.hasNext()) {
@@ -813,8 +813,8 @@ public class AsyncHashJoinPerformancePropertiesTest extends AbstractCairoTest {
             // none. The swapped stage that checks the moved conjunct once per row of d hands its
             // chains on, so its probe frames are those of the join without a WHERE.
             final int unfiltered = probeFrameCount("SELECT f.v, d.w FROM f JOIN d ON f.k = d.k");
-            Assert.assertEquals(unfiltered, probeFrameCount("SELECT f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > f.k"));
-            Assert.assertTrue(unfiltered < probeFrameCount("SELECT f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > f.k AND d.w + f.v > 0"));
+            Assert.assertEquals(unfiltered, probeFrameCount("SELECT f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > f.k::DOUBLE"));
+            Assert.assertTrue(unfiltered < probeFrameCount("SELECT f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > f.k::DOUBLE AND d.w + f.v > 0"));
         });
     }
 

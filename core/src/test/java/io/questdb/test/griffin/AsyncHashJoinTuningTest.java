@@ -482,7 +482,7 @@ public class AsyncHashJoinTuningTest extends AbstractCairoTest {
             // B = 128, a share of 42 bytes: the INT key, 12 * 4 = 48 bytes, would not fit it, while the
             // payload, the key alone, fits B. No copy, as without the conjunct, under a LIMIT too.
             setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 128);
-            final String intKey = "SELECT t.v FROM dp d JOIN t ON d.k = t.k WHERE t.v >= d.k";
+            final String intKey = "SELECT t.v FROM dp d JOIN t ON d.k = t.k WHERE t.v >= d.k::DOUBLE";
             assertCopySize(intKey, true, 0);
             assertCopySize(intKey + " LIMIT 3", true, 0);
             assertCopySize("SELECT t.v FROM dp d JOIN t ON d.k = t.k", true, 0);
@@ -493,11 +493,11 @@ public class AsyncHashJoinTuningTest extends AbstractCairoTest {
             // each pair, which reads d.w, 96 bytes, past the share: it copies dpl's 16 rows of 16
             // bytes.
             setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256);
-            final String longKey = "SELECT t.v, d.w FROM dpl d JOIN tl t ON d.k = t.k WHERE t.v >= d.k";
+            final String longKey = "SELECT t.v, d.w FROM dpl d JOIN tl t ON d.k = t.k WHERE t.v >= d.k::DOUBLE";
             final String longKeyUnfiltered = "SELECT t.v, d.w FROM dpl d JOIN tl t ON d.k = t.k";
             assertCopySize(longKey, true, 0);
             assertCopySize(longKeyUnfiltered, true, 0);
-            assertCopySize("SELECT t.v, d.w FROM tl t JOIN dpl d ON t.k = d.k WHERE d.w >= t.k", false, 16 * 16);
+            assertCopySize("SELECT t.v, d.w FROM tl t JOIN dpl d ON t.k = d.k WHERE d.w >= t.k::DOUBLE", false, 16 * 16);
 
             // B = 160: the payload, 192 bytes, does not fit B, so both copy, with the conjunct and
             // without.

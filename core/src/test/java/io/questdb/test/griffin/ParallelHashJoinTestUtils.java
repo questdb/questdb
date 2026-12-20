@@ -43,6 +43,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
@@ -173,6 +174,37 @@ public final class ParallelHashJoinTestUtils {
                 Assert.assertFalse(sql + '\n' + plan, plan.contains(OPERATOR));
                 Assert.assertEquals(sql, expectedPlan, plan);
                 Assert.assertEquals(sql, expected, result(factory, context));
+            }
+        } finally {
+            context.setParallelHashJoinEnabled(isEnabledBefore);
+        }
+    }
+
+    /**
+     * Asserts that the query's operator answers a parent's questions about its order, whether it
+     * followed the order advice and its scan direction, as the factory under the outermost projection
+     * of the ordinary plan, which stands in its place, answers them. Returns the scan direction.
+     */
+    public static int assertOrderAnswers(String sql, SqlExecutionContext context) throws SqlException {
+        final boolean isEnabledBefore = context.isParallelHashJoinEnabled();
+        try {
+            context.setParallelHashJoinEnabled(false);
+            final boolean isAdviceFollowed;
+            final int scanDirection;
+            try (RecordCursorFactory factory = context.getCairoEngine().select(sql, context)) {
+                final RecordCursorFactory serial = factory.getBaseFactory().getBaseFactory();
+                Assert.assertNotNull(sql, serial);
+                isAdviceFollowed = serial.followedOrderByAdvice();
+                scanDirection = serial.getScanDirection();
+            }
+            context.setParallelHashJoinEnabled(true);
+            try (RecordCursorFactory factory = context.getCairoEngine().select(sql, context)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(sql, join);
+                Assert.assertSame(sql, join, factory.getBaseFactory().getBaseFactory());
+                Assert.assertEquals(sql, isAdviceFollowed, join.followedOrderByAdvice());
+                Assert.assertEquals(sql, scanDirection, join.getScanDirection());
+                return scanDirection;
             }
         } finally {
             context.setParallelHashJoinEnabled(isEnabledBefore);
@@ -499,6 +531,28 @@ public final class ParallelHashJoinTestUtils {
     public static void restoreSteppers() {
         AsyncHashJoinRecordCursorFactory.setStepperCopiesEnabledForTesting(true);
         AsyncHashJoinRecordCursorFactory.setStepperWarmUpRowsForTesting(AsyncHashJoinAtom.STEPPER_WARM_UP_ROWS);
+    }
+
+    /**
+     * Whether an execution of the ordinary plan of the query, whose one serial light hash join stands
+     * for the parallel one, hashes the join's master, the left input; false for a LEFT join, which
+     * hashes its slave through another factory.
+     */
+    public static boolean isMasterHashedSerially(String sql, SqlExecutionContext context) throws SqlException {
+        final boolean isEnabledBefore = context.isParallelHashJoinEnabled();
+        context.setParallelHashJoinEnabled(false);
+        try (RecordCursorFactory factory = context.getCairoEngine().select(sql, context)) {
+            final ObjList<HashJoinLightRecordCursorFactory> joins = findAll(factory, context, HashJoinLightRecordCursorFactory.class);
+            Assert.assertTrue(sql, joins.size() < 2);
+            try (RecordCursor cursor = factory.getCursor(context)) {
+                //noinspection StatementWithEmptyBody
+                while (cursor.hasNext()) {
+                }
+            }
+            return joins.size() > 0 && joins.getQuick(0).isMasterHashed();
+        } finally {
+            context.setParallelHashJoinEnabled(isEnabledBefore);
+        }
     }
 
     /**

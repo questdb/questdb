@@ -71,7 +71,9 @@ public class AsyncHashJoinFanOutFramesTest extends AbstractCairoTest {
             "SELECT t.v, d.w FROM t JOIN d ON t.k = d.k WHERE d.w > t.v - 1_000",
             "SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.w > t.v - 1_000",
             "SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.w > t.v - 1_000 ORDER BY ts DESC",
-            "SELECT t.v, d.w FROM t JOIN d ON t.k = d.k WHERE t.v > 2 AND d.w > t.v - 1_000",
+            // A filtered t, which its table bounds to fewer rows than d's, would make the INNER join hash
+            // t; the ORDER BY of its timestamp keeps it the probe.
+            "SELECT t.v, d.w FROM t JOIN d ON t.k = d.k WHERE t.v > 2 AND d.w > t.v - 1_000 ORDER BY ts",
             // A projection that names a column twice keeps its own frame cursor over the scan's.
             "SELECT t.v, d.w FROM (SELECT ts, v, k k1, k k2 FROM t) t JOIN d ON t.k1 = d.k WHERE d.w > t.v - 1_000 + t.k2",
     };
