@@ -78,4 +78,9 @@ public final class LatestByRowIdUpdater implements GroupByFunctionsUpdater {
     public void updateNew(MapValue value, Record record, long rowId) {
         value.putLong(ROW_ID_VALUE_INDEX, rowId);
     }
+
+    @Override
+    public void updateRetained(MapValue value, Record record, long rowId) {
+        value.putLong(ROW_ID_VALUE_INDEX, rowId);
+    }
 }

@@ -237,7 +237,7 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
                 return;
             }
             final boolean isParquetFrame = addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
-            final boolean isLateMaterialization = filterCtx.shouldUseLateMaterialization(slotId, isParquetFrame);
+            final boolean isLateMaterialization = filterCtx.shouldUseLateMaterialization(slotId, isParquetFrame, false);
             // A late-materialized frame decodes the filter columns first and the keys only for the rows that
             // pass; any other frame decodes the keys and the filter columns up front.
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(

@@ -198,7 +198,7 @@ public class LateralJoinSharedOwnerFailureTest extends AbstractCairoTest {
                     + "SELECT max(k) k, count(*) n, string_agg(v::string, ',') s FROM t"
                     + ") o LEFT JOIN LATERAL ("
                     + "SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1"
-                    + " FROM u WHERE u.k = o.k AND u.v > o.k ORDER BY u.v DESC LIMIT 1"
+                    + " FROM u WHERE u.k BETWEEN o.k AND o.k AND u.v > o.k ORDER BY u.v DESC LIMIT 1"
                     + ") l ON true";
             final String expectedBefore = """
                     k\tn\ts\tv

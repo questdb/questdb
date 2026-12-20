@@ -102,12 +102,15 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
             // filter and the bind variables, and frees them on its own failure.
             this.filterCtx = new AsyncFilterContext(
                     configuration,
-                    compiledFilter,
-                    bindVarMemory,
-                    bindVarFunctions,
-                    ownerFilter,
-                    filterUsedColumnIndexes,
-                    perWorkerFilters,
+                    new AsyncFilterResources(
+                            compiledFilter,
+                            null,
+                            bindVarMemory,
+                            bindVarFunctions,
+                            ownerFilter,
+                            filterUsedColumnIndexes,
+                            perWorkerFilters
+                    ),
                     workerCount,
                     0,
                     // Bounded by the Parquet cache setting; the cursor defaults to MONOTONIC and honors parent hints.

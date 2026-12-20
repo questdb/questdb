@@ -29,7 +29,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
-import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -41,6 +40,7 @@ import io.questdb.cairo.sql.VirtualRecordNoRowid;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.BytecodeAssembler;
@@ -54,8 +54,6 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
     private RecordCursorFactory base;
     private GroupByNotKeyedRecordCursor cursor;
     private ObjList<GroupByFunction> groupByFunctions;
-    // who holds the owner state that a shared cursor opened, created with the first shared cursor
-    private SharedCursorOwnership sharedCursorOwnership;
     private @Nullable ObjList<ObjList<Function>> sharedRecordFunctions;
     private SimpleMapValue value;
     private final VirtualRecord virtualRecordA;
@@ -71,11 +69,11 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
             @Nullable ObjList<ObjList<Function>> sharedRecordFunctions
     ) {
         super(groupByMetadata);
+        this.base = base;
+        this.groupByFunctions = groupByFunctions;
+        this.sharedRecordFunctions = sharedRecordFunctions;
         try {
             this.value = new SimpleMapValue(valueCount);
-            this.base = base;
-            this.groupByFunctions = groupByFunctions;
-            this.sharedRecordFunctions = sharedRecordFunctions;
             this.virtualRecordA = new VirtualRecordNoRowid(groupByFunctions);
             this.virtualRecordA.of(value);
 
@@ -116,28 +114,27 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
     }
 
     @Override
-    public boolean isStableWithinExecution() {
+    public boolean isLegacyStableWithinExecution() {
         for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
             if (!groupByFunctions.getQuick(i).isStableWithinExecution()) {
                 return false;
             }
         }
-        return base.isStableWithinExecution();
+        return base.isLegacyStableWithinExecution();
     }
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (sharedCursorOwnership != null && sharedCursorOwnership.claimPrimary()) {
-            // A shared consumer opened before this primary in the current execution and already
-            // opened the owner state (and may already have built the aggregate value). Hand it over as is.
+        if (cursor.handover.acquirePrimary()) {
             cursor.toTop();
             return cursor;
         }
-        openOwner(executionContext);
-        if (sharedCursorOwnership != null) {
-            sharedCursorOwnership.markPrimaryOpen();
+        try {
+            return openCursor(executionContext);
+        } catch (Throwable th) {
+            cursor.handover.abortPrimary();
+            throw th;
         }
-        return cursor;
     }
 
     @Override
@@ -146,40 +143,45 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
         if (sharedRecordFunctions == null) {
             throw new UnsupportedOperationException();
         }
-        final boolean isOwnerOpenedHere = cursor.baseCursor == null;
+        assert sharedId > 0;
         if (sharedCursors == null) {
             sharedCursors = new ObjList<>();
-            sharedCursorOwnership = new SharedCursorOwnership(cursor, !isOwnerOpenedHere);
         }
-        int idx = sharedId - 1;
+        final int idx = sharedId - 1;
+        assert idx < sharedRecordFunctions.size();
+        final ObjList<Function> sharedFunctions = sharedRecordFunctions.getQuick(idx);
         GroupByNotKeyedSharedCursor shared = sharedCursors.getQuiet(idx);
         if (shared == null) {
-            assert idx < sharedRecordFunctions.size();
-            shared = new GroupByNotKeyedSharedCursor(cursor, sharedRecordFunctions.getQuick(idx), value, sharedCursorOwnership.newHolder());
+            shared = new GroupByNotKeyedSharedCursor(cursor, sharedFunctions, value);
             sharedCursors.extendAndSet(idx, shared);
         }
-        // The owner group-by functions must initialize before any shared consumer's clones,
-        // regardless of open order: stateful functions inside aggregate arguments - such as
-        // cursor comparisons caching a scalar sub-query result - run their expensive and
-        // potentially nondeterministic initialization exactly once per query, in the owner,
-        // and every consumer inherits that state. Shared consumers can open first (they sit
-        // on the build side of the enclosing join), so open the owner here when the primary
-        // has not; the primary getCursor claims it without re-running cursor.of().
-        if (isOwnerOpenedHere) {
-            openOwner(executionContext);
+        assert !shared.isOpen;
+        // A shared consumer on the build side of a hash join opens before the primary cursor. The owner group-by
+        // functions must initialize before any consumer's clones, exactly once per query: stateful functions inside
+        // aggregate arguments, such as cursor comparisons caching a scalar sub-query result, run their initialization
+        // in the owner and every consumer inherits that state. The consumer therefore opens the primary, which
+        // getCursor then shares until all consumers close.
+        final boolean alreadyOpen = cursor.handover.acquireShared();
+        if (!alreadyOpen) {
+            try {
+                openCursor(executionContext);
+            } catch (Throwable th) {
+                if (cursor.handover.releaseShared()) {
+                    cursor.closeUnderlyingBestEffort(th);
+                }
+                throw th;
+            }
         }
         try {
-            GroupByUtils.initSharedFunctions(groupByFunctions, sharedRecordFunctions.getQuick(idx), cursor.baseCursor, executionContext);
-        } catch (Throwable e) {
-            if (isOwnerOpenedHere) {
-                // This call opened the owner state, and no primary holds it yet; release it
-                // under the current per-query tracker so the next execution starts clean.
-                Misc.free(cursor, e);
+            GroupByUtils.initSharedFunctions(groupByFunctions, sharedFunctions, cursor.baseCursor, executionContext);
+            shared.of();
+            return shared;
+        } catch (Throwable th) {
+            if (cursor.handover.releaseShared()) {
+                cursor.closeUnderlyingBestEffort(th);
             }
-            throw e;
+            throw th;
         }
-        shared.of();
-        return shared;
     }
 
     /**
@@ -192,6 +194,12 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
      */
     public boolean isEarlyExitSupported() {
         return cursor instanceof EarlyExitGroupByNotKeyedRecordCursor;
+    }
+
+    // The cursor computes its one row once and emits it again on a rewind.
+    @Override
+    public boolean isRewindRecomputing() {
+        return false;
     }
 
     @Override
@@ -236,47 +244,39 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
         this.sharedRecordFunctions = null;
         final SimpleMapValue value = this.value;
         this.value = null;
-        if (sharedCursorOwnership != null) {
-            sharedCursorOwnership.clear();
-        }
 
-        Throwable cleanupFailure = Misc.freeBestEffort(null, value);
+        Throwable cleanupFailure = Misc.freeObjListBestEffort(null, sharedCursors);
+        if (cursor != null) {
+            cleanupFailure = cursor.forceCloseBestEffort(cleanupFailure);
+        }
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, value);
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, groupByFunctions);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, base);
-        cleanupFailure = Misc.freeBestEffort(cleanupFailure, cursor);
         cleanupFailure = GroupByRecordCursorFactory.freeSharedRecordFunctionsBestEffort(
                 cleanupFailure,
                 sharedRecordFunctions
         );
-        // Shared cursors hold no native memory; primary state freed above covers it.
-        Misc.clear(sharedCursors);
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
-    private void openOwner(SqlExecutionContext executionContext) throws SqlException {
+    private RecordCursor openCursor(SqlExecutionContext executionContext) throws SqlException {
         final RecordCursor baseCursor = base.getCursor(executionContext);
         try {
-            cursor.of(baseCursor, executionContext);
+            return cursor.of(baseCursor, executionContext);
         } catch (Throwable th) {
-            cursor.close();
+            cursor.closeUnderlyingBestEffort(th);
             throw th;
         }
     }
 
     private static class GroupByNotKeyedSharedCursor implements NoRandomAccessRecordCursor {
         private final ObjList<Function> groupByFunctions;
-        private final SharedCursorOwnership.Holder ownerHolder;
         private final GroupByNotKeyedRecordCursor primaryCursor;
         private final VirtualRecord record;
         private boolean isExhausted;
+        private boolean isOpen;
 
-        GroupByNotKeyedSharedCursor(
-                GroupByNotKeyedRecordCursor cursor,
-                ObjList<Function> functions,
-                SimpleMapValue value,
-                SharedCursorOwnership.Holder ownerHolder
-        ) {
-            this.ownerHolder = ownerHolder;
+        GroupByNotKeyedSharedCursor(GroupByNotKeyedRecordCursor cursor, ObjList<Function> functions, SimpleMapValue value) {
             this.primaryCursor = cursor;
             this.groupByFunctions = functions;
             this.record = new VirtualRecordNoRowid(functions);
@@ -293,7 +293,15 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public void close() {
-            GroupByUtils.closeSharedCursor(null, groupByFunctions, ownerHolder);
+            if (!isOpen) {
+                return;
+            }
+            isOpen = false;
+            Throwable failure = GroupByUtils.closeSharedFunctions(null, groupByFunctions);
+            if (primaryCursor.handover.releaseShared()) {
+                failure = primaryCursor.closeUnderlyingBestEffort(failure);
+            }
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override
@@ -339,7 +347,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
 
         void of() {
             isExhausted = false;
-            ownerHolder.hold();
+            isOpen = true;
         }
 
     }
@@ -365,13 +373,16 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
     }
 
     private class GroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
+        protected final ObjList<GroupByFunction> groupByFunctions;
         private final GroupByAllocator allocator;
         private final GroupByFunctionsUpdater groupByFunctionsUpdater;
+        private final SharedCursorHandover handover = new SharedCursorHandover();
         // hold on to reference of base cursor here
         // because we use it as symbol table source for the functions
         private RecordCursor baseCursor;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean isExhausted;
+        private boolean isOpen;
         private boolean isValueBuilt;
 
         public GroupByNotKeyedRecordCursor(
@@ -379,6 +390,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
                 ObjList<GroupByFunction> groupByFunctions,
                 GroupByFunctionsUpdater groupByFunctionsUpdater
         ) {
+            this.groupByFunctions = groupByFunctions;
             this.groupByFunctionsUpdater = groupByFunctionsUpdater;
             // Lazy variant: the allocator's chunk index is not allocated until the
             // first cursor's of() binds a MemoryTracker and calls reopen(), keeping
@@ -397,22 +409,32 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public void close() {
-            if (sharedCursorOwnership != null && !sharedCursorOwnership.releasePrimary()) {
-                return;
+            if (handover.releasePrimary()) {
+                closeUnderlying();
             }
-            final RecordCursor base = baseCursor;
-            baseCursor = null;
-            Throwable cleanupFailure = Misc.freeBestEffort(null, base);
-            cleanupFailure = Misc.freeBestEffort(cleanupFailure, allocator);
-            Misc.clearObjList(groupByFunctions);
-            // the factory's _close() frees and nulls the functions before it closes this cursor
-            cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, groupByFunctions);
-            CairoException.rethrowCleanupFailure(cleanupFailure);
         }
 
-        @Override
-        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
-            baseCursor.collectFrameMemoryPools(out);
+        void closeUnderlying() {
+            CairoException.rethrowCleanupFailure(closeUnderlyingBestEffort(null));
+        }
+
+        @Nullable Throwable closeUnderlyingBestEffort(@Nullable Throwable failure) {
+            if (isOpen) {
+                isOpen = false;
+                isValueBuilt = false;
+                final RecordCursor baseCursor = this.baseCursor;
+                this.baseCursor = null;
+                failure = Misc.freeBestEffort(failure, baseCursor);
+                failure = Misc.freeBestEffort(failure, allocator);
+                failure = Misc.clearObjListBestEffort(failure, groupByFunctions);
+                failure = Function.cursorClosedBestEffort(failure, groupByFunctions);
+            }
+            return failure;
+        }
+
+        @Nullable Throwable forceCloseBestEffort(@Nullable Throwable failure) {
+            handover.clear();
+            return closeUnderlyingBestEffort(failure);
         }
 
         public boolean earlyExit() {
@@ -446,6 +468,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
 
         public RecordCursor of(RecordCursor baseCursor, SqlExecutionContext executionContext) throws SqlException {
             this.baseCursor = baseCursor;
+            this.isOpen = true;
             this.isExhausted = false;
             this.isValueBuilt = false;
             this.circuitBreaker = executionContext.getCircuitBreaker();

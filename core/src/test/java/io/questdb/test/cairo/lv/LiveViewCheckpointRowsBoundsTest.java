@@ -42,6 +42,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
@@ -942,7 +943,7 @@ public class LiveViewCheckpointRowsBoundsTest extends AbstractCairoTest {
     }
 
     private View view(String viewSql) throws Exception {
-        sqlExecutionContext.setLiveViewCompile(true);
+        sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
         try {
             final SqlCompiler compiler = engine.getSqlCompiler();
             try {
@@ -952,7 +953,7 @@ public class LiveViewCheckpointRowsBoundsTest extends AbstractCairoTest {
                 throw th;
             }
         } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         }
     }
 

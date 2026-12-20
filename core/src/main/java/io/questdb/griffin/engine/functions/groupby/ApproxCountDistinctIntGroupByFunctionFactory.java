@@ -27,14 +27,56 @@ package io.questdb.griffin.engine.functions.groupby;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
-public class ApproxCountDistinctIntGroupByFunctionFactory implements FunctionFactory {
+public class ApproxCountDistinctIntGroupByFunctionFactory implements CountDistinctAggregate {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression precisionExpr = args.getQuick(1);
+        if (!precisionExpr.isConstant()) {
+            throw SqlException.$(argPositions.getQuick(1), "precision must be a constant");
+        }
+        final int precision = ((ConstantExpression) precisionExpr).getInt();
+        if (precision < 4 || precision > 18) {
+            throw SqlException.$(position, "precision must be between 4 and 18");
+        }
+        return null;
+    }
+
+    @Override
+    public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
+        if (args.getQuick(0).getDataType() == ColumnType.BYTE) {
+            return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE;
+        }
+        return BoundExpression.SCALAR_STATE;
+    }
+
+    @Override
+    public int getSampleByFlags() {
+        return GroupByFunction.SAMPLE_BY_FILL_ALL;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.LONG;
+    }
 
     @Override
     public String getSignature() {

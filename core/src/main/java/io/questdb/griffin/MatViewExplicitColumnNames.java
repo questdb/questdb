@@ -26,8 +26,8 @@ package io.questdb.griffin;
 
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.QueryColumn;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -111,13 +111,13 @@ final class MatViewExplicitColumnNames implements Mutable {
         return generatedName;
     }
 
-    private void collect(@Nullable IQueryModel model, boolean isTopLevelModel) {
-        for (IQueryModel m = model; m != null; m = m.getNestedModel()) {
+    private void collect(@Nullable QueryModel model, boolean isTopLevelModel) {
+        for (QueryModel m = model; m != null; m = m.getNestedModel()) {
             if (m.getViewNameExpr() != null) {
                 // a regular view's text, which the SQL cannot change
                 return;
             }
-            final ObjList<QueryColumn> columns = m.getBottomUpColumns();
+            final ObjList<QueryColumn> columns = m.getColumns();
             for (int i = 0, n = columns.size(); i < n; i++) {
                 final QueryColumn column = columns.getQuick(i);
                 final ExpressionNode ast = column.getAst();
@@ -136,9 +136,9 @@ final class MatViewExplicitColumnNames implements Mutable {
                 isTopLevel.add(isTopLevelModel ? 1 : 0);
             }
 
-            final ObjList<IQueryModel> joinModels = m.getJoinModels();
+            final ObjList<QueryModel> joinModels = m.getJoinModels();
             for (int i = 0, n = joinModels.size(); i < n; i++) {
-                final IQueryModel joinModel = joinModels.getQuick(i);
+                final QueryModel joinModel = joinModels.getQuick(i);
                 if (joinModel != m) {
                     collect(joinModel, false);
                 }
@@ -152,7 +152,7 @@ final class MatViewExplicitColumnNames implements Mutable {
      * Records the columns of a parsed query that may need an explicit name. The parse has to record where the
      * columns' expressions end, see {@link SqlParser#setRecordingColumnExprEnds(boolean)}.
      */
-    void collect(IQueryModel query) {
+    void collect(QueryModel query) {
         clear();
         collect(query, true);
     }
@@ -162,10 +162,10 @@ final class MatViewExplicitColumnNames implements Mutable {
      * position and the compiled query produces another number of columns than the view has, so that the columns
      * cannot be told apart by position.
      *
-     * @param sql                the SQL that {@link #collect(IQueryModel)} read the parse of
+     * @param sql                the SQL that {@link #collect(QueryModel)} read the parse of
      * @param output             the metadata of the compiled SQL
      * @param viewColumnNames    the names of the view's columns, in the order the view stores them
-     * @param callNames          the bare names the optimiser read as calls to zero-argument functions
+     * @param callNames          the bare names binding read as calls to zero-argument functions
      * @param callPositions      where those bare names are in the SQL
      * @param isCopiedByPosition whether the view's refresh copies the SQL's columns by position, which it does
      *                           when the SQL relies on generated names, see {@link SqlParser#isNamingItsColumns}
@@ -184,7 +184,7 @@ final class MatViewExplicitColumnNames implements Mutable {
         edits.clear();
         editTexts.clear();
         for (int i = 0, n = callPositions.size(); i < n; i++) {
-            // The optimiser reports where the parse found the bare name, which is the name's token, plain or
+            // The binder reports where the parse found the bare name, which is the name's token, plain or
             // double-quoted. The call replaces the token: a quoted name loses its quotes, as a function name.
             final int pos = callPositions.getQuick(i);
             final String name = callNames.getQuick(i);

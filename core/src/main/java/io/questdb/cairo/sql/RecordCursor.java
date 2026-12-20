@@ -149,6 +149,14 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
     }
 
     /**
+     * Signals the cursor that the outer cursor reads only its last {@code rowCount} rows, as a negative LIMIT does.
+     * From its next {@link #toTop()} the cursor may return only those rows, in its order, when it finds them without
+     * reading the rows before them, so that it counts, skips and returns no more than {@code rowCount} rows.
+     */
+    default void expectLastRows(long rowCount) {
+    }
+
+    /**
      * Signals the cursor that outer code/cursor will do a limited iteration through
      * the rows, e.g. it implements LIMIT N. In such a case, some parallel cursors
      * like async filtered cursor may optimize their execution by sizing the page
@@ -246,7 +254,10 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
      * without opening partitions or doing catalog I/O. Cursors whose {@link #size()} walks
      * per-partition state (such as tables with cold Delta partitions) return {@code false}
      * so callers like {@code LIMIT} that do not strictly need the total row count can avoid
-     * O(P) work.
+     * O(P) work. So do cursors whose {@link #size()} reads rows that reading the cursor reads
+     * again, such as a hash join that counts its matches over its master, until they hold the
+     * count. A cursor whose {@link #size()} builds the state that its first read builds anyway,
+     * such as DISTINCT, may return {@code true}: the work runs once either way.
      */
     default boolean isSizeCheap() {
         return true;
@@ -344,6 +355,16 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
      */
     default long resolveBaseRowId(long rowId) {
         return rowId;
+    }
+
+    /**
+     * The number of rows the cursor returns, after the row {@link #hasNext()} returned last, that come from the same
+     * row of its innermost master: the cursor at the bottom of the master inputs of its joins. A cursor whose rows are
+     * their own master rows returns 0; one that cannot tell without reading those rows returns -1, the default.
+     * {@link #skipRows(Counter, long)} skips exactly those rows without positioning any record.
+     */
+    default long remainingMasterRowCount() {
+        return -1;
     }
 
     /**

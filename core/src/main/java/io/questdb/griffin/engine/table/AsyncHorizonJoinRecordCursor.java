@@ -129,11 +129,8 @@ class AsyncHorizonJoinRecordCursor implements RecordCursor {
                 cleanupFailure = Misc.freeBestEffort(cleanupFailure, map);
                 cleanupFailure = Misc.freeBestEffort(cleanupFailure, slave);
                 cleanupFailure = Misc.freeBestEffort(cleanupFailure, slaveTimeFrameState);
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, nonGroupByFunctions);
                 isOpen = false;
-                // a failed constructor calls close() before it assigns the functions
-                if (nonGroupByFunctions != null) {
-                    Function.cursorClosed(nonGroupByFunctions);
-                }
             }
             CairoException.rethrowCleanupFailure(cleanupFailure);
         }

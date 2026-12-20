@@ -318,9 +318,9 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
             base.setOffset(fixedOffset);
             return base;
         }
-        // Fixed-offset zone (no DST): the whole grid is shifted by the constant zone offset.
+        // Fixed-offset zone (no DST): the grid follows the local time, a constant zone offset away from UTC.
         if (tzRules.hasFixedOffset()) {
-            base.setOffset(fixedOffset - tzRules.getOffset(0));
+            base.setOffset(fixedOffset, tzRules.getOffset(0));
             return base;
         }
         // Sub-day strides: timestamp_floor_utc uses the standard (non-DST) offset and bakes the
@@ -328,7 +328,7 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         // FixedOffsetIterator branch).
         final char unit = def.getSamplingIntervalUnit();
         if (CommonUtils.isSubDayUnit(unit)) {
-            base.setOffset(fixedOffset - CommonUtils.getFloorUtcTzOffset(tzRules, 0, unit));
+            base.setOffset(fixedOffset, tzRules.getStandardOffset());
             return base;
         }
         // Super-day strides under a DST zone: bucket widths vary in UTC AND the refresh's

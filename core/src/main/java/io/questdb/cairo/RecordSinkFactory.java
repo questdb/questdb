@@ -36,6 +36,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.ex.BytecodeException;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -496,6 +497,34 @@ public class RecordSinkFactory {
 
         // Path 3: Return null to signal LoopingRecordSink should be used
         return null;
+    }
+
+    /**
+     * Reports whether the sinks a record sink writes into, map keys and row copies, hold a column of this type: every
+     * type the sink writes but RECORD, which those sinks skip, so two records would compare equal and a copy would
+     * lose the value. Mirrors the switch in getSingleInstanceClass() - keep in sync. A planner keys a map or copies
+     * rows only on types it accepts, rather than hit the switch's throwing default.
+     */
+    public static boolean isSupportedColumnType(int columnType) {
+        return switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.IPv4, ColumnType.SYMBOL, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP,
+                 ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.BINARY,
+                 ColumnType.LONG256, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG,
+                 ColumnType.LONG128, ColumnType.UUID, ColumnType.INTERVAL, ColumnType.ARRAY, ColumnType.DECIMAL8,
+                 ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128,
+                 ColumnType.DECIMAL256, ColumnType.NULL -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Reports whether getInstance() builds a sink over a column of this type: every type whose values the sinks hold,
+     * see {@link #isSupportedColumnType}, and RECORD, whose value they skip. A copy of rows with a RECORD column holds
+     * none of its values, so only a copy that receives no rows keeps it.
+     */
+    public static boolean isWritableColumnType(int columnType) {
+        return isSupportedColumnType(columnType) || ColumnType.tagOf(columnType) == ColumnType.RECORD;
     }
 
     /**

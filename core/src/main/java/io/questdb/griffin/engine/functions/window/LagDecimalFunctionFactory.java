@@ -37,10 +37,13 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.vm.api.MemoryARW;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -54,6 +57,32 @@ import org.jetbrains.annotations.Nullable;
 public class LagDecimalFunctionFactory extends AbstractWindowFunctionFactory {
 
     private static final String SIGNATURE = LeadLagWindowFunctionFactoryHelper.LAG_NAME + "(ΞV)";
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int argType = args.getQuick(0).getDataType();
+        final int tag = ColumnType.tagOf(argType);
+        if (!ColumnType.isDecimalType(tag)) {
+            throw SqlException.$(argPositions.getQuick(0), "lag is not yet implemented for ").put(ColumnType.nameOf(tag));
+        }
+        LeadLagWindowFunctionFactoryHelper.validateBindWindow(position, args, argPositions, windowContext);
+        if (args.size() == 3 && !ColumnType.isSameOrBuiltInWideningCast(args.getQuick(2).getDataType(), argType)) {
+            throw SqlException.$(argPositions.getQuick(2), "default value must be castable to decimal");
+        }
+        return 0;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return argTypes.getQuick(0);
+    }
 
     @Override
     public String getSignature() {

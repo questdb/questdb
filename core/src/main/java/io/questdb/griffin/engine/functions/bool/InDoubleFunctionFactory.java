@@ -28,13 +28,16 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.MembershipFunctionFactory;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.DoubleList;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -43,8 +46,9 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.Vect;
+import org.jetbrains.annotations.Nullable;
 
-public class InDoubleFunctionFactory implements FunctionFactory {
+public class InDoubleFunctionFactory implements MembershipFunctionFactory {
     public static double tryParseDouble(CharSequence seq, int position) throws SqlException {
         try {
             return Numbers.parseDouble(seq);
@@ -54,8 +58,73 @@ public class InDoubleFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        int constCount = 0;
+        for (int i = 1, n = args.size(); i < n; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            final int type = arg.getDataType();
+            switch (ColumnType.tagOf(type)) {
+                case ColumnType.NULL:
+                case ColumnType.BYTE:
+                case ColumnType.SHORT:
+                case ColumnType.INT:
+                case ColumnType.LONG:
+                case ColumnType.FLOAT:
+                case ColumnType.DOUBLE:
+                case ColumnType.STRING:
+                case ColumnType.SYMBOL:
+                case ColumnType.VARCHAR:
+                case ColumnType.UNDEFINED:
+                    break;
+                default:
+                    throw SqlException.position(argPositions.getQuick(i)).put("cannot compare DOUBLE with type ").put(ColumnType.nameOf(type));
+            }
+            if (arg instanceof ConstantExpression) {
+                constCount++;
+            }
+        }
+        if (constCount == args.size() - 1) {
+            for (int i = 1, n = args.size(); i < n; i++) {
+                final ConstantExpression constant = (ConstantExpression) args.getQuick(i);
+                switch (ColumnType.tagOf(constant.getDataType())) {
+                    case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR -> {
+                        final CharSequence text = constant.getText();
+                        if (text != null) {
+                            tryParseDouble(text, argPositions.getQuick(i));
+                        }
+                    }
+                    default -> {
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public short getComparedType() {
+        return ColumnType.DOUBLE;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    @Override
     public String getSignature() {
         return "in(DV)";
+    }
+
+    @Override
+    public boolean isMembershipTest() {
+        return true;
     }
 
     @Override
@@ -66,9 +135,39 @@ public class InDoubleFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        int constCount = 0;
-        int runtimeConstCount = 0;
         final int argCount = args.size() - 1;
+        final int constCount = constantElementCount(args, argPositions);
+        if (constCount == argCount) {
+            // bind variable will not be constant
+            DoubleList values = new DoubleList(args.size() - 1);
+            final boolean hasNull = parseToDouble(args, argPositions, values);
+            for (int i = 1, n = args.size(); i < n; i++) {
+                Misc.free(args.getQuick(i));
+            }
+            return new InDoubleConstFunction(args.getQuick(0), values, hasNull);
+        }
+
+        int runtimeConstCount = 0;
+        for (int i = 1, n = args.size(); i < n; i++) {
+            if (args.getQuick(i).isRuntimeConstant()) {
+                runtimeConstCount++;
+            }
+        }
+        if (runtimeConstCount == argCount || runtimeConstCount + constCount == argCount) {
+            final IntList positions = new IntList();
+            positions.addAll(argPositions);
+            return new InDoubleRuntimeConstFunction(args.getQuick(0), new ObjList<>(args), positions);
+        }
+
+        // have to copy, args is mutable
+        return new InDoubleVarFunction(new ObjList<>(args));
+    }
+
+    /**
+     * The number of constant IN-list elements; raises the error for an element that does not compare with DOUBLE.
+     */
+    private static int constantElementCount(ObjList<Function> args, IntList argPositions) throws SqlException {
+        int constCount = 0;
         for (int i = 1, n = args.size(); i < n; i++) {
             Function func = args.getQuick(i);
             switch (ColumnType.tagOf(func.getType())) {
@@ -92,41 +191,35 @@ public class InDoubleFunctionFactory implements FunctionFactory {
             if (func.isConstant()) {
                 constCount++;
             }
-
-            if (func.isRuntimeConstant()) {
-                runtimeConstCount++;
-            }
         }
-
-        if (constCount == argCount) {
-            // bind variable will not be constant
-            DoubleList values = new DoubleList(args.size() - 1);
-            parseToDouble(args, argPositions, values);
-            for (int i = 1, n = args.size(); i < n; i++) {
-                Misc.free(args.getQuick(i));
-            }
-            return new InDoubleConstFunction(args.getQuick(0), values);
-        }
-
-        if (runtimeConstCount == argCount || runtimeConstCount + constCount == argCount) {
-            final IntList positions = new IntList();
-            positions.addAll(argPositions);
-            return new InDoubleRuntimeConstFunction(args.getQuick(0), new ObjList<>(args), positions);
-        }
-
-        // have to copy, args is mutable
-        return new InDoubleVarFunction(new ObjList<>(args));
+        return constCount;
     }
 
-    private static void parseToDouble(
+    // Numbers.isNull() reads NaN and both infinities as NULL, and Numbers.compare() calls any two of them
+    // equal, but the sort orders them as IEEE 754 does: -Infinity first, then the finite values, then
+    // +Infinity and NaN. The search for a NULL key could stop at a finite value before it reaches a NULL
+    // of the list, so a NULL key reads hasNull instead. For a finite key the order agrees with
+    // Numbers.compare(), which puts -Infinity below it and +Infinity and NaN above it.
+    private static boolean isIn(DoubleList sortedValues, boolean hasNull, double key) {
+        return Numbers.isNull(key) ? hasNull : sortedValues.binarySearch(key, Vect.BIN_SEARCH_SCAN_UP) >= 0;
+    }
+
+    /**
+     * Fills the list with the sorted IN values and tells whether one of them is NULL, see {@link #isIn}.
+     */
+    private static boolean parseToDouble(
             ObjList<Function> args,
             IntList argPositions,
             DoubleList outDoubleList
     ) throws SqlException {
+        boolean hasNull = false;
         for (int i = 1, n = args.size(); i < n; i++) {
-            outDoubleList.add(parseValue(argPositions, args.getQuick(i), i));
+            final double value = parseValue(argPositions, args.getQuick(i), i);
+            hasNull |= Numbers.isNull(value);
+            outDoubleList.add(value);
         }
         outDoubleList.sort();
+        return hasNull;
     }
 
     private static double parseValue(IntList argPositions, Function func, int i) throws SqlException {
@@ -161,11 +254,13 @@ public class InDoubleFunctionFactory implements FunctionFactory {
 
     private static class InDoubleConstFunction extends NegatableBooleanFunction implements UnaryFunction {
         private final Function func;
+        private final boolean hasNull;
         private final DoubleList inList;
 
-        public InDoubleConstFunction(Function func, DoubleList doubleList) {
+        public InDoubleConstFunction(Function func, DoubleList doubleList, boolean hasNull) {
             this.func = func;
             this.inList = doubleList;
+            this.hasNull = hasNull;
         }
 
         @Override
@@ -175,8 +270,7 @@ public class InDoubleFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            double val = func.getDouble(rec);
-            return negated != inList.binarySearch(val, Vect.BIN_SEARCH_SCAN_UP) >= 0;
+            return negated != isIn(inList, hasNull, func.getDouble(rec));
         }
 
         @Override
@@ -194,6 +288,7 @@ public class InDoubleFunctionFactory implements FunctionFactory {
         private final Function keyFunction;
         private final IntList valueFunctionPositions;
         private final ObjList<Function> valueFunctions;
+        private boolean hasNull;
 
         public InDoubleRuntimeConstFunction(Function keyFunction, ObjList<Function> valueFunctions, IntList valueFunctionPositions) {
             this.keyFunction = keyFunction;
@@ -201,7 +296,6 @@ public class InDoubleFunctionFactory implements FunctionFactory {
             this.valueFunctions = valueFunctions;
             this.valueFunctionPositions = valueFunctionPositions;
             this.inList = new DoubleList(valueFunctions.size() - 1);
-
         }
 
         @Override
@@ -211,15 +305,14 @@ public class InDoubleFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            double val = keyFunction.getDouble(rec);
-            return negated != inList.binarySearch(val, Vect.BIN_SEARCH_SCAN_UP) >= 0;
+            return negated != isIn(inList, hasNull, keyFunction.getDouble(rec));
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             MultiArgFunction.super.init(symbolTableSource, executionContext);
             inList.clear();
-            parseToDouble(valueFunctions, valueFunctionPositions, inList);
+            hasNull = parseToDouble(valueFunctions, valueFunctionPositions, inList);
         }
 
         @Override

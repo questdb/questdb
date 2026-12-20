@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.catalogue;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.FunctionExtension;
 import io.questdb.cairo.sql.Record;
@@ -39,8 +40,23 @@ import io.questdb.std.ObjList;
 public class CurrentSchemasFunctionFactory implements FunctionFactory {
 
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.ARRAY_STRING;
+    }
+
+    @Override
     public String getSignature() {
         return "current_schemas(T)";
+    }
+
+    @Override
+    public boolean isArgumentIgnoring() {
+        return true;
     }
 
     @Override
