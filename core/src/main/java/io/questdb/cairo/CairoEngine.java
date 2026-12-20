@@ -6802,7 +6802,9 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
-    /** Startup migration hook; dormant engine implementations may defer disk mutations. */
+    /**
+     * Startup migration hook; dormant engine implementations may defer disk mutations.
+     */
     protected void migrateTableFiles() {
         EngineMigration.migrateEngineTo(this, ColumnType.VERSION, ColumnType.MIGRATION_VERSION, false);
     }

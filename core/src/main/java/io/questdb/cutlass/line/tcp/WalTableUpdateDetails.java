@@ -30,6 +30,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cutlass.qwp.protocol.QwpSchemaCacheEntry;
+import io.questdb.cutlass.qwp.server.QwpManagedUpgradeValidator;
 import io.questdb.std.Pool;
 import io.questdb.std.str.Utf8String;
 import org.jetbrains.annotations.Nullable;
@@ -77,6 +78,8 @@ public class WalTableUpdateDetails extends TableUpdateDetails {
      * per cache, so it needs no synchronisation.
      */
     private long lastStructureCheckSeqTxn = Long.MIN_VALUE;
+    // Live managed QWP session bound to this connection, or null for unmanaged connections.
+    private @Nullable QwpManagedUpgradeValidator.ManagedQwpSession managedSession;
     // QwpWalAppender's Phase 1 column resolution for this table: each table keeps its
     // own, so frames of several interleaved tables all skip Phase 1. Lives and dies with
     // this entry, which bounds it by the table cache. QWP ingest path only.
@@ -128,6 +131,7 @@ public class WalTableUpdateDetails extends TableUpdateDetails {
         try {
             super.close();
         } finally {
+            managedSession = null;
             qwpColumnMapping = null;
             qwpSchemaCacheEntry = null;
             // A closed entry has left the table cache: it holds no commit batch slot.
@@ -204,12 +208,22 @@ public class WalTableUpdateDetails extends TableUpdateDetails {
         lastStructureCheckSeqTxn = seqTxn;
     }
 
+    public void setManagedSession(@Nullable QwpManagedUpgradeValidator.ManagedQwpSession managedSession) {
+        this.managedSession = managedSession;
+    }
+
     public void setQwpCommitBatchSlot(int slot) {
         qwpCommitBatchSlot = slot;
     }
 
     public void setRenamedAtLookup(boolean isRenamed) {
         isRenamedAtLookup = isRenamed;
+    }
+
+    @Override
+    protected boolean isCommitAdmitted() {
+        final QwpManagedUpgradeValidator.ManagedQwpSession session = managedSession;
+        return session == null || session.isWriteAdmitted();
     }
 
     QwpWalAppender.ColumnMapping getQwpColumnMapping() {

@@ -220,7 +220,7 @@ public class TableUpdateDetails implements Closeable {
                         final Lock lock = engine.getRoleSwitchReadLock();
                         lock.lock();
                         try {
-                            if (!engine.isReadOnlyMode()) {
+                            if (!engine.isReadOnlyMode() && isCommitAdmitted()) {
                                 authorizeCommit();
                                 writerAPI.commit();
                             }
@@ -246,10 +246,11 @@ public class TableUpdateDetails implements Closeable {
 
     public void commit(boolean withLag) throws CommitFailedException {
         if (writerAPI.getUncommittedRowCount() > 0) {
-            // Cheap early-out: if the node is already read-only before we attempt to
-            // acquire the lock, skip the lock acquire entirely. This is NOT the
+            // Cheap early-out: if the node is already read-only (or a managed
+            // session's execution gate is closed) before we attempt to acquire
+            // the lock, skip the lock acquire entirely. This is NOT the
             // authoritative refusal -- the in-lock re-check below is.
-            if (engine.isReadOnlyMode()) {
+            if (engine.isReadOnlyMode() || !isCommitAdmitted()) {
                 throw CairoException.readOnlyAccess();
             }
             // Hold the role-switch lock across the authoritative re-check and the
@@ -269,7 +270,7 @@ public class TableUpdateDetails implements Closeable {
                 // returns SECURITY_ERROR) and is never confused with a genuine ACL denial from
                 // authorizeCommit(): a real authorization failure must still roll back the writer
                 // and surface as a wrapped CommitFailedException, exactly as before this gate existed.
-                if (engine.isReadOnlyMode()) {
+                if (engine.isReadOnlyMode() || !isCommitAdmitted()) {
                     throw CairoException.readOnlyAccess();
                 }
                 try {
@@ -490,6 +491,15 @@ public class TableUpdateDetails implements Closeable {
         return engine;
     }
 
+    /**
+     * Live connection-scoped write-admission gate checked alongside
+     * {@link CairoEngine#isReadOnlyMode()} under the role-switch read lock
+     * whenever this entry has uncommitted rows to commit.
+     */
+    protected boolean isCommitAdmitted() {
+        return true;
+    }
+
     // A clean row refusal is the sender's bad data: the record takes its message alone. Any other failure takes its stack
     // trace too.
     private static LogRecord putCommitFailure(LogRecord record, Throwable ex) {
@@ -592,7 +602,7 @@ public class TableUpdateDetails implements Closeable {
                     final Lock lock = engine.getRoleSwitchReadLock();
                     lock.lock();
                     try {
-                        if (!engine.isReadOnlyMode()) {
+                        if (!engine.isReadOnlyMode() && isCommitAdmitted()) {
                             authorizeCommit();
                             writerAPI.commit();
                         }

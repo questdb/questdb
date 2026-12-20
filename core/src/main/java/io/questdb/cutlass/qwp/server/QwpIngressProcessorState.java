@@ -844,9 +844,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     public void commit() {
-        if (!isLiveWriteAllowed()) {
-            return;
-        }
         try {
             tudCache.commitAll(committedTxnConsumer);
             // commitAll covers every table this connection buffered rows for,
@@ -864,9 +861,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     public void commitIfMaxUncommittedRowsReached() {
-        if (!isLiveWriteAllowed()) {
-            return;
-        }
         try {
             uncommittedDeferredRows = tudCache.commitIfMaxUncommittedRowsReached(committedTxnConsumer);
         } catch (Throwable th) {
@@ -1969,6 +1963,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     public void setManagedSession(QwpManagedUpgradeValidator.ManagedQwpSession managedSession) {
         closeManagedSession();
         this.managedSession = managedSession;
+        this.tudCache.setManagedSession(managedSession);
     }
 
     public int getDurableAckTiers() {
@@ -2148,6 +2143,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         final QwpManagedUpgradeValidator.ManagedQwpSession session = managedSession;
         if (session != null) {
             managedSession = null;
+            if (tudCache != null) {
+                tudCache.setManagedSession(null);
+            }
             try {
                 session.close();
             } catch (Throwable th) {
@@ -2683,7 +2681,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         // was going to be refused under the fence anyway: the role-change refusal is the right answer. A demote
         // that reverts between the failure and this read only turns the error NACK into a reconnect-eligible
         // close, never into a terminal error, so reading the live role is safe here.
-        if (engine.isReadOnlyMode()) {
+        if (engine.isReadOnlyMode() || (managedSession != null && !managedSession.isWriteAdmitted())) {
             rejectCairoError(CairoException.readOnlyAccess());
             return;
         }

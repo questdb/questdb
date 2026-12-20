@@ -24,12 +24,16 @@
 
 package io.questdb.test.cutlass.websocket;
 
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.wal.DefaultDurableAckRegistry;
 import io.questdb.cairo.wal.DurabilityTier;
 import io.questdb.cairo.wal.DurableAckRegistry;
 import io.questdb.cutlass.http.DefaultHttpContextConfiguration;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
+import io.questdb.cutlass.http.DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration;
 import io.questdb.cutlass.http.HttpConnectionContext;
 import io.questdb.cutlass.http.HttpContextConfiguration;
 import io.questdb.cutlass.http.HttpException;
@@ -38,13 +42,16 @@ import io.questdb.cutlass.http.HttpHeaderParser;
 import io.questdb.cutlass.http.HttpRawSocket;
 import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.LocalValue;
+import io.questdb.cutlass.http.processors.LineHttpProcessorConfiguration;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
 import io.questdb.cutlass.qwp.server.QwpIngressProcessorState;
 import io.questdb.cutlass.qwp.server.QwpIngressUpgradeProcessor;
 import io.questdb.cutlass.qwp.server.QwpManagedUpgradeValidator;
+import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.network.PeerDisconnectedException;
 import io.questdb.network.PlainSocketFactory;
+import io.questdb.network.ServerDisconnectException;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
@@ -54,21 +61,122 @@ import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+
+import static io.questdb.test.cutlass.websocket.QwpIngressWireHarness.*;
 
 public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
 
     private static final int MANAGED_BUFFER_SIZE = 16384;
     private static final String SAMPLE_BINDING_B64 = "eyJkYXRhYmFzZV9pZCI6IjAxOTYwMDAwLTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9";
+
+    @Test
+    public void testCommitAfterMaxUncommittedRowsAutoCommitAcksEvenIfGateCloses() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Unmanaged read-only flip right after QwpWalAppender's cap=1 auto-commit,
+            //    before state.commit(): frame 0 already committed its sole row and MUST be ACKed
+            //    rather than rejected (which would make the client replay and duplicate it).
+            execute("CREATE TABLE tab_ro (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final AtomicInteger readOnlyCalls = new AtomicInteger();
+            try (CairoEngine hookEngine = new CairoEngine(new DefaultTestCairoConfiguration(root)) {
+                @Override
+                public boolean isReadOnlyMode() {
+                    // Frame 0 at cap=1 calls isReadOnlyMode() in:
+                    //   1: prepareMessage(), 2: joinCommitBatch(), 3: processPreparedMessage(),
+                    //   4 & 5: TableUpdateDetails.commit(true) inside QwpWalAppender.
+                    // Flip to read-only starting at call 6 (the next frame's prepareMessage, or any
+                    // spurious check in state.commit()).
+                    return readOnlyCalls.incrementAndGet() >= 6;
+                }
+            }) {
+                HttpFullFatServerConfiguration capOneConfig = managedHttpConfig(MANAGED_BUFFER_SIZE, 1);
+                QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(hookEngine, capOneConfig);
+                byte[] frame0 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_ro", 11L, 1_000_000L));
+                byte[] frame1 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_ro", 22L, 2_000_000L));
+                byte[] wire = concat(frame0, frame1);
+                PhasedNetworkFacade nf = new PhasedNetworkFacade(wire);
+                long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                RecordingRawSocket rawSocket = new RecordingRawSocket(sendBuf, SEND_BUFFER_SIZE);
+                try (QwpIngressWireHarness.TestableContext context = new QwpIngressWireHarness.TestableContext(
+                        capOneConfig, nf, rawSocket, recvBuf, RECV_BUFFER_SIZE
+                )) {
+                    QwpIngressProcessorState state = new QwpIngressProcessorState(
+                            RECV_BUFFER_SIZE,
+                            capOneConfig.getSendBufferSize(),
+                            hookEngine,
+                            capOneConfig.getLineHttpProcessorConfiguration()
+                    );
+                    state.of(-1, AllowAllSecurityContext.INSTANCE);
+                    getLV().set(context, state);
+                    try {
+                        drive(processor, context, nf, wire.length);
+                    } catch (ServerDisconnectException ignore) {
+                        // frame 1 triggers role-change close
+                    }
+                    drainWalQueue(hookEngine);
+                    Assert.assertEquals("frame 0 auto-committed before demote must be acked", 0L, maxCumulativeOkAck(rawSocket.sentFrames));
+                    Assert.assertFalse("frame 0 must not be NACKed", hasErrorResponseForSeq(rawSocket.sentFrames, 0));
+                    Assert.assertTrue("frame 0 ack must carry its committed seqTxn", okAckSeqTxn(rawSocket.sentFrames, 0, "tab_ro") >= 1L);
+                } finally {
+                    Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                    Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+            assertQuery("SELECT v FROM tab_ro").noLeakCheck().expectSize().returns("v\n11\n");
+
+            // 2. Managed execution gate closes right after QwpWalAppender's cap=1 auto-commit,
+            //    before state.commit(): frame 0 already committed its row and MUST still succeed
+            //    and report its seqTxn; frame 1 MUST be refused.
+            execute("CREATE TABLE tab_mg (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final AtomicBoolean admitted = new AtomicBoolean(true);
+            final AtomicInteger closeCount = new AtomicInteger();
+            HttpFullFatServerConfiguration capOneConfig = managedHttpConfig(MANAGED_BUFFER_SIZE, 1);
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(
+                    RECV_BUFFER_SIZE,
+                    capOneConfig.getSendBufferSize(),
+                    engine,
+                    capOneConfig.getLineHttpProcessorConfiguration()
+            )) {
+                state.of(-1, AllowAllSecurityContext.INSTANCE);
+                state.setDurableAckEnabled(true);
+                state.setDurableAckTiers(DurabilityTier.REPLICATED | DurabilityTier.LEGACY_TRUE);
+                state.setManagedSession(new StubManagedSession(SAMPLE_BINDING_B64, admitted::get, closeCount, null));
+
+                feedMessage(state, oneRowMessage("tab_mg", 33L, 1_000_000L));
+                state.prepareMessage();
+                state.processPreparedMessage();
+                Assert.assertTrue(state.isOk());
+
+                // Revoke gate AFTER QwpWalAppender already committed the single row at cap=1.
+                admitted.set(false);
+                state.commit();
+                Assert.assertTrue("commit after cap=1 auto-commit must stay ok", state.isOk());
+                Assert.assertFalse("commit after cap=1 auto-commit must not flag role-change close", state.isRoleChangeClosePending());
+                state.clear();
+
+                // Next message MUST be refused immediately.
+                feedMessage(state, oneRowMessage("tab_mg", 44L, 2_000_000L));
+                state.prepareMessage();
+                Assert.assertFalse("subsequent frame after revocation must fail", state.isOk());
+                Assert.assertTrue("subsequent frame after revocation must trigger role-change close", state.isRoleChangeClosePending());
+                Assert.assertEquals(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, state.getStatus());
+            }
+            Assert.assertEquals(1, closeCount.get());
+            drainWalQueue();
+            assertQuery("SELECT v FROM tab_mg").noLeakCheck().expectSize().returns("v\n33\n");
+        });
+    }
 
     @Test
     public void testHttpHeaderParserDetectsDuplicateHeadersAndResetsOnClear() throws Exception {
@@ -178,8 +286,82 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testManagedSessionRevokedBeforeMaxUncommittedRowsCommitRefusesWrite() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_cap (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final AtomicInteger admitCalls = new AtomicInteger();
+            final AtomicInteger closeCount = new AtomicInteger();
+            HttpFullFatServerConfiguration capOneConfig = managedHttpConfig(MANAGED_BUFFER_SIZE, 1);
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(
+                    RECV_BUFFER_SIZE,
+                    capOneConfig.getSendBufferSize(),
+                    engine,
+                    capOneConfig.getLineHttpProcessorConfiguration()
+            )) {
+                state.of(-1, AllowAllSecurityContext.INSTANCE);
+                // Calls 1 (prepareMessage) and 2 (processPreparedMessage) pass; call 3 inside
+                // TableUpdateDetails.commit(true) (triggered by QwpWalAppender at cap=1) revokes.
+                state.setManagedSession(new StubManagedSession(
+                        SAMPLE_BINDING_B64,
+                        () -> admitCalls.incrementAndGet() <= 2,
+                        closeCount,
+                        null
+                ));
+
+                feedMessage(state, oneRowMessage("tab_cap", 99L, 1_000_000L));
+                state.prepareMessage();
+                Assert.assertTrue(state.isOk());
+                state.processPreparedMessage();
+                Assert.assertFalse("revocation before cap=1 threshold commit must fail", state.isOk());
+                Assert.assertTrue("revocation before cap=1 threshold commit must flag role-change close", state.isRoleChangeClosePending());
+                Assert.assertEquals(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, state.getStatus());
+                state.clear();
+            }
+            Assert.assertEquals(1, closeCount.get());
+            drainWalQueue();
+            assertQuery("SELECT v FROM tab_cap").noLeakCheck().expectSize().returns("v\n");
+        });
+    }
+
+    @Test
+    public void testManagedSessionRevokedBetweenCommitBatchAppendAndCommitRefusesBatch() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_batch (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final AtomicBoolean admitted = new AtomicBoolean(true);
+            final AtomicInteger closeCount = new AtomicInteger();
+            HttpFullFatServerConfiguration httpConfig = managedHttpConfig(MANAGED_BUFFER_SIZE);
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(
+                    RECV_BUFFER_SIZE,
+                    httpConfig.getSendBufferSize(),
+                    engine,
+                    httpConfig.getLineHttpProcessorConfiguration()
+            )) {
+                state.of(-1, AllowAllSecurityContext.INSTANCE);
+                state.setManagedSession(new StubManagedSession(SAMPLE_BINDING_B64, admitted::get, closeCount, null));
+
+                feedMessage(state, oneRowMessage("tab_batch", 55L, 1_000_000L));
+                state.prepareMessage();
+                Assert.assertTrue(state.joinCommitBatch(0));
+                state.clearMessageState();
+
+                // Revoke before commitBatch(): throwIfReadOnlyUnderFence() must refuse the batch.
+                admitted.set(false);
+                Assert.assertFalse("commitBatch must fail when managed gate is revoked", state.commitBatch());
+                Assert.assertTrue("revoked commitBatch must flag role-change close", state.isRoleChangeClosePending());
+                Assert.assertEquals(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, state.getStatus());
+                state.abandonCommitBatch();
+                state.clear();
+            }
+            Assert.assertEquals(1, closeCount.get());
+            drainWalQueue();
+            assertQuery("SELECT v FROM tab_batch").noLeakCheck().expectSize().returns("v\n");
+        });
+    }
+
+    @Test
     public void testManagedUpgradeAcceptedEchoesHeadersEnforcesLiveAdmissionAndClosesSession() throws Exception {
         assertMemoryLeak(() -> {
+            execute("CREATE TABLE mtab (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             DurableAckRegistry prevRegistry = engine.getDurableAckRegistry();
             QwpManagedUpgradeValidator prevValidator = engine.getQwpManagedUpgradeValidator();
             AtomicBoolean admitted = new AtomicBoolean(true);
@@ -187,7 +369,7 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
             try {
                 engine.setDurableAckRegistry(new ReplicatedDurableAckRegistry());
                 engine.setQwpManagedUpgradeValidator((headers, securityContext) ->
-                        new StubManagedSession(SAMPLE_BINDING_B64, admitted, closeCount, null));
+                        new StubManagedSession(SAMPLE_BINDING_B64, admitted::get, closeCount, null));
 
                 HttpFullFatServerConfiguration httpConfig = managedHttpConfig(MANAGED_BUFFER_SIZE);
                 QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
@@ -210,16 +392,36 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
 
                     QwpIngressProcessorState state = lv.get(context);
                     Assert.assertNotNull(state);
+
+                    // 1. Admitted managed session commits a real QWP frame.
+                    feedMessage(state, oneRowMessage("mtab", 10L, 1_000_000L));
+                    state.prepareMessage();
+                    state.processPreparedMessage();
                     state.commit();
                     Assert.assertTrue("admitted managed session must allow writes", state.isOk());
                     Assert.assertFalse(state.isRoleChangeClosePending());
+                    state.clear();
 
-                    // Revoke execution gate token mid-connection: writes MUST immediately stop.
+                    // 2. Revoke execution gate token between append and commit: TableUpdateDetails.commit()
+                    //    must refuse under the role-switch fence and roll back uncommitted rows.
+                    feedMessage(state, oneRowMessage("mtab", 20L, 2_000_000L));
+                    state.prepareMessage();
+                    state.processPreparedMessage();
+                    Assert.assertTrue(state.isOk());
                     admitted.set(false);
                     state.commit();
-                    Assert.assertFalse("revoked managed session must disallow writes", state.isOk());
+                    Assert.assertFalse("revoked managed session must refuse uncommitted rows at commit", state.isOk());
                     Assert.assertTrue("revoked managed session must trigger role-change close", state.isRoleChangeClosePending());
                     Assert.assertEquals(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, state.getStatus());
+                    state.clear();
+
+                    // 3. Subsequent frame while revoked is rejected immediately at prepareMessage().
+                    feedMessage(state, oneRowMessage("mtab", 30L, 3_000_000L));
+                    state.prepareMessage();
+                    Assert.assertFalse("revoked managed session must reject subsequent frames", state.isOk());
+                    Assert.assertTrue(state.isRoleChangeClosePending());
+                    Assert.assertEquals(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, state.getStatus());
+                    state.clear();
 
                     processor.onConnectionClosed(context);
                     Assert.assertEquals("managed session must be closed on disconnect", 1, closeCount.get());
@@ -230,6 +432,8 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
                 engine.setQwpManagedUpgradeValidator(prevValidator);
                 engine.setDurableAckRegistry(prevRegistry);
             }
+            drainWalQueue();
+            assertQuery("SELECT v FROM mtab").noLeakCheck().expectSize().returns("v\n10\n");
         });
     }
 
@@ -382,14 +586,31 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
         });
     }
 
-    @SuppressWarnings("unchecked")
-    private static LocalValue<QwpIngressProcessorState> getLV() throws Exception {
-        Field lvField = QwpIngressUpgradeProcessor.class.getDeclaredField("LV");
-        lvField.setAccessible(true);
-        return (LocalValue<QwpIngressProcessorState>) lvField.get(null);
+    private static void feedMessage(QwpIngressProcessorState state, byte[] message) {
+        long ptr = Unsafe.malloc(message.length, MemoryTag.NATIVE_DEFAULT);
+        try {
+            for (int i = 0; i < message.length; i++) {
+                Unsafe.putByte(ptr + i, message[i]);
+            }
+            state.addData(ptr, ptr + message.length);
+        } finally {
+            Unsafe.free(ptr, message.length, MemoryTag.NATIVE_DEFAULT);
+        }
     }
 
     private static HttpFullFatServerConfiguration managedHttpConfig(int requestHeaderBufferSize) {
+        return managedHttpConfig(requestHeaderBufferSize, -1);
+    }
+
+    private static HttpFullFatServerConfiguration managedHttpConfig(int requestHeaderBufferSize, long maxUncommittedRows) {
+        final LineHttpProcessorConfiguration lineCfg = maxUncommittedRows > 0
+                ? new DefaultLineHttpProcessorConfiguration(configuration) {
+                    @Override
+                    public long getQwpMaxUncommittedRows() {
+                        return maxUncommittedRows;
+                    }
+                }
+                : null;
         return new DefaultHttpServerConfiguration(configuration) {
             private final HttpContextConfiguration ctxCfg = new DefaultHttpContextConfiguration() {
                 @Override
@@ -401,6 +622,11 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
             @Override
             public HttpContextConfiguration getHttpContextConfiguration() {
                 return ctxCfg;
+            }
+
+            @Override
+            public LineHttpProcessorConfiguration getLineHttpProcessorConfiguration() {
+                return lineCfg != null ? lineCfg : super.getLineHttpProcessorConfiguration();
             }
         };
     }
@@ -673,7 +899,7 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
     }
 
     private static final class StubManagedSession implements QwpManagedUpgradeValidator.ManagedQwpSession {
-        private final AtomicBoolean admitted;
+        private final BooleanSupplier admitted;
         private final String bindingHeader;
         private final AtomicInteger closeCount;
         private final @Nullable AtomicLong watermarkOverride;
@@ -681,6 +907,15 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
         private StubManagedSession(
                 String bindingHeader,
                 AtomicBoolean admitted,
+                AtomicInteger closeCount,
+                @Nullable AtomicLong watermarkOverride
+        ) {
+            this(bindingHeader, admitted::get, closeCount, watermarkOverride);
+        }
+
+        private StubManagedSession(
+                String bindingHeader,
+                BooleanSupplier admitted,
                 AtomicInteger closeCount,
                 @Nullable AtomicLong watermarkOverride
         ) {
@@ -712,7 +947,7 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
 
         @Override
         public boolean isWriteAdmitted() {
-            return admitted.get();
+            return admitted.getAsBoolean();
         }
     }
 
@@ -739,6 +974,11 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
         @Override
         public HttpRequestHeader getRequestHeader() {
             return requestHeader;
+        }
+
+        @Override
+        public SecurityContext getSecurityContext() {
+            return AllowAllSecurityContext.INSTANCE;
         }
 
         @Override

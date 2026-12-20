@@ -68,6 +68,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryTask;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -122,6 +123,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // lookup: null or an entry of the map. onEntryRemoved(), reset() and the
     // distressed clear() forget it.
     private WalTableUpdateDetails lastCachedTud;
+    private @Nullable QwpManagedUpgradeValidator.ManagedQwpSession managedSession;
     private Path path;
     // Number of releasedTables entries in state TABLE_RELEASED.
     private int releasedTableCount;
@@ -738,6 +740,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     false,
                     maxUncommittedRows
             );
+            tud.setManagedSession(managedSession);
             tableUpdateDetails.putAt(key, tableNameCopy, tud);
             cachedTableCount = tableUpdateDetails.size();
             return tud;
@@ -831,6 +834,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
 
     public void setDistressed() {
         this.isDistressed = true;
+    }
+
+    public void setManagedSession(@Nullable QwpManagedUpgradeValidator.ManagedQwpSession managedSession) {
+        this.managedSession = managedSession;
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            tableUpdateDetails.valueQuick(i).setManagedSession(managedSession);
+        }
     }
 
     /**
