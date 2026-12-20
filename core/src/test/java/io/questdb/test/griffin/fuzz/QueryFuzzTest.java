@@ -1936,7 +1936,10 @@ public class QueryFuzzTest extends AbstractCairoTest {
         // the positional $1, which the runner leaves undefined at compile, as a PostgreSQL Parse
         // without parameter types does, and binds after it. The runner compares the bind form with
         // the parallel hash join on and off: $1's type and the columns' types, as the SELECT list's
-        // INT key makes them, and the rows in order, for a LIMIT and a negative LIMIT.
+        // INT key makes them, and the rows in order, for a LIMIT and a negative LIMIT. A LIMIT of a
+        // bind variable directly over the join may be negative, which keeps the serial join that
+        // reads the last rows, so the LIMIT applies to a UNION ALL of the join with itself, whose
+        // joins run the operator.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t0 AS (SELECT (x % 4)::INT k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(64)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE t1 AS (SELECT (x % 4)::INT k, x * 10 w FROM long_sequence(4))");
@@ -1945,11 +1948,12 @@ public class QueryFuzzTest extends AbstractCairoTest {
             try {
                 final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, true, false, null, false, new ObjList<>(), null);
                 for (String sign : new String[]{"", "-"}) {
-                    final String bindSql = "SELECT l.v AS c0, l.k + $1 AS c1 FROM t0 l JOIN t1 r ON l.k = r.k LIMIT " + sign + "$1";
-                    // The bind form runs the parallel hash join.
+                    final String join = "SELECT l.v AS c0, l.k + $1 AS c1 FROM t0 l JOIN t1 r ON l.k = r.k";
+                    final String bindSql = join + " UNION ALL " + join + " LIMIT " + sign + "$1";
+                    // The bind form runs the parallel hash join in both branches.
                     bindVariableService.clear();
                     try (RecordCursorFactory factory = select(bindSql)) {
-                        Assert.assertNotNull(bindSql, ParallelHashJoinTestUtils.find(factory));
+                        Assert.assertEquals(bindSql, 2, ParallelHashJoinTestUtils.findAll(factory, sqlExecutionContext).size());
                     } finally {
                         bindVariableService.clear();
                     }

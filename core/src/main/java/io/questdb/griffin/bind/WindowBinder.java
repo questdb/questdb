@@ -694,7 +694,8 @@ final class WindowBinder implements Mutable {
 
     /**
      * Gives the columns under a window unique names: the window factory's metadata cannot hold the
-     * duplicate names a join's qualified columns may carry.
+     * duplicate names a join's qualified columns may carry. The windows took their names before, from
+     * the names the input had then, so the input's new names avoid them.
      */
     private void renameQualifiedWindowInput(ProjectPlan project) {
         final BindScope scope = ctx.scope();
@@ -702,6 +703,13 @@ final class WindowBinder implements Mutable {
             return;
         }
         scope.resetAliases();
+        final ObjList<CharSequence> windowNames = scope.window().names;
+        for (int i = 0, n = windowNames.size(); i < n; i++) {
+            final CharSequence windowName = windowNames.getQuick(i);
+            if (windowName != null) {
+                scope.aliases.add(windowName);
+            }
+        }
         final OutputSchema output = project.getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             final CharSequence name = SqlUtil.createColumnAlias(ctx.characterStore, output.getColumnName(i), -1,
