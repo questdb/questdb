@@ -51,11 +51,13 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursor;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.vm.api.MemoryMA;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.cairo.wal.MetadataService;
 import io.questdb.cairo.wal.TableWriterPressureControl;
 import io.questdb.cairo.wal.WalTxnDetails;
 import io.questdb.cairo.wal.WalUtils;
@@ -1551,6 +1553,37 @@ public class TableWriterTest extends AbstractCairoTest {
         int N = 10000;
         create(FF, PartitionBy.DAY, N);
         testO3RecordsNewerThanOlder(N, configuration);
+    }
+
+    @Test
+    public void testApplyRollsBackSeqTxnOnNonCairoThrowable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_apply_rollback (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_apply_rollback VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("t_apply_rollback");
+            try (TableWriter writer = getWriter(token)) {
+                final long committedSeqTxn = writer.getSeqTxn();
+                Assert.assertEquals(1L, committedSeqTxn);
+                final AlterOperation failingOp = new AlterOperation() {
+                    @Override
+                    public long apply(MetadataService svc, boolean contextAllowsAnyStructureChanges) {
+                        throw TableReferenceOutOfDateException.ofPartitionFormatChange(token);
+                    }
+                };
+                try {
+                    writer.apply(failingOp, committedSeqTxn + 1);
+                    Assert.fail("expected TableReferenceOutOfDateException");
+                } catch (TableReferenceOutOfDateException expected) {
+                    // expected
+                }
+                Assert.assertEquals(
+                        "in-memory seqTxn must match on-disk committedSeqTxn after non-CairoException throw",
+                        committedSeqTxn,
+                        writer.getSeqTxn()
+                );
+            }
+        });
     }
 
     @Test

@@ -142,17 +142,27 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             final long rndSeed0 = rnd.getSeed0();
             final long rndSeed1 = rnd.getSeed1();
             final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(tableWriter.getTimestampType());
+            final boolean prevPartitionFormatChangeTolerated = sqlExecutionContext.isPartitionFormatChangeTolerated();
             long rowsUpdated;
-            while ((rowsUpdated = updateRows(sqlExecutionContext, op, tableToken)) < 0) {
-                for (int i = 0, n = parquetPartitionTimestamps.size(); i < n; i++) {
-                    final long partitionTimestamp = parquetPartitionTimestamps.getQuick(i);
-                    LOG.info().$("converting parquet partition back to native to update it [table=").$(tableToken)
-                            .$(", instance=").$(op.getCorrelationId())
-                            .$(", partition=").$ts(timestampDriver, partitionTimestamp)
-                            .I$();
-                    tableWriter.convertPartitionParquetToNativeForUpdate(partitionTimestamp);
+            try {
+                while ((rowsUpdated = updateRows(sqlExecutionContext, op, tableToken)) < 0) {
+                    for (int i = 0, n = parquetPartitionTimestamps.size(); i < n; i++) {
+                        final long partitionTimestamp = parquetPartitionTimestamps.getQuick(i);
+                        LOG.info().$("converting parquet partition back to native to update it [table=").$(tableToken)
+                                .$(", instance=").$(op.getCorrelationId())
+                                .$(", partition=").$ts(timestampDriver, partitionTimestamp)
+                                .I$();
+                        tableWriter.convertPartitionParquetToNativeForUpdate(partitionTimestamp);
+                    }
+                    // Converting the last remaining parquet partition changes the table's parquet
+                    // presence between passes; tolerate that format change on the retry pass so the
+                    // compiled cursor factory runs its row filter over the newly native partitions
+                    // without throwing TableReferenceOutOfDateException.
+                    sqlExecutionContext.setPartitionFormatChangeTolerated(true);
+                    rnd.reset(rndSeed0, rndSeed1);
                 }
-                rnd.reset(rndSeed0, rndSeed1);
+            } finally {
+                sqlExecutionContext.setPartitionFormatChangeTolerated(prevPartitionFormatChangeTolerated);
             }
             return rowsUpdated;
         } catch (TableReferenceOutOfDateException e) {

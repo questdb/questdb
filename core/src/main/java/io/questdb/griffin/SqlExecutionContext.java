@@ -719,6 +719,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     void setParquetRowGroupPruningEnabled(boolean parquetRowGroupPruningEnabled);
 
+    default void setPartitionFormatChangeTolerated(boolean isTolerated) {
+    }
+
     /**
      * Binds the protocol execution owner for nested QueryRegistry registrations on this context.
      */

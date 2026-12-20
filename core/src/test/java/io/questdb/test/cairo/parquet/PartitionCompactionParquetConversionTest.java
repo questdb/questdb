@@ -1494,6 +1494,46 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
         });
     }
 
+    /**
+     * An UPDATE with a row-group-prunable non-timestamp filter that converts the table's last remaining parquet
+     * partition back to native must complete its retry pass without tripping a partition-format out-of-date error,
+     * keeping disk seqTxn aligned with the WAL sequencer for both WAL and non-WAL licensed tables.
+     */
+    @Test
+    public void testUpdateWithRowGroupPrunableFilterConvertsLastParquetDayBack() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertTrue(sqlExecutionContext.isParquetRowGroupPruningEnabled());
+
+            // WAL table under default config: UPDATE sequenced before the licensed conversion lands,
+            // then compiled and applied by WAL apply while the sole partition is parquet.
+            final TableToken walToken = createLicensedActiveDay("up", true);
+            execute("UPDATE up SET late = -late WHERE s = 'k1'");
+            convertLicensedDay(walToken, DAY);
+            drainWalQueue();
+            execute("UPDATE up_oracle SET late = -late WHERE s = 'k1'");
+            assertUpdatedAfterConvertingBack(walToken);
+            try (TableReader reader = engine.getReader(walToken)) {
+                Assert.assertEquals(
+                        "on-disk seqTxn must match sequencer seqTxn",
+                        engine.getTableSequencerAPI().getTxnTracker(walToken).getSeqTxn(),
+                        reader.getTxFile().getSeqTxn()
+                );
+            }
+            execute("INSERT INTO up (i, late, d, s, ts) VALUES (999, 999, 9.5, 'k1', '2020-01-01T23:59:00.000000Z')");
+            drainWalQueue();
+            execute("INSERT INTO up_oracle (i, late, d, s, ts) VALUES (999, 999, 9.5, 'k1', '2020-01-01T23:59:00.000000Z')");
+            assertUpdatedAfterConvertingBack(walToken);
+
+            // Non-WAL table with a licensed parquet partition.
+            final TableToken nonWalToken = createLicensedActiveDay("upn", false);
+            convertLicensedDay(nonWalToken, DAY);
+            execute("UPDATE upn SET late = -late WHERE s = 'k1'");
+            execute("UPDATE upn_oracle SET late = -late WHERE s = 'k1'");
+            assertDayNative(nonWalToken, DAY);
+            assertMatchesOracle("upn");
+        });
+    }
+
     private static void assertConverted(String tableName) {
         assertConverted(tableName, 0);
     }

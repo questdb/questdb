@@ -1415,7 +1415,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             walApplySeqTxn = seqTxn;
             long txnBefore = getTxn();
             long rowsAffected = operation.apply(this, true);
-            if (txnBefore == getTxn()) {
+            if (txnBefore == getTxn() || txWriter.getCommittedSeqTxn() != seqTxn) {
                 // Commit to update seqTxn
                 commitTxWriter();
             }
@@ -1451,6 +1451,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         } catch (Throwable th) {
             try {
                 rollback(); // rollback seqTxn
+                // rollback() returns early when not in a transaction, leaving the in-memory seqTxn ahead
+                // of _txn on disk (for example after an intermediate commit or a pre-write throw).
+                setSeqTxn(txWriter.getCommittedSeqTxn());
             } catch (Throwable th2) {
                 LOG.critical().$("could not rollback, table is distressed [table=")
                         .$(tableToken).$(", error=").$(th2).I$();
