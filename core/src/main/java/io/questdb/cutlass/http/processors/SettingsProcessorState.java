@@ -33,16 +33,20 @@ import io.questdb.std.str.DirectUtf8Sink;
 import java.io.Closeable;
 
 class SettingsProcessorState implements Mutable, Closeable {
+    private final long maxContentSize;
     private final DirectUtf8Sink utf8Sink;
+    private long contentSize;
     private int statusCode = -1;
 
-    SettingsProcessorState(int size) {
+    SettingsProcessorState(int size, long maxContentSize) {
+        this.maxContentSize = maxContentSize;
         utf8Sink = new DirectUtf8Sink(size);
     }
 
     @Override
     public void clear() {
         statusCode = -1;
+        contentSize = 0;
         utf8Sink.clear();
     }
 
@@ -51,8 +55,25 @@ class SettingsProcessorState implements Mutable, Closeable {
         utf8Sink.close();
     }
 
+    long getContentSize() {
+        return contentSize;
+    }
+
     DirectUtf8Sink getUtf8Sink() {
         return utf8Sink;
+    }
+
+    boolean isContentTooLarge() {
+        return contentSize > maxContentSize;
+    }
+
+    // Buffers the request content as long as it fits within the limit, and from then on only
+    // counts it: a request too large to save cannot make the server buffer it whole.
+    void putContent(long lo, long hi) {
+        contentSize += hi - lo;
+        if (contentSize <= maxContentSize) {
+            utf8Sink.putNonAscii(lo, hi);
+        }
     }
 
     void send(HttpConnectionContext context) throws PeerIsSlowToReadException, PeerDisconnectedException {

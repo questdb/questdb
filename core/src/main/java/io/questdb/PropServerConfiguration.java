@@ -550,6 +550,8 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final long postingIndexerSpillBytesMax;
     private final int postingSealGenThreshold;
     private final int postingSealPurgeOutboxMax;
+    private final int preferencesMaxEntries;
+    private final int preferencesMaxSize;
     private final int preferencesStringPoolCapacity;
     private final String publicDirectory;
     private final PublicPassthroughConfiguration publicPassthroughConfiguration = new PropPublicPassthroughConfiguration();
@@ -2054,6 +2056,19 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.parquetExportBatchSize = getLong(properties, env, PropertyKey.CAIRO_PARQUET_EXPORT_BATCH_SIZE, 100_000);
             this.sqlMaxArrayElementCount = getInt(properties, env, PropertyKey.CAIRO_SQL_MAX_ARRAY_ELEMENT_COUNT, 10_000_000);
             this.preferencesStringPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_PREFERENCES_STRING_POOL_CAPACITY, 64);
+            this.preferencesMaxEntries = getInt(properties, env, PropertyKey.CAIRO_PREFERENCES_MAX_ENTRIES, 64);
+            if (preferencesMaxEntries < 0) {
+                throw new ServerConfigurationException(
+                        PropertyKey.CAIRO_PREFERENCES_MAX_ENTRIES.getPropertyPath() + " must not be negative"
+                );
+            }
+            this.preferencesMaxSize = getIntSize(properties, env, PropertyKey.CAIRO_PREFERENCES_MAX_SIZE, 64 * 1024);
+            if (preferencesMaxSize < 2) {
+                // 2 bytes hold the empty preferences, {}
+                throw new ServerConfigurationException(
+                        PropertyKey.CAIRO_PREFERENCES_MAX_SIZE.getPropertyPath() + " must be at least 2, the size of the empty preferences {}"
+                );
+            }
 
             this.writerDataIndexKeyAppendPageSize = Files.ceilPageSize(getLongSize(properties, env, PropertyKey.CAIRO_WRITER_DATA_INDEX_KEY_APPEND_PAGE_SIZE, 512 * 1024));
             this.writerDataIndexValueAppendPageSize = Files.ceilPageSize(getLongSize(properties, env, PropertyKey.CAIRO_WRITER_DATA_INDEX_VALUE_APPEND_PAGE_SIZE, 16 * Numbers.SIZE_1MB));
@@ -5788,6 +5803,16 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getPostingSealPurgeOutboxMax() {
             return postingSealPurgeOutboxMax;
+        }
+
+        @Override
+        public int getPreferencesMaxEntries() {
+            return preferencesMaxEntries;
+        }
+
+        @Override
+        public int getPreferencesMaxSize() {
+            return preferencesMaxSize;
         }
 
         @Override

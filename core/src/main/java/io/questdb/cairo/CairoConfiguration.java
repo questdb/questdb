@@ -985,6 +985,19 @@ public interface CairoConfiguration {
         return 8192;
     }
 
+    /**
+     * @return the largest number of entries the preferences store holds, such as the instance name
+     * and type that the web console saves through the /settings endpoint
+     */
+    int getPreferencesMaxEntries();
+
+    /**
+     * @return the largest size, in bytes, of the preferences as the compact UTF-8 JSON document
+     * {@code {"key":"value",...}} that the /settings endpoint receives and returns them in. The
+     * endpoint also rejects a request body larger than this.
+     */
+    int getPreferencesMaxSize();
+
     int getPreferencesStringPoolCapacity();
 
     int getQueryCacheEventQueueCapacity();

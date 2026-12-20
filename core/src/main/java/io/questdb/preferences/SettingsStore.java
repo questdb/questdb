@@ -1,5 +1,6 @@
 package io.questdb.preferences;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.file.AppendableBlock;
@@ -16,6 +17,7 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.TestOnly;
 
@@ -29,6 +31,8 @@ public class SettingsStore implements Closeable {
     private final BlockFileReader blockFileReader;
     private final BlockFileWriter blockFileWriter;
     private final CairoConfiguration configuration;
+    private final int maxEntries;
+    private final int maxSize;
     private final CharSequenceObjHashMap<CharSequence> parserMap;
     private final Path path = new Path();
     private final PreferencesMap preferencesMap;
@@ -39,6 +43,8 @@ public class SettingsStore implements Closeable {
 
     public SettingsStore(CairoConfiguration configuration) {
         this.configuration = configuration;
+        maxEntries = configuration.getPreferencesMaxEntries();
+        maxSize = configuration.getPreferencesMaxSize();
 
         preferencesMap = new PreferencesMap(configuration);
         parserMap = new CharSequenceObjHashMap<>();
@@ -128,6 +134,7 @@ public class SettingsStore implements Closeable {
                     .put(']');
         }
 
+        checkLimits(mode);
         switch (mode) {
             case OVERWRITE:
                 overwrite();
@@ -144,11 +151,46 @@ public class SettingsStore implements Closeable {
         }
     }
 
+    // Throws when the parsed preferences, saved in the mode, would make the preferences exceed
+    // the limits. It runs before the save changes anything, so that a rejected save leaves the
+    // preferences as they were.
+    private void checkLimits(Mode mode) {
+        final boolean isMerge = mode == Mode.MERGE;
+        int entryCount = isMerge ? preferencesMap.size() : 0;
+        long keyValueSize = isMerge ? preferencesMap.keyValueSize() : 0;
+        final ReadOnlyObjList<CharSequence> keys = parserMap.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final CharSequence key = keys.getQuick(i);
+            final CharSequence value = parserMap.get(key);
+            final CharSequence oldValue = isMerge ? preferencesMap.get(key) : null;
+            if (oldValue == null) {
+                entryCount++;
+                keyValueSize += (long) Utf8s.utf8Bytes(key) + Utf8s.utf8Bytes(value);
+            } else {
+                keyValueSize += (long) Utf8s.utf8Bytes(value) - Utf8s.utf8Bytes(oldValue);
+            }
+        }
+
+        if (entryCount > maxEntries) {
+            throw CairoException.nonCritical()
+                    .put("too many preferences [entries=").put(entryCount)
+                    .put(", maxEntries=").put(maxEntries)
+                    .put("] (raise ").put(PropertyKey.CAIRO_PREFERENCES_MAX_ENTRIES.getPropertyPath()).put(')');
+        }
+        final long size = PreferencesMap.documentSize(entryCount, keyValueSize);
+        if (size > maxSize) {
+            throw CairoException.nonCritical()
+                    .put("preferences are too large [size=").put(size)
+                    .put(", maxSize=").put(maxSize)
+                    .put("] (raise ").put(PropertyKey.CAIRO_PREFERENCES_MAX_SIZE.getPropertyPath()).put(')');
+        }
+    }
+
     private void load(LPSZ preferencesPath, PreferencesMap map) {
         map.clear();
         try (BlockFileReader reader = blockFileReader) {
             reader.of(preferencesPath);
-            version = map.readFromBlock(reader.getCursor());
+            version = map.readFromBlock(reader.getCursor(), maxEntries, maxSize);
         }
     }
 
