@@ -41,7 +41,8 @@ import java.util.Comparator;
 /**
  * An aligned per-worker function list that shares thread-safe owner functions and owns only the
  * marked worker-local clones. Callers use the list normally during execution and use the static
- * lifecycle helpers to avoid initializing, clearing, rewinding, or closing shared owner references.
+ * lifecycle helpers so that initializing, clearing, rewinding, cursor-close notification and closing
+ * never reach a shared owner reference.
  * <p>
  * Ownership follows positional bits, so the class rejects every inherited structural mutator that
  * would reorder or replace elements without updating the bits. Callers grow the list only through
@@ -208,6 +209,37 @@ public final class PerWorkerFunctionList<T extends Function> extends ObjList<T> 
     }
 
     /**
+     * Applies {@link #close(ObjList)} to each per-worker list in turn, nulling its slot first, and folds
+     * each failure into the one it returns.
+     */
+    public static Throwable closePerWorker(
+            @Nullable Throwable failure,
+            @Nullable ObjList<? extends ObjList<? extends Function>> perWorkerFunctions
+    ) {
+        if (perWorkerFunctions != null) {
+            for (int i = 0, n = perWorkerFunctions.size(); i < n; i++) {
+                final ObjList<? extends Function> functions = perWorkerFunctions.getQuick(i);
+                perWorkerFunctions.setQuick(i, null);
+                try {
+                    close(functions);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+        }
+        return failure;
+    }
+
+    /**
+     * Notifies every owned slot that the cursor has closed, the way
+     * {@link Function#cursorClosed(Throwable, ObjList)} notifies a plain list: best-effort, with
+     * each failure folded into the one it returns.
+     */
+    public static Throwable cursorClosed(@Nullable Throwable failure, @Nullable ObjList<? extends Function> functions) {
+        return cursorClosedBestEffort(failure, functions);
+    }
+
+    /**
      * Calls {@link Function#cursorClosed()} on the functions the list owns, adding failures to the
      * given chain the way {@link Function#cursorClosedBestEffort(Throwable, ObjList)} does. A
      * borrowed owner function gets the call from its owner list.
@@ -240,6 +272,16 @@ public final class PerWorkerFunctionList<T extends Function> extends ObjList<T> 
         return primary;
     }
 
+    /**
+     * Applies {@link #cursorClosed(Throwable, ObjList)} to each per-worker list in turn.
+     */
+    public static Throwable cursorClosedPerWorker(
+            @Nullable Throwable failure,
+            @Nullable ObjList<? extends ObjList<? extends Function>> perWorkerFunctions
+    ) {
+        return cursorClosedEachBestEffort(failure, perWorkerFunctions);
+    }
+
     public static void init(
             ObjList<? extends Function> functions,
             @Nullable ObjList<? extends Function> ownerFunctions,
@@ -261,6 +303,29 @@ public final class PerWorkerFunctionList<T extends Function> extends ObjList<T> 
                 }
             }
             Function.init(functions, symbolTableSource, executionContext, null);
+        }
+    }
+
+    /**
+     * Applies {@link #init(ObjList, ObjList, SymbolTableSource, SqlExecutionContext)} to each per-worker list in
+     * turn, with the execution context set to clone symbol tables, so that no two workers share one.
+     */
+    public static void initPerWorker(
+            @Nullable ObjList<? extends ObjList<? extends Function>> perWorkerFunctions,
+            @Nullable ObjList<? extends Function> ownerFunctions,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (perWorkerFunctions != null) {
+            final boolean current = executionContext.getCloneSymbolTables();
+            executionContext.setCloneSymbolTables(true);
+            try {
+                for (int i = 0, n = perWorkerFunctions.size(); i < n; i++) {
+                    init(perWorkerFunctions.getQuick(i), ownerFunctions, symbolTableSource, executionContext);
+                }
+            } finally {
+                executionContext.setCloneSymbolTables(current);
+            }
         }
     }
 

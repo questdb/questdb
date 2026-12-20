@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.table;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
@@ -44,6 +45,11 @@ public class WriterPoolFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "writer_pool()";
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
     }
 
     @Override

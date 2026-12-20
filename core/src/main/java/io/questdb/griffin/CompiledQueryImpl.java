@@ -47,6 +47,7 @@ import org.jetbrains.annotations.Nullable;
 public class CompiledQueryImpl implements CompiledQuery, Mutable {
     private final OperationDispatcher<AlterOperation> alterOperationDispatcher;
     private final DoneOperationFuture doneFuture = new DoneOperationFuture();
+    private final boolean isCompiledByLogicalPlanner;
     private final OperationDispatcher<UpdateOperation> updateOperationDispatcher;
     private AlterOperation alterOp;
     private boolean cacheable;
@@ -62,7 +63,12 @@ public class CompiledQueryImpl implements CompiledQuery, Mutable {
     private short type;
     private UpdateOperation updateOp;
 
-    public CompiledQueryImpl(CairoEngine engine) {
+    /**
+     * @param isCompiledByLogicalPlanner whether the compiler of the logical-plan planner owns this compiled query, see
+     *                                   {@link #isCompiledByLogicalPlanner()}
+     */
+    public CompiledQueryImpl(CairoEngine engine, boolean isCompiledByLogicalPlanner) {
+        this.isCompiledByLogicalPlanner = isCompiledByLogicalPlanner;
         updateOperationDispatcher = new OperationDispatcher<>(engine, "sync 'UPDATE' execution") {
             @Override
             protected long apply(UpdateOperation operation, TableWriterAPI writerAPI) {
@@ -205,6 +211,11 @@ public class CompiledQueryImpl implements CompiledQuery, Mutable {
     @Override
     public boolean isCacheable() {
         return cacheable;
+    }
+
+    @Override
+    public boolean isCompiledByLogicalPlanner() {
+        return isCompiledByLogicalPlanner;
     }
 
     public void ofAlter(AlterOperation alterOp) {

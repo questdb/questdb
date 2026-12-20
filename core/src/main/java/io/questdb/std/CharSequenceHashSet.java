@@ -32,7 +32,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.Arrays;
 
-public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements Sinkable {
+public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements Sinkable, Trimmable {
     private static final int MIN_INITIAL_CAPACITY = 16;
     private final ObjList<CharSequence> list;
     private boolean hasNull = false;
@@ -142,10 +142,12 @@ public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements 
 
     @Override
     public final void clear() {
-        free = capacity;
-        Arrays.fill(keys, null);
-        list.clear();
-        hasNull = false;
+        if (free != capacity) {
+            Arrays.fill(keys, null);
+            free = capacity;
+            list.clear();
+            hasNull = false;
+        }
     }
 
     @Override
@@ -168,15 +170,6 @@ public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements 
 
     public ObjList<CharSequence> getList() {
         return list;
-    }
-
-    public int getListIndexAt(int keyIndex) {
-        int index = -keyIndex - 1;
-        return list.indexOf(keys[index]);
-    }
-
-    public int getListIndexOf(@NotNull CharSequence cs) {
-        return getListIndexAt(keyIndex(cs));
     }
 
     @Override
@@ -217,6 +210,18 @@ public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements 
             return index;
         }
         return -1;
+    }
+
+    @Override
+    public void restoreInitialCapacity() {
+        restoreInitialKeys();
+        list.restoreInitialCapacity();
+        hasNull = false;
+    }
+
+    @Override
+    public int takePeakSize() {
+        return list.takePeakSize();
     }
 
     @Override

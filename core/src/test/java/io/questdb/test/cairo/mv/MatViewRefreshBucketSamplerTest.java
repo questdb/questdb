@@ -509,20 +509,20 @@ public class MatViewRefreshBucketSamplerTest extends AbstractCairoTest {
 
     @Test
     public void testRefreshBucketSamplerReuseAcrossMidnightDstShifts() throws Exception {
-        // Africa/Cairo moves its clocks back at local midnight, the day grid's own boundary, where the refresh's
-        // iterator folds the repeated hour into the bucket below: the floor of a boundary in the local day that
-        // follows the shift is the start of the day before. The boundary of the first refresh, 2023-10-26T22:00Z, is
-        // local 2023-10-27 00:00, the end of the repeated hour, and its floor is the start of local 2023-10-26,
-        // 2023-10-25T21:00Z; so is the floor of the boundary 2023-10-27T10:00Z. Local 2024-10-28 is a plain day, which
-        // starts at 2024-10-27T21:00Z; the boundary 2024-11-01T10:00Z, in the day that follows the 2024 shift, gets the
-        // start of local 2024-10-31, 2024-10-30T21:00Z. A sampler that kept the shifts of an earlier call would floor a
-        // later boundary on them.
+        // Africa/Cairo moves its clocks back at local midnight, the day grid's own boundary: the repeated hour is the
+        // last hour of the local day before the shift, and the local midnight that ends it occurs once. The day that
+        // follows the shift starts at that midnight, as timestamp_floor_utc buckets it, so the refresh's iterator
+        // joins no buckets there. The boundary of the first refresh, 2023-10-26T22:00Z, is local 2023-10-27 00:00,
+        // the end of the repeated hour, and is its own floor; so is the floor of the boundary 2023-10-27T10:00Z. Local
+        // 2024-10-28 is a plain day, which starts at 2024-10-27T21:00Z; the boundary 2024-11-01T10:00Z, in the day
+        // that follows the 2024 shift, gets the start of local 2024-11-01, 2024-10-31T22:00Z. A sampler that kept the
+        // shifts of an earlier call would floor a later boundary on them.
         assertMemoryLeak(() -> assertBucketSamplerReusedAcrossYears(
                 "SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Africa/Cairo'",
-                new RefreshPass("2023-10-27T22:00:00", "2023-10-27T22:30:00", "2023-10-25T21:00:00"),
-                new RefreshPass("2023-10-28T10:00:00", "2023-10-28T10:30:00", "2023-10-25T21:00:00"),
+                new RefreshPass("2023-10-27T22:00:00", "2023-10-27T22:30:00", "2023-10-26T22:00:00"),
+                new RefreshPass("2023-10-28T10:00:00", "2023-10-28T10:30:00", "2023-10-26T22:00:00"),
                 new RefreshPass("2024-10-29T10:00:00", "2024-10-29T10:30:00", "2024-10-27T21:00:00"),
-                new RefreshPass("2024-11-02T10:00:00", "2024-11-02T10:30:00", "2024-10-30T21:00:00")
+                new RefreshPass("2024-11-02T10:00:00", "2024-11-02T10:30:00", "2024-10-31T22:00:00")
         ));
     }
 
@@ -662,6 +662,32 @@ public class MatViewRefreshBucketSamplerTest extends AbstractCairoTest {
                 "2024-09-10T22:00:00",
                 new RefreshPass("2024-09-13T15:00:00", "2024-09-13T15:30:00", "2024-09-10T22:00:00"),
                 new RefreshPass("2024-09-14T12:00:00", "2024-09-14T12:30:00", "2024-09-11T22:00:00")
+        ));
+    }
+
+    @Test
+    public void testRefreshBuildsOneBucketSamplerPerDefinitionFixedZoneWeek() throws Exception {
+        // The local weeks of '+02:00' start on Monday at 22:00Z the day before: 2024-09-11T12:00 lies in the week that
+        // starts at 2024-09-08T22:00Z, and 2024-09-16T12:00 in the week that starts at 2024-09-15T22:00Z.
+        assertMemoryLeak(() -> assertOneBucketSamplerPerDefinition(
+                "SAMPLE BY 1w ALIGN TO CALENDAR TIME ZONE '+02:00'",
+                BASE_ROWS,
+                "48 HOURS",
+                "2024-09-08T22:00:00",
+                new RefreshPass("2024-09-18T12:00:00", "2024-09-18T12:30:00", "2024-09-15T22:00:00")
+        ));
+    }
+
+    @Test
+    public void testRefreshBuildsOneBucketSamplerPerDefinitionFixedZoneWeekWithOffset() throws Exception {
+        // An offset anchors the local weeks at the epoch's Thursday shifted by it: with '+02:00' WITH OFFSET '02:00'
+        // they start on Thursday at 00:00Z, on 2024-09-05 for 2024-09-11T12:00 and on 2024-09-12 for 2024-09-16T12:00.
+        assertMemoryLeak(() -> assertOneBucketSamplerPerDefinition(
+                "SAMPLE BY 1w ALIGN TO CALENDAR TIME ZONE '+02:00' WITH OFFSET '02:00'",
+                BASE_ROWS,
+                "48 HOURS",
+                "2024-09-05T00:00:00",
+                new RefreshPass("2024-09-18T12:00:00", "2024-09-18T12:30:00", "2024-09-12T00:00:00")
         ));
     }
 

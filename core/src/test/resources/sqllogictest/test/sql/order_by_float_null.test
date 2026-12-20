@@ -1,0 +1,67 @@
+# NULL sorts lowest in ORDER BY on DOUBLE, FLOAT and INT columns: first ascending, last descending,
+# and the rows with NULL tie, so the id column breaks the ties. QuestDB differs from the others on purpose:
+# - PostgreSQL puts NULL last ascending and first descending.
+# - DuckDB puts NULL last in both directions.
+
+statement ok
+DROP TABLE IF EXISTS t
+
+statement ok
+CREATE TABLE t (id INT, d DOUBLE, f FLOAT, i INT)
+
+statement ok
+INSERT INTO t VALUES (1, 2.5, 2.5, 2), (2, NULL, NULL, NULL), (3, -1.0, -1.0, -1), (4, NULL, NULL, NULL), (5, 0.0, 0.0, 0)
+
+query I
+SELECT id FROM t ORDER BY d, id
+----
+2
+4
+3
+5
+1
+
+query I
+SELECT id FROM t ORDER BY d DESC, id
+----
+1
+5
+3
+2
+4
+
+query I
+SELECT id FROM t ORDER BY f, id
+----
+2
+4
+3
+5
+1
+
+query I
+SELECT id FROM t ORDER BY f DESC, id
+----
+1
+5
+3
+2
+4
+
+query I
+SELECT id FROM t ORDER BY i, id
+----
+2
+4
+3
+5
+1
+
+query I
+SELECT id FROM t ORDER BY i DESC, id
+----
+1
+5
+3
+2
+4

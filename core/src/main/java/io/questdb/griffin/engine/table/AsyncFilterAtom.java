@@ -32,12 +32,15 @@ import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.async.PageFrameReduceTask;
+import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.PerWorkerLockOwner;
 import io.questdb.griffin.engine.PerWorkerLocks;
+import io.questdb.jit.CompiledFilter;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -51,91 +54,111 @@ import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.atomic.LongAdder;
 
-public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Plannable {
+/**
+ * The {@link AsyncFilter} of a parallel filter, with the per-worker locks that hand its clones out, and the columns a
+ * task decodes, or pre-touches, after filtering a frame.
+ */
+public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWorkerLockOwner, Plannable {
     public static final LongAdder PRE_TOUCH_BLACK_HOLE = new LongAdder();
     private final IntList columnTypes;
-    private final Function filter;
-    private final IntHashSet filterUsedColumnIndexes;
-    // Shared by the owner, every reducing worker and every work-stealing thread: a thread-safe
-    // filter hands out no slots, so there is no per-thread identity to key stats on. Concurrent
-    // updates are safe, see SelectivityStats.
-    private final SelectivityStats ownerSelectivityStats = new SelectivityStats();
-    private final ObjList<Function> perWorkerFilters;
     private final PerWorkerLocks perWorkerLocks;
-    private final ObjList<SelectivityStats> perWorkerSelectivityStats;
     private final boolean preTouchEnabled;
     private final double preTouchThreshold;
-    // True from init() until clear() releases what the filters' init() built
-    private boolean isFilterInitialized;
+    private AsyncFilterFanOut fanOut;
     private IntHashSet lateMatSkipColumnIndexes;
     // Per-query native memory tracker captured from SqlExecutionContext on init.
     // Null when no per-query limit applies. Workers and operator code feed it to
     // tracker-aware Unsafe overloads to charge allocations to the active workload.
     private MemoryTracker memoryTracker;
 
+    /**
+     * Takes the filter resources, which {@link #close()} frees, also when it throws. A thread-safe filter has no
+     * clones and hands out no worker slots.
+     */
     public AsyncFilterAtom(
             @NotNull CairoConfiguration configuration,
+            @Nullable CompiledFilter compiledFilter,
+            @Nullable MemoryCARW bindVarMemory,
+            @Nullable ObjList<Function> bindVarFunctions,
             @NotNull Function filter,
             @NotNull IntHashSet filterUsedColumnIndexes,
             @Nullable ObjList<Function> perWorkerFilters,
+            @Nullable Function residualFilter,
+            @Nullable ObjList<Function> perWorkerResidualFilters,
             @NotNull IntList columnTypes,
             boolean preTouchEnabled
     ) {
-        this.filter = filter;
-        this.filterUsedColumnIndexes = filterUsedColumnIndexes;
-        this.perWorkerFilters = perWorkerFilters;
-        if (perWorkerFilters != null) {
-            final int slotCount = perWorkerFilters.size();
-            perWorkerLocks = new PerWorkerLocks(configuration, slotCount);
-            perWorkerSelectivityStats = new ObjList<>(slotCount);
-            for (int i = 0; i < slotCount; i++) {
-                perWorkerSelectivityStats.extendAndSet(i, new SelectivityStats());
-            }
-        } else {
-            perWorkerLocks = null;
-            perWorkerSelectivityStats = null;
+        super(
+                compiledFilter,
+                bindVarMemory,
+                bindVarFunctions,
+                filter,
+                filterUsedColumnIndexes,
+                perWorkerFilters,
+                residualFilter,
+                perWorkerResidualFilters,
+                perWorkerFilters != null ? perWorkerFilters.size() : 0
+        );
+        // the residual filter reads a subset of the conjuncts of the filter, so it is thread-safe when the filter is
+        assert perWorkerResidualFilters == null || perWorkerFilters != null;
+        try {
+            perWorkerLocks = perWorkerFilters != null
+                    ? new PerWorkerLocks(configuration, perWorkerFilters.size())
+                    : null;
+            this.columnTypes = columnTypes;
+            this.preTouchEnabled = preTouchEnabled;
+            this.preTouchThreshold = configuration.getSqlParallelFilterPreTouchThreshold();
+        } catch (Throwable th) {
+            close(th);
+            throw th;
         }
-        this.columnTypes = columnTypes;
-        this.preTouchEnabled = preTouchEnabled;
-        this.preTouchThreshold = configuration.getSqlParallelFilterPreTouchThreshold();
     }
 
     @Override
     public void clear() {
-        ownerSelectivityStats.clear();
-        Misc.clearObjList(perWorkerSelectivityStats);
+        final Throwable failure = cursorClosed(null);
         memoryTracker = null;
         lateMatSkipColumnIndexes = null;
-        if (isFilterInitialized) {
-            isFilterInitialized = false;
-            // The page frame sequence clears the atom only once no task runs, so no worker still
-            // reads a filter copy here.
-            Throwable cleanupFailure = Function.cursorClosedBestEffort(null, filter);
-            cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, perWorkerFilters);
-            CairoException.rethrowCleanupFailure(cleanupFailure);
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    @Override
+    public Throwable close(@Nullable Throwable cleanupFailure) {
+        return super.close(Misc.freeBestEffort(cleanupFailure, fanOut));
+    }
+
+    /**
+     * Counts the rows above the scan for the rows of the frame that the filter kept, where the read counts them, see
+     * {@link AsyncFilterFanOut#countRows}.
+     */
+    public void countFanOut(
+            int workerId,
+            boolean owner,
+            PageFrameMemoryRecord record,
+            PageFrameReduceTask task,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        if (fanOut != null) {
+            fanOut.countRows(workerId, owner, record, task, circuitBreaker);
         }
     }
 
     @Override
-    public void close() {
-        final Throwable cleanupFailure = Misc.freeObjListBestEffort(null, perWorkerFilters);
-        CairoException.rethrowCleanupFailure(cleanupFailure);
+    public Throwable cursorClosed(@Nullable Throwable cleanupFailure) {
+        cleanupFailure = super.cursorClosed(cleanupFailure);
+        return fanOut != null ? fanOut.clear(cleanupFailure) : cleanupFailure;
     }
 
-    public Function getFilter(int filterId) {
-        if (filterId == -1 || perWorkerFilters == null) {
-            return filter;
-        }
-        return perWorkerFilters.getQuick(filterId);
-    }
-
-    public @Nullable IntHashSet getFilterUsedColumnIndexes() {
-        return filterUsedColumnIndexes;
+    /**
+     * The counter of the rows above the scan, null when the filter counts its own rows alone.
+     */
+    public @Nullable AsyncFilterFanOut getFanOut() {
+        return fanOut;
     }
 
     public @Nullable IntHashSet getLateMaterializationSkipColumnIndexes() {
         final IntHashSet skipSet = lateMatSkipColumnIndexes;
-        return skipSet != null ? skipSet : filterUsedColumnIndexes;
+        return skipSet != null ? skipSet : getFilterUsedColumnIndexes();
     }
 
     public MemoryTracker getMemoryTracker() {
@@ -148,27 +171,16 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
         return perWorkerLocks;
     }
 
-    public SelectivityStats getSelectivityStats(int slotId) {
-        if (slotId == -1 || perWorkerSelectivityStats == null) {
-            return ownerSelectivityStats;
-        }
-        return perWorkerSelectivityStats.getQuick(slotId);
-    }
-
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         memoryTracker = executionContext.getMemoryTracker();
-        // set before the calls, so the next clear() also releases the filters that a failed init()
-        // left initialized
-        isFilterInitialized = true;
-        filter.init(symbolTableSource, executionContext);
-        if (perWorkerFilters != null) {
-            final boolean current = executionContext.getCloneSymbolTables();
-            executionContext.setCloneSymbolTables(true);
+        initFilters(symbolTableSource, executionContext);
+        if (fanOut != null) {
             try {
-                Function.init(perWorkerFilters, symbolTableSource, executionContext, filter);
-            } finally {
-                executionContext.setCloneSymbolTables(current);
+                fanOut.init(symbolTableSource, executionContext);
+            } catch (Throwable th) {
+                cursorClosed(th);
+                throw th;
             }
         }
     }
@@ -291,11 +303,20 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
     }
 
     /**
+     * Takes the counter of the rows above the scan, which {@link #close()} frees.
+     */
+    public void setFanOut(@Nullable AsyncFilterFanOut fanOut) {
+        assert this.fanOut == null;
+        this.fanOut = fanOut;
+    }
+
+    /**
      * Must run before the frame sequence dispatches any reduce task: workers read
      * {@link #getLateMaterializationSkipColumnIndexes()} without synchronization and
      * rely on the happens-before edge the reduce queue provides after dispatch.
      */
     public void setParentUsedColumns(@Nullable IntHashSet columns) {
+        final IntHashSet filterUsedColumnIndexes = getFilterUsedColumnIndexes();
         if (columns == null || filterUsedColumnIndexes == null) {
             lateMatSkipColumnIndexes = null;
             return;
@@ -310,22 +331,9 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
         lateMatSkipColumnIndexes = skipSet;
     }
 
-    public boolean shouldUseLateMaterialization(int slotId, boolean isParquetFrame, boolean isCountOnly) {
-        if (!isParquetFrame) {
-            return false;
-        }
-        if (filterUsedColumnIndexes == null || filterUsedColumnIndexes.size() == 0) {
-            return false;
-        }
-        if (isCountOnly) {
-            return true;
-        }
-        return getSelectivityStats(slotId).shouldUseLateMaterialization();
-    }
-
     @Override
     public void toPlan(PlanSink sink) {
-        sink.val(filter);
+        super.toPlan(sink);
         if (preTouchEnabled) {
             sink.val(" [pre-touch]");
         }

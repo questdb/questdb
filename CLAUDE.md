@@ -40,6 +40,28 @@ Use `ObjList<T>` instead of `T[]` object arrays. `ObjList` is QuestDB's
 standard resizable list and integrates with `Misc.freeObjList()` /
 `Misc.freeObjListIfCloseable()` for resource cleanup.
 
+**Code must work identically with `-ea` and `-da`.** Never put side effects
+inside `assert`, and never rely on `assert` for input validation, bounds checks,
+error handling, or control flow — under `-da`, assertions do not run. Conversely,
+every `assert` condition must hold on all valid paths so `-ea` never trips on
+legitimate execution.
+
+**Avoid editing widely-used utility methods.** Never assume a truncated grep
+shows all callers; check the full call-site count first. When changing behavior
+for a specific caller or edge case, make the change at the call site (or add a
+new helper/overload) instead of altering a shared utility's contract. If the
+utility method itself is genuinely buggy, inspect every call site without
+truncation to confirm none depend on the old behavior, and run tests covering
+all affected call sites.
+
+**Keep all production code high-performance, not just per-row paths.** Do not
+write avoidable `O(N^2)` algorithms, multi-pass traversals where a single pass
+works, or avoidable allocations (temporary collections, `String` copies,
+boxing, capturing lambdas) anywhere in production code — including SQL
+compilation, parsing, DDL, metadata, storage, and protocol layers. Reuse
+existing buffers/sinks (`StringSink`, `CharSink`, `ObjList`, pools) and
+`io.questdb.std` data structures wherever practical.
+
 ### QuestDB's SQL dialect
 
 - QuestDB supports multidimensional arrays (e.g., `DOUBLE[]`, `DOUBLE[][]`).
@@ -617,6 +639,41 @@ cmake --build build/release --config Release
 
 4. **Column-oriented storage**: Data stored by column for compression and
    vectorized operations.
+
+### Query planners
+
+QuestDB runs SQL through one of two planners. All planner work targets the new
+one.
+
+- **New planner: the default path.** `SqlBinder` (`griffin/bind`) binds a
+  query into a typed logical plan (`griffin/plan/logical`), `SqlOptimiser`
+  (`griffin/optimiser`) rewrites it and plans its physical operators, and the
+  generators in `griffin/codegen` build its cursor factories.
+- **Legacy planner: a fallback only.** `io.questdb.legacy` (and
+  `com.questdb.legacy` in Enterprise) holds the query-model optimiser and code
+  generator as of the commit that `legacy/package-info.java` records. It lets
+  an operator route queries back to it when the new planner misbehaves, and it
+  goes away once the new planner has run stably for several releases.
+- **New features and fixes go into the new planner only.** Do not port them to
+  the legacy planner, and do not make shared or new code depend on legacy
+  classes. A bug that only the legacy planner has stays unfixed.
+- **Implement and port changes natively across the new planner's layers.** When
+  adding a feature or porting a fix into the new planner, design it for the
+  typed logical plan and preserve strict layer boundaries: binding and
+  validation belong in `griffin/bind` (using declarative `FunctionFactory`
+  contracts rather than constructing runtime `Function` instances), logical
+  rewrites and physical operator choices belong in `griffin/optimiser`, and
+  `griffin/codegen` emits cursor factories from planned choices without
+  re-deriving logical semantics or porting legacy `QueryModel` workarounds.
+- **Edit legacy code only to keep it building.** When a change to shared code
+  (functions, cursor factories, runtime, storage) breaks the legacy planner,
+  adapt it with the smallest mechanical edit.
+- **The switch.** `cairo.sql.legacy.planner.enabled` (default `false`) is the
+  only way to choose the planner, for the whole server. It is reloadable:
+  statements compile with the planner the server names at the time, and the
+  select and insert caches key their plans by planner, so a reload never
+  reuses a plan the other planner compiled. Tests run on the new planner
+  unless they set the property.
 
 ### Entry Points
 

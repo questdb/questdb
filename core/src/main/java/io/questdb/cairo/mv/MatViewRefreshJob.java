@@ -114,13 +114,16 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     private static final int RANGE_MERGED = 1;
     private static final int RANGE_MERGED_INTO_CLEARED_CACHE = 2;
     private static final String DEFERRED_INVALIDATION_NEEDS_REASON = "a deferred invalidation must carry a reason (null is the full-refresh marker)";
-    private static final Log LOG = LogFactory.getLog(MatViewRefreshJob.class);
     // Elapsed-time budget for a single run(). See processNotifications().
     private static final long MAX_RUN_DURATION_NANOS = 1_000_000_000L;
     // Refresh tasks a single run() may consume before it yields to the rest of the worker's jobs.
     private static final int MAX_TASKS_PER_RUN = 32;
     // The error of a user REFRESH ... RANGE that meets a pending definition in the refresh job, see rangeRefresh().
     private static final String PENDING_DEFINITION_RANGE_ERROR = "an earlier ALTER MATERIALIZED VIEW ... AS is not applied yet, run the REFRESH ... RANGE again";
+    // Not final: LogFactory.enableGuaranteedLogging() swaps in a logger that never drops a line, so a
+    // test can assert a line the async log would drop when its ring is full.
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(MatViewRefreshJob.class);
     private final ObjList<TableToken> childViewSink = new ObjList<>();
     // Scratch list for the post-cluster working copy of refresh intervals.
     // Decouples downstream cluster/period/limit mutations from the live
@@ -746,15 +749,38 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return write / 2;
     }
 
-    private static void checkTimestampType(RecordCursorFactory factory, WalWriter walWriter) {
-        final int timestampType = factory.getMetadata().getTimestampType();
-        if (timestampType != walWriter.getMetadata().getTimestampType()) {
+    // Returns the query column that refresh writes into the view's designated timestamp: the column of the timestamp's
+    // name, designated or not. Only a positional copy finds none: validateViewSchema() accepts a column whose name
+    // changed in place, so the alias rules in effect may name the timestamp differently from the view, and the copier
+    // maps columns by position, as this lookup does then. It takes the timestamp's slot for its position, which the
+    // slot of a column dropped before the timestamp would shift; but on a view that dropped a column,
+    // validateViewSchema() requires the timestamp's name at its position, so the lookup never gets there. Fails the
+    // refresh when the column's type is not the view's timestamp type, which would fail every refresh.
+    private static int findQueryTimestampIndex(RecordMetadata queryMetadata, WalWriter walWriter, TableToken viewToken) {
+        final RecordMetadata viewMetadata = walWriter.getMetadata();
+        final int viewTimestampIndex = viewMetadata.getTimestampIndex();
+        final CharSequence timestampName = viewMetadata.getColumnName(viewTimestampIndex);
+        final int queryTimestampIndex = queryMetadata.getColumnIndexQuiet(timestampName);
+        if (queryTimestampIndex < 0) {
+            final int queryColumnType = queryMetadata.getColumnType(viewTimestampIndex);
+            if (queryColumnType != viewMetadata.getColumnType(viewTimestampIndex)) {
+                throw CairoException.nonCritical()
+                        .put("materialized view query does not match view schema [view=").put(viewToken.getTableName())
+                        .put(", timestampColumn=").put(timestampName)
+                        .put(", queryColumnType=").put(ColumnType.nameOf(queryColumnType))
+                        .put(']');
+            }
+            return viewTimestampIndex;
+        }
+        final int timestampType = queryMetadata.getColumnType(queryTimestampIndex);
+        if (timestampType != viewMetadata.getTimestampType()) {
             throw CairoException.nonCritical().put("timestamp type mismatch between materialized view and query [view=")
-                    .put(ColumnType.nameOf(walWriter.getMetadata().getTimestampType()))
+                    .put(ColumnType.nameOf(viewMetadata.getTimestampType()))
                     .put(", query=")
                     .put(ColumnType.nameOf(timestampType))
                     .put(']');
         }
+        return queryTimestampIndex;
     }
 
     /**
@@ -2808,7 +2834,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         copierMetadataVersion = walWriter.getMetadata().getMetadataVersion();
                         // A query timestamp of another type than the view's fails every refresh, so it fails the
                         // refresh here, before a FULL refresh truncates the view.
-                        checkTimestampType(factory, walWriter);
+                        findQueryTimestampIndex(factory.getMetadata(), walWriter, viewToken);
                     }
                 } finally {
                     refreshSqlExecutionContext.setMemoryTracker(null);
@@ -3290,30 +3316,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
                     assert factory != null;
                     assert copier != null;
-                    final int timestampType = factory.getMetadata().getTimestampType();
-                    checkTimestampType(factory, walWriter);
-
-                    final int viewTimestampIndex = walWriter.getMetadata().getTimestampIndex();
-                    final CharSequence timestampName = walWriter.getMetadata().getColumnName(viewTimestampIndex);
-                    int cursorTimestampIndex = factory.getMetadata().getColumnIndexQuiet(timestampName);
-                    if (cursorTimestampIndex < 0) {
-                        // Only a positional copy gets here, since a name mapping requires the timestamp's name.
-                        // validateViewSchema() accepts a column whose name changed in place, so the alias rules
-                        // in effect may name the timestamp differently from the view. The copier maps columns by
-                        // position, and so does this lookup then. It takes the timestamp's slot for its position,
-                        // which the slot of a column dropped before the timestamp would shift; but on a view that
-                        // dropped a column, validateViewSchema() requires the timestamp's name at its position, so
-                        // the copy never gets here.
-                        cursorTimestampIndex = viewTimestampIndex;
-                        final int cursorTimestampType = factory.getMetadata().getColumnType(cursorTimestampIndex);
-                        if (cursorTimestampType != walWriter.getMetadata().getColumnType(viewTimestampIndex)) {
-                            throw CairoException.nonCritical()
-                                    .put("materialized view query does not match view schema [view=").put(viewTableToken.getTableName())
-                                    .put(", timestampColumn=").put(timestampName)
-                                    .put(", queryColumnType=").put(ColumnType.nameOf(cursorTimestampType))
-                                    .put(']');
-                        }
-                    }
+                    final int cursorTimestampIndex = findQueryTimestampIndex(factory.getMetadata(), walWriter, viewTableToken);
+                    final int timestampType = factory.getMetadata().getColumnType(cursorTimestampIndex);
 
                     long commitTarget = batchSize;
                     long rowCount = 0;
@@ -3388,7 +3392,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                             long insertedRows = 0;
                             while (cursor.hasNext()) {
                                 final long timestamp = record.getTimestamp(cursorTimestampIndex);
-                                if (timestamp < replacementTimestampLo || timestamp > replacementTimestampHi) {
+                                if (timestamp < replacementTimestampLo || timestamp >= replacementTimestampHi) {
                                     throw CairoException.nonCritical()
                                             .put("timestamp out of replace range [expected=").ts(driver, replacementTimestampLo)
                                             .put(", ").ts(driver, replacementTimestampHi)
@@ -3579,7 +3583,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // user's range refresh ends with its error and leaves the view valid, while full refresh
                 // invalidates as before (it truncates the view up front).
                 if (th instanceof SqlException e) {
-                    // While compiling the view SQL, the optimiser wraps reader pool exhaustion in a
+                    // While compiling the view SQL, binding wraps reader pool exhaustion in a
                     // checked SqlException with isTableBusy() set. Other retriable errors are unchecked.
                     throw e;
                 }
@@ -3645,7 +3649,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             if (perCluster) {
                 return fixedOffsetIterator.of(
                         sampler,
-                        fixedOffset - fixedTzOffset,
+                        fixedOffset,
+                        fixedTzOffset,
                         refreshIntervals,
                         minTs,
                         maxTs,
@@ -3654,7 +3659,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
             return fixedOffsetIterator.of(
                     sampler,
-                    fixedOffset - fixedTzOffset,
+                    fixedOffset,
+                    fixedTzOffset,
                     refreshIntervals,
                     minTs,
                     maxTs,
@@ -3667,11 +3673,12 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         // anchor. Bucket key K covers raw data in [K, K + stride). The iterator
         // boundaries must include the user offset so they align with bucket keys.
         if (CommonUtils.isSubDayUnit(samplingIntervalUnit)) {
-            long stdOff = CommonUtils.getFloorUtcTzOffset(tzRules, 0, samplingIntervalUnit);
+            long stdOff = tzRules.getStandardOffset();
             if (perCluster) {
                 return fixedOffsetIterator.of(
                         sampler,
-                        fixedOffset - stdOff,
+                        fixedOffset,
+                        stdOff,
                         refreshIntervals,
                         minTs,
                         maxTs,
@@ -3680,7 +3687,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
             return fixedOffsetIterator.of(
                     sampler,
-                    fixedOffset - stdOff,
+                    fixedOffset,
+                    stdOff,
                     refreshIntervals,
                     minTs,
                     maxTs,

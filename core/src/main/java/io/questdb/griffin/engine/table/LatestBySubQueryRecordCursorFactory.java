@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
@@ -44,6 +45,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -70,6 +72,8 @@ public class LatestBySubQueryRecordCursorFactory extends AbstractTreeSetRecordCu
         super(configuration, metadata, partitionFrameCursorFactory, columnIndexes, columnSizeShifts);
 
         try {
+            this.recordCursorFactory = recordCursorFactory;
+            this.filter = filter;
             this.indexed = indexed;
             final IntHashSet symbolKeys;
             final PageFrameRecordCursor cursor;
@@ -88,14 +92,19 @@ public class LatestBySubQueryRecordCursorFactory extends AbstractTreeSetRecordCu
                 cursor = valueListCursor;
             }
             this.cursor = new PageFrameRecordCursorWrapper(cursor, symbolKeys);
-            this.recordCursorFactory = recordCursorFactory;
-            this.filter = filter;
             this.columnIndex = columnIndex;
             this.func = func;
         } catch (Throwable th) {
             close();
             throw th;
         }
+    }
+
+    // The cursor reads the sub-query and computes its partition frames when it opens, and a rewind replays them.
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return (filter == null || filter.isStableWithinExecution())
+                && (recordCursorFactory == null || recordCursorFactory.isStableAcrossRewinds());
     }
 
     @Override
@@ -182,6 +191,11 @@ public class LatestBySubQueryRecordCursorFactory extends AbstractTreeSetRecordCu
         }
 
         @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            delegate.collectFrameMemoryPools(out);
+        }
+
+        @Override
         public PageFrameCursor getPageFrameCursor() {
             return delegate.getPageFrameCursor();
         }
@@ -238,6 +252,11 @@ public class LatestBySubQueryRecordCursorFactory extends AbstractTreeSetRecordCu
         @Override
         public void recordAt(Record record, long atRowId) {
             delegate.recordAt(record, atRowId);
+        }
+
+        @Override
+        public long resolveBaseRowId(long rowId) {
+            return delegate.resolveBaseRowId(rowId);
         }
 
         @Override

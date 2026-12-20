@@ -36,7 +36,6 @@ import io.questdb.cairo.security.DenyAllSecurityContext;
 import io.questdb.cairo.security.SecurityContextFactory;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
-import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.cutlass.auth.AuthenticatorException;
 import io.questdb.cutlass.auth.SocketAuthenticator;
 import io.questdb.griffin.BatchCallback;
@@ -82,7 +81,6 @@ import io.questdb.std.WeakSelfReturningObjectPool;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.StdoutSink;
-import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
 import io.questdb.std.str.Utf8String;
@@ -171,7 +169,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     private final ResponseUtf8Sink responseUtf8Sink = new ResponseUtf8Sink();
     private final Rnd rnd;
     private final SecurityContextFactory securityContextFactory;
-    private final StringSink selectCacheKeySink = new StringSink();
     private final SqlExecutionContextImpl sqlExecutionContext;
     private final CharacterStore sqlTextCharacterStore;
     private final WeakSelfReturningObjectPool<TypesAndInsert> taiPool;
@@ -693,6 +690,12 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         responseUtf8Sink.sendBufferAndReset();
     }
 
+    // Returns the insert cache key of the SQL text, which the pipeline entry remembers, so that a cached insert
+    // returns to the key it came from.
+    private CharSequence insertCacheKey(PGPipelineEntry entry, CharSequence sqlText) {
+        return entry.getSelectCacheKey().of(sqlExecutionContext).insertKey(sqlText);
+    }
+
     private void lookupPipelineEntryForNamedPortal(@Nullable Utf8Sequence namedPortal) throws PGMessageProcessingException {
         if (namedPortal != null) {
             PGPipelineEntry pe = namedPortals.get(namedPortal);
@@ -759,113 +762,137 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
 
         sqlExecutionContext.reset();
-        processBind(hi, lo, msgLimit, namedPortal);
+        processBind(hi, msgLimit, namedPortal);
     }
 
-    private void processBind(long hi, long lo, long msgLimit, Utf8Sequence namedPortal) throws PGMessageProcessingException {
-        pipelineCurrentEntry.setStateBind(true);
-
-        // "bind" is asking us to create portal. We take the conservative approach and assume
-        // that the prepared statement and the portal can be interleaved in the pipeline. For that
-        // not to fail, these have to be separate factories and pipeline entries
+    private void processBind(long hi, long msgLimit, Utf8Sequence namedPortal) throws PGMessageProcessingException {
+        // Validate the portal name and entire Bind payload before cloning/registering a portal
+        // or mutating bind state on pipelineCurrentEntry, so a rejected Bind cannot leave a
+        // broken portal in namedPortals or corrupt a named statement's bind state.
+        int namedPortalIndex = -1;
         if (namedPortal != null) {
-            LOG.info().$("create portal [name=").$(namedPortal).I$();
-            int index = namedPortals.keyIndex(namedPortal);
-            if (index > -1) {
-                // intern the name of the portal, the name will be cached in a list
-                Utf8String immutableNamedPortal = Utf8String.newInstance(namedPortal);
-
-                // the current pipeline entry could either be named or unnamed
-                // we only have to clone the named entries, in case they are interleaved in the
-                // pipelines.
-                if (pipelineCurrentEntry.isPreparedStatement()) {
-                    // the pipeline is named, and we must not attempt to reuse it
-                    // as the portal, so we are making a new entry
-                    PGPipelineEntry pe = entryPool.next();
-                    // the parameter types have to be copied from the parent
-                    pe.msgParseCopyParameterTypesFrom(pipelineCurrentEntry);
-
-                    int cachedStatus = CACHE_MISS;
-                    final TypesAndSelect tas = tasCache.poll(selectCacheKey(pe, pipelineCurrentEntry.getSqlText()));
-                    if (tas != null) {
-                        if (pe.msgParseReconcileParameterTypes(tas)) {
-                            pe.ofCachedSelect(pipelineCurrentEntry.getSqlText(), tas);
-                            cachedStatus = CACHE_HIT_SELECT_VALID;
-                        } else {
-                            tas.close();
-                            cachedStatus = CACHE_HIT_SELECT_INVALID;
-                        }
-                    }
-
-                    if (cachedStatus != CACHE_HIT_SELECT_VALID) {
-                        // When parameter types are not supplied we will assume that the types are STRING
-                        // this is done by default, when CairoEngine compiles the SQL text. Assuming we're
-                        // compiling the SQL from scratch.
-                        pe.compileNewSQL(
-                                pipelineCurrentEntry.getSqlText(),
-                                engine,
-                                sqlExecutionContext,
-                                taiPool,
-                                false
-                        );
-                    }
-
-                    pe.setParentPreparedStatement(pipelineCurrentEntry);
-                    pe.copyStateFrom(pipelineCurrentEntry);
-                    // Keep the reference to the portal name on the prepared statement before we overwrite the
-                    // reference. Keeping list of portal names is required in case the client closes the prepared
-                    // statement. We will also be required to close all the portals.
-                    pipelineCurrentEntry.bindPortalName(immutableNamedPortal);
-                    pipelineCurrentEntry.clearState();
-                    pipelineCurrentEntry = pe;
-                    pipelineCurrentEntry.setStateBind(true);
-                }
-                // else:
-                // portal is being created from "parse" message (i am not 100% the client will be
-                // doing this; they would have to send "parse" message without statement name and then
-                // send "bind" message without statement name but with portal). So we can use
-                // the current entry as the portal
-                pipelineCurrentEntry.setNamedPortal(true, immutableNamedPortal);
-                namedPortals.putAt(index, namedPortal, pipelineCurrentEntry);
-            } else {
+            namedPortalIndex = namedPortals.keyIndex(namedPortal);
+            if (namedPortalIndex < 0) {
                 throw msgKaput().put("portal already exists [namedPortal=").put(namedPortal).put(']');
             }
         }
 
-        // Parameter format count. These formats are BigEndian "short" values of 0 or 1,
-        // 0 = text, 1 = binary. Meaning that parameter values in the bind message are
-        // provided either as text or binary.
-        lo = hi + 1;
-        final short parameterFormatCodeCount = pipelineCurrentEntry.getShort(
-                lo,
+        // Parameter format count. These formats are BigEndian unsigned 16-bit values,
+        // each format code is 0 (text) or 1 (binary). Meaning that parameter values in the
+        // bind message are provided either as text or binary.
+        final long parameterFormatCodeCountLo = hi + 1;
+        final int parameterFormatCodeCount = pipelineCurrentEntry.getUnsignedShort(
+                parameterFormatCodeCountLo,
                 msgLimit,
                 "could not read parameter format code count"
         );
-        lo += Short.BYTES;
+        final long parameterFormatCodesLo = parameterFormatCodeCountLo + Short.BYTES;
 
-        final short parameterValueCount = pipelineCurrentEntry.getShort(
-                lo + parameterFormatCodeCount * Short.BYTES,
+        final long parameterValueCountLo = parameterFormatCodesLo + (long) parameterFormatCodeCount * Short.BYTES;
+        final int parameterValueCount = pipelineCurrentEntry.getUnsignedShort(
+                parameterValueCountLo,
                 msgLimit,
                 "could not read parameter value count"
         );
 
+        final long parameterValuesLo = parameterValueCountLo + Short.BYTES;
+        final long parameterValueAreaSize = pipelineCurrentEntry.msgBindComputeParameterValueAreaSize(
+                parameterValuesLo,
+                msgLimit,
+                parameterValueCount
+        );
+
+        final long columnFormatCodeCountLo = parameterValuesLo + parameterValueAreaSize;
+        final int columnFormatCodeCount = pipelineCurrentEntry.getUnsignedShort(
+                columnFormatCodeCountLo,
+                msgLimit,
+                "could not read result set column format codes"
+        );
+        final long columnFormatCodesLo = columnFormatCodeCountLo + Short.BYTES;
+        if ((long) columnFormatCodeCount * Short.BYTES > msgLimit - columnFormatCodesLo) {
+            throw msgKaput().put("invalid result set format code count [value=").put(columnFormatCodeCount).put(']');
+        }
+
+        // "bind" is asking us to create portal. We take the conservative approach and assume
+        // that the prepared statement and the portal can be interleaved in the pipeline. For that
+        // not to fail, these have to be separate factories and pipeline entries
+        Utf8String immutableNamedPortal = null;
+        PGPipelineEntry parentPreparedStatement = null;
+        if (namedPortal != null) {
+            LOG.info().$("create portal [name=").$(namedPortal).I$();
+            // intern the name of the portal, the name will be cached in a list
+            immutableNamedPortal = Utf8String.newInstance(namedPortal);
+
+            // the current pipeline entry could either be named or unnamed
+            // we only have to clone the named entries, in case they are interleaved in the
+            // pipelines.
+            if (pipelineCurrentEntry.isPreparedStatement()) {
+                // the pipeline is named, and we must not attempt to reuse it
+                // as the portal, so we are making a new entry
+                PGPipelineEntry pe = entryPool.next();
+                // the parameter types have to be copied from the parent
+                pe.msgParseCopyParameterTypesFrom(pipelineCurrentEntry);
+
+                int cachedStatus = CACHE_MISS;
+                final TypesAndSelect tas = tasCache.poll(selectCacheKey(pe, pipelineCurrentEntry.getSqlText()));
+                if (tas != null) {
+                    if (pe.msgParseReconcileParameterTypes(tas)) {
+                        pe.ofCachedSelect(pipelineCurrentEntry.getSqlText(), tas);
+                        cachedStatus = CACHE_HIT_SELECT_VALID;
+                    } else {
+                        tas.close();
+                        cachedStatus = CACHE_HIT_SELECT_INVALID;
+                    }
+                }
+
+                if (cachedStatus != CACHE_HIT_SELECT_VALID) {
+                    // When parameter types are not supplied we will assume that the types are STRING
+                    // this is done by default, when CairoEngine compiles the SQL text. Assuming we're
+                    // compiling the SQL from scratch.
+                    pe.compileNewSQL(
+                            pipelineCurrentEntry.getSqlText(),
+                            engine,
+                            sqlExecutionContext,
+                            taiPool,
+                            false
+                    );
+                }
+
+                parentPreparedStatement = pipelineCurrentEntry;
+                pe.setParentPreparedStatement(parentPreparedStatement);
+                pe.copyStateFrom(parentPreparedStatement);
+                parentPreparedStatement.clearState();
+                pipelineCurrentEntry = pe;
+            }
+        }
+
+        pipelineCurrentEntry.setStateBind(true);
         pipelineCurrentEntry.msgBindCopyParameterFormatCodes(
-                lo,
+                parameterFormatCodesLo,
                 msgLimit,
                 parameterFormatCodeCount,
                 parameterValueCount
         );
+        // Copy parameter values to the pipeline's arena using the pre-validated area size.
+        pipelineCurrentEntry.msgBindCopyParameterValuesArea(
+                parameterValuesLo,
+                msgLimit,
+                parameterValueAreaSize,
+                parameterValueCount
+        );
+        pipelineCurrentEntry.msgBindCopySelectFormatCodes(columnFormatCodesLo, msgLimit, columnFormatCodeCount);
 
-        lo += parameterFormatCodeCount * Short.BYTES;
-        lo += Short.BYTES;
-
-        // Copy parameter values to the pipeline's arena. The value area size of the
-        // bind message is variable, and is dependent on storage method of parameter values.
-        // Before we copy value, we have to compute size of the area.
-        lo = pipelineCurrentEntry.msgBindCopyParameterValuesArea(lo, msgLimit);
-        short columnFormatCodeCount = pipelineCurrentEntry.getShort(lo, msgLimit, "could not read result set column format codes");
-        lo += Short.BYTES;
-        pipelineCurrentEntry.msgBindCopySelectFormatCodes(lo, columnFormatCodeCount);
+        if (namedPortal != null) {
+            if (parentPreparedStatement != null) {
+                // Keep the reference to the portal name on the prepared statement so closing the
+                // prepared statement also closes all of its bound portals.
+                parentPreparedStatement.bindPortalName(immutableNamedPortal);
+            }
+            // else: portal is being created from an unnamed "parse" message, so we can use the
+            // current entry as the portal
+            pipelineCurrentEntry.setNamedPortal(true, immutableNamedPortal);
+            namedPortals.putAt(namedPortalIndex, immutableNamedPortal, pipelineCurrentEntry);
+        }
     }
 
     private void msgClose(long lo, long msgLimit) throws PGMessageProcessingException {
@@ -1075,7 +1102,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         // It is possible that the number of parameter types provided here is
         // different from the number of bind variables in the SQL. At this point
         // we will copy into the pipeline entry whatever was provided
-        short parameterTypeCount = pipelineCurrentEntry.getShort(lo, msgLimit, "could not read parameter type count");
+        final int parameterTypeCount = pipelineCurrentEntry.getUnsignedShort(lo, msgLimit, "could not read parameter type count");
 
         // process parameter types
         if (parameterTypeCount > 0) {
@@ -1091,10 +1118,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             // the entry will also maintain count of these argument types to aid
             // validation of the "bind" message.
             pipelineCurrentEntry.msgParseCopyParameterTypesFromMsg(lo + Short.BYTES, parameterTypeCount);
-        } else if (parameterTypeCount < 0) {
-            throw msgKaput()
-                    .put("invalid parameter count [parameterCount=").put(parameterTypeCount)
-                    .put(", offset=").put(lo - address);
         }
 
         // At this point parameters may or may not be defined.
@@ -1102,7 +1125,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         // will have the supplied parameter types.
 
         int cachedStatus = CACHE_MISS;
-        final TypesAndInsert tai = taiCache.poll(utf16SqlText);
+        final TypesAndInsert tai = taiCache.poll(insertCacheKey(pipelineCurrentEntry, utf16SqlText));
         if (tai != null) {
             if (pipelineCurrentEntry.msgParseReconcileParameterTypes(parameterTypeCount, tai)) {
                 pipelineCurrentEntry.ofCachedInsert(utf16SqlText, tai);
@@ -1430,13 +1453,11 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
     }
 
-    // Returns the select cache key of the SQL text for the current principal. The pipeline entry
-    // remembers the principal's scope, so that it returns its statement to the same scope, even
-    // when the principal changes before the statement closes, e.g. by assuming a service account.
+    // Returns the select cache key of the SQL text for the current principal. The pipeline entry remembers the key,
+    // so that it returns a cached statement to the same key, even when the principal changes before the statement
+    // closes, e.g. by assuming a service account.
     private CharSequence selectCacheKey(PGPipelineEntry entry, CharSequence sqlText) {
-        final CharSequence scope = sqlExecutionContext.getSecurityContext().getSelectCacheScope();
-        entry.setSelectCacheScope(scope);
-        return SelectCacheKey.of(scope, sqlText, selectCacheKeySink);
+        return entry.getSelectCacheKey().of(sqlExecutionContext).key(sqlText);
     }
 
     private void shiftReceiveBuffer(long readOffsetBeforeParse) {
@@ -1733,7 +1754,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 return true;
             }
 
-            if (!pipelineCurrentEntry.msgParseReconcileParameterTypes((short) 0, tas)) {
+            if (!pipelineCurrentEntry.msgParseReconcileParameterTypes(0, tas)) {
                 // this should not be possible - SIMPLE query do not have parameters.
                 // so if there was a cache hit, the cached plan should not have no parameter either
                 // -> msgParseReconcileParameterTypes() should always pass

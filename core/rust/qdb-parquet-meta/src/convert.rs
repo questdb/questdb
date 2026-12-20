@@ -41,7 +41,9 @@
 
 use parquet2::metadata::FileMetaData;
 use parquet2::metadata::SortingColumn;
-use parquet2::schema::types::{PhysicalType, PrimitiveLogicalType};
+use parquet2::schema::types::{
+    IntegerType, PhysicalType, PrimitiveConvertedType, PrimitiveLogicalType, PrimitiveType,
+};
 use parquet2::thrift_format::{ColumnMetaData, RowGroup};
 use qdb_core::col_type::ColumnTypeTag;
 
@@ -56,6 +58,35 @@ use crate::types::{
 };
 use crate::writer::ParquetMetaWriter;
 use crate::ParquetFieldId;
+
+/// The `created_by` QuestDB's parquet writer stamps on every file it writes.
+pub const QUESTDB_CREATED_BY: &str = "QuestDB version 9.0";
+
+/// Reports whether a QuestDB parquet writer wrote the file with this `created_by`. Releases 8.1.0
+/// to 9.0.1 stamped `QuestDB version 8.0`, and later releases stamp [`QUESTDB_CREATED_BY`]. Every
+/// one of them writes NaN as a Parquet null, see `FooterFeatureFlags::WRITTEN_BY_QUESTDB_BIT`.
+pub fn is_written_by_questdb(created_by: Option<&str>) -> bool {
+    matches!(created_by, Some("QuestDB version 8.0" | QUESTDB_CREATED_BY))
+}
+
+/// Reports whether a parquet primitive column carries an unsigned integer
+/// logical or converted type (`UINT_8`, `UINT_16`, `UINT_32`, or `UINT_64`).
+pub fn is_unsigned_parquet_int(primitive_type: &PrimitiveType) -> bool {
+    matches!(
+        primitive_type.logical_type,
+        Some(PrimitiveLogicalType::Integer(
+            IntegerType::UInt8 | IntegerType::UInt16 | IntegerType::UInt32 | IntegerType::UInt64
+        ))
+    ) || matches!(
+        primitive_type.converted_type,
+        Some(
+            PrimitiveConvertedType::Uint8
+                | PrimitiveConvertedType::Uint16
+                | PrimitiveConvertedType::Uint32
+                | PrimitiveConvertedType::Uint64
+        )
+    )
+}
 
 /// Resolves a column's QuestDB id, preferring the authoritative id carried in
 /// `QdbMeta` (the table writer index) over the Parquet `field_id`.
@@ -381,6 +412,7 @@ pub fn convert_from_parquet(
     let mut writer = ParquetMetaWriter::new();
     writer.designated_timestamp(designated_ts);
     writer.parquet_footer(parquet_footer_offset, parquet_footer_length);
+    writer.written_by_questdb(is_written_by_questdb(file_metadata.created_by.as_deref()));
     if let Some(meta) = qdb_meta {
         writer.squash_tracker(meta.squash_tracker);
         writer.seq_txn(SeqTxn::new(meta.seq_txn));
@@ -422,6 +454,10 @@ pub fn convert_from_parquet(
             if sc.descending {
                 flags = flags.with_descending();
             }
+        }
+
+        if is_unsigned_parquet_int(&col_desc.descriptor.primitive_type) {
+            flags = flags.with_unsigned_int();
         }
 
         let phys_type = col_desc.descriptor.primitive_type.physical_type;
@@ -538,6 +574,7 @@ pub fn generate_parquet_metadata(
     unused_bytes: u64,
     squash_tracker: i64,
     seq_txn: SeqTxn,
+    is_written_by_questdb: bool,
     dedup_sorts: &[RowGroupDedupSort],
     bloom_source: &dyn BloomFilterSource,
     is_chunk_ascii: &[Vec<bool>],
@@ -548,6 +585,7 @@ pub fn generate_parquet_metadata(
     writer.unused_bytes(unused_bytes);
     writer.squash_tracker(squash_tracker);
     writer.seq_txn(seq_txn);
+    writer.written_by_questdb(is_written_by_questdb);
 
     for &sc_idx in sorting_columns {
         writer.add_sorting_column(sc_idx);
@@ -976,5 +1014,146 @@ mod tests {
         assert!(!sf.has_min_stat() && !sf.is_min_exact());
         assert!(!sf.has_max_stat() && !sf.is_max_exact());
         assert!(ool_min.is_none() && ool_max.is_none());
+    }
+
+    #[test]
+    fn written_by_questdb_covers_every_questdb_created_by() {
+        assert!(is_written_by_questdb(Some("QuestDB version 8.0")));
+        assert!(is_written_by_questdb(Some(QUESTDB_CREATED_BY)));
+        assert!(!is_written_by_questdb(Some(
+            "parquet-cpp-arrow version 15.0.0"
+        )));
+        assert!(!is_written_by_questdb(None));
+    }
+
+    #[test]
+    fn is_unsigned_parquet_int_detects_logical_and_converted_unsigned_types() {
+        use parquet2::schema::types::FieldInfo;
+        use parquet2::schema::Repetition;
+
+        let make_pt = |physical_type, logical_type, converted_type| PrimitiveType {
+            field_info: FieldInfo {
+                name: "x".to_string(),
+                repetition: Repetition::Optional,
+                id: None,
+            },
+            logical_type,
+            converted_type,
+            physical_type,
+        };
+
+        for (pt, lt) in [
+            (PhysicalType::Int32, IntegerType::UInt8),
+            (PhysicalType::Int32, IntegerType::UInt16),
+            (PhysicalType::Int32, IntegerType::UInt32),
+            (PhysicalType::Int64, IntegerType::UInt64),
+        ] {
+            assert!(is_unsigned_parquet_int(&make_pt(
+                pt,
+                Some(PrimitiveLogicalType::Integer(lt)),
+                None,
+            )));
+        }
+
+        for (pt, ct) in [
+            (PhysicalType::Int32, PrimitiveConvertedType::Uint8),
+            (PhysicalType::Int32, PrimitiveConvertedType::Uint16),
+            (PhysicalType::Int32, PrimitiveConvertedType::Uint32),
+            (PhysicalType::Int64, PrimitiveConvertedType::Uint64),
+        ] {
+            assert!(is_unsigned_parquet_int(&make_pt(pt, None, Some(ct))));
+        }
+
+        for (pt, lt, ct) in [
+            (
+                PhysicalType::Int32,
+                Some(PrimitiveLogicalType::Integer(IntegerType::Int32)),
+                Some(PrimitiveConvertedType::Int32),
+            ),
+            (
+                PhysicalType::Int64,
+                Some(PrimitiveLogicalType::Integer(IntegerType::Int64)),
+                Some(PrimitiveConvertedType::Int64),
+            ),
+            (PhysicalType::Int32, None, None),
+            (PhysicalType::Int64, None, None),
+            (PhysicalType::Float, None, None),
+            (PhysicalType::ByteArray, None, None),
+        ] {
+            assert!(!is_unsigned_parquet_int(&make_pt(pt, lt, ct)));
+        }
+    }
+
+    #[test]
+    fn convert_from_parquet_sets_unsigned_int_column_flag() {
+        use crate::reader::ParquetMetaReader;
+        use parquet2::metadata::{FileMetaData, SchemaDescriptor};
+        use parquet2::schema::types::{FieldInfo, ParquetType};
+        use parquet2::schema::Repetition;
+
+        let make_field = |name: &str, physical_type, logical_type, converted_type| {
+            ParquetType::PrimitiveType(PrimitiveType {
+                field_info: FieldInfo {
+                    name: name.to_string(),
+                    repetition: Repetition::Optional,
+                    id: None,
+                },
+                logical_type,
+                converted_type,
+                physical_type,
+            })
+        };
+
+        let schema = SchemaDescriptor::new(
+            "schema".to_string(),
+            vec![
+                make_field(
+                    "u32_logical",
+                    PhysicalType::Int32,
+                    Some(PrimitiveLogicalType::Integer(IntegerType::UInt32)),
+                    None,
+                ),
+                make_field(
+                    "u64_converted",
+                    PhysicalType::Int64,
+                    None,
+                    Some(PrimitiveConvertedType::Uint64),
+                ),
+                make_field(
+                    "i64_signed",
+                    PhysicalType::Int64,
+                    Some(PrimitiveLogicalType::Integer(IntegerType::Int64)),
+                    Some(PrimitiveConvertedType::Int64),
+                ),
+            ],
+        );
+        let file_metadata = FileMetaData {
+            version: 1,
+            num_rows: 0,
+            created_by: Some("third-party".to_string()),
+            row_groups: vec![],
+            key_value_metadata: None,
+            schema_descr: schema,
+            column_orders: None,
+        };
+
+        let (pm, size) =
+            convert_from_parquet(&file_metadata, None, 0, 0, &NoBloomFilterSource, None).unwrap();
+        let reader = ParquetMetaReader::from_file_size(&pm, size).unwrap();
+        assert!(reader
+            .column_descriptor(0)
+            .unwrap()
+            .flags()
+            .is_unsigned_int());
+        assert!(reader
+            .column_descriptor(1)
+            .unwrap()
+            .flags()
+            .is_unsigned_int());
+        assert!(!reader
+            .column_descriptor(2)
+            .unwrap()
+            .flags()
+            .is_unsigned_int());
     }
 }

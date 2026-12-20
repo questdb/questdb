@@ -30,6 +30,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.AbstractDateFormat;
+import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateLocale;
 import io.questdb.std.datetime.millitime.Dates;
 import io.questdb.std.str.CharSink;
@@ -233,7 +234,7 @@ public class GenericNanosFormat extends AbstractDateFormat {
                     if (day == -1) {
                         if (year == Integer.MIN_VALUE) {
                             year = Nanos.getYear(nanos);
-                            leap = Nanos.isLeapYear(year);
+                            leap = CommonUtils.isLeapYear(year);
                         }
 
                         if (month == -1) {
@@ -248,7 +249,7 @@ public class GenericNanosFormat extends AbstractDateFormat {
                     if (day == -1) {
                         if (year == Integer.MIN_VALUE) {
                             year = Nanos.getYear(nanos);
-                            leap = Nanos.isLeapYear(year);
+                            leap = CommonUtils.isLeapYear(year);
                         }
 
                         if (month == -1) {
@@ -296,7 +297,7 @@ public class GenericNanosFormat extends AbstractDateFormat {
                     if (month == -1) {
                         if (year == Integer.MIN_VALUE) {
                             year = Nanos.getYear(nanos);
-                            leap = Nanos.isLeapYear(year);
+                            leap = CommonUtils.isLeapYear(year);
                         }
 
                         month = Nanos.getMonthOfYear(nanos, year, leap);
@@ -307,7 +308,7 @@ public class GenericNanosFormat extends AbstractDateFormat {
                     if (month == -1) {
                         if (year == Integer.MIN_VALUE) {
                             year = Nanos.getYear(nanos);
-                            leap = Nanos.isLeapYear(year);
+                            leap = CommonUtils.isLeapYear(year);
                         }
 
                         month = Nanos.getMonthOfYear(nanos, year, leap);
@@ -319,7 +320,7 @@ public class GenericNanosFormat extends AbstractDateFormat {
                     if (month == -1) {
                         if (year == Integer.MIN_VALUE) {
                             year = Nanos.getYear(nanos);
-                            leap = Nanos.isLeapYear(year);
+                            leap = CommonUtils.isLeapYear(year);
                         }
 
                         month = Nanos.getMonthOfYear(nanos, year, leap);
@@ -330,7 +331,7 @@ public class GenericNanosFormat extends AbstractDateFormat {
                     if (month == -1) {
                         if (year == Integer.MIN_VALUE) {
                             year = Nanos.getYear(nanos);
-                            leap = Nanos.isLeapYear(year);
+                            leap = CommonUtils.isLeapYear(year);
                         }
 
                         month = Nanos.getMonthOfYear(nanos, year, leap);
@@ -343,28 +344,28 @@ public class GenericNanosFormat extends AbstractDateFormat {
                 case NanosFormatCompiler.OP_YEAR_GREEDY:
                     if (year == Integer.MIN_VALUE) {
                         year = Nanos.getYear(nanos);
-                        leap = Nanos.isLeapYear(year);
+                        leap = CommonUtils.isLeapYear(year);
                     }
                     NanosFormatUtils.appendYear(sink, year);
                     break;
                 case NanosFormatCompiler.OP_YEAR_TWO_DIGITS:
                     if (year == Integer.MIN_VALUE) {
                         year = Nanos.getYear(nanos);
-                        leap = Nanos.isLeapYear(year);
+                        leap = CommonUtils.isLeapYear(year);
                     }
                     NanosFormatUtils.appendYear0(sink, year % 100);
                     break;
                 case NanosFormatCompiler.OP_YEAR_THREE_DIGITS:
                     if (year == Integer.MIN_VALUE) {
                         year = Nanos.getYear(nanos);
-                        leap = Nanos.isLeapYear(year);
+                        leap = CommonUtils.isLeapYear(year);
                     }
                     NanosFormatUtils.appendYear00(sink, year % 1000);
                     break;
                 case NanosFormatCompiler.OP_YEAR_FOUR_DIGITS:
                     if (year == Integer.MIN_VALUE) {
                         year = Nanos.getYear(nanos);
-                        leap = Nanos.isLeapYear(year);
+                        leap = CommonUtils.isLeapYear(year);
                     }
                     NanosFormatUtils.appendYear000(sink, year);
                     break;
@@ -379,7 +380,7 @@ public class GenericNanosFormat extends AbstractDateFormat {
                 case NanosFormatCompiler.OP_ERA:
                     if (year == Integer.MIN_VALUE) {
                         year = Nanos.getYear(nanos);
-                        leap = Nanos.isLeapYear(year);
+                        leap = CommonUtils.isLeapYear(year);
                     }
                     NanosFormatUtils.appendEra(sink, year, locale);
                     break;

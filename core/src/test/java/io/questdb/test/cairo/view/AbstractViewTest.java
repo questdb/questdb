@@ -243,12 +243,11 @@ class AbstractViewTest extends AbstractCairoTest {
         Assert.assertFalse(engine.verifyTableName(tableName).isWal());
     }
 
-    // A principal that reads views only on the authority of the views it names: it is denied SELECT on the columns
-    // of every table, as by denyBaseTableSelectContext(), and SELECT on the view of the name, as by
-    // denyViewSelectContext().
-    static SqlExecutionContext denyBaseTableAndViewSelectContext(String viewName) {
+    // A principal that reads a view, and a base table through it, only on the authority of the view: it is
+    // denied SELECT on the columns of every table, and the error lists the columns the read needs.
+    static SqlExecutionContext denyBaseTableSelectContext() {
         return new SqlExecutionContextImpl(engine, 1).with(
-                new DenyBaseTableAndViewSelectSecurityContext(viewName),
+                new DenyBaseTableSelectSecurityContext(),
                 bindVariableService,
                 null,
                 -1,
@@ -256,11 +255,11 @@ class AbstractViewTest extends AbstractCairoTest {
         );
     }
 
-    // A principal that reads a view, and a base table through it, only on the authority of the view: it is
-    // denied SELECT on the columns of every table, and the error lists the columns the read needs.
-    static SqlExecutionContext denyBaseTableSelectContext() {
+    // A principal that reads a base table only on the authority of a view, as denyBaseTableSelectContext() does, and
+    // is denied SELECT on the views of the names as well.
+    static SqlExecutionContext denyBaseTableAndViewSelectContext(String... viewNames) {
         return new SqlExecutionContextImpl(engine, 1).with(
-                new DenyBaseTableSelectSecurityContext(),
+                new DenyBaseTableAndViewSelectSecurityContext(viewNames),
                 bindVariableService,
                 null,
                 -1,
@@ -417,29 +416,53 @@ class AbstractViewTest extends AbstractCairoTest {
         assertViewState(viewName);
     }
 
-    private static final class DenyBaseTableAndViewSelectSecurityContext extends AllowAllSecurityContext {
-        private final DenyBaseTableSelectSecurityContext tableSecurityContext = new DenyBaseTableSelectSecurityContext();
-        private final DenyViewSelectSecurityContext viewSecurityContext;
+    static final class DenyBaseTableAndViewSelectSecurityContext extends DenyBaseTableSelectSecurityContext {
+        private final ObjList<String> probedViewNames = new ObjList<>();
+        private final ObjList<String> viewNames = new ObjList<>();
+        private Runnable onNextViewDenial;
 
-        private DenyBaseTableAndViewSelectSecurityContext(String viewName) {
-            this.viewSecurityContext = new DenyViewSelectSecurityContext(viewName);
-        }
-
-        @Override
-        public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
-            tableSecurityContext.authorizeSelect(tableToken, columnNames);
+        private DenyBaseTableAndViewSelectSecurityContext(String... viewNames) {
+            for (String viewName : viewNames) {
+                this.viewNames.add(viewName);
+            }
         }
 
         @Override
         public void authorizeSelect(ViewDefinition viewDefinition) {
-            viewSecurityContext.authorizeSelect(viewDefinition);
+            final String viewName = viewDefinition.getViewToken().getTableName();
+            if (viewNames.indexOf(viewName) >= 0) {
+                final Runnable action = onNextViewDenial;
+                onNextViewDenial = null;
+                if (action != null) {
+                    action.run();
+                }
+                throw CairoException.authorization().put("permission denied [view=").put(viewName).put(']');
+            }
+        }
+
+        @Override
+        public boolean isSelectAuthorized(ViewDefinition viewDefinition) {
+            probedViewNames.add(viewDefinition.getViewToken().getTableName());
+            return super.isSelectAuthorized(viewDefinition);
+        }
+
+        // runs the action once, at the next denial of a view, to change the engine while a statement asks for one
+        void runOnNextViewDenial(Runnable action) {
+            onNextViewDenial = action;
+        }
+
+        // the names of the views isSelectAuthorized() was asked about since the last call, in the order of the asks
+        String takeProbedViewNames() {
+            final String names = probedViewNames.toString();
+            probedViewNames.clear();
+            return names;
         }
     }
 
-    private static final class DenyBaseTableSelectSecurityContext extends AllowAllSecurityContext {
+    private static class DenyBaseTableSelectSecurityContext extends AllowAllSecurityContext {
         @Override
         public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
-            final CairoException e = CairoException.nonCritical()
+            final CairoException e = CairoException.authorization()
                     .put("permission denied [table=").put(tableToken.getTableName())
                     .put(", columns=");
             for (int i = 0, n = columnNames.size(); i < n; i++) {

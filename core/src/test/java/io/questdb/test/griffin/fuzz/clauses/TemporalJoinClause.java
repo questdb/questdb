@@ -60,7 +60,8 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  * {@code ON (name[, name])} (shared column names) or the explicit
  * {@code ON a.x = b.y [AND a.p = b.q]} form, exercising both parser paths.
  * ASOF and LT additionally accept an optional {@code TOLERANCE}; SPLICE
- * does not.
+ * does not. ASOF and LT JOIN also take a WHERE over the right side and a
+ * negative LIMIT, which reads the join's last rows through a filter above it.
  */
 public final class TemporalJoinClause {
 
@@ -115,8 +116,15 @@ public final class TemporalJoinClause {
             sql.put(" TOLERANCE ").put(TOLERANCES[rnd.nextInt(TOLERANCES.length)]);
         }
 
-        // WHERE can touch either side; use left.
+        // WHERE filters the left side, and half the ASOF and LT JOINs also filter the right
+        // side, which the join reads by timestamp: a LIMIT -N then reads the master backward
+        // under a filter above the join.
+        final int whereStart = sql.length();
         PredicateGenerator.appendWhere(sql, rnd, left.getColumns(), leftAlias, 1, ctx, injectFaultFn);
+        if (!splice && rnd.nextBoolean()) {
+            sql.put(sql.length() > whereStart ? " AND " : " WHERE ");
+            sql.put(new PredicateGenerator(rnd, 1).generate(right.getColumns(), rightAlias, ctx));
+        }
 
         if (rnd.nextBoolean()) {
             int picks = 1 + rnd.nextInt(Math.min(2, n));
@@ -139,10 +147,15 @@ public final class TemporalJoinClause {
 
         // LIMIT over a parallel ASOF / LT / SPLICE join can pick a different
         // valid subset across runs. Emit it half the time and tell the runner
-        // which queries are safe to compare row-for-row.
+        // which queries are safe to compare row-for-row. Half the ASOF and LT
+        // JOIN LIMITs are negative, which read the last rows of the join.
         boolean hasLimit = rnd.nextBoolean();
         if (hasLimit) {
-            sql.put(" LIMIT ").put(1 + rnd.nextInt(50));
+            sql.put(" LIMIT ");
+            if (!splice && rnd.nextBoolean()) {
+                sql.put('-');
+            }
+            sql.put(1 + rnd.nextInt(50));
         }
         return new GeneratedQuery(sql.toString(), !hasLimit);
     }

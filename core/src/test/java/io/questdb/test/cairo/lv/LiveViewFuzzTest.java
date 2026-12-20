@@ -96,7 +96,9 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CyclicBarrier;
@@ -3277,8 +3279,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // (STRING, VARCHAR, BINARY, DOUBLE[]) - each an occasional NULL, else a random
     // value. STRING/VARCHAR carry an empty string on some rows (a real value
     // distinct from NULL) and range up to 24 chars so the run exercises both the
-    // inlined and the split VARCHAR path; BINARY rides a non-empty 'string'::binary
-    // cast; the array carries 1..5 doubles. The value bytes need not be
+    // inlined and the split VARCHAR path; BINARY carries 1..16 bytes through
+    // from_base64(); the array carries 1..5 doubles. The value bytes need not be
     // reconstructible by the recompute - they are materialized once into the base
     // table, and both the live view and the from-scratch recompute read them back
     // from there.
@@ -3299,7 +3301,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         if (rnd.nextInt(20) == 0) {
             sb.append("null");
         } else {
-            sb.append('\'').append(randomAscii(rnd, 1, 16)).append("'::binary");
+            sb.append("from_base64('")
+                    .append(Base64.getEncoder().encodeToString(randomAscii(rnd, 1, 16).getBytes(StandardCharsets.US_ASCII)))
+                    .append("')");
         }
         sb.append(", ");
         if (rnd.nextInt(20) == 0) {
@@ -4398,7 +4402,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
      */
     private void assertNoCheckpointRootCountsMoreRowsThanItsTableHolds() {
         final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
-        if (instance == null || !hasCheckpointTimeline(instance)) {
+        if (instance == null || !hasPublishedCheckpointGeneration(instance)) {
             return;
         }
         final LongList ladder = snapshotCheckpointLadder(instance);
@@ -4510,7 +4514,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         if (instance == null) {
             return;
         }
-        if (hasCheckpointTimeline(instance)) {
+        if (hasPublishedCheckpointGeneration(instance)) {
             frontierRootPassLadder.add(snapshotCheckpointLadder(instance));
         }
         frontierRootPassHeadMisses = countHeadMissRepairs(job);
@@ -4638,7 +4642,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
     // The timestamp of the newest root of the view's checkpoint timeline below ts, or LONG_NULL.
     private long newestRootBelow(LiveViewInstance instance, long ts) {
-        if (!hasCheckpointTimeline(instance)) {
+        if (!hasPublishedCheckpointGeneration(instance)) {
             return Numbers.LONG_NULL;
         }
         final LongList ladder = snapshotCheckpointLadder(instance);
@@ -5209,7 +5213,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         );
         long keptFromTs = floorTs - floorTs % Micros.DAY_MICROS + Micros.DAY_MICROS + 1 + rnd.nextLong(Micros.SECOND_MICROS);
         final long frameMicros = frameMinutes * Micros.MINUTE_MICROS;
-        if (shape == SPARSE_DEPARTURE_FRONTIER_SEAL && !isKeptPrefixSealed && hasCheckpointTimeline(instance)) {
+        if (shape == SPARSE_DEPARTURE_FRONTIER_SEAL && !isKeptPrefixSealed && hasPublishedCheckpointGeneration(instance)) {
             // The rebuild warms the frame of the kept batch's newest row from its floor only while
             // no root sits inside it, and the frame reaches the day below by up to its width: a
             // root the run sealed there moves the batch up by that width.
@@ -5617,7 +5621,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             rows = reader.size();
             maxTs = reader.getMaxTimestamp();
         }
-        if (rows > 0 && hasCheckpointTimeline(instance)) {
+        if (rows > 0 && hasPublishedCheckpointGeneration(instance)) {
             final LongList ladder = snapshotCheckpointLadder(instance);
             if (ladder.size() > 0
                     && ladder.getQuick(ladder.size() - 2) == maxTs
@@ -5835,7 +5839,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             if (clearedHeadRootTs != Numbers.LONG_NULL) {
                 assertTheStretchPublishedTheClearedHead(job, instance);
             }
-        } else if (hasCheckpointTimeline(instance)) {
+        } else if (hasPublishedCheckpointGeneration(instance)) {
             setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
             execute("ALTER TABLE base ADD COLUMN rowless_stretch INT");
             drainWalQueue();
@@ -6548,6 +6552,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             LiveViewCheckpointLayout.timelinePath(timelinePath, checkpointsDir);
             return configuration.getFilesFacade().exists(timelinePath.$());
         }
+    }
+
+    // A _timeline with no valid slot is ordinary: an opening that fails before it publishes leaves one.
+    private boolean hasPublishedCheckpointGeneration(LiveViewInstance instance) {
+        return hasCheckpointTimeline(instance) && publishedCheckpointGeneration(instance) > 0;
     }
 
     // Four rows a millisecond apart from fromTs, on random keys and with values the run's filter
@@ -12392,7 +12401,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // ended on a restart would otherwise leave the freshly-rebuilt tier
             // empty, routing the read-back disk-only and leaving Mode B unexercised.
             execute("INSERT INTO base (ts, vs, vv, vb, va) VALUES ("
-                    + (tsv[rowCount - 1] + 1) + "::timestamp, 'zz', 'yy', 'xx'::binary, ARRAY[1.0, 2.0])");
+                    + (tsv[rowCount - 1] + 1) + "::timestamp, 'zz', 'yy', from_base64('eHg='), ARRAY[1.0, 2.0])");
             drainWalQueue();
             refreshCycle(job);
             driveRefreshToQuiescence(job);

@@ -604,6 +604,54 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEvictsOnlyTrimmedPartitionOnPreallocationTrim() throws Exception {
+        Assume.assumeTrue(isMergeAppend);
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, Math.max(256 * 1024L, 4L * Files.PAGE_SIZE));
+        final long pageRows = Files.PAGE_SIZE / Long.BYTES;
+        final CacheFilesFacade ff = new CacheFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // Create P0 (untouched sealed partition) and fill P1 to one page.
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T00:00:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ")");
+            drainWalQueue();
+            // Second commit crosses a page boundary and enables geometric preallocation on P1.
+            execute("INSERT INTO x VALUES ('2024-01-02T01:00:00.000000Z', 2)");
+            drainWalQueue();
+            // Two growths leave P1 with slack on every page size: the first preallocation step is one page on 64 KiB
+            // pages (Windows), which leaves no slack above the page-rounded size, and the second step doubles it.
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T01:30:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ")");
+            drainWalQueue();
+            // Straddling commit keeps P1 cached and preallocated while P2 becomes the last partition.
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T02:00:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ") "
+                    + "UNION ALL SELECT '2024-01-03T00:00:00.000000Z'::TIMESTAMP, 3L");
+            drainWalQueue();
+            settle("x");
+
+            final long p1SizeBeforeRollover = partitionDirSize("2024-01-02");
+            // Rollover commit to P2 only evicts and trims P1 without changing P1's _txn metadata.
+            execute("INSERT INTO x VALUES ('2024-01-03T01:00:00.000000Z', 4)");
+            drainWalQueue();
+            Assert.assertTrue(partitionDirSize("2024-01-02") < p1SizeBeforeRollover);
+            assertSettled(ff, "2024-01-02");
+
+            // Consecutive backfill commits into sealed P1 re-preallocate it; writer close trims it without a _txn commit.
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T03:00:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ")");
+            drainWalQueue();
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T04:00:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ")");
+            drainWalQueue();
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T05:00:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ")");
+            drainWalQueue();
+            settle("x");
+
+            final long p1SizeBeforeClose = partitionDirSize("2024-01-02");
+            engine.releaseAllWriters();
+            Assert.assertTrue(partitionDirSize("2024-01-02") < p1SizeBeforeClose);
+            assertSettled(ff, "2024-01-02");
+        });
+    }
+
+    @Test
     public void testEvictsRetiredTables() throws Exception {
         configOverrideMangleTableDirNames(false);
         assertMemoryLeak(() -> {
@@ -1281,7 +1329,10 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             assertMemoryLeak(() -> {
                 setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
                 setProperty(PropertyKey.CAIRO_TABLE_STORAGE_CACHE_TTL, 600_000);
-                setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, 16_384);
+                // Closing a column file truncates it to whole OS pages (64 KiB on Windows), so the triggers below
+                // change the directory size only when the append page spans several OS pages.
+                final long appendPageSize = 4 * Files.PAGE_SIZE;
+                setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, appendPageSize);
                 final long day = 86_400_000_000L;
                 final long t0 = 1_704_067_200_000_000L;
 
@@ -1382,8 +1433,9 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                             writer = null;
                             restarted.releaseAllWriters();
                         } else {
-                            // Uncommitted appends grow column files of 2024-01-05 in place without bumping _txn.
-                            for (int i = 0; i < 4_000; i++) {
+                            // Uncommitted appends grow column files of 2024-01-05 in place without bumping _txn:
+                            // with the row already there, the 8-byte columns overflow their pre-extended append page.
+                            for (int i = 0, n = (int) (appendPageSize / Long.BYTES); i < n; i++) {
                                 final TableWriter.Row row = writer.newRow(t0 + 4 * day + 1 + i);
                                 row.putSym(1, "s1");
                                 row.putLong(2, i);
@@ -1914,6 +1966,19 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             TableUtils.safeReadTxn(txReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
             return getter.apply(txReader);
         }
+    }
+
+    private static long partitionDirSize(String partitionPrefix) {
+        final ObjList<String> sealedDirNames = sealedPartitionDirNames();
+        for (int i = 0, n = sealedDirNames.size(); i < n; i++) {
+            final String dirName = sealedDirNames.getQuick(i);
+            if (dirName.startsWith(partitionPrefix)) {
+                try (Path path = new Path()) {
+                    return Files.getDirSize(tableDir(path, "x").concat(dirName));
+                }
+            }
+        }
+        throw new AssertionError("sealed partition not found: " + partitionPrefix);
     }
 
     // directory names of the partitions of x other than the last one

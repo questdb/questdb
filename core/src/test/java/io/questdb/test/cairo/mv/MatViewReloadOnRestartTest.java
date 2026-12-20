@@ -28,12 +28,14 @@ import io.questdb.Bootstrap;
 import io.questdb.PropBootstrapConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.*;
+import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewTimerJob;
 import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlParser;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.line.LineSenderException;
@@ -1022,7 +1024,7 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
 
     @Test
     public void testMatViewsReloadOnServerStartUnreadableDefinitionFile() throws Exception {
-        // The view's _mv file is cut inside its header: the load logs the read failure and skips the view, creating no
+        // The view's _mv file is cut inside its header: the load skips the view, reading no definition and creating no
         // state for it, while the other view loads.
         TestUtils.assertMemoryLeak(() -> {
             String viewDirName;
@@ -1045,8 +1047,14 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
             }
 
             try (final TestServerMain main2 = startMainPortsDisabled()) {
-                capture.waitForRegex("could not load materialized view \\[view=price_1h~\\d+, msg=block file too small");
-                Assert.assertNull(main2.getEngine().getMatViewStateStore().getViewState(main2.getEngine().verifyTableName("price_1h")));
+                // the start loads the views before it returns: the intact view has its definition and state
+                final CairoEngine engine2 = main2.getEngine();
+                final TableToken intactToken = engine2.verifyTableName("price_1d");
+                Assert.assertNotNull(engine2.getDependentViewGraph().getViewDefinition(intactToken));
+                Assert.assertNotNull(engine2.getMatViewStateStore().getViewState(intactToken));
+                final TableToken unreadableToken = engine2.verifyTableName("price_1h");
+                Assert.assertNull(engine2.getDependentViewGraph().getViewDefinition(unreadableToken));
+                Assert.assertNull(engine2.getMatViewStateStore().getViewState(unreadableToken));
                 drainMatViewQueue(main2.getEngine());
                 assertSql(
                         main2,
@@ -1325,6 +1333,88 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
                             main2,
                             replaceExpectedTimestamp("ts\tsym\tavg\n2024-09-10T00:00:00.000000Z\tgbpusd\t1.5\n2024-09-11T00:00:00.000000Z\tgbpusd\t2.5\n"),
                             "price_1d"
+                    );
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewsReloadOnServerStartWithEpochWeekOrigin() throws Exception {
+        // a weekly view stored with an epoch origin, which CREATE now refuses, loads; ALTER ... AS moves it off it
+        final String epochWeeks = "SELECT timestamp_floor('1w', ts, '1970-01-01') ts, sum(x) s FROM b ORDER BY ts";
+        final String mondayWeeks = "SELECT timestamp_floor('1w', ts) ts, sum(x) s FROM b ORDER BY ts";
+        final String epochDays = "SELECT timestamp_floor('1d', ts, '1970-01-01') ts, sum(x) s FROM b";
+        final String views = "select view_name, view_sql, view_status from materialized_views() order by view_name";
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain main1 = startMainPortsDisabled()) {
+                final String type = timestampType.getTypeName();
+                execute(main1, "create table b (ts " + type + ", x long) timestamp(ts) partition by DAY WAL");
+                execute(main1, "insert into b values ('2024-01-16T00:00:00.000000Z', 1000)");
+                execute(main1, "create materialized view wk as (" + mondayWeeks + ") partition by DAY");
+                execute(main1, "create materialized view dv as (" + epochDays + ") partition by DAY");
+                drainWalAndMatViewQueues(main1.getEngine());
+                final CairoEngine engine = main1.getEngine();
+                final CairoConfiguration configuration = engine.getConfiguration();
+                final TableToken viewToken = engine.verifyTableName("wk");
+                final FilesFacade ff = configuration.getFilesFacade();
+                final String fileName = MatViewDefinition.MAT_VIEW_DEFINITION_FILE_NAME;
+                final MatViewDefinition definition = engine.getDependentViewGraph().getViewDefinition(viewToken);
+                Assert.assertNotNull(definition);
+                definition.setMatViewSqlForTesting(epochWeeks);
+                try (
+                        Path path = new Path();
+                        BlockFileWriter writer = new BlockFileWriter(ff, configuration.getCommitMode())
+                ) {
+                    writer.of(path.of(configuration.getDbRoot()).concat(viewToken).concat(fileName).$());
+                    MatViewDefinition.append(definition, writer);
+                } finally {
+                    definition.setMatViewSqlForTesting(mondayWeeks);
+                }
+            }
+
+            try (final TestServerMain main2 = startMainPortsDisabled()) {
+                try (var refreshJob = createMatViewRefreshJob(main2.getEngine())) {
+                    drainWalAndMatViewQueues(refreshJob, main2.getEngine());
+                    final String header = "view_name\tview_sql\tview_status\ndv\t" + epochDays + "\tvalid\n";
+                    assertSql(main2, header + "wk\t" + epochWeeks + "\tvalid\n", views);
+                    assertSql(main2, replaceExpectedTimestamp("ts\ts\n2024-01-15T00:00:00.000000Z\t1000\n"), "wk");
+
+                    final String alterEpochWeeks = "alter materialized view wk as (" + epochWeeks + ")";
+                    try {
+                        main2.getEngine().execute(alterEpochWeeks, main2.getSqlExecutionContext());
+                        Assert.fail("ALTER ... AS must refuse the epoch origin of weekly timestamp_floor()");
+                    } catch (SqlException e) {
+                        TestUtils.assertEquals(
+                                "timestamp_floor() in a materialized view does not support a from origin, "
+                                        + "use the offset argument",
+                                e.getFlyweightMessage()
+                        );
+                        Assert.assertEquals(alterEpochWeeks.indexOf("'1970"), e.getPosition());
+                    }
+                    execute(main2, "alter materialized view wk as (" + mondayWeeks + ")");
+                    execute(main2, "insert into b values ('2024-01-12T00:00:00.000000Z', 100), "
+                            + "('2024-01-13T00:00:00.000000Z', 5)");
+                    drainWalAndMatViewQueues(refreshJob, main2.getEngine());
+                    assertSql(main2, header + "wk\t" + mondayWeeks + "\tvalid\n", views);
+                    assertSql(
+                            main2,
+                            replaceExpectedTimestamp("""
+                                    ts\ts
+                                    2024-01-08T00:00:00.000000Z\t105
+                                    2024-01-15T00:00:00.000000Z\t1000
+                                    """),
+                            "wk"
+                    );
+                    assertSql(
+                            main2,
+                            replaceExpectedTimestamp("""
+                                    ts\ts
+                                    2024-01-12T00:00:00.000000Z\t100
+                                    2024-01-13T00:00:00.000000Z\t5
+                                    2024-01-16T00:00:00.000000Z\t1000
+                                    """),
+                            "dv"
                     );
                 }
             }

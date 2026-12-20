@@ -130,6 +130,48 @@ public class PGArraysTest extends BasePGTest {
     }
 
     @Test
+    public void testArrayBindCaseOperand() throws Exception {
+        // A pg array OID carries no dimensionality, so PARSE types the parameter with weak dims, and
+        // the CASE over it keeps every key to compare once BIND gives the parameter its shape, as '='
+        // does. Extended mode only: simple mode inlines the parameter as a string literal.
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            execute("CREATE TABLE t (x INT, a DOUBLE[])");
+            execute("INSERT INTO t VALUES (1, ARRAY[1.0, 2.0]), (2, ARRAY[5.0, 5.0]), (3, NULL)");
+            try (PreparedStatement stmt = connection.prepareStatement("""
+                    SELECT x, CASE a + ? WHEN ARRAY[2.0, 4.0] THEN 'match' ELSE 'other' END k, a + ? = ARRAY[2.0, 4.0] eq
+                    FROM t ORDER BY x""")) {
+                final Double[][] binds = {{1d, 2d}, {-3d, -1d}};
+                final String[] expected = {
+                        "x[INTEGER],k[VARCHAR],eq[BIT]\n1,match,true\n2,other,false\n3,other,false\n",
+                        "x[INTEGER],k[VARCHAR],eq[BIT]\n1,other,false\n2,match,true\n3,other,false\n"
+                };
+                for (int i = 0; i < binds.length; i++) {
+                    stmt.setArray(1, connection.createArrayOf("float8", binds[i]));
+                    stmt.setArray(2, connection.createArrayOf("float8", binds[i]));
+                    sink.clear();
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        assertResultSet(expected[i], sink, rs);
+                    }
+                }
+            }
+            try (PreparedStatement stmt = connection.prepareStatement(
+                    "SELECT CASE ? WHEN ARRAY[1.0, 2.0] THEN 'vector' WHEN ARRAY[[1.0, 2.0]] THEN 'matrix' ELSE 'other' END k"
+            )) {
+                stmt.setArray(1, connection.createArrayOf("float8", new Double[]{1d, 2d}));
+                sink.clear();
+                try (ResultSet rs = stmt.executeQuery()) {
+                    assertResultSet("k[VARCHAR]\nvector\n", sink, rs);
+                }
+                stmt.setArray(1, connection.createArrayOf("float8", new Double[][]{{1d, 2d}}));
+                sink.clear();
+                try (ResultSet rs = stmt.executeQuery()) {
+                    assertResultSet("k[VARCHAR]\nmatrix\n", sink, rs);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testArrayBindDimLength() throws Exception {
         // dim_length() over an array BIND VARIABLE, with a non-constant dimension so it takes the
         // runtime Func rather than the constant-folded one. A pg array OID carries no dimensionality,
@@ -185,6 +227,72 @@ public class PGArraysTest extends BasePGTest {
     }
 
     @Test
+    public void testArrayBindElemWise() throws Exception {
+        // PARSE types an array bind variable with weak dims, so its shape reaches array_elem_*() only at BIND
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            execute("CREATE TABLE tab (n INT, da DOUBLE[])");
+            execute("INSERT INTO tab VALUES (1, ARRAY[1.0, 2.0]), (2, ARRAY[3.0]), (3, NULL)");
+            for (String name : new String[]{"array_elem_sum", "array_elem_avg", "array_elem_min", "array_elem_max"}) {
+                try (PreparedStatement stmt = connection.prepareStatement("SELECT n, " + name + "(?, da) r FROM tab")) {
+                    stmt.setArray(1, connection.createArrayOf("float8", new Double[]{}));
+                    sink.clear();
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        assertResultSet("""
+                                n[INTEGER],r[ARRAY]
+                                1,{1.0,2.0}
+                                2,{3.0}
+                                3,null
+                                """, sink, rs);
+                    }
+
+                    stmt.setArray(1, null);
+                    sink.clear();
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        assertResultSet("""
+                                n[INTEGER],r[ARRAY]
+                                1,{1.0,2.0}
+                                2,{3.0}
+                                3,null
+                                """, sink, rs);
+                    }
+
+                    stmt.setArray(1, connection.createArrayOf("float8", new Double[][]{{1d, 2d}, {3d, 4d}}));
+                    try {
+                        stmt.executeQuery();
+                        Assert.fail();
+                    } catch (SQLException e) {
+                        TestUtils.assertContains(e.getMessage(), "dimension mismatch");
+                    }
+                }
+
+                try (PreparedStatement stmt = connection.prepareStatement("SELECT " + name + "(?, ?) r")) {
+                    stmt.setNull(1, Types.ARRAY, "_float8");
+                    stmt.setNull(2, Types.ARRAY, "_float8");
+                    sink.clear();
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        assertResultSet("r[ARRAY]\nnull\n", sink, rs);
+                    }
+
+                    stmt.setArray(2, connection.createArrayOf("float8", new Double[]{1d, 2d}));
+                    sink.clear();
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        assertResultSet("r[ARRAY]\n{1.0,2.0}\n", sink, rs);
+                    }
+
+                    stmt.setArray(1, connection.createArrayOf("float8", new Double[][]{{1d, 2d}}));
+                    stmt.setArray(2, connection.createArrayOf("float8", new Double[]{1d, 2d}));
+                    try {
+                        stmt.executeQuery();
+                        Assert.fail();
+                    } catch (SQLException e) {
+                        TestUtils.assertContains(e.getMessage(), "dimension mismatch");
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testArrayBindFunctionsWithNullArray() throws Exception {
         assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
             try (PreparedStatement stmt = connection.prepareStatement(
@@ -197,6 +305,96 @@ public class PGArraysTest extends BasePGTest {
                     sink.clear();
                     try (ResultSet rs = stmt.executeQuery()) {
                         assertResultSet("p[INTEGER],i[INTEGER],m[ARRAY],l[DOUBLE],s[ARRAY]\nnull,null,null,null,null\n", sink, rs);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testArrayBindGroupByAggregate() throws Exception {
+        // an aggregate sizes its state by the argument's dimensionality, which a bind variable lacks at PARSE
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            execute("CREATE TABLE tab (n INT)");
+            execute("INSERT INTO tab VALUES (1)");
+            final String[] names = {
+                    "array_elem_sum", "array_elem_avg", "array_elem_min", "array_elem_max",
+                    "first", "last", "first_not_null", "last_not_null", "array_agg"
+            };
+            for (String name : names) {
+                try (PreparedStatement stmt = connection.prepareStatement("SELECT " + name + "(?) FROM tab")) {
+                    stmt.setArray(1, connection.createArrayOf("float8", new Double[]{1d, 2d}));
+                    try {
+                        stmt.executeQuery();
+                        Assert.fail(name);
+                    } catch (SQLException e) {
+                        TestUtils.assertContains(e.getMessage(), "array bind variable argument is not supported");
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testArrayBindMatrixMultiply() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            try (PreparedStatement stmt = connection.prepareStatement("SELECT matmul(?, ARRAY[[1.0], [2.0]]) r")) {
+                stmt.setArray(1, connection.createArrayOf("float8", new Double[]{1d, 2d}));
+                sink.clear();
+                try (ResultSet rs = stmt.executeQuery()) {
+                    assertResultSet("r[ARRAY]\n{{5.0}}\n", sink, rs);
+                }
+
+                stmt.setArray(1, connection.createArrayOf("float8", new Double[][]{{1d, 2d}, {3d, 4d}}));
+                sink.clear();
+                try (ResultSet rs = stmt.executeQuery()) {
+                    assertResultSet("r[ARRAY]\n{{5.0},{11.0}}\n", sink, rs);
+                }
+
+                stmt.setArray(1, null);
+                sink.clear();
+                try (ResultSet rs = stmt.executeQuery()) {
+                    assertResultSet("r[ARRAY]\nnull\n", sink, rs);
+                }
+
+                stmt.setArray(1, connection.createArrayOf("float8", new Double[][][]{{{1d, 2d}}}));
+                try {
+                    stmt.executeQuery();
+                    Assert.fail();
+                } catch (SQLException e) {
+                    TestUtils.assertContains(e.getMessage(), "left array is not one or two-dimensional");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testArrayBindNull() throws Exception {
+        // a NULL array bind variable never learns its dimensionality
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            execute("CREATE TABLE tab (da DOUBLE[], da2 DOUBLE[][])");
+            execute("INSERT INTO tab VALUES (ARRAY[1.0, 2.0], ARRAY[[1.0, 2.0]])");
+            final String[][] cases = {
+                    {"? + da", "r[ARRAY]\nnull\n"},
+                    {"da2 - ?", "r[ARRAY]\nnull\n"},
+                    {"? * da", "r[ARRAY]\nnull\n"},
+                    {"da2 / ?", "r[ARRAY]\nnull\n"},
+                    {"dot_product(?, da)", "r[DOUBLE]\n0.0\n"},
+                    {"array_position(?, 1.0)", "r[INTEGER]\nnull\n"},
+                    {"array_position(?, NULL)", "r[INTEGER]\nnull\n"},
+                    {"insertion_point(?, 1.0)", "r[INTEGER]\nnull\n"},
+                    {"insertion_point(?, 1.0, true)", "r[INTEGER]\nnull\n"},
+                    {"l2price(1.0, ?, da)", "r[DOUBLE]\nnull\n"},
+                    {"l2price(1.0, da, ?)", "r[DOUBLE]\nnull\n"},
+                    {"matmul(?, da2)", "r[ARRAY]\nnull\n"},
+                    {"matmul(da2, ?)", "r[ARRAY]\nnull\n"}
+            };
+            for (String[] c : cases) {
+                try (PreparedStatement stmt = connection.prepareStatement("SELECT " + c[0] + " r FROM tab")) {
+                    stmt.setArray(1, null);
+                    sink.clear();
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        assertResultSet(c[0], c[1], sink, rs);
                     }
                 }
             }
@@ -348,7 +546,6 @@ public class PGArraysTest extends BasePGTest {
                     lastArray = element;
                 }
                 java.lang.reflect.Array.set(lastArray, 0, 1.0);
-
 
                 PGConnection pgConnection = connection.unwrap(PGConnection.class);
                 statement.setArray(1, pgConnection.createArrayOf("float8", arr));
@@ -1207,4 +1404,5 @@ public class PGArraysTest extends BasePGTest {
         }
         b.append("}");
     }
+
 }

@@ -71,15 +71,20 @@ public class FixedOffsetIntervalIterator extends SampleByIntervalIterator {
         return timestampLo;
     }
 
+    /**
+     * Iterates the buckets of the grid that {@code sampler} aligns at {@code offset} in the local time of a time zone
+     * that runs the constant {@code zoneOffset} ahead of UTC, see {@link TimestampSampler#setOffset(long, long)}.
+     */
     public FixedOffsetIntervalIterator of(
             @NotNull TimestampSampler sampler,
             long offset,
+            long zoneOffset,
             @Nullable LongList intervals,
             long minTs,
             long maxTs,
             long step
     ) {
-        ofCommon(sampler, offset, intervals, minTs, maxTs);
+        ofCommon(sampler, offset, zoneOffset, intervals, minTs, maxTs);
         toTop(step);
         return this;
     }
@@ -87,12 +92,13 @@ public class FixedOffsetIntervalIterator extends SampleByIntervalIterator {
     public FixedOffsetIntervalIterator of(
             @NotNull TimestampSampler sampler,
             long offset,
+            long zoneOffset,
             @NotNull LongList intervals,
             long minTs,
             long maxTs,
             @NotNull LongList stepPerInterval
     ) {
-        ofCommon(sampler, offset, intervals, minTs, maxTs);
+        ofCommon(sampler, offset, zoneOffset, intervals, minTs, maxTs);
         toTop(stepPerInterval);
         return this;
     }
@@ -144,12 +150,13 @@ public class FixedOffsetIntervalIterator extends SampleByIntervalIterator {
     private void ofCommon(
             @NotNull TimestampSampler sampler,
             long offset,
+            long zoneOffset,
             @Nullable LongList intervals,
             long minTs,
             long maxTs
     ) {
         super.of(sampler, intervals);
-        sampler.setOffset(offset);
+        sampler.setOffset(offset, zoneOffset);
         minTimestamp = sampler.round(minTs);
         maxTimestamp = sampler.nextTimestamp(sampler.round(maxTs));
     }

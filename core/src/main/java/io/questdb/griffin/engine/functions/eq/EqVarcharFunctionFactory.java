@@ -28,20 +28,22 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.TestOnly;
 
-public class EqVarcharFunctionFactory implements FunctionFactory {
+public class EqVarcharFunctionFactory implements EqualityFunctionFactory {
 
     @Override
     public String getSignature() {
@@ -147,12 +149,28 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
         }
     }
 
-    static class HalfRuntimeConstFunc extends AbstractEqBinaryFunction {
+    public static class HalfRuntimeConstFunc extends AbstractEqBinaryFunction {
+        private static final int MAX_RETAINED_CACHED_BYTES = 64 * 1024;
         private Utf8Sequence cachedRuntimeConst;
+        private Utf8StringSink cachedSink;
         private long cachedSixPrefix;
 
         HalfRuntimeConstFunc(Function runtimeConst, Function arg) {
             super(arg, runtimeConst);
+        }
+
+        @Override
+        public void cursorClosed() {
+            super.cursorClosed();
+            cachedRuntimeConst = null;
+            cachedSixPrefix = 0L;
+            if (cachedSink != null) {
+                if (cachedSink.getCapacity() > MAX_RETAINED_CACHED_BYTES) {
+                    cachedSink.resetCapacity();
+                } else {
+                    cachedSink.clear();
+                }
+            }
         }
 
         @Override
@@ -163,6 +181,11 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
                 return negated != (a == b);
             }
             return negated != Utf8s.equals(a, a.zeroPaddedSixPrefix(), b, cachedSixPrefix);
+        }
+
+        @TestOnly
+        public long getCachedSinkCapacity() {
+            return cachedSink != null ? cachedSink.getCapacity() : 0L;
         }
 
         @Override
@@ -177,8 +200,30 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
+            if (cachedSink != null && cachedSink.getCapacity() > MAX_RETAINED_CACHED_BYTES) {
+                cachedSink.resetCapacity();
+            }
             cachedRuntimeConst = right.getVarcharA(null);
             cachedSixPrefix = cachedRuntimeConst != null ? cachedRuntimeConst.zeroPaddedSixPrefix() : 0L;
+        }
+
+        @Override
+        public void releaseOversizedBuffers(long maxBytes) {
+            // Snapshot right's cached Utf8Sequence into an owned sink before forwarding
+            // releaseOversizedBuffers(), which may deflate right's native scratch buffer
+            // (for example, JsonExtractFunction's destUtf8Sink) while this function stays active.
+            // Plain heap Utf8StringSink values (such as VarcharBindVariable) are never deflated
+            // by releaseOversizedBuffers() and need no copy.
+            if (cachedRuntimeConst != null && !(cachedRuntimeConst instanceof Utf8StringSink)) {
+                if (cachedSink == null) {
+                    cachedSink = new Utf8StringSink();
+                } else {
+                    cachedSink.clear();
+                }
+                cachedSink.put(cachedRuntimeConst);
+                cachedRuntimeConst = cachedSink;
+            }
+            super.releaseOversizedBuffers(maxBytes);
         }
     }
 
