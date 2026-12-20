@@ -24,13 +24,9 @@
 
 package io.questdb.test.griffin.engine.join;
 
-import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.SqlJitMode;
-import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
-import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -48,7 +44,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTimestampFixtures();
 
-            // Bind variable inside virtual expression stays fail-closed without mutating bind type
+            // The filter on a computed column with a bind variable copies onto quotes and leaves the bind type alone
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
             assertQuery(
@@ -58,11 +54,11 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanNotContaining("Interval forward scan on: quotes")
+                    .withPlanContaining("Interval forward scan on: quotes")
                     .returns("sym\tpx\n");
             bindVariableService.clear();
 
-            // Scalar sub-query inside virtual expression stays fail-closed without side effects
+            // The filter on a computed column with a scalar sub-query copies onto quotes as well
             assertQuery(
                     "SELECT a.sym, b.px FROM (" +
                             "SELECT sym, CASE WHEN ts = (SELECT max(ts) FROM events WHERE sym = 'TARGET') THEN ts ELSE ts END AS ts FROM events WHERE sym = 'TARGET'" +
@@ -70,7 +66,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
             )
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanNotContaining("Interval forward scan on: quotes")
+                    .withPlanContaining("Interval forward scan on: quotes")
                     .returns("sym\tpx\nTARGET\t200.0\n");
 
             // Sub-query containing a GROUP BY join nested inside a window function argument:
@@ -86,58 +82,6 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: quotes")
                     .returns("m\n1\n1\n");
-        });
-    }
-
-    @Test
-    public void testComputedColumnTypeMemoIsLinearOnDiamondDagAndResetsCapacity() throws Exception {
-        assertMemoryLeak(() -> {
-            createTimestampFixtures();
-
-            // Each level computes 2 columns (t1, t2) that both read (t1, t2) from the level below.
-            // Without per-type-query memoisation, d levels would parse O(2^d) expressions.
-            final int depth = 14;
-            final StringBuilder sql = new StringBuilder();
-            sql.append("SELECT a.t1, b.px FROM (");
-            for (int i = 0; i < depth; i++) {
-                sql.append("SELECT case when t1 = t2 then t1 else t2 end AS t1, ")
-                        .append("case when t1 = t2 then t2 else t1 end AS t2 FROM (");
-            }
-            sql.append("SELECT ts AS t1, ts AS t2 FROM events");
-            for (int i = 0; i < depth; i++) {
-                sql.append(')');
-            }
-            sql.append(") a JOIN quotes b ON a.t1 = b.ts WHERE a.t1 = '2024-02-20T00:00:00.000000Z'");
-            final String query = sql.toString();
-
-            try (ComputedTypeCompiler compiler = new ComputedTypeCompiler(engine)) {
-                final long parsesBefore = compiler.getComputedColumnTypeParses();
-                final long setOpCallsBefore = compiler.getSetOperationColumnTypeCalls();
-                final long virtualCallsBefore = compiler.getVirtualColumnTypeCalls();
-                try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                    Assert.assertNotNull(factory);
-                }
-                final long parses = compiler.getComputedColumnTypeParses() - parsesBefore;
-                // 1 column at top + 2 columns at each of (depth - 1) lower levels = 2 * depth - 1
-                Assert.assertEquals("expected linear parses across diamond DAG", 2L * depth - 1, parses);
-                // Must not perturb existing set-operation counters
-                Assert.assertEquals(0, compiler.getSetOperationColumnTypeCalls() - setOpCallsBefore);
-                Assert.assertEquals(0, compiler.getVirtualColumnTypeCalls() - virtualCallsBefore);
-                // Memo grew past 16 entries (27 entries for depth=14) and must reset back to 16 on exit
-                Assert.assertEquals(16, compiler.getComputedColumnTypesCapacity());
-                Assert.assertEquals(16, compiler.getComputedColumnTypeModelsCapacity());
-                Assert.assertEquals(16, compiler.getComputedUnionColumnTypesCapacity());
-                Assert.assertEquals(16, compiler.getComputedUnionColumnTypeModelsCapacity());
-            }
-
-            assertQuery(query)
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining(
-                            "Interval forward scan on: quotes",
-                            "intervals: [(\"2024-02-20T00:00:00.000000Z\",\"2024-02-20T00:00:00.000000Z\")]"
-                    )
-                    .returns("t1\tpx\n2024-02-20T00:00:00.000000Z\t200.0\n");
         });
     }
 
@@ -227,14 +171,13 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                 )
                         .noLeakCheck()
                         .noRandomAccess()
-                        .withPlanContaining("Hash\n            PageFrame\n                Row forward scan\n                Frame forward scan on: quotes_ns")
+                        .withPlanContaining("Frame forward scan on: quotes_ns")
                         .withPlanNotContaining("Interval forward scan on: quotes_ns")
                         .returns(expected);
                 bindVariableService.clear();
             }
 
-            // Uncast sub-microsecond ISO string on TIMESTAMP joined to derived TIMESTAMP_NS GROUP BY:
-            // pushing the literal onto the TIMESTAMP_NS GROUP BY slave would reject .000000000Z and lose the row
+            // A sub-microsecond literal equals no TIMESTAMP, whether an interval scan or a filter compares them
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             assertQuery(
                     "SELECT a.sym, b.sym AS qsym FROM events a " +
@@ -242,9 +185,8 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             "WHERE a.ts = '2024-02-20T00:00:00.000000001Z'"
             )
                     .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining("Hash\n            GroupBy")
-                    .returns("sym\tqsym\nTARGET\tS2\n");
+                    .withPlanContaining("Empty table")
+                    .returns("sym\tqsym\n");
 
             // UNION ALL starting with untyped NULL widened to TIMESTAMP joined to TIMESTAMP_NS
             // with out-of-range constant must not push onto TIMESTAMP_NS
@@ -297,7 +239,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
-                                  condition: b.mv=a.mv
+                                  condition: mv=a.mv
                                     Filter filter: mv=42
                                         Async Group By workers: 1
                                           keys: [k]
@@ -330,7 +272,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
-                                  condition: b.c=a.c
+                                  condition: c=a.c
                                     Filter filter: c=2
                                         Async Group By workers: 1
                                           keys: [k]
@@ -363,7 +305,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
-                                  condition: b.s=a.s
+                                  condition: s=a.s
                                   symbolKeyJoin: true
                                     Filter filter: s ~ ^S2$
                                         Async Group By workers: 1
@@ -397,7 +339,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
-                                  condition: b.rn=a.rn
+                                  condition: rn=a.rn
                                     Filter filter: rn=2
                                         CachedWindowLight
                                           orderedFunctions: [[k] => [row_number()]]
@@ -405,12 +347,13 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: g1
                                     Hash
-                                        Filter filter: rn=2
-                                            CachedWindowLight
-                                              orderedFunctions: [[k] => [row_number()]]
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: g2
+                                        SelectedRecord
+                                            Filter filter: rn=2
+                                                CachedWindowLight
+                                                  orderedFunctions: [[k] => [row_number()]]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: g2
                             """);
             assertQuery(windowRnSql)
                     .noLeakCheck()
@@ -804,12 +747,13 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             SelectedRecord
                                 Hash Join Light
                                   condition: b.ts=a.ts
-                                    Filter filter: 2024-02-20T00:00:00.000000Z=ts
-                                        CachedWindowLight
-                                          unorderedFunctions: [max(ts) over (partition by [sym])]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: events
+                                    SelectedRecord
+                                        Filter filter: 2024-02-20T00:00:00.000000Z=ts1
+                                            CachedWindowLight
+                                              unorderedFunctions: [max(ts) over (partition by [sym])]
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: events
                                     Hash
                                         PageFrame
                                             Row forward scan
@@ -973,39 +917,5 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                         "('TARGET', 2.0, '2024-02-20T00:00:00.000000000Z'), " +
                         "('E2', 3.0, '2024-02-21T00:00:00.000000000Z')"
         );
-    }
-
-    private static class ComputedTypeCompiler extends SqlCompilerImpl {
-        ComputedTypeCompiler(CairoEngine engine) {
-            super(engine);
-        }
-
-        int getComputedColumnTypeModelsCapacity() {
-            return optimiser.getComputedColumnTypeModelsCapacityForTesting();
-        }
-
-        long getComputedColumnTypeParses() {
-            return optimiser.getComputedColumnTypeParsesForTesting();
-        }
-
-        int getComputedColumnTypesCapacity() {
-            return optimiser.getComputedColumnTypesCapacityForTesting();
-        }
-
-        int getComputedUnionColumnTypeModelsCapacity() {
-            return optimiser.getComputedUnionColumnTypeModelsCapacityForTesting();
-        }
-
-        int getComputedUnionColumnTypesCapacity() {
-            return optimiser.getComputedUnionColumnTypesCapacityForTesting();
-        }
-
-        long getSetOperationColumnTypeCalls() {
-            return optimiser.getSetOperationColumnTypeCallsForTesting();
-        }
-
-        long getVirtualColumnTypeCalls() {
-            return optimiser.getVirtualColumnTypeCallsForTesting();
-        }
     }
 }

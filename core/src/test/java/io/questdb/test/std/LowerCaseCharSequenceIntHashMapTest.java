@@ -39,6 +39,30 @@ import java.util.Map;
 public class LowerCaseCharSequenceIntHashMapTest {
 
     @Test
+    public void testClear() {
+        final LowerCaseCharSequenceIntHashMap map = new LowerCaseCharSequenceIntHashMap();
+        map.clear();
+        Assert.assertEquals(0, map.size());
+        for (int i = 0; i < 100; i++) {
+            map.put("k" + i, i);
+        }
+        map.clear();
+        Assert.assertEquals(0, map.size());
+        Assert.assertEquals(0, map.keys().size());
+        for (int i = 0; i < 100; i++) {
+            Assert.assertEquals(-1, map.get("K" + i));
+        }
+        map.put("a", 1);
+        Assert.assertEquals(1, map.removeEntry("A"));
+        map.clear();
+        map.clear();
+        Assert.assertEquals(-1, map.get("a"));
+        map.inc("A");
+        Assert.assertEquals(1, map.get("a"));
+        Assert.assertEquals(1, map.size());
+    }
+
+    @Test
     public void testInc() {
         final LowerCaseCharSequenceIntHashMap lowerCaseMap = new LowerCaseCharSequenceIntHashMap();
 
@@ -221,5 +245,26 @@ public class LowerCaseCharSequenceIntHashMapTest {
                 Assert.assertTrue(referenceMap.containsKey(v.toString()));
             }
         }
+    }
+
+    @Test
+    public void testTakePeakSize() {
+        final LowerCaseCharSequenceIntHashMap map = new LowerCaseCharSequenceIntHashMap();
+        Assert.assertEquals(0, map.takePeakSize());
+        for (int i = 0; i < 10; i++) {
+            map.put("k" + i, i);
+        }
+        Assert.assertEquals(10, map.takePeakSize());
+        map.clear();
+        Assert.assertEquals(10, map.takePeakSize());
+        Assert.assertEquals(0, map.takePeakSize());
+
+        for (int i = 0; i < 9; i++) {
+            map.put("k" + i, i);
+        }
+        map.remove("K3");
+        Assert.assertEquals(9, map.takePeakSize());
+        Assert.assertEquals(8, map.takePeakSize());
+        Assert.assertEquals(8, map.keys().size());
     }
 }

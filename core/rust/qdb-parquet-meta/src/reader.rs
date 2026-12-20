@@ -568,19 +568,7 @@ impl<'a> ParquetMetaReader<'a> {
             let bloom_section_size = compute_bloom_section_size(&header, footer_data)?;
             let footer = Footer::new(footer_data, footer_length, bloom_section_size)?;
 
-            let parquet_footer_offset = footer.parquet_footer_offset();
-            let parquet_footer_length = footer.parquet_footer_length();
-            let pq_size = parquet_footer_offset
-                .checked_add(parquet_footer_length as u64)
-                .and_then(|size| size.checked_add(8))
-                .ok_or_else(|| {
-                    parquet_meta_err!(
-                        ParquetMetaErrorKind::InvalidValue,
-                        "parquet file size overflow [footer_offset={}, footer_length={}]",
-                        parquet_footer_offset,
-                        parquet_footer_length
-                    )
-                })?;
+            let pq_size = footer.parquet_file_size()?;
             if pq_size == target_parquet_size {
                 validate_footer_feature_flags(footer.feature_flags())?;
                 return Ok((current_offset, footer));

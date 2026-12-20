@@ -28,6 +28,7 @@ import io.questdb.griffin.OperatorExpression;
 import io.questdb.griffin.OperatorRegistry;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -70,7 +71,7 @@ public class ExpressionNode implements Mutable, Sinkable {
      * accounting, and a marker that declares children it never pushed corrupts it. That makes this
      * the one node whose children are not described by {@code paramCount}, so anything walking a
      * tree by {@code paramCount} skips its members, and anything switching on {@code args.size()}
-     * has to treat it as a special case - see {@link #deepHashCode} and {@code compareArgsExact}.
+     * has to treat it as a special case - see {@link #hashNodesExact} and {@code compareArgsExact}.
      */
     public static final int VALUE_LIST = SET_OPERATION + 1;
     /**
@@ -85,50 +86,18 @@ public class ExpressionNode implements Mutable, Sinkable {
      * else, beside other members of a list included. It has no children.
      */
     public static final int ALL_VALUES = VALUE_LIST + 1;
-    // Scan-filter-copy kinds set by SqlOptimiser.copyConjunctBeforeNullingJoin(). Ordered from
-    // strictest (1) to most permissive (3) so nested pushdown keeps the stricter kind via Math.min().
-    public static final byte SCAN_FILTER_COPY_NONE = 0;
-    public static final byte SCAN_FILTER_COPY_RESCANNED = 1;
-    public static final byte SCAN_FILTER_COPY_DIRECT = 2;
-    public static final byte SCAN_FILTER_COPY_AMPLIFIED = 3;
     public static final ExpressionNodeFactory FACTORY = new ExpressionNodeFactory();
     public static final int UNKNOWN = 0;
-    static final int ITERATIVE_TRAVERSAL_DEPTH = 64;
-    public final ObjList<ExpressionNode> args = new ObjList<>(4);
+    // recursive tree walks hand a subtree below this depth to a walk that keeps its nodes on the heap
+    private static final int MAX_RECURSION_DEPTH = 64;
+    public final ObjList<ExpressionNode> args = new ObjList<>(0);
     public boolean implemented;
     public boolean innerPredicate = false;
-    public int intrinsicValue = IntrinsicModel.UNDEFINED;
     public boolean isConstantExpression;
-    // SqlOptimiser.wrapInAndOffset sets it on the and_offset wrappers it inserts during predicate
-    // pushdown, which tells them from a hand-written and_offset call.
-    public boolean isOptimiserAndOffset;
-    // SqlOptimiser sets this on a scan-filter copy (scanFilterCopyKind != SCAN_FILTER_COPY_NONE)
-    // when it omits an earlier WHERE conjunct or holds an earlier filter ahead of the table scan
-    // (for example an other-table, multi-table, unstable, coalesced-tag, or inner-subquery guard),
-    // so SqlCodeGenerator keeps only provably non-throwing predicates on the scan.
-    public boolean isScanFilterCopyGuarded;
-    // SqlOptimiser.copyConjunctBeforeNullingJoin sets a non-zero kind on the copy of a WHERE conjunct
-    // that filters a table before the master-nulling join that NULL-extends it. The post-join filter
-    // of that join keeps the conjunct itself, so a plan may compile the table's scan without the copy.
-    public byte scanFilterCopyKind;
-    // Per-compile id set on a scan-filter copy (scanFilterCopyKind != SCAN_FILTER_COPY_NONE) so
-    // SqlCodeGenerator can track whether every copy was enforced or pruned.
-    public int scanFilterCopyId;
-    // Links a post-join WHERE conjunct (or an intermediate addNullExtensionFilters clone) back to the
-    // scan-filter copy (scanFilterCopyId) created for it.
-    public int scanFilterOriginId;
-    // Execution position of the table whose scan copy was created for this post-join origin, or -1.
-    public int scanFilterOriginExecPos = -1;
-    // True on optimiser-synthesized join-key equality filters (=) whose column types were unresolved
-    // during optimisation; FunctionParser dispatches mixed TIMESTAMP/TIMESTAMP_NS pairs to
-    // EqTimestampKeyFunctionFactory so out-of-range TIMESTAMPs compare by key equality instead of throwing.
-    public boolean isJoinKeyEquality;
-    // True on intermediate null-extension-only clones added by SqlOptimiser.addNullExtensionFilters().
-    public boolean isNullExtensionFilter;
+    public boolean isQuoted;
     // A synthetic timestamp reference keeps the column live without declaring output order.
     // Code generation inherits the input factory's designation, including no designation.
     public boolean isTimestampOrderInherited;
-    public int lateralDepth;
     public ExpressionNode lhs;
     // The expression parser (ExpressionParser.onNode) guarantees:
     // - paramCount == 1: rhs is non-null, lhs is null.
@@ -138,21 +107,10 @@ public class ExpressionNode implements Mutable, Sinkable {
     public int paramCount;
     public int position;
     public int precedence;
-    public IQueryModel queryModel;
+    public QueryModel queryModel;
     public ExpressionNode rhs;
-    // Compile-time link (like intrinsicValue): set on a scalar sub-query QUERY node used as a
-    // designated-timestamp pruning bound, so the residual filter re-compiled from this same node
-    // reads the pruning bound's single frozen value instead of opening the sub-query again.
-    public ScalarTimestampBoundHolder scalarBoundHolder;
-    // Compile-time link (like scalarBoundHolder): set on a scalar sub-query QUERY node whose
-    // speculative pruning-bound compile was declined, so the residual filter re-compiled from this
-    // same node reuses that already-generated sub-query instead of generating it a second time.
-    public ScalarSubQueryCompileCache scalarBoundCompileCache;
-    // Compile-time link (like scalarBoundHolder): set on a sub-query QUERY node written inside a view, so
-    // that every compile of the sub-query, the re-compiled residual and per-worker filters included,
-    // reads its table-name functions through that view, see SqlExecutionContext.isTableFunctionVisible().
-    // SqlParser also sets it on the view name of a model expanded from a view, to the definition the
-    // model was expanded from, see TableUtils.getTableFunctionView().
+    // Set by SqlParser on the view name of a model expanded from a view, to the definition the model was
+    // expanded from, see TableUtils.getTableFunctionView().
     public SqlExecutionContext.TableFunctionView tableFunctionView;
     public CharSequence token;
     public int type;
@@ -166,59 +124,27 @@ public class ExpressionNode implements Mutable, Sinkable {
     private boolean isConstFoldLongValid;
     private boolean isConstFoldWidening;
 
-    // IMPORTANT: update shallowClone / deepClone methods after adding a new field
+    // IMPORTANT: update deepClone method after adding a new field
     private ExpressionNode() {
     }
 
+    /**
+     * Whether two expressions of one query are the same expression: equal trees, whose sub-queries are the same
+     * sub-queries, see {@link QueryModel#isSameSubQuery}.
+     */
     public static boolean compareNodesExact(ExpressionNode a, ExpressionNode b) {
-        if (a == null && b == null) {
+        if (a == b) {
             return true;
         }
         if (a == null || b == null || a.type != b.type) {
             return false;
         }
+        if (a.type == QUERY) {
+            return a.queryModel != null && a.queryModel.isSameSubQuery(b.queryModel);
+        }
         return (a.type == FUNCTION || a.type == LITERAL ? Chars.equalsIgnoreCase(a.token, b.token) : Chars.equals(a.token, b.token))
                 && compareArgsExact(a, b)
                 && compareWindowExpressions(a.windowExpression, b.windowExpression);
-    }
-
-    public static boolean compareNodesGroupBy(
-            ExpressionNode groupByExpr,
-            ExpressionNode columnExpr,
-            IQueryModel translatingModel
-    ) {
-        if (groupByExpr == null && columnExpr == null) {
-            return true;
-        }
-
-        if (groupByExpr == null || columnExpr == null || groupByExpr.type != columnExpr.type) {
-            return false;
-        }
-
-        if (!Chars.equals(groupByExpr.token, columnExpr.token)) {
-            int index = translatingModel.getAliasToColumnMap().keyIndex(columnExpr.token);
-            if (index > -1) {
-                return false;
-            }
-
-            final QueryColumn qc = translatingModel.getAliasToColumnMap().valueAt(index);
-            final CharSequence tok = groupByExpr.token;
-            final CharSequence qcTok = qc.getAst().token;
-            if (Chars.equals(qcTok, tok)) {
-                return true;
-            }
-
-            int dot = Chars.indexOfLastUnquoted(tok, '.');
-            if (dot > -1
-                    && translatingModel.getModelAliasIndex(tok, 0, dot) > -1
-                    && Chars.equals(qcTok, tok, dot + 1, tok.length())) {
-                return compareArgs(groupByExpr, columnExpr, translatingModel);
-            }
-
-            return false;
-        }
-
-        return compareArgs(groupByExpr, columnExpr, translatingModel);
     }
 
     public static boolean compareWindowExpressions(WindowExpression a, WindowExpression b) {
@@ -282,15 +208,13 @@ public class ExpressionNode implements Mutable, Sinkable {
      * {@link #deepClone(ObjectPool, ExpressionNode)}, it returns {@link #QUERY} nodes as they are,
      * and gives every clone a copy of each {@link WindowExpression} in the tree.
      * <p>
-     * The parser registers each sub-query node with its model as an expression model, and the
-     * optimiser swaps the node's {@link #queryModel} for the model it rewrites. A copy of the node
-     * would keep pointing at the model as parsed, which by then is the rewritten model's inner part.
-     * Sharing the node also keeps its identity, which the parser tracks declared sub-queries by.
+     * The parser tracks a declared sub-query by its node, and the first read of it takes the
+     * node's {@link #queryModel}, so every read has to share the node.
      * <p>
      * A window, in contrast, has to be copied. It becomes a column of the model the read sits in,
-     * under the read's alias; the parser may replace a declared sub-query in its clauses with a
-     * copy parsed for that read; and the optimiser rewrites those clauses in place for that model.
-     * Over a shared window, each read overwrote what the reads before it had set.
+     * under the read's alias, and the parser may replace a declared sub-query in its clauses with a
+     * copy parsed for that read. Over a shared window, each read overwrote what the reads before it
+     * had set.
      */
     public static ExpressionNode deepCloneSharingQueries(
             final ObjectPool<ExpressionNode> pool,
@@ -301,69 +225,26 @@ public class ExpressionNode implements Mutable, Sinkable {
     }
 
     /**
-     * Computes a hash code for an expression node tree that is consistent with compareNodesExact().
-     * Two nodes that compare equal will have the same hash code.
+     * A hash of the node that agrees with {@link #compareNodesExact}: nodes that compare equal hash equally.
      */
-    public static int deepHashCode(ExpressionNode node) {
+    public static int hashNodesExact(ExpressionNode node) {
         if (node == null) {
             return 0;
         }
-        int hash = node.type;
-        if (node.token != null) {
-            // Use content-based hash (Chars.lowerCaseHashCode) for all node types.
-            // This is consistent with compareNodesExact which uses Chars.equalsIgnoreCase
-            // for FUNCTION/LITERAL and Chars.equals for other types - equal strings always
-            // have equal lowercase hashes, satisfying the hash/equality contract.
-            hash = 31 * hash + Chars.lowerCaseHashCode(node.token);
+        if (node.type == QUERY) {
+            return node.queryModel != null ? node.queryModel.hashSubQuery() : QUERY;
         }
-        // Hash children - must be consistent with compareArgsExact()
-        // When args.size() < 3, comparison uses lhs/rhs; otherwise uses args. A VALUE_LIST keeps
-        // its members in args at any size and has no lhs/rhs, so it has to read them from args or
-        // every short list would hash alike.
-        int argsSize = node.args.size();
-        if (argsSize < 3 && node.type != VALUE_LIST) {
-            hash = 31 * hash + deepHashCode(node.lhs);
-            hash = 31 * hash + deepHashCode(node.rhs);
-        } else {
-            for (int i = 0; i < argsSize; i++) {
-                hash = 31 * hash + deepHashCode(node.args.getQuick(i));
-            }
+        int hash = node.token == null ? 0
+                : node.type == FUNCTION || node.type == LITERAL ? Chars.lowerCaseHashCode(node.token) : Chars.hashCode(node.token);
+        hash = 31 * hash + node.type;
+        final int argCount = node.args.size();
+        hash = 31 * hash + argCount;
+        if (argCount < 3 && node.type != VALUE_LIST) {
+            hash = 31 * hash + hashNodesExact(node.lhs);
+            return 31 * hash + hashNodesExact(node.rhs);
         }
-        // Hash window expression
-        hash = 31 * hash + hashWindowExpression(node.windowExpression);
-        return hash;
-    }
-
-    /**
-     * Computes a hash code for a WindowExpression that is consistent with compareWindowExpressions().
-     */
-    public static int hashWindowExpression(WindowExpression w) {
-        if (w == null) {
-            return 0;
-        }
-        int hash = w.getFramingMode();
-        hash = 31 * hash + Long.hashCode(w.getRowsLo());
-        hash = 31 * hash + Long.hashCode(w.getRowsHi());
-        hash = 31 * hash + w.getRowsLoKind();
-        hash = 31 * hash + w.getRowsHiKind();
-        hash = 31 * hash + w.getRowsLoExprTimeUnit();
-        hash = 31 * hash + w.getRowsHiExprTimeUnit();
-        hash = 31 * hash + w.getExclusionKind();
-        hash = 31 * hash + (w.isIgnoreNulls() ? 1 : 0);
-        // Hash frame boundary expressions
-        hash = 31 * hash + deepHashCode(w.getRowsLoExpr());
-        hash = 31 * hash + deepHashCode(w.getRowsHiExpr());
-        // Hash PARTITION BY
-        ObjList<ExpressionNode> partitionBy = w.getPartitionBy();
-        for (int i = 0, n = partitionBy.size(); i < n; i++) {
-            hash = 31 * hash + deepHashCode(partitionBy.getQuick(i));
-        }
-        // Hash ORDER BY (including direction)
-        ObjList<ExpressionNode> orderBy = w.getOrderBy();
-        IntList orderByDir = w.getOrderByDirection();
-        for (int i = 0, n = orderBy.size(); i < n; i++) {
-            hash = 31 * hash + deepHashCode(orderBy.getQuick(i));
-            hash = 31 * hash + orderByDir.getQuick(i);
+        for (int i = 0; i < argCount; i++) {
+            hash = 31 * hash + hashNodesExact(node.args.getQuick(i));
         }
         return hash;
     }
@@ -378,27 +259,16 @@ public class ExpressionNode implements Mutable, Sinkable {
         rhs = null;
         type = UNKNOWN;
         paramCount = 0;
-        intrinsicValue = IntrinsicModel.UNDEFINED;
         isConstantExpression = false;
-        isOptimiserAndOffset = false;
-        isScanFilterCopyGuarded = false;
-        scanFilterCopyKind = SCAN_FILTER_COPY_NONE;
-        scanFilterCopyId = 0;
-        scanFilterOriginId = 0;
-        scanFilterOriginExecPos = -1;
-        isNullExtensionFilter = false;
-        isJoinKeyEquality = false;
+        isQuoted = false;
         isTimestampOrderInherited = false;
         queryModel = null;
         innerPredicate = false;
         implemented = false;
         windowExpression = null;
-        lateralDepth = 0;
         constFoldLongValue = 0;
         isConstFoldLongValid = false;
         isConstFoldWidening = false;
-        scalarBoundHolder = null;
-        scalarBoundCompileCache = null;
         tableFunctionView = null;
     }
 
@@ -415,27 +285,20 @@ public class ExpressionNode implements Mutable, Sinkable {
         this.rhs = other.rhs;
         this.type = other.type;
         this.paramCount = other.paramCount;
-        this.intrinsicValue = other.intrinsicValue;
-        this.scalarBoundHolder = other.scalarBoundHolder;
-        this.scalarBoundCompileCache = other.scalarBoundCompileCache;
         this.tableFunctionView = other.tableFunctionView;
         this.isConstantExpression = other.isConstantExpression;
-        this.isOptimiserAndOffset = other.isOptimiserAndOffset;
-        this.isScanFilterCopyGuarded = other.isScanFilterCopyGuarded;
-        this.scanFilterCopyKind = other.scanFilterCopyKind;
-        this.scanFilterCopyId = other.scanFilterCopyId;
-        this.scanFilterOriginId = other.scanFilterOriginId;
-        this.scanFilterOriginExecPos = other.scanFilterOriginExecPos;
-        this.isNullExtensionFilter = other.isNullExtensionFilter;
-        this.isJoinKeyEquality = other.isJoinKeyEquality;
+        this.isQuoted = other.isQuoted;
         this.isTimestampOrderInherited = other.isTimestampOrderInherited;
         this.innerPredicate = other.innerPredicate;
         this.windowExpression = other.windowExpression;
-        this.lateralDepth = other.lateralDepth;
         this.constFoldLongValue = other.constFoldLongValue;
         this.isConstFoldLongValid = other.isConstFoldLongValid;
         this.isConstFoldWidening = other.isConstFoldWidening;
         return this;
+    }
+
+    public boolean isAnd() {
+        return paramCount == 2 && SqlKeywords.isAndKeyword(token);
     }
 
     /**
@@ -465,10 +328,6 @@ public class ExpressionNode implements Mutable, Sinkable {
         return type == LITERAL && Chars.endsWith(token, '*');
     }
 
-    public boolean noLeafs() {
-        return lhs == null || rhs == null;
-    }
-
     public ExpressionNode of(int type, CharSequence token, int precedence, int position) {
         clear();
         // override literal with bind variable
@@ -486,6 +345,33 @@ public class ExpressionNode implements Mutable, Sinkable {
         this.token = token;
         this.position = position;
         return this;
+    }
+
+    /**
+     * Makes this node a reference to the column {@code name}. Unlike {@link #of}, which reads a dollar sign followed
+     * by digits as a bind variable, it keeps the node a LITERAL whatever the name, as a column named "$1" needs.
+     */
+    public ExpressionNode ofColumn(CharSequence name, int position) {
+        of(LITERAL, name, 0, position);
+        type = LITERAL;
+        return this;
+    }
+
+    /**
+     * An operand of this call or operator, for {@code index} below {@link #operandCount()}: the left operand for 0 and
+     * the right one for 1 below three parameters, otherwise the argument {@code index} places from the last, as the
+     * parser stores them; null where the node has no left or right operand.
+     */
+    public ExpressionNode operandAt(int index) {
+        return paramCount < 3 ? (index == 0 ? lhs : rhs) : args.getQuick(index);
+    }
+
+    /**
+     * The number of operands of this call or operator: its left and right operand below three parameters, otherwise
+     * its arguments.
+     */
+    public int operandCount() {
+        return paramCount < 3 ? 2 : args.size();
     }
 
     /**
@@ -529,364 +415,45 @@ public class ExpressionNode implements Mutable, Sinkable {
         return reassociateConstants(cairoSqlLegacyOperatorPrecedence, 0);
     }
 
-    private boolean reassociateBinaryOp(
-            boolean lhsConst,
-            boolean rhsConst,
-            boolean cairoSqlLegacyOperatorPrecedence
-    ) {
-        if (type != OPERATION || paramCount != 2) {
-            return false;
+    /**
+     * Replaces the operand at {@code index}, see {@link #operandAt}.
+     */
+    public void setOperandAt(int index, ExpressionNode operand) {
+        if (paramCount >= 3) {
+            args.setQuick(index, operand);
+        } else if (index == 0) {
+            lhs = operand;
+        } else {
+            rhs = operand;
         }
-
-        if (lhsConst && rhsConst) {
-            isConstantExpression = true;
-            cacheConstantFold();
-            return true;
-        }
-
-        // op is never null: every OPERATION node with paramCount == 2 gets its token
-        // from the operator registry during parsing or optimization, and the same
-        // registry is selected here via cairoSqlLegacyOperatorPrecedence.
-        OperatorExpression op = OperatorExpression.chooseRegistry(cairoSqlLegacyOperatorPrecedence).getOperatorDefinition(token);
-        if (!op.isAssociative()) {
-            return false;
-        }
-
-        // In every pattern below, !lhsConst (or !rhsConst) guarantees that the
-        // inner OPERATION node has at most one constant child. So when we confirm
-        // which grandchild IS constant, the other one is implicitly NOT constant
-        // — no need to check it.
-
-        if (rhsConst && lhs.type == OPERATION
-                && lhs.paramCount == 2
-                && lhs.token.equals(token)) {
-            if (lhs.rhs.isConstantExpression) {
-                // Pattern A: (A op C1) op C2 → A op (C1 op C2)
-                if (isReassociationSafe(lhs.rhs, rhs)) {
-                    ExpressionNode inner = lhs;
-                    ExpressionNode a = inner.lhs;
-                    ExpressionNode c1 = inner.rhs;
-                    ExpressionNode c2 = rhs;
-                    this.lhs = a;
-                    this.rhs = inner;
-                    inner.lhs = c1;
-                    inner.rhs = c2;
-                    inner.isConstantExpression = true;
-                    inner.cacheConstantFold();
-                }
-            } else if (op.isCommutative() && lhs.lhs.isConstantExpression) {
-                // Pattern B: (C1 op A) op C2 → A op (C1 op C2)
-                if (isReassociationSafe(lhs.lhs, rhs)) {
-                    ExpressionNode inner = lhs;
-                    ExpressionNode c1 = inner.lhs;
-                    ExpressionNode a = inner.rhs;
-                    ExpressionNode c2 = rhs;
-                    this.lhs = a;
-                    this.rhs = inner;
-                    inner.lhs = c1;
-                    inner.rhs = c2;
-                    inner.isConstantExpression = true;
-                    inner.cacheConstantFold();
-                }
-            }
-
-            return false;
-        }
-
-        if (lhsConst && rhs.type == OPERATION
-                && rhs.paramCount == 2
-                && rhs.token.equals(token)) {
-            if (op.isCommutative() && rhs.rhs.isConstantExpression) {
-                // Mirror A: C2 op (A op C1) → A op (C2 op C1)
-                if (isReassociationSafe(lhs, rhs.rhs)) {
-                    ExpressionNode inner = rhs;
-                    ExpressionNode c2 = lhs;
-                    this.lhs = inner.lhs;
-                    inner.lhs = c2;
-                    inner.isConstantExpression = true;
-                    inner.cacheConstantFold();
-                }
-            } else if (rhs.lhs.isConstantExpression) {
-                // Mirror B: C2 op (C1 op A) → (C2 op C1) op A
-                if (isReassociationSafe(lhs, rhs.lhs)) {
-                    ExpressionNode inner = rhs;
-                    ExpressionNode c2 = lhs;
-                    ExpressionNode c1 = inner.lhs;
-                    this.rhs = inner.rhs;
-                    this.lhs = inner;
-                    inner.lhs = c2;
-                    inner.rhs = c1;
-                    inner.isConstantExpression = true;
-                    inner.cacheConstantFold();
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private boolean reassociateConstants(boolean cairoSqlLegacyOperatorPrecedence, int depth) {
-        if (type == CONSTANT) {
-            isConstantExpression = true;
-            cacheConstantFold();
-            return true;
-        }
-        if (depth >= ITERATIVE_TRAVERSAL_DEPTH) {
-            return reassociateConstantsIterative(cairoSqlLegacyOperatorPrecedence);
-        }
-
-        if (paramCount > 2) {
-            // For n-ary operators, we reassociate inner arguments without changing the tree structure.
-            for (int i = 0; i < paramCount; i++) {
-                // Every args child is guaranteed non-null by the expression parser (ExpressionParser.onNode)
-                // and no later transformation violates this invariant.
-                final ExpressionNode arg = args.getQuick(i);
-                if (arg.type == CONSTANT) {
-                    // A CONSTANT argument of an n-ary node needs the constancy mark but not the fold
-                    // cache. isReassociationSafe is the only reader of that cache, and it only ever
-                    // receives a node reachable as lhs / rhs (or a grandchild of one) of a node this
-                    // pass has recursed into as a BINARY pair - which always re-caches through the
-                    // CONSTANT arm above. An args slot is never on that route. IN (1, ..., 10_000)
-                    // therefore parsed ten thousand tokens for a fold nothing reads, and a LONG-range
-                    // element paid a guaranteed-failing parseInt first: NumericException.instance()
-                    // allocates and fills a stack trace under -ea, which is how QuestDB runs its
-                    // tests.
-                    arg.isConstantExpression = true;
-                    // Fail closed rather than merely unread. The cleared defaults spell "no widening,
-                    // no valid long fold", which isReassociationSafe answers "safe to regroup" for -
-                    // the opposite of what a real integer or quoted leaf gets. Marking it widening
-                    // keeps the guard shut if a future caller ever does read it.
-                    // ConstantReassociationTest#testNaryConstantArgsSkipFoldParsing pins this arm;
-                    // restoring the cacheConstantFold() call here turns it red.
-                    arg.isConstFoldWidening = true;
-                } else {
-                    arg.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
-                }
-            }
-            return false;
-        }
-
-        // Recurse bottom-up. Each child caches its result in isConstantExpression (and its
-        // fold triple via cacheConstantFold), so grandchild constancy checks and the
-        // reassociation-safety guard below are O(1) field reads.
-        boolean lhsConst = lhs != null && lhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
-        boolean rhsConst = rhs != null && rhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
-        return reassociateBinaryOp(lhsConst, rhsConst, cairoSqlLegacyOperatorPrecedence);
-    }
-
-    private boolean reassociateConstantsIterative(boolean cairoSqlLegacyOperatorPrecedence) {
-        final ObjList<ExpressionNode> work = new ObjList<>();
-        final ObjList<ExpressionNode> postOrder = new ObjList<>();
-        work.add(this);
-        while (work.size() > 0) {
-            final int top = work.size() - 1;
-            final ExpressionNode cur = work.getQuick(top);
-            work.setQuick(top, null);
-            work.setPos(top);
-
-            if (cur.type == CONSTANT) {
-                cur.isConstantExpression = true;
-                cur.cacheConstantFold();
-                continue;
-            }
-            if (cur.paramCount > 2) {
-                for (int i = 0; i < cur.paramCount; i++) {
-                    final ExpressionNode arg = cur.args.getQuick(i);
-                    if (arg.type == CONSTANT) {
-                        arg.isConstantExpression = true;
-                        arg.isConstFoldWidening = true;
-                    } else if (arg.lhs != null || arg.rhs != null || arg.paramCount > 2) {
-                        work.add(arg);
-                    }
-                }
-                continue;
-            }
-            if (cur.type == OPERATION && cur.paramCount == 2) {
-                postOrder.add(cur);
-            }
-            final ExpressionNode curLhs = cur.lhs;
-            if (curLhs != null) {
-                if (curLhs.type == CONSTANT) {
-                    curLhs.isConstantExpression = true;
-                    curLhs.cacheConstantFold();
-                } else if (curLhs.lhs != null || curLhs.rhs != null || curLhs.paramCount > 2) {
-                    work.add(curLhs);
-                }
-            }
-            final ExpressionNode curRhs = cur.rhs;
-            if (curRhs != null) {
-                if (curRhs.type == CONSTANT) {
-                    curRhs.isConstantExpression = true;
-                    curRhs.cacheConstantFold();
-                } else if (curRhs.lhs != null || curRhs.rhs != null || curRhs.paramCount > 2) {
-                    work.add(curRhs);
-                }
-            }
-        }
-
-        for (int i = postOrder.size() - 1; i >= 0; i--) {
-            final ExpressionNode cur = postOrder.getQuick(i);
-            final boolean lhsConst = cur.lhs != null && cur.lhs.isConstantExpression;
-            final boolean rhsConst = cur.rhs != null && cur.rhs.isConstantExpression;
-            cur.reassociateBinaryOp(lhsConst, rhsConst, cairoSqlLegacyOperatorPrecedence);
-        }
-        return isConstantExpression;
     }
 
     @Override
     public void toSink(@NotNull CharSink<?> sink) {
-        // note: it's safe to take any registry (new or old) because we don't use precedence here
-        OperatorRegistry registry = OperatorExpression.getRegistry();
-        char openBracket = '(';
-        char closeBracket = ')';
-        if (token != null && SqlKeywords.isArrayKeyword(token)) {
-            openBracket = '[';
-            closeBracket = ']';
-        }
+        toSink(sink, false);
+    }
 
-        switch (paramCount) {
-            case 0:
-                if (queryModel != null) {
-                    sink.putAscii('(').put(queryModel).putAscii(')');
-                } else {
-                    sink.put(token);
-                    if (type == FUNCTION) {
-                        sink.putAscii("()");
-                    }
-                }
-                break;
-            case 1:
-                if (type == FUNCTION && SqlKeywords.isInAllFunction(token)) {
-                    // printed as the SQL that wrote it: the function's name has no SQL spelling
-                    final boolean isRhsOperation = rhs.type == OPERATION;
-                    if (isRhsOperation) {
-                        sink.putAscii('(');
-                    }
-                    toSink(sink, rhs);
-                    if (isRhsOperation) {
-                        sink.putAscii(')');
-                    }
-                    sink.putAscii(" in all");
-                    break;
-                }
-                sink.put(token);
-                sink.putAscii(openBracket);
-                toSink(sink, rhs);
-                sink.putAscii(closeBracket);
-                break;
-            case 2:
-                if (registry.isOperator(token)) {
-                    // an operator child might have an higher precedence than the parent
-                    // if it was wrapped in parentheses.
-                    final boolean lhsParent = lhs.type == OPERATION && lhs.precedence > precedence;
-                    if (lhsParent) {
-                        sink.putAscii('(');
-                    }
-                    toSink(sink, lhs);
-                    if (lhsParent) {
-                        sink.putAscii(')');
-                    }
-                    sink.putAscii(' ');
-                    sink.put(token);
-                    sink.putAscii(' ');
-                    final boolean rhsParent = rhs.type == OPERATION && rhs.precedence >= precedence;
-                    if (rhsParent) {
-                        sink.putAscii('(');
-                    }
-                    toSink(sink, rhs);
-                    if (rhsParent) {
-                        sink.putAscii(')');
-                    }
-                } else if (token.length() == 2 && token.charAt(0) == '[' && token.charAt(1) == ']') {
-                    // for array dereference we want to display them as lhs[rhs] instead of [](lhs, rhs)
-                    sink.put(lhs);
-                    sink.put('[');
-                    sink.put(rhs);
-                    sink.put(']');
-                } else if (SqlKeywords.isCaseKeyword(token)) {
-                    // for case we want to display them as 'case when lhs then rhs end' instead of case(lhs, rhs)
-                    sink.put("case when ");
-                    sink.put(lhs);
-                    sink.put(" then ");
-                    sink.put(rhs);
-                    sink.put(" end");
-                } else if (SqlKeywords.isCastKeyword(token)) {
-                    // for cast we want to display them as lhs::rhs instead of cast(lhs, rhs)
-                    // in some cases the casted parameter may contains space which makes it hard to understand when the
-                    // cast is applied, in such case we wrap lhs in parentheses.
-                    // A sub-query lhs has no token and prints its own parentheses.
-                    final boolean parent = lhs.type == OPERATION
-                            || (lhs.token != null && (SqlKeywords.isCaseKeyword(lhs.token) || SqlKeywords.isBetweenKeyword(lhs.token)));
-                    if (parent) {
-                        sink.put('(');
-                        sink.put(lhs);
-                        sink.put(')');
-                    } else {
-                        sink.put(lhs);
-                    }
-                    sink.put(':');
-                    sink.put(':');
-                    sink.put(rhs);
-                } else {
-                    sink.put(token);
-                    sink.putAscii(openBracket);
-                    toSink(sink, lhs);
-                    sink.putAscii(',');
-                    sink.putAscii(' ');
-                    toSink(sink, rhs);
-                    sink.putAscii(closeBracket);
-                }
-                break;
-            default:
-                int n = args.size();
-                if (registry.isOperator(token) && n > 0) {
-                    // special case for "in"
-                    toSink(sink, args.getQuick(n - 1));
-                    sink.putAscii(' ');
-                    sink.put(token);
-                    sink.putAscii(' ');
-                    sink.putAscii('(');
-                    for (int i = n - 2; i > -1; i--) {
-                        if (i < n - 2) {
-                            sink.putAscii(',');
-                            sink.putAscii(' ');
-                        }
-                        toSink(sink, args.getQuick(i));
-                    }
-                    sink.putAscii(')');
-                } else if (SqlKeywords.isCaseKeyword(token)) {
-                    // For the case keyword we want to display it as 'case [when x then x-1] [else x] end'.
-                    sink.put("case");
-                    for (int i = n - 1; i > 0; i -= 2) {
-                        sink.put(" when ");
-                        sink.put(args.getQuick(i));
-                        sink.put(" then ");
-                        toSink(sink, args.getQuick(i - 1));
-                    }
-                    if (n % 2 == 1) {
-                        sink.put(" else ");
-                        toSink(sink, args.getQuick(0));
-                    }
-                    sink.put(" end");
-                } else {
-                    sink.put(token);
-                    sink.putAscii(openBracket);
-                    for (int i = n - 1; i > -1; i--) {
-                        if (i < n - 1) {
-                            sink.putAscii(',');
-                            sink.putAscii(' ');
-                        }
-                        toSink(sink, args.getQuick(i));
-                    }
-                    sink.putAscii(closeBracket);
-                }
-                break;
-        }
+    /**
+     * Renders the expression as SQL that parses back to the same expression. Unlike {@link #toSink(CharSink)}, which
+     * renders names as the parser stores them, unquoted, it puts back the double quotes of a name that had them.
+     */
+    public void toSqlSink(@NotNull CharSink<?> sink) {
+        toSink(sink, true);
     }
 
     @Override
     public String toString() {
         return Objects.toString(token);
+    }
+
+    private static void addOperandOrMarkConstant(ExpressionNode operand, ObjList<ExpressionNode> nodes) {
+        if (operand != null) {
+            if (operand.type == CONSTANT) {
+                operand.markOperandConstant();
+            } else {
+                nodes.add(operand);
+            }
+        }
     }
 
     /**
@@ -933,35 +500,6 @@ public class ExpressionNode implements Mutable, Sinkable {
         }
     }
 
-    private static boolean compareArgs(
-            ExpressionNode groupByExpr,
-            ExpressionNode columnExpr,
-            IQueryModel translatingModel
-    ) {
-        final int groupByArgsSize = groupByExpr.args.size();
-        final int selectNodeArgsSize = columnExpr.args.size();
-
-        if (groupByArgsSize != selectNodeArgsSize) {
-            return false;
-        }
-
-        // Same VALUE_LIST carve-out as compareArgsExact and deepHashCode: it keeps its members in
-        // args at any size and has no lhs/rhs, so the short-node path would compare two different
-        // lists as equal. Guarded here too so the three agree - a marker is not meant to reach any
-        // of them, and if one ever does, it should not be this one that quietly says "same".
-        if (groupByArgsSize < 3 && groupByExpr.type != VALUE_LIST && columnExpr.type != VALUE_LIST) {
-            return compareNodesGroupBy(groupByExpr.lhs, columnExpr.lhs, translatingModel)
-                    && compareNodesGroupBy(groupByExpr.rhs, columnExpr.rhs, translatingModel);
-        }
-
-        for (int i = 0; i < groupByArgsSize; i++) {
-            if (!compareNodesGroupBy(groupByExpr.args.get(i), columnExpr.args.get(i), translatingModel)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private static boolean compareArgsExact(ExpressionNode a, ExpressionNode b) {
         final int groupByArgsSize = a.args.size();
         final int selectNodeArgsSize = b.args.size();
@@ -970,7 +508,7 @@ public class ExpressionNode implements Mutable, Sinkable {
             return false;
         }
 
-        // See deepHashCode: a VALUE_LIST holds its members in args whatever its size, so comparing
+        // See hashNodesExact: a VALUE_LIST holds its members in args whatever its size, so comparing
         // lhs/rhs would report two different short lists as equal.
         if (groupByArgsSize < 3 && a.type != VALUE_LIST && b.type != VALUE_LIST) {
             return compareNodesExact(a.lhs, b.lhs) && compareNodesExact(a.rhs, b.rhs);
@@ -994,128 +532,33 @@ public class ExpressionNode implements Mutable, Sinkable {
             final ObjectPool<WindowExpression> windowExpressionPool,
             final ExpressionNode node
     ) {
-        return deepClone(pool, windowExpressionPool, node, 0);
-    }
-
-    private static ExpressionNode deepClone(
-            final ObjectPool<ExpressionNode> pool,
-            final ObjectPool<WindowExpression> windowExpressionPool,
-            final ExpressionNode node,
-            int depth
-    ) {
         final boolean isSharingQueries = windowExpressionPool != null;
         if (node == null || (isSharingQueries && node.type == QUERY)) {
             return node;
         }
-        if (depth >= ITERATIVE_TRAVERSAL_DEPTH) {
-            return deepCloneIterative(pool, windowExpressionPool, node);
-        }
-        final ExpressionNode copy = shallowClone(pool, node);
-        final int nextDepth = depth + 1;
+        ExpressionNode copy = pool.next();
         for (int i = 0, n = node.args.size(); i < n; i++) {
-            copy.args.add(deepClone(pool, windowExpressionPool, node.args.getQuick(i), nextDepth));
+            copy.args.add(deepClone(pool, windowExpressionPool, node.args.get(i)));
         }
-        copy.lhs = deepClone(pool, windowExpressionPool, node.lhs, nextDepth);
-        copy.rhs = deepClone(pool, windowExpressionPool, node.rhs, nextDepth);
+        copy.token = node.token;
+        copy.queryModel = node.queryModel;
+        copy.precedence = node.precedence;
+        copy.position = node.position;
+        copy.lhs = deepClone(pool, windowExpressionPool, node.lhs);
+        copy.rhs = deepClone(pool, windowExpressionPool, node.rhs);
+        copy.type = node.type;
+        copy.paramCount = node.paramCount;
+        copy.tableFunctionView = node.tableFunctionView;
+        copy.isConstantExpression = node.isConstantExpression;
+        copy.isQuoted = node.isQuoted;
+        copy.isTimestampOrderInherited = node.isTimestampOrderInherited;
+        copy.innerPredicate = node.innerPredicate;
+        copy.implemented = node.implemented;
         if (isSharingQueries && node.windowExpression != null) {
             copy.windowExpression = node.windowExpression.deepCloneSharingQueries(windowExpressionPool, pool, copy);
         } else {
             copy.windowExpression = node.windowExpression; // shallow copy - WindowColumn is pooled
         }
-        return copy;
-    }
-
-    private static ExpressionNode deepCloneIterative(
-            final ObjectPool<ExpressionNode> pool,
-            final ObjectPool<WindowExpression> windowExpressionPool,
-            final ExpressionNode root
-    ) {
-        final boolean isSharingQueries = windowExpressionPool != null;
-        final ExpressionNode rootCopy = shallowClone(pool, root);
-        final ObjList<ExpressionNode> srcStack = new ObjList<>();
-        final ObjList<ExpressionNode> dstStack = new ObjList<>();
-        srcStack.add(root);
-        dstStack.add(rootCopy);
-        while (srcStack.size() > 0) {
-            final int top = srcStack.size() - 1;
-            final ExpressionNode src = srcStack.getQuick(top);
-            final ExpressionNode dst = dstStack.getQuick(top);
-            srcStack.setPos(top);
-            dstStack.setPos(top);
-
-            final int n = src.args.size();
-            for (int i = 0; i < n; i++) {
-                final ExpressionNode arg = src.args.getQuick(i);
-                if (arg == null || (isSharingQueries && arg.type == QUERY)) {
-                    dst.args.add(arg);
-                } else {
-                    final ExpressionNode argCopy = shallowClone(pool, arg);
-                    dst.args.add(argCopy);
-                    srcStack.add(arg);
-                    dstStack.add(argCopy);
-                }
-            }
-            final ExpressionNode lhs = src.lhs;
-            if (lhs != null) {
-                if (isSharingQueries && lhs.type == QUERY) {
-                    dst.lhs = lhs;
-                } else {
-                    final ExpressionNode lhsCopy = shallowClone(pool, lhs);
-                    dst.lhs = lhsCopy;
-                    srcStack.add(lhs);
-                    dstStack.add(lhsCopy);
-                }
-            }
-            final ExpressionNode rhs = src.rhs;
-            if (rhs != null) {
-                if (isSharingQueries && rhs.type == QUERY) {
-                    dst.rhs = rhs;
-                } else {
-                    final ExpressionNode rhsCopy = shallowClone(pool, rhs);
-                    dst.rhs = rhsCopy;
-                    srcStack.add(rhs);
-                    dstStack.add(rhsCopy);
-                }
-            }
-            if (isSharingQueries && src.windowExpression != null) {
-                dst.windowExpression = src.windowExpression.deepCloneSharingQueries(windowExpressionPool, pool, dst);
-            } else {
-                dst.windowExpression = src.windowExpression; // shallow copy - WindowColumn is pooled
-            }
-        }
-        return rootCopy;
-    }
-
-    private static ExpressionNode shallowClone(final ObjectPool<ExpressionNode> pool, final ExpressionNode node) {
-        final ExpressionNode copy = pool.next();
-        copy.token = node.token;
-        copy.queryModel = node.queryModel;
-        copy.precedence = node.precedence;
-        copy.position = node.position;
-        copy.type = node.type;
-        copy.paramCount = node.paramCount;
-        copy.intrinsicValue = node.intrinsicValue;
-        // shared by reference on purpose: every re-compile of this sub-query node - including ones
-        // fed a cloned filter expression - must read the same frozen pruning-bound value
-        copy.scalarBoundHolder = node.scalarBoundHolder;
-        // shared by reference like scalarBoundHolder: whichever clone is compiled first claims the
-        // parked compile, and later clones (per-worker filters) find the slot empty and generate
-        // their own copy, which they need anyway - a sub-query factory is not thread-safe
-        copy.scalarBoundCompileCache = node.scalarBoundCompileCache;
-        copy.tableFunctionView = node.tableFunctionView;
-        copy.isConstantExpression = node.isConstantExpression;
-        copy.isOptimiserAndOffset = node.isOptimiserAndOffset;
-        copy.isScanFilterCopyGuarded = node.isScanFilterCopyGuarded;
-        copy.scanFilterCopyKind = node.scanFilterCopyKind;
-        copy.scanFilterCopyId = node.scanFilterCopyId;
-        copy.scanFilterOriginId = node.scanFilterOriginId;
-        copy.scanFilterOriginExecPos = node.scanFilterOriginExecPos;
-        copy.isNullExtensionFilter = node.isNullExtensionFilter;
-        copy.isJoinKeyEquality = node.isJoinKeyEquality;
-        copy.isTimestampOrderInherited = node.isTimestampOrderInherited;
-        copy.innerPredicate = node.innerPredicate;
-        copy.implemented = node.implemented;
-        copy.lateralDepth = node.lateralDepth;
         copy.constFoldLongValue = node.constFoldLongValue;
         copy.isConstFoldLongValid = node.isConstFoldLongValid;
         copy.isConstFoldWidening = node.isConstFoldWidening;
@@ -1184,11 +627,17 @@ public class ExpressionNode implements Mutable, Sinkable {
         return !(a.isConstFoldLongValid && b.isConstFoldLongValid);
     }
 
-    private static void toSink(CharSink<?> sink, ExpressionNode e) {
+    private static void put(CharSink<?> sink, ExpressionNode e, boolean isSql) {
+        if (e != null) {
+            e.toSink(sink, isSql);
+        }
+    }
+
+    private static void toSink(CharSink<?> sink, ExpressionNode e, boolean isSql) {
         if (e == null) {
             sink.putAscii("null");
         } else {
-            e.toSink(sink);
+            e.toSink(sink, isSql);
         }
     }
 
@@ -1289,6 +738,372 @@ public class ExpressionNode implements Mutable, Sinkable {
             }
         } else {
             isConstFoldLongValid = false;
+        }
+    }
+
+    private void markArgumentConstant() {
+        // A CONSTANT argument of an n-ary node needs the constancy mark but not the fold
+        // cache. isReassociationSafe is the only reader of that cache, and it only ever
+        // receives a node reachable as lhs / rhs (or a grandchild of one) of a node this
+        // pass has visited as a BINARY pair - which always re-caches through
+        // markOperandConstant(). An args slot is never on that route. IN (1, ..., 10_000)
+        // therefore parsed ten thousand tokens for a fold nothing reads, and a LONG-range
+        // element paid a guaranteed-failing parseInt first: NumericException.instance()
+        // allocates and fills a stack trace under -ea, which is how QuestDB runs its
+        // tests.
+        isConstantExpression = true;
+        // Fail closed rather than merely unread. The cleared defaults spell "no widening,
+        // no valid long fold", which isReassociationSafe answers "safe to regroup" for -
+        // the opposite of what a real integer or quoted leaf gets. Marking it widening
+        // keeps the guard shut if a future caller ever does read it.
+        // ConstantReassociationTest#testNaryConstantArgsSkipFoldParsing pins this;
+        // calling cacheConstantFold() here turns it red.
+        isConstFoldWidening = true;
+    }
+
+    private void markOperandConstant() {
+        isConstantExpression = true;
+        cacheConstantFold();
+    }
+
+    // The parser unquotes a name and records on isQuoted that it had quotes. A qualified name loses the quotes of the
+    // name after the last dot, and those of a qualifier that holds no dot, so this quotes both. A qualifier with a dot
+    // keeps its quotes, and so does a last part with a dot, which ends the token.
+    private void putSqlName(CharSink<?> sink) {
+        final int n = token.length();
+        if (isQuoted) {
+            SqlUtil.putQuotedName(sink, token, 0, n);
+            return;
+        }
+        final int dot = Chars.lastIndexOf(token, 0, n, '.');
+        if (dot < 0 || token.charAt(n - 1) == '"') {
+            sink.put(token);
+            return;
+        }
+        if (Chars.indexOf(token, 0, dot, '.') < 0) {
+            SqlUtil.putQuotedName(sink, token, 0, dot);
+        } else {
+            sink.put(token, 0, dot);
+        }
+        sink.putAscii('.');
+        SqlUtil.putQuotedName(sink, token, dot + 1, n);
+    }
+
+    private boolean reassociateConstants(boolean cairoSqlLegacyOperatorPrecedence, int depth) {
+        if (type == CONSTANT) {
+            markOperandConstant();
+            return true;
+        }
+        if (depth == MAX_RECURSION_DEPTH) {
+            return reassociateDeepConstants(cairoSqlLegacyOperatorPrecedence);
+        }
+
+        if (paramCount > 2) {
+            // For n-ary operators, we reassociate inner arguments without changing the tree structure.
+            for (int i = 0; i < paramCount; i++) {
+                // Every args child is guaranteed non-null by the expression parser (ExpressionParser.onNode)
+                // and no later transformation violates this invariant.
+                final ExpressionNode arg = args.getQuick(i);
+                if (arg.type == CONSTANT) {
+                    arg.markArgumentConstant();
+                } else {
+                    arg.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
+                }
+            }
+            return false;
+        }
+
+        // Recurse bottom-up. Each child caches its result in isConstantExpression (and its
+        // fold triple via cacheConstantFold), so grandchild constancy checks and the
+        // reassociation-safety guard below are O(1) field reads.
+        final boolean isLhsConst = lhs != null && lhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
+        final boolean isRhsConst = rhs != null && rhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
+        return reassociateOperands(isLhsConst, isRhsConst, cairoSqlLegacyOperatorPrecedence);
+    }
+
+    /**
+     * Does what {@link #reassociateConstants(boolean, int)} does without recursing, so that the depth of a generated
+     * tree, such as a chain of thousands of ORs, does not matter.
+     */
+    private boolean reassociateDeepConstants(boolean cairoSqlLegacyOperatorPrecedence) {
+        // the list holds a node before its operands, so its reverse order visits the operands first
+        final ObjList<ExpressionNode> nodes = new ObjList<>();
+        nodes.add(this);
+        for (int i = 0; i < nodes.size(); i++) {
+            final ExpressionNode node = nodes.getQuick(i);
+            if (node.paramCount > 2) {
+                for (int k = 0; k < node.paramCount; k++) {
+                    final ExpressionNode arg = node.args.getQuick(k);
+                    if (arg.type == CONSTANT) {
+                        arg.markArgumentConstant();
+                    } else {
+                        nodes.add(arg);
+                    }
+                }
+            } else {
+                addOperandOrMarkConstant(node.lhs, nodes);
+                addOperandOrMarkConstant(node.rhs, nodes);
+            }
+        }
+        for (int i = nodes.size() - 1; i > -1; i--) {
+            final ExpressionNode node = nodes.getQuick(i);
+            node.reassociateOperands(
+                    node.lhs != null && node.lhs.isConstantExpression,
+                    node.rhs != null && node.rhs.isConstantExpression,
+                    cairoSqlLegacyOperatorPrecedence
+            );
+        }
+        return isConstantExpression;
+    }
+
+    private boolean reassociateOperands(boolean isLhsConst, boolean isRhsConst, boolean cairoSqlLegacyOperatorPrecedence) {
+        if (type != OPERATION || paramCount != 2) {
+            return false;
+        }
+
+        if (isLhsConst && isRhsConst) {
+            isConstantExpression = true;
+            cacheConstantFold();
+            return true;
+        }
+
+        // op is never null: every OPERATION node with paramCount == 2 gets its token
+        // from the operator registry during parsing or optimization, and the same
+        // registry is selected here via cairoSqlLegacyOperatorPrecedence.
+        OperatorExpression op = OperatorExpression.chooseRegistry(cairoSqlLegacyOperatorPrecedence).getOperatorDefinition(token);
+        if (!op.isAssociative()) {
+            return false;
+        }
+
+        // In every pattern below, !isLhsConst (or !isRhsConst) guarantees that the
+        // inner OPERATION node has at most one constant child. So when we confirm
+        // which grandchild IS constant, the other one is implicitly NOT constant
+        // — no need to check it.
+
+        if (isRhsConst && lhs.type == OPERATION
+                && lhs.paramCount == 2
+                && lhs.token.equals(token)) {
+            if (lhs.rhs.isConstantExpression) {
+                // Pattern A: (A op C1) op C2 → A op (C1 op C2)
+                if (isReassociationSafe(lhs.rhs, rhs)) {
+                    ExpressionNode inner = lhs;
+                    ExpressionNode a = inner.lhs;
+                    ExpressionNode c1 = inner.rhs;
+                    ExpressionNode c2 = rhs;
+                    this.lhs = a;
+                    this.rhs = inner;
+                    inner.lhs = c1;
+                    inner.rhs = c2;
+                    inner.isConstantExpression = true;
+                    inner.cacheConstantFold();
+                }
+            } else if (op.isCommutative() && lhs.lhs.isConstantExpression) {
+                // Pattern B: (C1 op A) op C2 → A op (C1 op C2)
+                if (isReassociationSafe(lhs.lhs, rhs)) {
+                    ExpressionNode inner = lhs;
+                    ExpressionNode c1 = inner.lhs;
+                    ExpressionNode a = inner.rhs;
+                    ExpressionNode c2 = rhs;
+                    this.lhs = a;
+                    this.rhs = inner;
+                    inner.lhs = c1;
+                    inner.rhs = c2;
+                    inner.isConstantExpression = true;
+                    inner.cacheConstantFold();
+                }
+            }
+
+            return false;
+        }
+
+        if (isLhsConst && rhs.type == OPERATION
+                && rhs.paramCount == 2
+                && rhs.token.equals(token)) {
+            if (op.isCommutative() && rhs.rhs.isConstantExpression) {
+                // Mirror A: C2 op (A op C1) → A op (C2 op C1)
+                if (isReassociationSafe(lhs, rhs.rhs)) {
+                    ExpressionNode inner = rhs;
+                    ExpressionNode c2 = lhs;
+                    this.lhs = inner.lhs;
+                    inner.lhs = c2;
+                    inner.isConstantExpression = true;
+                    inner.cacheConstantFold();
+                }
+            } else if (rhs.lhs.isConstantExpression) {
+                // Mirror B: C2 op (C1 op A) → (C2 op C1) op A
+                if (isReassociationSafe(lhs, rhs.lhs)) {
+                    ExpressionNode inner = rhs;
+                    ExpressionNode c2 = lhs;
+                    ExpressionNode c1 = inner.lhs;
+                    this.rhs = inner.rhs;
+                    this.lhs = inner;
+                    inner.lhs = c2;
+                    inner.rhs = c1;
+                    inner.isConstantExpression = true;
+                    inner.cacheConstantFold();
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private void toSink(@NotNull CharSink<?> sink, boolean isSql) {
+        // note: it's safe to take any registry (new or old) because we don't use precedence here
+        OperatorRegistry registry = OperatorExpression.getRegistry();
+        char openBracket = '(';
+        char closeBracket = ')';
+        if (token != null && SqlKeywords.isArrayKeyword(token)) {
+            openBracket = '[';
+            closeBracket = ']';
+        }
+
+        switch (paramCount) {
+            case 0:
+                if (queryModel != null) {
+                    sink.putAscii('(').put(queryModel).putAscii(')');
+                } else if (isSql && type == LITERAL) {
+                    putSqlName(sink);
+                } else {
+                    sink.put(token);
+                    if (type == FUNCTION) {
+                        sink.putAscii("()");
+                    }
+                }
+                break;
+            case 1:
+                if (type == FUNCTION && SqlKeywords.isInAllFunction(token)) {
+                    // printed as the SQL that wrote it: the function's name has no SQL spelling
+                    final boolean isRhsOperation = rhs.type == OPERATION;
+                    if (isRhsOperation) {
+                        sink.putAscii('(');
+                    }
+                    toSink(sink, rhs, isSql);
+                    if (isRhsOperation) {
+                        sink.putAscii(')');
+                    }
+                    sink.putAscii(" in all");
+                    break;
+                }
+                sink.put(token);
+                sink.putAscii(openBracket);
+                toSink(sink, rhs, isSql);
+                sink.putAscii(closeBracket);
+                break;
+            case 2:
+                if (registry.isOperator(token)) {
+                    // an operator child might have an higher precedence than the parent
+                    // if it was wrapped in parentheses.
+                    final boolean lhsParent = lhs.type == OPERATION && lhs.precedence > precedence;
+                    if (lhsParent) {
+                        sink.putAscii('(');
+                    }
+                    toSink(sink, lhs, isSql);
+                    if (lhsParent) {
+                        sink.putAscii(')');
+                    }
+                    sink.putAscii(' ');
+                    sink.put(token);
+                    sink.putAscii(' ');
+                    final boolean rhsParent = rhs.type == OPERATION && rhs.precedence >= precedence;
+                    if (rhsParent) {
+                        sink.putAscii('(');
+                    }
+                    toSink(sink, rhs, isSql);
+                    if (rhsParent) {
+                        sink.putAscii(')');
+                    }
+                } else if (token.length() == 2 && token.charAt(0) == '[' && token.charAt(1) == ']') {
+                    // for array dereference we want to display them as lhs[rhs] instead of [](lhs, rhs)
+                    put(sink, lhs, isSql);
+                    sink.put('[');
+                    put(sink, rhs, isSql);
+                    sink.put(']');
+                } else if (SqlKeywords.isCaseKeyword(token)) {
+                    // for case we want to display them as 'case when lhs then rhs end' instead of case(lhs, rhs)
+                    sink.put("case when ");
+                    put(sink, lhs, isSql);
+                    sink.put(" then ");
+                    put(sink, rhs, isSql);
+                    sink.put(" end");
+                } else if (SqlKeywords.isCastKeyword(token)) {
+                    // for cast we want to display them as lhs::rhs instead of cast(lhs, rhs)
+                    // in some cases the casted parameter may contains space which makes it hard to understand when the
+                    // cast is applied, in such case we wrap lhs in parentheses.
+                    // A sub-query lhs has no token and prints its own parentheses.
+                    final boolean parent = lhs.type == OPERATION
+                            || (lhs.token != null && (SqlKeywords.isCaseKeyword(lhs.token) || SqlKeywords.isBetweenKeyword(lhs.token)));
+                    if (parent) {
+                        sink.put('(');
+                        put(sink, lhs, isSql);
+                        sink.put(')');
+                    } else {
+                        put(sink, lhs, isSql);
+                    }
+                    sink.put(':');
+                    sink.put(':');
+                    if (rhs.paramCount == 0 && rhs.token != null && rhs.token.length() > SqlKeywords.GEOHASH_KEYWORD_LENGTH
+                            && Chars.startsWithLowerCase(rhs.token, "geohash")) {
+                        // the parser folds the type geohash(5c) into the one token geohash5c, which no parse accepts
+                        sink.put(rhs.token, 0, SqlKeywords.GEOHASH_KEYWORD_LENGTH).put('(')
+                                .put(rhs.token, SqlKeywords.GEOHASH_KEYWORD_LENGTH, rhs.token.length()).put(')');
+                    } else {
+                        put(sink, rhs, isSql);
+                    }
+                } else {
+                    sink.put(token);
+                    sink.putAscii(openBracket);
+                    toSink(sink, lhs, isSql);
+                    sink.putAscii(',');
+                    sink.putAscii(' ');
+                    toSink(sink, rhs, isSql);
+                    sink.putAscii(closeBracket);
+                }
+                break;
+            default:
+                int n = args.size();
+                if (registry.isOperator(token) && n > 0) {
+                    // special case for "in"
+                    toSink(sink, args.getQuick(n - 1), isSql);
+                    sink.putAscii(' ');
+                    sink.put(token);
+                    sink.putAscii(' ');
+                    sink.putAscii('(');
+                    for (int i = n - 2; i > -1; i--) {
+                        if (i < n - 2) {
+                            sink.putAscii(',');
+                            sink.putAscii(' ');
+                        }
+                        toSink(sink, args.getQuick(i), isSql);
+                    }
+                    sink.putAscii(')');
+                } else if (SqlKeywords.isCaseKeyword(token)) {
+                    // For the case keyword we want to display it as 'case [when x then x-1] [else x] end'.
+                    sink.put("case");
+                    for (int i = n - 1; i > 0; i -= 2) {
+                        sink.put(" when ");
+                        put(sink, args.getQuick(i), isSql);
+                        sink.put(" then ");
+                        toSink(sink, args.getQuick(i - 1), isSql);
+                    }
+                    if (n % 2 == 1) {
+                        sink.put(" else ");
+                        toSink(sink, args.getQuick(0), isSql);
+                    }
+                    sink.put(" end");
+                } else {
+                    sink.put(token);
+                    sink.putAscii(openBracket);
+                    for (int i = n - 1; i > -1; i--) {
+                        if (i < n - 1) {
+                            sink.putAscii(',');
+                            sink.putAscii(' ');
+                        }
+                        toSink(sink, args.getQuick(i), isSql);
+                    }
+                    sink.putAscii(closeBracket);
+                }
+                break;
         }
     }
 

@@ -30,6 +30,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.tools.TestUtils;
@@ -246,16 +247,24 @@ public class LateralJoinNullRejectionFuzzTest extends AbstractCairoTest {
     // The body may fail only because of its filter, e.g. a filter that does not apply to the column
     // type. Then the filter fails on the table alone as well, and the query, which runs the same
     // filter, fails too. A filter that fails only while it runs, e.g. on a scalar sub-query that
-    // returns more than one row, fails only in a plan that runs it.
+    // returns more than one row, fails only in a plan that runs it. A plan may also skip a predicate
+    // that fails: t.x BETWEEN NULL AND 2 makes the filter false whatever the row, so the table alone
+    // runs no sub-query of it, while a plan of the reference may still run one. A predicate that
+    // fails with the same error on the table alone then accounts for the error.
     private static void assertFilterFails(
             String filter,
+            List<Predicate> predicates,
+            String key,
             String reference,
             SqlException referenceError,
             String sql,
             String bindSuffix,
             List<String> failures
     ) {
-        final FilterOutcome outcome = runOnTableAlone(filter, bindSuffix);
+        FilterOutcome outcome = runOnTableAlone(filter, bindSuffix);
+        if (outcome == FilterOutcome.RUNS && isRaisedByPredicate(predicates, key, referenceError, bindSuffix)) {
+            outcome = FilterOutcome.RUN_ERROR;
+        }
         if (outcome == FilterOutcome.RUNS) {
             failures.add("FAILED although its filter runs on the table alone, [" + referenceError.getPosition() + "] "
                     + referenceError.getFlyweightMessage() + bindSuffix + "\n    " + reference);
@@ -334,6 +343,18 @@ public class LateralJoinNullRejectionFuzzTest extends AbstractCairoTest {
             // e.g. a scalar sub-query that returns more than one row
             return false;
         }
+    }
+
+    // Whether a predicate of the filter fails on the table alone with the error of the reference
+    private static boolean isRaisedByPredicate(List<Predicate> predicates, String key, SqlException referenceError, String bindSuffix) {
+        final StringSink error = new StringSink();
+        for (int i = 0, n = predicates.size(); i < n; i++) {
+            if (runOnTableAlone(predicates.get(i).sql.replace("{K}", key), bindSuffix, error) != FilterOutcome.RUNS
+                    && Chars.equals(error, referenceError.getFlyweightMessage())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isTypeWithoutNull(FuzzColumn column) {
@@ -586,24 +607,38 @@ public class LateralJoinNullRejectionFuzzTest extends AbstractCairoTest {
     // A filter on refunds reads r.id or r.k, which the table alone reads as t.id and t.x, the INT
     // columns of trades, so the filter compiles and runs there as it does in the join.
     private static FilterOutcome runOnTableAlone(String filter, String bindSuffix) {
+        return runOnTableAlone(filter, bindSuffix, null);
+    }
+
+    // error, when not null, receives the message of the error that the filter fails with
+    private static FilterOutcome runOnTableAlone(String filter, String bindSuffix, StringSink error) {
         final String sql = "SELECT id FROM trades t WHERE " + filter.replace("r.id", "t.id").replace("r.k", "t.x");
         try {
             final RecordCursorFactory factory;
             try {
                 factory = select(sql);
-            } catch (SqlException ignore) {
+            } catch (SqlException e) {
+                putError(error, e);
                 return FilterOutcome.COMPILE_ERROR;
             }
             try (factory; RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 while (cursor.hasNext()) {
                     // the filter may fail while it runs
                 }
-            } catch (SqlException ignore) {
+            } catch (SqlException e) {
+                putError(error, e);
                 return FilterOutcome.RUN_ERROR;
             }
             return FilterOutcome.RUNS;
         } catch (Throwable e) {
             throw new AssertionError("failed with " + e + bindSuffix + "\n    " + sql, e);
+        }
+    }
+
+    private static void putError(StringSink error, SqlException e) {
+        if (error != null) {
+            error.clear();
+            error.put(e.getFlyweightMessage());
         }
     }
 
@@ -708,7 +743,7 @@ public class LateralJoinNullRejectionFuzzTest extends AbstractCairoTest {
                     sink.clear();
                     printSql(reference);
                 } catch (SqlException e) {
-                    assertFilterFails(filter.toString().replace("{K}", key), reference, e, sql, bindSuffix, failures);
+                    assertFilterFails(filter.toString().replace("{K}", key), predicates, key, reference, e, sql, bindSuffix, failures);
                     return;
                 } catch (Throwable e) {
                     throw new AssertionError("failed with " + e + bindSuffix + "\n    " + reference, e);

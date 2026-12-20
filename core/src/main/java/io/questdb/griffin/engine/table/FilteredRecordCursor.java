@@ -26,7 +26,6 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -34,7 +33,6 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
-import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 class FilteredRecordCursor implements RecordCursor {
@@ -48,19 +46,12 @@ class FilteredRecordCursor implements RecordCursor {
 
     @Override
     public void close() {
-        if (base != null) {
-            Throwable failure = Misc.freeBestEffort(null, base);
+        final RecordCursor cursor = base;
+        if (cursor != null) {
             base = null;
             record = null;
-            failure = Function.cursorClosedBestEffort(failure, filter);
-            CairoException.rethrowCleanupFailure(failure);
-        }
-    }
-
-    @Override
-    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
-        if (base != null) {
-            base.collectFrameMemoryPools(out);
+            final Throwable cleanupFailure = Misc.freeBestEffort(null, cursor);
+            CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(cleanupFailure, filter));
         }
     }
 
@@ -94,9 +85,11 @@ class FilteredRecordCursor implements RecordCursor {
         return false;
     }
 
+    /**
+     * The filter drops rows of the base, so it keeps no row of an empty one.
+     */
     @Override
     public boolean isKnownEmpty() {
-        // the filter drops rows of the base, so it keeps no row of an empty base
         return base.isKnownEmpty();
     }
 
@@ -116,8 +109,9 @@ class FilteredRecordCursor implements RecordCursor {
     }
 
     @Override
-    public long resolveBaseRowId(long rowId) {
-        return base != null ? base.resolveBaseRowId(rowId) : rowId;
+    public long remainingMasterRowCount() {
+        // the filter may drop some of the rows the base has left for its master row
+        return base.remainingMasterRowCount() == 0 ? 0 : -1;
     }
 
     @Override
@@ -142,16 +136,8 @@ class FilteredRecordCursor implements RecordCursor {
     }
 
     void of(RecordCursor base, SqlExecutionContext executionContext) throws SqlException {
-        final Record rec = base.getRecord();
         this.base = base;
-        this.record = rec;
-        try {
-            filter.init(this, executionContext);
-        } catch (Throwable th) {
-            this.base = null;
-            this.record = null;
-            AsyncFilterUtils.cursorClosedBestEffort(th, filter);
-            throw th;
-        }
+        this.record = base.getRecord();
+        filter.init(this, executionContext);
     }
 }

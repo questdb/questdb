@@ -43,10 +43,12 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.LimitOverflowException;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -55,17 +57,21 @@ import org.jetbrains.annotations.Nullable;
  * access to the copied rows to a parent that relies on their row ids, fails with a limit error when the copy does not
  * fit, and can copy rows in batches ahead of the reads, for a parent that reads every row. A lax factory only saves
  * work: when the copy does not fit, or another allocation of the query needs its memory, it frees the copy and streams
- * the base, see {@link LaxRecordCursor}.
+ * the base, see {@link LaxRecordCursor}. A shared factory, which is strict, also serves the copy to further readers
+ * through shared cursors, see {@link #getSharedCursor}: each reads the rows the cursor copied and copies the next base
+ * rows itself, so the base computes its rows once per execution for all of them.
  */
 public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory {
+    // Coordinates the shared lifecycle of the primary cursor and any shared cursors reading the copy.
+    private final SharedCursorHandover handover = new SharedCursorHandover();
+    private final boolean isShared;
     private final boolean isStrict;
     private RecordCursorFactory base;
     private DelegatingRecordCursor cursor;
+    private ObjList<SharedRecordCursor> sharedCursors;
 
     /**
-     * Consumes the base on entry, including on failure. A copy with the join budget holds what a full-fat join's
-     * value pages may hold; one without it stands in for the storage of a stream GROUP BY and, like the map of a
-     * hash GROUP BY, only the query memory limit bounds it.
+     * Consumes the base on entry, including on failure; see the constructor that may share the copy.
      */
     public MaterializedRecordCursorFactory(
             CairoConfiguration configuration,
@@ -75,9 +81,14 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             boolean hasJoinBudget,
             boolean isCopiedInBatches
     ) {
-        this(configuration, base, recordSink, isStrict, hasJoinBudget, isCopiedInBatches, null);
+        this(configuration, base, recordSink, isStrict, hasJoinBudget, isCopiedInBatches, false);
     }
 
+    /**
+     * Consumes the base on entry, including on failure. A copy with the join budget holds what a full-fat join's
+     * value pages may hold; one without it stands in for the storage of a stream GROUP BY and, like the map of a
+     * hash GROUP BY, only the query memory limit bounds it. A shared copy is strict and copies no rows in batches.
+     */
     public MaterializedRecordCursorFactory(
             CairoConfiguration configuration,
             RecordCursorFactory base,
@@ -85,39 +96,50 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             boolean isStrict,
             boolean hasJoinBudget,
             boolean isCopiedInBatches,
-            @Nullable OuterJoinNullCheck capturedOuterJoinCheck
+            boolean isShared
+    ) {
+        this(configuration, base, recordSink, isStrict, hasJoinBudget, isCopiedInBatches, isShared, false);
+    }
+
+    /**
+     * Consumes the base on entry, including on failure. A lax copy that streams its first pass copies the rows only
+     * from the first rewind, for a parent that may read its input only once, see {@link LaxRecordCursor}. It holds at
+     * most one value page of a full-fat join: a replay saves only the base's work per row, so a copy of many rows can
+     * cost more than the passes over the base it saves. Past the page the copy frees its rows, and each rewind reads the
+     * base again.
+     */
+    public MaterializedRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordCursorFactory base,
+            RecordSink recordSink,
+            boolean isStrict,
+            boolean hasJoinBudget,
+            boolean isCopiedInBatches,
+            boolean isShared,
+            boolean isFirstPassStreamed
     ) {
         super(base.getMetadata());
-        assert isStrict || capturedOuterJoinCheck == null;
+        assert !isShared || isStrict && !isCopiedInBatches;
+        assert !isFirstPassStreamed || !isStrict;
         this.base = base;
         this.isStrict = isStrict;
+        this.isShared = isShared;
         CachedRecordArray rows = null;
-        CacheMemory nullExtendedIndexes = null;
         try {
             // The copy grows from the light join's value page, so a small base costs little memory.
             final long pageSize = configuration.getSqlHashJoinValuePageSize();
-            final long maxBytes = hasJoinBudget ? Numbers.ceilPow2(pageSize) * configuration.getSqlHashJoinValueMaxPages() : Long.MAX_VALUE;
-            final long initialPageSize = Math.min(configuration.getSqlHashJoinLightValuePageSize(), pageSize);
+            final long maxBytes = isFirstPassStreamed
+                    ? Numbers.ceilPow2(pageSize)
+                    : hasJoinBudget ? Numbers.ceilPow2(pageSize) * configuration.getSqlHashJoinValueMaxPages() : Long.MAX_VALUE;
             rows = new CachedRecordArray(
                     base.getMetadata(),
                     recordSink,
-                    initialPageSize,
+                    Math.min(configuration.getSqlHashJoinLightValuePageSize(), pageSize),
                     maxBytes,
                     isStrict
             );
-            if (capturedOuterJoinCheck != null) {
-                nullExtendedIndexes = new CacheMemory(
-                        Math.max(initialPageSize >> 4, Long.BYTES),
-                        maxBytes,
-                        true,
-                        rows.offsets
-                );
-            }
-            cursor = isStrict
-                    ? new MaterializedRecordCursor(rows, maxBytes, isCopiedInBatches, capturedOuterJoinCheck, nullExtendedIndexes)
-                    : new LaxRecordCursor(rows);
+            cursor = isStrict ? new MaterializedRecordCursor(rows, maxBytes, isCopiedInBatches, isShared ? handover : null) : new LaxRecordCursor(rows, isFirstPassStreamed, maxBytes / rows.getMinRowSize());
         } catch (Throwable th) {
-            Misc.free(nullExtendedIndexes, th);
             Misc.free(rows, th);
             Misc.free(this, th);
             throw th;
@@ -131,14 +153,19 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        final RecordCursor baseCursor = base.getCursor(executionContext);
-        try {
-            cursor.of(baseCursor, executionContext);
-            return cursor;
-        } catch (Throwable th) {
-            Misc.free(baseCursor, th);
-            throw th;
+        if (isShared) {
+            if (handover.acquirePrimary()) {
+                cursor.toTop();
+                return cursor;
+            }
+            try {
+                return openCursor(executionContext);
+            } catch (Throwable th) {
+                handover.abortPrimary();
+                throw th;
+            }
         }
+        return openCursor(executionContext);
     }
 
     @Override
@@ -146,8 +173,41 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         return base.getScanDirection();
     }
 
-    public boolean hasCapturedOuterJoinCheck() {
-        return cursor instanceof MaterializedRecordCursor materialized && materialized.capturedOuterJoinCheck != null;
+    /**
+     * A reader of the rows the cursor copies, from the first, which copies the next base row itself whenever it reads
+     * past the copy. Whichever consumer (primary or shared) opens first opens the underlying cursor, which remains open
+     * until every open consumer has closed.
+     */
+    @Override
+    public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) throws SqlException {
+        if (!isShared) {
+            return super.getSharedCursor(executionContext, sharedId);
+        }
+        assert sharedId > 0;
+        final MaterializedRecordCursor primary = (MaterializedRecordCursor) cursor;
+        if (sharedCursors == null) {
+            sharedCursors = new ObjList<>();
+        }
+        final int idx = sharedId - 1;
+        SharedRecordCursor shared = sharedCursors.getQuiet(idx);
+        if (shared == null) {
+            shared = new SharedRecordCursor(primary);
+            sharedCursors.extendAndSet(idx, shared);
+        }
+        assert !shared.isOpen;
+        final boolean alreadyOpen = handover.acquireShared();
+        if (!alreadyOpen) {
+            try {
+                openCursor(executionContext);
+            } catch (Throwable th) {
+                if (handover.releaseShared()) {
+                    primary.closeUnderlyingBestEffort(th);
+                }
+                throw th;
+            }
+        }
+        shared.of();
+        return shared;
     }
 
     @Override
@@ -163,13 +223,13 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
     }
 
     @Override
-    public boolean isStableAcrossRewinds() {
-        return base.isStableAcrossRewinds();
+    public boolean recordCursorSupportsRandomAccess() {
+        return isStrict;
     }
 
     @Override
-    public boolean recordCursorSupportsRandomAccess() {
-        return isStrict;
+    public boolean supportsSharedCursors() {
+        return isShared;
     }
 
     @Override
@@ -188,21 +248,34 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         return base.usesIndex();
     }
 
-    int maxNullExtendedOuterJoinIndex() {
-        return cursor instanceof MaterializedRecordCursor materialized
-                ? materialized.maxNullExtendedOuterJoinIndex()
-                : -1;
-    }
-
     @Override
     protected void _close() {
         final RecordCursorFactory base = this.base;
         this.base = null;
         final DelegatingRecordCursor cursor = this.cursor;
         this.cursor = null;
-        Throwable failure = Misc.freeBestEffort(null, base);
-        failure = Misc.freeBestEffort(failure, cursor);
+        final ObjList<SharedRecordCursor> sharedCursors = this.sharedCursors;
+        this.sharedCursors = null;
+        Throwable failure = Misc.freeObjListBestEffort(null, sharedCursors);
+        handover.clear();
+        if (cursor instanceof MaterializedRecordCursor materializedCursor) {
+            failure = materializedCursor.forceCloseBestEffort(failure);
+        } else {
+            failure = Misc.freeBestEffort(failure, cursor);
+        }
+        failure = Misc.freeBestEffort(failure, base);
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    private RecordCursor openCursor(SqlExecutionContext executionContext) throws SqlException {
+        final RecordCursor baseCursor = base.getCursor(executionContext);
+        try {
+            cursor.of(baseCursor, executionContext);
+            return cursor;
+        } catch (Throwable th) {
+            Misc.free(baseCursor, th);
+            throw th;
+        }
     }
 
     private static class CacheLimitException extends CairoException {
@@ -213,33 +286,27 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
 
     /**
      * Memory that grows as {@link MemoryCARWImpl} does and fails with a {@link CacheLimitException} when it and its
-     * sibling buffers would together exceed {@code maxBytes}, or, unless strict, when memory runs out.
+     * sibling would together exceed {@code maxBytes}, or, unless strict, when memory runs out.
      */
     private static class CacheMemory extends MemoryCARWImpl {
         private final boolean isStrict;
         private final CacheLimitException limitExceeded = new CacheLimitException();
         private final long maxBytes;
-        private CacheMemory nextSibling;
+        private CacheMemory sibling;
 
         private CacheMemory(long pageSize, long maxBytes, boolean isStrict, @Nullable CacheMemory sibling) {
             super(pageSize, Integer.MAX_VALUE, MemoryTag.NATIVE_RECORD_CHAIN);
             this.maxBytes = maxBytes;
             this.isStrict = isStrict;
             if (sibling != null) {
-                this.nextSibling = sibling.nextSibling;
-                sibling.nextSibling = this;
-            } else {
-                this.nextSibling = this;
+                this.sibling = sibling;
+                sibling.sibling = this;
             }
         }
 
         @Override
         protected long reallocateMemory(long currentBaseAddress, long currentSize, long newSize) {
-            long totalSize = newSize;
-            for (CacheMemory s = nextSibling; s != this; s = s.nextSibling) {
-                totalSize += s.size();
-            }
-            if (totalSize > maxBytes) {
+            if (newSize + sibling.size() > maxBytes) {
                 // The allocator retries an exact page count before giving up its speculative doubling.
                 throw limitExceeded;
             }
@@ -255,15 +322,21 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
     }
 
     private static class CachedRecordArray extends RecordArray {
-        private final CacheMemory offsets;
-
         private CachedRecordArray(ColumnTypes columnTypes, RecordSink recordSink, long pageSize, long maxBytes, boolean isStrict) {
             this(columnTypes, recordSink, new CacheMemory(Math.max(pageSize >> 4, Long.BYTES), maxBytes, isStrict, null), pageSize, maxBytes, isStrict);
         }
 
         private CachedRecordArray(ColumnTypes columnTypes, RecordSink recordSink, CacheMemory offsets, long pageSize, long maxBytes, boolean isStrict) {
             super(columnTypes, recordSink, new CacheMemory(pageSize, maxBytes, isStrict, offsets), offsets);
-            this.offsets = offsets;
+        }
+
+        // The bytes a row takes at least: its fixed-size values and, with var-size values, their offsets and its own.
+        private long getMinRowSize() {
+            return varOffset > 0 ? fixOffset + varOffset + Long.BYTES : Math.max(fixOffset, 1);
+        }
+
+        private Record newRecord() {
+            return newChainRecord();
         }
     }
 
@@ -273,7 +346,11 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
      * reads the base's record on the first pass and never the copy, so any thread may free the copy then: while the
      * cursor copies, it is a {@link MemoryTracker.Reclaimer} of the query's tracker, and an allocation that would pass a
      * memory limit frees the copy before it fails. Once the copy is freed or reaches its page budget, the cursor streams
-     * the base, and a rewind runs the base again.
+     * the base, and a rewind runs the base again. A cursor that streams its first pass copies nothing until the first
+     * rewind, after which it copies as it reads: a nested loop that reads its slave once, for a single master row,
+     * then holds no copy and counts the slave as the base does, unless a parent rewinds it before reading it, as a
+     * LIMIT and a projection of computed columns do when they open. A first pass that streams more rows than the copy
+     * can hold starts no copy at all.
      */
     private static class LaxRecordCursor implements DelegatingRecordCursor, MemoryTracker.Reclaimer {
         // The cursor reads the base and copies its rows; a thread that runs out of memory may free the copy.
@@ -284,13 +361,19 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         // The cursor reads the base and holds no copy.
         private static final int STATE_STREAMING = 2;
         // Held while the owner copies a row or a thread frees the copy. A monitor, since C2 may keep a stale
-        // Thread.currentThread() once the owner's fiber moves to another carrier. Nothing may yield while holding it.
+        // Thread.currentThread() once the owner's fiber moves to another carrier. Nothing may yield or read the base
+        // while holding it, see MemoryTracker.Reclaimer.
         private final Object copyLock = new Object();
+        private final boolean isFirstPassStreamed;
+        // The most rows the copy can hold, each taking at least its fixed-size part.
+        private final long maxRowCount;
         private final DelegatingRecord record = new DelegatingRecord();
         private final RecordArray rows;
         private RecordCursor baseCursor;
         private Record baseRecord;
         private boolean isBaseExhausted;
+        // Set while the cursor streams its first pass, which the first rewind ends by starting the copy.
+        private boolean isCopyDeferred;
         // Set under copyLock while the owner copies a row, see reclaim().
         private boolean isOwnerCopying;
         // Whether a thread may free the copy, from startReclaims() to stopReclaims(), which turns it off under copyLock.
@@ -301,9 +384,13 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         // A thread that frees the copy writes it under copyLock, as the owner does while the cursor is a reclaimer.
         // The owner reads it without the lock to choose its path, and again under the lock before it touches the copy.
         private volatile int state;
+        // The rows the cursor streamed since it opened, which the first rewind reads to decide whether to copy.
+        private long streamedRowCount;
 
-        private LaxRecordCursor(RecordArray rows) {
+        private LaxRecordCursor(RecordArray rows, boolean isFirstPassStreamed, long maxRowCount) {
             this.rows = rows;
+            this.isFirstPassStreamed = isFirstPassStreamed;
+            this.maxRowCount = maxRowCount;
         }
 
         @Override
@@ -372,7 +459,11 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             }
             // A thread may have freed the copy since the last row.
             stopReclaims();
-            return baseCursor.hasNext();
+            if (baseCursor.hasNext()) {
+                streamedRowCount++;
+                return true;
+            }
+            return false;
         }
 
         @Override
@@ -390,8 +481,14 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             baseRecord = baseCursor.getRecord();
             record.of(baseRecord);
             isBaseExhausted = false;
-            state = STATE_COPYING;
-            startReclaims();
+            streamedRowCount = 0;
+            isCopyDeferred = isFirstPassStreamed;
+            if (isCopyDeferred) {
+                state = STATE_STREAMING;
+            } else {
+                state = STATE_COPYING;
+                startReclaims();
+            }
         }
 
         @Override
@@ -408,6 +505,12 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
                     freeCopy();
                 }
             }
+        }
+
+        // The copy holds the rows of the base, so the base's answer stands for it.
+        @Override
+        public boolean isKnownEmpty() {
+            return baseCursor.isKnownEmpty();
         }
 
         @Override
@@ -452,6 +555,18 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             if (state == STATE_STREAMING) {
                 baseCursor.toTop();
                 isBaseExhausted = false;
+                // A rewind before the first read, as a LIMIT and a projection of computed columns make when they open,
+                // starts the copy too, though no row tells yet whether the rows fit: past the page the copy frees its
+                // rows, which costs at most a page of copying per run, while a copy that waited for a read would cost a
+                // whole further pass over the base whenever the rows fit. Only a count of the rows the base keeps,
+                // which nothing holds before the read, could tell the two apart.
+                if (isCopyDeferred) {
+                    isCopyDeferred = false;
+                    // the fixed-size parts of the first pass's rows alone would overflow the copy
+                    if (streamedRowCount <= maxRowCount) {
+                        copyAgain();
+                    }
+                }
             } else {
                 // The copied rows first, then the base from where it stopped, see hasNext().
                 state = STATE_REPLAYING;
@@ -460,7 +575,8 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             }
         }
 
-        // Goes on copying the base after a replay of the rows copied so far.
+        // Goes on copying the base after a replay of the rows copied so far, or starts the copy after a first pass that
+        // streamed the base.
         private void copyAgain() {
             state = STATE_COPYING;
             record.of(baseRecord);
@@ -541,10 +657,9 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
      */
     private static class MaterializedRecordCursor implements DelegatingRecordCursor {
         private static final int COPY_BATCH_ROWS = 256;
-        private final @Nullable OuterJoinNullCheck capturedOuterJoinCheck;
+        private final @Nullable SharedCursorHandover handover;
         private final boolean isCopiedInBatches;
         private final long maxBytes;
-        private final @Nullable CacheMemory nullExtendedIndexes;
         private final RecordArray rows;
         private RecordCursor baseCursor;
         private Record baseRecord;
@@ -554,14 +669,12 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
                 RecordArray rows,
                 long maxBytes,
                 boolean isCopiedInBatches,
-                @Nullable OuterJoinNullCheck capturedOuterJoinCheck,
-                @Nullable CacheMemory nullExtendedIndexes
+                @Nullable SharedCursorHandover handover
         ) {
             this.rows = rows;
             this.maxBytes = maxBytes;
             this.isCopiedInBatches = isCopiedInBatches;
-            this.capturedOuterJoinCheck = capturedOuterJoinCheck;
-            this.nullExtendedIndexes = nullExtendedIndexes;
+            this.handover = handover;
         }
 
         @Override
@@ -578,13 +691,30 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
 
         @Override
         public void close() {
+            if (handover != null && !handover.releasePrimary()) {
+                return;
+            }
+            closeUnderlying();
+        }
+
+        void closeUnderlying() {
+            CairoException.rethrowCleanupFailure(closeUnderlyingBestEffort(null));
+        }
+
+        @Nullable Throwable closeUnderlyingBestEffort(@Nullable Throwable failure) {
             final RecordCursor baseCursor = this.baseCursor;
             this.baseCursor = null;
             baseRecord = null;
-            Throwable failure = Misc.freeBestEffort(null, baseCursor);
+            failure = Misc.freeBestEffort(failure, baseCursor);
             failure = Misc.freeBestEffort(failure, rows);
-            failure = Misc.freeBestEffort(failure, nullExtendedIndexes);
-            CairoException.rethrowCleanupFailure(failure);
+            return failure;
+        }
+
+        @Nullable Throwable forceCloseBestEffort(@Nullable Throwable failure) {
+            if (handover != null) {
+                handover.clear();
+            }
+            return closeUnderlyingBestEffort(failure);
         }
 
         @Override
@@ -617,12 +747,6 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             rows.clear();
             rows.setMemoryTracker(executionContext.getMemoryTracker());
             rows.setSymbolTableResolver(baseCursor);
-            if (nullExtendedIndexes != null) {
-                nullExtendedIndexes.close();
-                nullExtendedIndexes.setMemoryTracker(executionContext.getMemoryTracker());
-                assert capturedOuterJoinCheck != null;
-                capturedOuterJoinCheck.of();
-            }
             baseRecord = baseCursor.getRecord();
             isBaseExhausted = false;
             this.baseCursor = baseCursor;
@@ -675,11 +799,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
                 isBaseExhausted = true;
                 return false;
             }
-            final int nullExtendedIndex = capturedOuterJoinCheck != null ? capturedOuterJoinCheck.maxNullExtendedIndex() : -1;
             try {
-                if (nullExtendedIndexes != null) {
-                    nullExtendedIndexes.putInt(nullExtendedIndex);
-                }
                 rows.put(baseRecord);
             } catch (CacheLimitException e) {
                 throw LimitOverflowException.instance()
@@ -704,16 +824,106 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             assert hasRow;
             return true;
         }
+    }
 
-        int maxNullExtendedOuterJoinIndex() {
-            if (nullExtendedIndexes == null) {
-                return -1;
+    /**
+     * A reader of the rows of a shared copy, see {@link #getSharedCursor}, with its own position and records. It reads
+     * the base's symbol tables through the cursor that copies the rows.
+     */
+    private class SharedRecordCursor implements RecordCursor {
+        private final MaterializedRecordCursor primary;
+        private final Record recordA;
+        private final Record recordB;
+        private final CachedRecordArray rows;
+        private boolean isOpen;
+        private long rowIndex;
+
+        private SharedRecordCursor(MaterializedRecordCursor primary) {
+            this.primary = primary;
+            this.rows = (CachedRecordArray) primary.rows;
+            this.recordA = rows.newRecord();
+            this.recordB = rows.newRecord();
+        }
+
+        @Override
+        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
+            while (primary.copyNext()) {
+                if (circuitBreaker != null) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                }
             }
-            final long rowIndex = rows.getNextRecordIndex() - 1;
-            final long offset = rowIndex << 2;
-            return rowIndex >= 0 && offset < nullExtendedIndexes.getAppendOffset()
-                    ? nullExtendedIndexes.getInt(offset)
-                    : -1;
+            counter.add(rows.size() - rowIndex);
+            rowIndex = rows.size();
+        }
+
+        @Override
+        public void close() {
+            if (!isOpen) {
+                return;
+            }
+            isOpen = false;
+            if (handover.releaseShared()) {
+                primary.closeUnderlying();
+            }
+        }
+
+        @Override
+        public Record getRecord() {
+            return recordA;
+        }
+
+        @Override
+        public Record getRecordB() {
+            return recordB;
+        }
+
+        @Override
+        public SymbolTable getSymbolTable(int columnIndex) {
+            return primary.getSymbolTable(columnIndex);
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (rowIndex < rows.size() || primary.copyNext()) {
+                rows.recordAtRowIndex(recordA, rowIndex++);
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public boolean isSizeCheap() {
+            return primary.isSizeCheap();
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return primary.newSymbolTable(columnIndex);
+        }
+
+        @Override
+        public long preComputedStateSize() {
+            return 0;
+        }
+
+        @Override
+        public void recordAt(Record record, long atRowId) {
+            rows.recordAt(record, atRowId);
+        }
+
+        @Override
+        public long size() {
+            return primary.size();
+        }
+
+        @Override
+        public void toTop() {
+            rowIndex = 0;
+        }
+
+        void of() {
+            rowIndex = 0;
+            isOpen = true;
         }
     }
 }

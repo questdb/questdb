@@ -26,27 +26,51 @@ package io.questdb.griffin.engine.functions.bool;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * {@code x IN ALL}: the list of every value holds every {@code x}, NULL included, so the
  * predicate is TRUE whatever {@code x} is, and nothing reads {@code x}. The parser writes it as a
- * call to {@link SqlKeywords#IN_ALL_FUNC_NAME} with {@code x} as the only argument. The optimiser
- * removes the call from WHERE clauses and JOIN conditions; this factory evaluates it everywhere
- * else, such as in a SELECT list or a CASE. Compiling the argument still checks that the columns
- * it names exist.
+ * call to {@link SqlKeywords#IN_ALL_FUNC_NAME} with {@code x} as the only argument. Binding folds
+ * the call to constant TRUE after binding and validating its argument, so AND, OR, NOT and filters
+ * fold it away natively.
  */
 public class InAllFunctionFactory implements FunctionFactory {
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return bindContext.nextConstant().ofBoolean(true, position).markInAllFolded();
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
     public String getSignature() {
         return SqlKeywords.IN_ALL_FUNC_NAME + "(V)";
+    }
+
+    @Override
+    public boolean isArgumentIgnoring() {
+        return true;
     }
 
     @Override

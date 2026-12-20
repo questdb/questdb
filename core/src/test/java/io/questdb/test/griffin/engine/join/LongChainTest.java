@@ -24,7 +24,6 @@
 
 package io.questdb.test.griffin.engine.join;
 
-import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.griffin.engine.join.LongChain;
 import io.questdb.log.Log;
@@ -33,7 +32,6 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
-import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -208,89 +206,120 @@ public class LongChainTest {
     }
 
     @Test
-    public void testReverseExcludingCursor() throws Exception {
+    public void testNextIndexNamesValueNextReturns() throws Exception {
         assertMemoryLeak(() -> {
-            // 1. Empty keepClosed chain returns no rows and does not allocate.
-            try (LongChain closed = new LongChain(64, 4, true)) {
-                Assert.assertEquals(0, closed.size());
-                LongChain.ReverseExcludingCursor rev = closed.getReverseCursorExcluding(-1);
-                Assert.assertFalse(rev.hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
-                Assert.assertEquals(0, closed.getHeapSize());
-            }
-
-            // 2. Multi-bucket interleaved puts across repeated grow() reallocations.
-            try (LongChain chain = new LongChain(64, Integer.MAX_VALUE, true)) {
-                chain.reopen();
-                final int bucketCount = 5;
-                final int totalRows = 3000;
-                final int[] tails = new int[bucketCount];
-                for (int b = 0; b < bucketCount; b++) {
-                    tails[b] = -1;
-                }
-                final int[] bucketOfRow = new int[totalRows];
-                final Rnd rnd = new Rnd(12345L, 67890L);
-                for (int i = 0; i < totalRows; i++) {
-                    final int b = rnd.nextInt(bucketCount);
-                    bucketOfRow[i] = b;
-                    tails[b] = chain.put(i, tails[b]);
-                }
-                Assert.assertEquals(totalRows, chain.size());
-
-                // Excluding -1 (CHAIN_END) yields every entry in reverse insertion order.
-                LongChain.ReverseExcludingCursor allRev = chain.getReverseCursorExcluding(-1);
-                for (int i = totalRows - 1; i >= 0; i--) {
-                    Assert.assertTrue(allRev.hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
-                    // Repeated hasNext() before next() must be idempotent.
-                    Assert.assertTrue(allRev.hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
-                    Assert.assertEquals(i, allRev.next());
-                }
-                Assert.assertFalse(allRev.hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
-
-                // Excluding each individual bucket yields its exact complement in reverse order
-                // and leaves all bucket chains intact.
-                for (int excluded = 0; excluded < bucketCount; excluded++) {
-                    LongChain.ReverseExcludingCursor rev = chain.getReverseCursorExcluding(tails[excluded]);
-                    for (int i = totalRows - 1; i >= 0; i--) {
-                        if (bucketOfRow[i] == excluded) {
-                            continue;
-                        }
-                        Assert.assertTrue(rev.hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
-                        Assert.assertEquals(i, rev.next());
+            try (LongChain chain = new LongChain(1024, Integer.MAX_VALUE)) {
+                int even = -1;
+                int odd = -1;
+                for (int i = 0; i < 100; i++) {
+                    if (i % 2 == 0) {
+                        even = chain.put(1_000 + i, even);
+                    } else {
+                        odd = chain.put(1_000 + i, odd);
                     }
-                    Assert.assertFalse(rev.hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
-
-                    // Original bucket cursor still returns every element of the excluded bucket.
-                    LongChain.Cursor bucketCursor = chain.getCursor(tails[excluded]);
-                    for (int i = totalRows - 1; i >= 0; i--) {
-                        if (bucketOfRow[i] == excluded) {
-                            Assert.assertTrue(bucketCursor.hasNext());
-                            Assert.assertEquals(i, bucketCursor.next());
-                        }
-                    }
-                    Assert.assertFalse(bucketCursor.hasNext());
                 }
-
-                // clear() resets size() to 0 and yields empty reverse cursor.
-                chain.clear();
-                Assert.assertEquals(0, chain.size());
-                Assert.assertFalse(chain.getReverseCursorExcluding(-1).hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
-            }
-
-            // 3. Long contiguous excluded run consults the circuit breaker and single-bucket exclusion yields empty.
-            try (LongChain chain = new LongChain(64, Integer.MAX_VALUE)) {
-                int tail = -1;
-                for (int i = 0; i < 4096; i++) {
-                    tail = chain.put(i, tail);
+                LongChain.Cursor cursor = chain.getCursor(odd);
+                for (int i = 99; i > 0; i -= 2) {
+                    Assert.assertEquals(i, cursor.nextIndex());
+                    Assert.assertEquals(1_000 + i, chain.valueAt(cursor.nextIndex()));
+                    Assert.assertEquals(1_000 + i, cursor.next());
                 }
-                Assert.assertEquals(4096, chain.size());
-                final CountingSqlExecutionCircuitBreaker cb = new CountingSqlExecutionCircuitBreaker(
-                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
-                );
-                LongChain.ReverseExcludingCursor rev = chain.getReverseCursorExcluding(tail);
-                Assert.assertFalse(rev.hasNext(cb));
-                Assert.assertTrue("expected breaker checks during long skipped run, got " + cb.getCheckCount(), cb.getCheckCount() >= 3);
+                Assert.assertFalse(cursor.hasNext());
+                Assert.assertEquals(-1, cursor.nextIndex());
+                Assert.assertEquals(98, chain.getCursor(even).nextIndex());
             }
         });
+    }
+
+    @Test
+    public void testRemainingAndSkip() throws Exception {
+        assertMemoryLeak(() -> {
+            try (LongChain chain = new LongChain(64, 16, true)) {
+                chain.reopen();
+                int a = -1;
+                int b = -1;
+                for (int i = 0; i < 5; i++) {
+                    a = chain.put(i, a);
+                    if (i < 2) {
+                        b = chain.put(100 + i, b);
+                    }
+                }
+                LongChain.Cursor cursor = chain.getCursor(a);
+                Assert.assertEquals(5, cursor.remaining());
+                Assert.assertEquals(4, cursor.next());
+                Assert.assertEquals(4, cursor.remaining());
+                Assert.assertEquals(2, cursor.skip(2));
+                Assert.assertEquals(2, cursor.remaining());
+                Assert.assertEquals(1, cursor.next());
+                Assert.assertEquals(1, cursor.remaining());
+                Assert.assertEquals(1, cursor.skip(10));
+                Assert.assertFalse(cursor.hasNext());
+                Assert.assertEquals(0, cursor.remaining());
+                Assert.assertEquals(0, cursor.skip(1));
+
+                cursor = chain.getCursor(b);
+                Assert.assertEquals(0, cursor.skip(0));
+                Assert.assertEquals(2, cursor.skip(10));
+                Assert.assertFalse(cursor.hasNext());
+
+                // the heap reuses the position of the last value of chain a for a chain of another length
+                Assert.assertEquals(5, chain.getCursor(a).remaining());
+                chain.clear();
+                Assert.assertEquals(a, putLinkedEvery(chain, 7, 1));
+                cursor = chain.getCursor(a);
+                Assert.assertEquals(7, cursor.remaining());
+                Assert.assertEquals(7, cursor.skip(7));
+                Assert.assertFalse(cursor.hasNext());
+
+                Assert.assertEquals(7, chain.getCursor(a).remaining());
+                chain.close();
+                chain.reopen();
+                Assert.assertEquals(a, putLinkedEvery(chain, 7, 2));
+                cursor = chain.getCursor(a);
+                Assert.assertEquals(4, cursor.skip(4));
+                Assert.assertFalse(cursor.hasNext());
+                Assert.assertEquals(4, chain.getCursor(a).remaining());
+            }
+        });
+    }
+
+    @Test
+    public void testValueAtWalksEveryChainInPutOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            try (LongChain chain = new LongChain(1024, Integer.MAX_VALUE)) {
+                Assert.assertEquals(0, chain.valueCount());
+                final int[] tails = {-1, -1, -1};
+                for (int i = 0; i < 1_000; i++) {
+                    tails[i % 3] = chain.put(i * 7L, tails[i % 3]);
+                }
+                Assert.assertEquals(1_000, chain.valueCount());
+                for (int i = 0; i < 1_000; i++) {
+                    Assert.assertEquals(i * 7L, chain.valueAt(i));
+                }
+                chain.clear();
+                Assert.assertEquals(0, chain.valueCount());
+            }
+            try (LongChain chain = new LongChain(1024, Integer.MAX_VALUE, true)) {
+                Assert.assertEquals(0, chain.valueCount());
+            }
+        });
+    }
+
+    /**
+     * Puts {@code count} values, linking every {@code step}-th value to the previous {@code step}-th one.
+     *
+     * @return the offset of the last value
+     */
+    private static int putLinkedEvery(LongChain chain, int count, int step) {
+        int tail = -1;
+        int offset = -1;
+        for (int i = 0; i < count; i++) {
+            offset = chain.put(i, i % step == 0 ? tail : -1);
+            if (i % step == 0) {
+                tail = offset;
+            }
+        }
+        return offset;
     }
 
     private int populateChain(LongChain chain, Rnd rnd, LongList expectedValues) {

@@ -423,7 +423,8 @@ public class InAllTest extends AbstractCairoTest {
             assertFoldsTo("SELECT * FROM t FULL JOIN b ON true", "SELECT * FROM t FULL JOIN b ON b.y IN ALL OR t.x = b.y");
             // A condition that folds to FALSE matches no row.
             assertFoldsTo("SELECT * FROM t JOIN b ON false", "SELECT * FROM t JOIN b ON b.y NOT IN ALL");
-            assertFoldsTo("SELECT * FROM t LEFT JOIN b ON false", "SELECT * FROM t LEFT JOIN b ON t.s = b.s AND b.y NOT IN ALL");
+            assertFoldsTo("SELECT * FROM t LEFT JOIN b ON false", "SELECT * FROM t LEFT JOIN b ON b.y NOT IN ALL");
+            assertFoldsTo("SELECT * FROM t LEFT JOIN b ON t.s = b.s AND false", "SELECT * FROM t LEFT JOIN b ON t.s = b.s AND b.y NOT IN ALL");
             // The joins that take only keys take no constant: the condition stays as written.
             assertQuery("SELECT * FROM t ASOF JOIN b ON b.y NOT IN ALL")
                     .noLeakCheck()
@@ -538,7 +539,7 @@ public class InAllTest extends AbstractCairoTest {
             // The names are checked whatever folds, as anywhere else.
             assertQuery("SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE o.nosuch IN ALL LIMIT 1) l")
                     .noLeakCheck()
-                    .fails(68, "Invalid column: o.nosuch");
+                    .fails(68, "Invalid table name or alias");
             assertQuery("SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE b.nosuch IN ALL LIMIT 1) l")
                     .noLeakCheck()
                     .fails(68, "Invalid column: b.nosuch");
@@ -814,7 +815,7 @@ public class InAllTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM t WHERE z.x IN ALL").noLeakCheck().fails(22, "Invalid table name or alias");
             assertQuery("SELECT * FROM t JOIN b ON t.s = b.s AND b.nosuch IN ALL").noLeakCheck().fails(40, "Invalid column: b.nosuch");
             assertQuery("SELECT * FROM t JOIN b ON b.nosuch IN ALL").noLeakCheck().fails(26, "Invalid column: b.nosuch");
-            assertQuery("SELECT * FROM t LEFT JOIN b ON b.nosuch NOT IN ALL").noLeakCheck().fails(31, "Invalid column: b.nosuch");
+            assertQuery("SELECT * FROM t LEFT JOIN b ON b.nosuch NOT IN ALL").noLeakCheck().fails(31, "Invalid column: nosuch");
             assertQuery("SELECT * FROM t JOIN b ON t.s = b.s WHERE s IN ALL").noLeakCheck().fails(42, "Ambiguous column [name=s]");
             assertQuery("DECLARE @x := ALL SELECT * FROM t WHERE nosuch IN @x").noLeakCheck().fails(40, "Invalid column: nosuch");
             assertQuery("SELECT * FROM (SELECT x FROM t) WHERE s IN ALL").noLeakCheck().fails(38, "Invalid column: s");
@@ -965,7 +966,7 @@ public class InAllTest extends AbstractCairoTest {
                 final StringSink modelSink = new StringSink();
                 ((Sinkable) model).toSink(modelSink);
                 TestUtils.assertEquals(
-                        "select-virtual s, x in all a, (x + 1) in all b, abs(x) c from (select [s, x] from t timestamp (ts) where x > 1)",
+                        "select-choose s, x in all a, (x + 1) in all b, abs(x) c from (t where x > 1 and s in all)",
                         modelSink
                 );
             }

@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -233,7 +234,7 @@ public class LiveViewCheckpointScalarWholeStateTest extends AbstractLiveViewTest
     // function in a live-view SELECT. Evaluated before the factory closes.
     private boolean[] checkpointDisposition(String fn, String over, String windowClause) throws Exception {
         final String sql = "SELECT ts, sym, " + fn + " OVER " + over + " AS v FROM base " + windowClause;
-        sqlExecutionContext.setLiveViewCompile(true);
+        sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)
@@ -248,7 +249,7 @@ public class LiveViewCheckpointScalarWholeStateTest extends AbstractLiveViewTest
             final WindowFunction function = functions.getQuick(0);
             return new boolean[]{function.supportsCheckpointState(), function.supportsCheckpointRingState()};
         } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         }
     }
 
