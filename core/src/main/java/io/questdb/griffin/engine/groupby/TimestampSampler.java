@@ -28,6 +28,15 @@ import io.questdb.std.str.Sinkable;
 
 public interface TimestampSampler extends Sinkable {
 
+    /**
+     * Anchors the bucket grid at the grid line {@code localAnchor}, as {@link #setLocalAnchor(long)} does, and
+     * returns that line in {@link #round(long)} output space, the anchor {@link #roundFromAnchor(long, long)} takes.
+     */
+    default long anchorAtLocal(long localAnchor) {
+        setLocalAnchor(localAnchor);
+        return localAnchorAsUtc(localAnchor);
+    }
+
     long getApproxBucketSize();
 
     default long getBucketSize() {
@@ -60,6 +69,16 @@ public interface TimestampSampler extends Sinkable {
     long round(long timestamp);
 
     /**
+     * Returns the bucket of {@code timestamp} on the grid anchored at {@code anchor}, a value in {@link #round(long)}
+     * output space such as {@link #anchorAtLocal(long)} returns: the grid line at or before the timestamp, or the
+     * anchor for a timestamp before it, where {@code timestamp_floor_utc} puts the values between FROM and a later
+     * anchor (a positive OFFSET).
+     */
+    default long roundFromAnchor(long anchor, long timestamp) {
+        return Math.max(anchor, round(timestamp));
+    }
+
+    /**
      * Anchors the bucket grid at a value that is already in the sampler's
      * grid space. Non-wrapping samplers operate in the same space their
      * inputs come from, so the default delegates to {@link #setStart(long)}.
@@ -73,6 +92,16 @@ public interface TimestampSampler extends Sinkable {
     }
 
     void setOffset(long timestamp);
+
+    /**
+     * Aligns the grid as {@link #setOffset(long)} aligns it, in the local time of a time zone that runs the constant
+     * {@code zoneOffset} ahead of UTC, so that {@link #round(long)} and {@link #nextTimestamp(long)} take and return
+     * UTC timestamps. The default subtracts the zone offset from the offset, which suits a grid that moves with its
+     * offset; the week samplers override it, as a zero offset keeps them on the calendar's Monday.
+     */
+    default void setOffset(long offset, long zoneOffset) {
+        setOffset(offset - zoneOffset);
+    }
 
     void setStart(long timestamp);
 }

@@ -160,23 +160,25 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
             workerFilters.add(workerEq);
             final AsyncFilterAtom atom = new AsyncFilterAtom(
                     configuration,
+                    null,
+                    null,
+                    null,
                     ownerEq,
                     new IntHashSet(),
                     workerFilters,
+                    null,
+                    null,
                     new IntList(),
                     false
             );
             try {
-                // Close atom (which closes workerEq) and ownerEq, then call clear().
-                // clear() must not call cursorClosed() on already-closed filters, which would
-                // resurrect DirectIntIntHashMap via restoreInitialCapacity().
+                // clear() must not call cursorClosed() on closed filters, which would resurrect
+                // DirectIntIntHashMap via restoreInitialCapacity().
                 atom.close();
-                ownerEq.close();
                 atom.clear();
                 Assert.assertEquals(mapMemBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP));
             } finally {
                 Misc.free(atom);
-                Misc.free(ownerEq);
             }
         });
     }
@@ -197,9 +199,14 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
 
             final AsyncFilterAtom atom = new AsyncFilterAtom(
                     configuration,
+                    null,
+                    null,
+                    null,
                     owner,
                     new IntHashSet(),
                     workers,
+                    null,
+                    null,
                     new IntList(),
                     false
             );
@@ -239,9 +246,17 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
                 Assert.assertEquals(2, worker0.cursorClosedCount);
                 Assert.assertEquals(2, worker1.cursorClosedCount);
                 Assert.assertEquals(2, worker2.cursorClosedCount);
+
+                // clear() leaves the filters that close() freed alone
+                owner.cursorClosedFailure = null;
+                worker0.cursorClosedFailure = null;
+                atom.init(EMPTY_SYMBOL_TABLE_SOURCE, sqlExecutionContext);
+                atom.close();
+                atom.clear();
+                Assert.assertEquals(2, owner.cursorClosedCount);
+                Assert.assertEquals(2, worker0.cursorClosedCount);
             } finally {
                 Misc.free(atom);
-                Misc.free(owner);
             }
         });
     }
@@ -268,6 +283,8 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
                             owner,
                             new IntHashSet(),
                             workers,
+                            null,
+                            null,
                             null,
                             null,
                             bindVarMemory,
@@ -304,9 +321,6 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
                 Assert.assertEquals(2, bind0.cursorClosedCount);
             } finally {
                 Misc.free(atom);
-                Misc.free(owner);
-                Misc.freeObjList(bindVars);
-                Misc.free(bindVarMemory);
             }
         });
     }
@@ -375,92 +389,6 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(1, baseCloseCount.get());
                 Assert.assertEquals(1, filter.cursorClosedCount);
-
-                // halfClose() after failed open must not double-close base or re-call cursorClosed.
-                factory.halfClose();
-                Assert.assertEquals(1, baseCloseCount.get());
-                Assert.assertEquals(1, filter.cursorClosedCount);
-            }
-        });
-    }
-
-    @Test
-    public void testHalfCloseDoesNotCallCursorClosedOnStolenFilter() throws Exception {
-        assertMemoryLeak(() -> {
-            final TrackingFilter serialFilter = new TrackingFilter();
-            final RecordCursorFactory serialBase = new StubFactory(StubCursor::new);
-            final FilteredRecordCursorFactory serialFactory = new FilteredRecordCursorFactory(serialBase, serialFilter);
-            try {
-                serialFactory.halfClose();
-                Assert.assertEquals(0, serialFilter.cursorClosedCount);
-            } finally {
-                Misc.free(serialBase);
-                Misc.free(serialFilter);
-            }
-
-            final TrackingFilter asyncFilter = new TrackingFilter();
-            final TrackingFilter asyncWorker = new TrackingFilter();
-            final ObjList<Function> asyncWorkers = new ObjList<>();
-            asyncWorkers.add(asyncWorker);
-            final RecordCursorFactory asyncBase = new StubFactory(StubCursor::new);
-            final AsyncFilteredRecordCursorFactory asyncFactory = new AsyncFilteredRecordCursorFactory(
-                    engine,
-                    configuration,
-                    engine.getMessageBus(),
-                    asyncBase,
-                    asyncFilter,
-                    new IntHashSet(),
-                    () -> null,
-                    asyncWorkers,
-                    ExpressionNode.FACTORY.newInstance(),
-                    null,
-                    0,
-                    1,
-                    false
-            );
-            try {
-                asyncFactory.halfClose();
-                Assert.assertEquals(0, asyncFilter.cursorClosedCount);
-                Assert.assertEquals(0, asyncWorker.cursorClosedCount);
-            } finally {
-                Misc.free(asyncBase);
-                Misc.free(asyncFilter);
-            }
-
-            final TrackingFilter jitFilter = new TrackingFilter();
-            final TrackingFilter jitBind = new TrackingFilter();
-            final ObjList<Function> jitBinds = new ObjList<>();
-            jitBinds.add(jitBind);
-            final CompiledFilter compiledFilter = new CompiledFilter();
-            final CompiledCountOnlyFilter compiledCountOnly = new CompiledCountOnlyFilter();
-            final RecordCursorFactory jitBase = new StubFactory(StubCursor::new);
-            final AsyncJitFilteredRecordCursorFactory jitFactory = new AsyncJitFilteredRecordCursorFactory(
-                    engine,
-                    configuration,
-                    engine.getMessageBus(),
-                    jitBase,
-                    jitBinds,
-                    compiledFilter,
-                    compiledCountOnly,
-                    jitFilter,
-                    new IntHashSet(),
-                    () -> null,
-                    null,
-                    ExpressionNode.FACTORY.newInstance(),
-                    null,
-                    0,
-                    1,
-                    false
-            );
-            try {
-                jitFactory.halfClose();
-                Assert.assertEquals(0, jitFilter.cursorClosedCount);
-                Assert.assertEquals(0, jitBind.cursorClosedCount);
-            } finally {
-                Misc.free(jitBase);
-                Misc.free(jitFilter);
-                Misc.free(compiledFilter);
-                Misc.freeObjList(jitBinds);
             }
         });
     }

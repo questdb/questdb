@@ -25,8 +25,10 @@
 package io.questdb.griffin.engine.functions.geo;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
@@ -34,10 +36,14 @@ import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Returns true if point (x, y) is within radius distance of (center_x, center_y), inclusive.
@@ -56,6 +62,27 @@ import io.questdb.std.ObjList;
 public class WithinRadiusFunctionFactory implements FunctionFactory {
     // Threshold for NaN detection: values with (bits & 0x7FFFFFFFFFFFFFFF) > this are NaN
     private static final long INF_BITS = 0x7FF0000000000000L;
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(2) instanceof ConstantExpression centerXExpr
+                && args.getQuick(3) instanceof ConstantExpression centerYExpr
+                && args.getQuick(4) instanceof ConstantExpression radiusExpr) {
+            final double centerX = centerXExpr.getDouble();
+            final double centerY = centerYExpr.getDouble();
+            final double radius = radiusExpr.getDouble();
+            if (Numbers.isNull(centerX) || Numbers.isNull(centerY) || Numbers.isNull(radius) || radius < 0) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+        }
+        return null;
+    }
 
     @Override
     public String getSignature() {
@@ -172,21 +199,6 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isEquivalentTo(Function other) {
-            if (this == other) {
-                return true;
-            }
-            if (other instanceof ConstRadiusGeoWithinRadiusFunction that) {
-                return centerX == that.centerX
-                        && centerY == that.centerY
-                        && radius == that.radius
-                        && xFunc.isEquivalentTo(that.xFunc)
-                        && yFunc.isEquivalentTo(that.yFunc);
-            }
-            return false;
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val("within_radius(")
                     .val(xFunc).val(',')
@@ -249,21 +261,6 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
         @Override
         public String getName() {
             return "within_radius";
-        }
-
-        @Override
-        public boolean isEquivalentTo(Function other) {
-            if (this == other) {
-                return true;
-            }
-            if (other instanceof GeoWithinRadiusFunction that) {
-                return xFunc.isEquivalentTo(that.xFunc)
-                        && yFunc.isEquivalentTo(that.yFunc)
-                        && centerXFunc.isEquivalentTo(that.centerXFunc)
-                        && centerYFunc.isEquivalentTo(that.centerYFunc)
-                        && radiusFunc.isEquivalentTo(that.radiusFunc);
-            }
-            return false;
         }
 
         @Override

@@ -24,7 +24,19 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory;
+import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Numbers;
+import io.questdb.std.Rosti;
+import io.questdb.std.RostiAllocFacadeImpl;
+import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
@@ -1096,10 +1108,10 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
                             1\t7
                             2\t1
                             2\t7
+                            3\t0
                             """);
 
-            // Nested set-op in branch 2 exercises outerRefRenamingLayers exclusion from sharedModels
-            // and aliased set-op head preservation
+            // Nested set-op in branch 2
             assertQuery("""
                     SELECT o.id, l.c
                     FROM o JOIN LATERAL (
@@ -1190,7 +1202,7 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
                             id\tc\trn
                             1\t2\t1
                             2\t1\t1
-                            3\t0\tnull
+                            3\t0\t1
                             """);
 
             assertQuery("""
@@ -1206,7 +1218,7 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
                             id\tc
                             1\t2
                             2\t1
-                            3\tnull
+                            3\t0
                             """);
 
             assertQuery("""
@@ -1222,7 +1234,7 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
                             id\tc\tv
                             1\t2\t1
                             2\t1\t1
-                            3\t0\tnull
+                            3\t0\t1
                             """);
 
             assertQuery("""
@@ -1254,7 +1266,7 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
                             id\tw\tc
                             1\t2.0\t2
                             2\t1.0\t1
-                            3\tnull\t0
+                            3\t0.0\t0
                             """);
 
             assertQuery("""
@@ -1286,63 +1298,139 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
                             id\tx\tc
                             1\t1\t2
                             2\t1\t1
-                            3\tnull\t0
+                            3\t1\t0
                             """);
 
-            // Strict rejections for uncompensatable GROUP BY above scalar count, windows in wildcards,
-            // non-carrier literals, and compound aggregate error positions
-            final String expectedErr = "uncompensatable scalar aggregate in a set operation is not supported in a correlated LATERAL sub-query";
+            // GROUP BY and window functions over the scalar count, and a branch that does not select it
 
             String groupByWildcardSql = "SELECT o.id, l.c FROM o JOIN LATERAL ("
                     + "SELECT * FROM (SELECT count(*) c FROM t WHERE t.k = o.k) sub GROUP BY c "
                     + "UNION ALL SELECT 7L FROM t WHERE t.k = o.k) l";
-            assertException(groupByWildcardSql, groupByWildcardSql.indexOf("count"), expectedErr);
+            assertQuery(groupByWildcardSql + " ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            1\t7
+                            1\t7
+                            2\t1
+                            2\t7
+                            3\t0
+                            """);
 
             String groupByConstSql = "SELECT o.id, l.c, l.v FROM o JOIN LATERAL ("
                     + "SELECT c, 1L v FROM (SELECT count(*) c FROM t WHERE t.k = o.k) sub GROUP BY c "
                     + "UNION ALL SELECT 7L, 1L FROM t WHERE t.k = o.k) l";
-            assertException(groupByConstSql, groupByConstSql.indexOf("count"), expectedErr);
+            assertQuery(groupByConstSql + " ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc\tv
+                            1\t2\t1
+                            1\t7\t1
+                            1\t7\t1
+                            2\t1\t1
+                            2\t7\t1
+                            3\t0\t1
+                            """);
 
             String wildcardWindowSql = "SELECT o.id, l.w FROM o JOIN LATERAL ("
                     + "SELECT * FROM (SELECT sum(c) OVER () w FROM (SELECT count(*) c FROM t WHERE t.k = o.k)) sub "
                     + "UNION ALL SELECT 7L FROM t WHERE t.k = o.k) l";
-            assertException(wildcardWindowSql, wildcardWindowSql.indexOf("count"), expectedErr);
+            assertQuery(wildcardWindowSql + " ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tw
+                            1\t2.0
+                            1\t7.0
+                            1\t7.0
+                            2\t1.0
+                            2\t7.0
+                            3\t0.0
+                            """);
 
             String derivedWindowRefSql = "SELECT o.id, l.w FROM o JOIN LATERAL ("
                     + "SELECT w FROM (SELECT sum(c) OVER () w, c FROM (SELECT count(*) c FROM t WHERE t.k = o.k)) sub "
                     + "UNION ALL SELECT 7L FROM t WHERE t.k = o.k) l";
-            assertException(derivedWindowRefSql, derivedWindowRefSql.indexOf("count"), expectedErr);
+            assertQuery(derivedWindowRefSql + " ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tw
+                            1\t2.0
+                            1\t7.0
+                            1\t7.0
+                            2\t1.0
+                            2\t7.0
+                            3\t0.0
+                            """);
 
             String derivedChildWindowRefSql = "SELECT o.id, l.w FROM o JOIN LATERAL ("
                     + "SELECT w FROM (SELECT (sum(c) OVER () + 1.0) w, c FROM (SELECT count(*) c FROM t WHERE t.k = o.k)) sub "
                     + "UNION ALL SELECT 7.0 FROM t WHERE t.k = o.k) l";
-            assertException(derivedChildWindowRefSql, derivedChildWindowRefSql.indexOf("count"), expectedErr);
+            assertQuery(derivedChildWindowRefSql + " ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tw
+                            1\t3.0
+                            1\t7.0
+                            1\t7.0
+                            2\t2.0
+                            2\t7.0
+                            3\t1.0
+                            """);
 
             String nonCarrierLiteralSql = "SELECT o.id, l.x FROM o JOIN LATERAL ("
                     + "SELECT g.x FROM (SELECT count(*) c FROM t WHERE t.k = o.k) s CROSS JOIN long_sequence(1) g "
                     + "UNION ALL SELECT 7L FROM t WHERE t.k = o.k) l";
-            assertException(nonCarrierLiteralSql, nonCarrierLiteralSql.indexOf("count"), expectedErr);
+            assertQuery(nonCarrierLiteralSql + " ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tx
+                            1\t1
+                            1\t7
+                            1\t7
+                            2\t1
+                            2\t7
+                            3\t1
+                            """);
 
             String nonCarrierWildcardSql = "SELECT o.id, l.x FROM o JOIN LATERAL ("
                     + "SELECT * FROM (SELECT g.x FROM (SELECT count(*) c FROM t WHERE t.k = o.k) s CROSS JOIN long_sequence(1) g) sub "
                     + "UNION ALL SELECT 7L FROM t WHERE t.k = o.k) l";
-            assertException(nonCarrierWildcardSql, nonCarrierWildcardSql.indexOf("count"), expectedErr);
+            assertQuery(nonCarrierWildcardSql + " ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tx
+                            1\t1
+                            1\t7
+                            1\t7
+                            2\t1
+                            2\t7
+                            3\t1
+                            """);
 
-            // Compound aggregate AST positions (binary op, multi-arg function, non-agg function, preceding window & child window)
+            // A window function next to an aggregate: the same restriction as outside a LATERAL sub-query
+            final String windowMsg = "Window function is not allowed in context of aggregation. Use sub-query.";
             String binOpPosSql = "SELECT o.id, l.c FROM o JOIN LATERAL ("
                     + "SELECT row_number() OVER () rn, 1L + count(*) c FROM t WHERE t.k = o.k "
                     + "UNION ALL SELECT 1L, 7L FROM t WHERE t.k = o.k) l";
-            assertException(binOpPosSql, binOpPosSql.indexOf("count"), expectedErr);
+            assertException(binOpPosSql, binOpPosSql.indexOf("row_number"), windowMsg);
 
             String childWinPosSql = "SELECT o.id, l.c FROM o JOIN LATERAL ("
                     + "SELECT (row_number() OVER () + 1L) rn, count(*) c FROM t WHERE t.k = o.k "
                     + "UNION ALL SELECT 1L, 7L FROM t WHERE t.k = o.k) l";
-            assertException(childWinPosSql, childWinPosSql.indexOf("count"), expectedErr);
+            assertException(childWinPosSql, childWinPosSql.indexOf("row_number"), windowMsg);
 
             String multiArgPosSql = "SELECT o.id, l.c FROM o JOIN LATERAL ("
                     + "SELECT row_number() OVER () rn, coalesce(abs(sum(t.x)), 0L, 1L) c FROM t WHERE t.k = o.k "
                     + "UNION ALL SELECT 1L, 7L FROM t WHERE t.k = o.k) l";
-            assertException(multiArgPosSql, multiArgPosSql.indexOf("sum"), expectedErr);
+            assertException(multiArgPosSql, multiArgPosSql.indexOf("row_number"), windowMsg);
         });
     }
 
@@ -1647,16 +1735,42 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
                             2\t99
                             """);
 
-            // Rejection inside innerBranch when both driver and innerBranch are correlated at depth 1
-            String corrDriverRejectSql = "SELECT o.id, l1.c1 FROM o JOIN LATERAL ("
-                    + "SELECT l2.c1 FROM (SELECT k FROM o2 WHERE o2.k = o.k) d JOIN LATERAL ("
-                    + "SELECT s.c1 FROM (SELECT count(*) c1 FROM t WHERE t.x = o.k) s CROSS JOIN e "
-                    + "UNION ALL SELECT 7L FROM t WHERE t.x = d.k) l2) l1";
-            assertException(
-                    corrDriverRejectSql,
-                    corrDriverRejectSql.indexOf("count"),
-                    "uncompensatable scalar aggregate in a set operation is not supported in a correlated LATERAL sub-query"
-            );
+            // Scalar count joined to another table, with driver and branch both correlated at depth 1
+            String corrDriverSql = """
+                    SELECT o.id, l1.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT l2.c1
+                        FROM (SELECT k FROM o2 WHERE o2.k = o.k) d
+                        JOIN LATERAL (
+                            SELECT s.c1 FROM (SELECT count(*) c1 FROM t WHERE t.x = o.k) s CROSS JOIN e
+                            UNION ALL
+                            SELECT 7L FROM t WHERE t.x = d.k
+                        ) l2
+                    ) l1
+                    ORDER BY 1, 2
+                    """;
+            assertQuery(corrDriverSql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc1
+                            1\t7
+                            1\t7
+                            2\t7
+                            """);
+            execute("INSERT INTO e VALUES (5)");
+            assertQuery(corrDriverSql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc1
+                            1\t2
+                            1\t7
+                            1\t7
+                            2\t1
+                            2\t7
+                            """);
 
             // Empty outer table and single-row unmatched outer table
             assertQuery("""
@@ -1741,56 +1855,161 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testUncompensatableScalarAggregateSetOpRejected() throws Exception {
+    public void testBindLimitZeroOverScalarSumHoldsNoRostiMemory() throws Exception {
+        final LongList tables = new LongList();
+        configOverrideRostiAllocFacade(new RostiAllocFacadeImpl() {
+            @Override
+            public long alloc(ColumnTypes types, long capacity) {
+                final long pRosti = super.alloc(types, capacity);
+                tables.add(pRosti);
+                return pRosti;
+            }
+        });
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2)");
+            execute("CREATE TABLE t (id INT, k INT, x INT)");
+            execute("INSERT INTO t VALUES (1, 1, 1), (2, 1, 3)");
+            final String sql = "SELECT o.id, l.s FROM o JOIN LATERAL ("
+                    + "(SELECT sum(t.x) s FROM t WHERE t.k = o.k LIMIT $1) "
+                    + "UNION ALL SELECT 7L FROM t WHERE t.k = o.k) l ORDER BY 1, 2";
+            bindVariableService.setLong(0, 0L);
+            printSql("EXPLAIN " + sql);
+            TestUtils.assertContains(sink, "vectorized: true");
+            tables.clear();
+
+            final long rostiBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);
+            try (RecordCursorFactory factory = select(sql)) {
+                Assert.assertEquals(0, tables.size());
+                Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+                for (int i = 0; i < 2; i++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        TestUtils.assertCursor(
+                                """
+                                        id\ts
+                                        1\t7
+                                        1\t7
+                                        """,
+                                cursor,
+                                factory.getMetadata(),
+                                true,
+                                sink
+                        );
+                    }
+                    long tableMemory = 0;
+                    for (int j = 0, n = tables.size(); j < n; j++) {
+                        final long pRosti = tables.getQuick(j);
+                        Assert.assertEquals(Numbers.ceilPow2(GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE) - 1, Rosti.getCapacity(pRosti));
+                        tableMemory += Rosti.getAllocMemory(pRosti);
+                    }
+                    Assert.assertEquals(rostiBefore + tableMemory, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+                }
+            }
+            Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+        });
+    }
+
+    @Test
+    public void testScalarAggregateUnderOtherClausesInSetOp() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, k INT, lim INT)");
             execute("INSERT INTO o VALUES (1, 1, 1), (2, 2, 0)");
             execute("CREATE TABLE t (id INT, k INT, x INT)");
+            execute("INSERT INTO t VALUES (1, 1, 1), (2, 1, 3)");
             execute("CREATE TABLE e (k INT)");
+            execute("INSERT INTO e VALUES (1), (5)");
             execute("CREATE TABLE e2 (k INT)");
+            execute("INSERT INTO e2 VALUES (8), (9)");
 
-            final String expectedErr = "uncompensatable scalar aggregate in a set operation is not supported in a correlated LATERAL sub-query";
-
-            // Multi-column non-total filter above scalar aggregate (projects both c and s)
+            // Filter above scalar aggregate (projects both c and s)
             String multiColFilterSql = "SELECT o.id, l.c, l.s FROM o JOIN LATERAL ("
                     + "SELECT c, s FROM (SELECT count(*) c, sum(t.x) s FROM t WHERE t.k = o.k) WHERE c = 0 "
                     + "UNION ALL SELECT 7L, 8L FROM t WHERE t.k = o.k) l";
-            assertException(multiColFilterSql, multiColFilterSql.indexOf("count"), expectedErr);
+            assertQuery(multiColFilterSql + " ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc\ts
+                            1\t7\t8
+                            1\t7\t8
+                            2\t0\tnull
+                            """);
 
-            // Correlated scalar-aggregate FROM subquery joined to a non-1-row table
+            // Correlated scalar-aggregate FROM subquery joined to a table
             String fromAggJoinSql = "SELECT o.id, l.c1 FROM o JOIN LATERAL ("
                     + "SELECT s.c1 FROM (SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k) s CROSS JOIN e2 "
                     + "UNION ALL SELECT 7L FROM t WHERE t.x = o.k) l";
-            assertException(fromAggJoinSql, fromAggJoinSql.indexOf("count"), expectedErr);
+            assertQuery(fromAggJoinSql + " ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc1
+                            1\t2
+                            1\t2
+                            1\t7
+                            2\t2
+                            2\t2
+                            """);
 
-            // Window function alongside scalar aggregate
+            // Window function alongside scalar aggregate: the same restriction as outside a LATERAL sub-query
             String windowBesideCountSql = "SELECT o.id, l.c FROM o JOIN LATERAL ("
                     + "SELECT count(*) c, row_number() OVER () rn FROM t WHERE t.k = o.k "
                     + "UNION ALL SELECT 7L, 1L FROM t WHERE t.k = o.k) l";
-            assertException(windowBesideCountSql, windowBesideCountSql.indexOf("count"), expectedErr);
+            assertException(windowBesideCountSql, windowBesideCountSql.indexOf("row_number"), "Window function is not allowed in context of aggregation. Use sub-query.");
 
             // Unqualified bare outer column in SELECT alongside scalar aggregate
-            String bareOuterColSql = "SELECT o.id, l.c FROM o JOIN LATERAL ("
+            String bareOuterColSql = "SELECT o.id, l.lim, l.c FROM o JOIN LATERAL ("
                     + "SELECT lim, count(*) c FROM t WHERE t.k = o.k "
                     + "UNION ALL SELECT 1, 7L FROM t WHERE t.k = o.k) l";
-            assertException(bareOuterColSql, bareOuterColSql.indexOf("count"), expectedErr);
+            assertQuery(bareOuterColSql + " ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tlim\tc
+                            1\t1\t2
+                            1\t1\t7
+                            1\t1\t7
+                            2\t0\t0
+                            """);
 
-            // Unprovable bind LIMIT over plain scalar aggregate (sum)
+            // Bind variable LIMIT over a scalar sum
             bindVariableService.setLong(0, 1L);
-            String unprovableSumLimitSql = "SELECT o.id, l.s FROM o JOIN LATERAL ("
+            String bindSumLimitSql = "SELECT o.id, l.s FROM o JOIN LATERAL ("
                     + "(SELECT sum(t.x) s FROM t WHERE t.k = o.k LIMIT $1) "
                     + "UNION ALL SELECT 7L FROM t WHERE t.k = o.k) l";
-            assertException(unprovableSumLimitSql, unprovableSumLimitSql.indexOf("sum"), expectedErr);
+            assertQuery(bindSumLimitSql + " ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\t4
+                            1\t7
+                            1\t7
+                            2\tnull
+                            """);
+            bindVariableService.setLong(0, 0L);
+            assertQuery(bindSumLimitSql + " ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts
+                            1\t7
+                            1\t7
+                            """);
 
-            // Correlated column LIMIT over scalar count
+            // LIMIT that names an outer column, over a scalar count
             String corrLimitSql = "SELECT o.id, l.c FROM o JOIN LATERAL ("
                     + "(SELECT count(*) c FROM t WHERE t.k = o.k LIMIT o.lim) "
                     + "UNION ALL SELECT 7L FROM t WHERE t.k = o.k) l";
-            assertException(
-                    corrLimitSql,
-                    corrLimitSql.indexOf("o.lim"),
-                    "LIMIT referencing an outer column is not supported over a scalar count in a correlated lateral sub-query; use a constant or bind variable"
-            );
+            assertQuery(corrLimitSql + " ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t2
+                            1\t7
+                            1\t7
+                            """);
         });
     }
 }

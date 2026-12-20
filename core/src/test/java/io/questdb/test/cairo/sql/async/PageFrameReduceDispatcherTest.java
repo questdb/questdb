@@ -1289,27 +1289,18 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testForeignFiberCrossJoinReadsCachedInnerSideOnce() throws Exception {
+        // the copy of the filtered inner side fills on the first pass, so s publishes its only frame once
+        assertForeignFiberCrossJoinCompletes(1);
+    }
+
+    @Test
     public void testForeignFiberCrossJoinRereadsInnerSideThroughQueue() throws Exception {
-        assertForeignFiberQueryCompletes(
-                "SELECT t.k * 10 + s.k FROM t CROSS JOIN (SELECT k FROM s WHERE ct = 'u') s",
-                """
-                        VirtualRecord
-                          functions: [k1*10+k]
-                            SelectedRecord
-                                Cross Join
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: t
-                                    SelectedRecord
-                                        Async Filter workers: 1
-                                          filter: ct=u
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: s
-                        """,
-                "[12,15,22,25,32,35,42,45,52,55,62,65]",
-                6
-        );
+        // a join budget below the 2 rows of s makes the copy stream the inner side, which each of the 6 rows of t reads
+        // again through the queue
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 8);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
+        assertForeignFiberCrossJoinCompletes(6);
     }
 
     @Test
@@ -6101,6 +6092,29 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Misc.free(foreignSequence);
             }
         });
+    }
+
+    private void assertForeignFiberCrossJoinCompletes(long expectedPublishedFrames) throws Exception {
+        assertForeignFiberQueryCompletes(
+                "SELECT t.k * 10 + s.k FROM t CROSS JOIN (SELECT k FROM s WHERE ct = 'u') s",
+                """
+                        VirtualRecord
+                          functions: [t.k*10+s.k]
+                            Cross Join
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t
+                                Materialize
+                                    SelectedRecord
+                                        Async Filter workers: 1
+                                          filter: ct=u
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: s
+                        """,
+                "[12,15,22,25,32,35,42,45,52,55,62,65]",
+                expectedPublishedFrames
+        );
     }
 
     private void assertForeignFiberQueryCompletes(

@@ -281,6 +281,21 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImplicitCastOfColumnFailsOnTextThatSpellsNoDecimal() throws Exception {
+        // an UPDATE converts the text of a column it assigns to a DECIMAL column, and fails on text that spells none
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s VARCHAR, d DECIMAL(10,2), d128 DECIMAL(30,2), d256 DECIMAL(60,2))");
+            execute("INSERT INTO t VALUES ('1.5', NULL, NULL, NULL)");
+            execute("UPDATE t SET d = s, d128 = s, d256 = s");
+            assertQuery("SELECT d, d128, d256 FROM t").noLeakCheck().expectSize().returns("d\td128\td256\n1.50\t1.50\t1.50\n");
+            execute("INSERT INTO t VALUES ('abc', NULL, NULL, NULL)");
+            for (String column : new String[]{"d", "d128", "d256"}) {
+                assertExceptionNoLeakCheck("UPDATE t SET " + column + " = s", -1, "inconvertible value: `abc` [VARCHAR -> DECIMAL(");
+            }
+        });
+    }
+
+    @Test
     public void testCastLargeScaleValues() throws Exception {
         assertMemoryLeak(
                 () -> {

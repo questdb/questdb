@@ -68,18 +68,6 @@ public abstract class AbstractSampleByRecordCursorFactory extends AbstractRecord
     }
 
     @Override
-    public boolean isStableAcrossRewinds() {
-        final AbstractNoRecordSampleByCursor rawCursor = getRawCursor();
-        return RecordCursorFactory.isFunctionStableWithinExecution(timezoneNameFunc)
-                && RecordCursorFactory.isFunctionStableWithinExecution(offsetFunc)
-                && RecordCursorFactory.isFunctionStableWithinExecution(sampleFromFunc)
-                && RecordCursorFactory.isFunctionStableWithinExecution(sampleToFunc)
-                && RecordCursorFactory.areFunctionsStableWithinExecution(recordFunctions)
-                && (rawCursor == null || RecordCursorFactory.areFunctionsStableWithinExecution(rawCursor.groupByFunctions))
-                && base.isStableAcrossRewinds();
-    }
-
-    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }
@@ -110,20 +98,7 @@ public abstract class AbstractSampleByRecordCursorFactory extends AbstractRecord
     ) {
         failure = Misc.freeObjListBestEffort(failure, recordFunctions);
         failure = Misc.freeBestEffort(failure, base);
-        // The factory is the lifetime owner of the temporal parameter functions (timezone,
-        // offset, FROM, TO); the cursors only borrow them across the executions of this cached
-        // factory. The generator accepts runtime-constant expressions here, which may own child
-        // functions, so they must be closed exactly once.
-        failure = Misc.freeBestEffort(failure, timezoneNameFunc);
-        if (offsetFunc != timezoneNameFunc) {
-            failure = Misc.freeBestEffort(failure, offsetFunc);
-        }
-        if (sampleFromFunc != timezoneNameFunc && sampleFromFunc != offsetFunc) {
-            failure = Misc.freeBestEffort(failure, sampleFromFunc);
-        }
-        if (sampleToFunc != timezoneNameFunc && sampleToFunc != offsetFunc && sampleToFunc != sampleFromFunc) {
-            failure = Misc.freeBestEffort(failure, sampleToFunc);
-        }
+        failure = GroupByUtils.freeSampleByTemporalFunctionsBestEffort(failure, timezoneNameFunc, offsetFunc, sampleFromFunc, sampleToFunc);
         return failure;
     }
 
@@ -166,7 +141,7 @@ public abstract class AbstractSampleByRecordCursorFactory extends AbstractRecord
             // init all record functions for this cursor, in case functions require metadata and/or symbol tables
             Function.init(recordFunctions, baseCursor, executionContext, null);
         } catch (Throwable th) {
-            Misc.free(baseCursor);
+            Misc.free(baseCursor, th);
             throw th;
         }
 
@@ -176,7 +151,7 @@ public abstract class AbstractSampleByRecordCursorFactory extends AbstractRecord
             cursor.of(baseCursor, executionContext);
             return cursor;
         } catch (Throwable th) {
-            Misc.free(cursor);
+            Misc.free(cursor != null ? cursor : baseCursor, th);
             throw th;
         }
     }

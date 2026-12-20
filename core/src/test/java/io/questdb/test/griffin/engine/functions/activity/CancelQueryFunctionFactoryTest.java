@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -151,6 +152,57 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilterCancelsQueryForEachRow() throws Exception {
+        // cancel_query() acts when a row reaches it, so a filter of no row cancels nothing, and the filter of one
+        // compiled query follows the registry, whether the ID is a literal or a bind variable
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x FROM long_sequence(3))");
+            execute("CREATE TABLE empty_t (x LONG)");
+            final AtomicBooleanCircuitBreaker circuitBreaker = new AtomicBooleanCircuitBreaker(engine);
+            final SqlExecutionContextImpl ownerContext = new SqlExecutionContextImpl(engine, 1).with(new AdminContext());
+            ownerContext.with(circuitBreaker);
+            final QueryRegistry registry = engine.getQueryRegistry();
+            final long queryId = registry.register("a long query", ownerContext);
+            boolean isRegistered = true;
+            try {
+                bindVariableService.setLong(0, queryId);
+                for (String id : new String[]{String.valueOf(queryId), "$1"}) {
+                    for (String query : new String[]{
+                            "SELECT x FROM empty_t WHERE cancel_query(" + id + ")",
+                            "SELECT x FROM empty_t WHERE NOT cancel_query(" + id + ")",
+                            "SELECT t.x FROM t LEFT JOIN empty_t e ON cancel_query(" + id + ") WHERE e.x = 1"
+                    }) {
+                        try (RecordCursorFactory factory = select(query)) {
+                            assertCancelResult(factory, "");
+                        }
+                        Assert.assertFalse(query, circuitBreaker.checkIfTripped());
+                    }
+                }
+                try (
+                        RecordCursorFactory byLiteral = select("SELECT x FROM t WHERE cancel_query(" + queryId + ")");
+                        RecordCursorFactory byVariable = select("SELECT x FROM t WHERE NOT cancel_query($1)")
+                ) {
+                    bindVariableService.setLong(0, -1);
+                    assertCancelResult(byVariable, "1\n2\n3\n");
+                    Assert.assertFalse(circuitBreaker.checkIfTripped());
+                    assertCancelResult(byLiteral, "1\n2\n3\n");
+                    Assert.assertTrue(circuitBreaker.checkIfTripped());
+                    bindVariableService.setLong(0, queryId);
+                    assertCancelResult(byVariable, "");
+                    registry.unregister(queryId, ownerContext);
+                    isRegistered = false;
+                    assertCancelResult(byLiteral, "");
+                    assertCancelResult(byVariable, "1\n2\n3\n");
+                }
+            } finally {
+                if (isRegistered) {
+                    registry.unregister(queryId, ownerContext);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testJsonExtractCancelsRunningQuery() throws Exception {
         assertCancelsRunningQuery(
                 "select cancel_query(json_extract($1, '$.id')::long) res",
@@ -173,6 +225,31 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("select cancel_query(12.01f)")
                     .noLeakCheck()
                     .fails(20, "argument type mismatch for function `cancel_query` at #1 expected: LONG, actual: FLOAT");
+        });
+    }
+
+    @Test
+    public void testQueryIdFromSubquery() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x FROM long_sequence(1_000))");
+            execute("CREATE TABLE t2 (k INT, y INT)");
+            execute("INSERT INTO t2 VALUES (1, 300), (2, 100)");
+            assertQuery("SELECT cancel_query(CASE WHEN (SELECT max(y) > 200 FROM t2 WHERE k = 1) THEN -1 ELSE -2 END) res")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            res
+                            false
+                            """);
+            assertQuery("SELECT count() FROM t WHERE NOT cancel_query(CASE WHEN (SELECT max(y) > 200 FROM t2 WHERE k = 1) THEN -1 ELSE -2 END)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Async Filter", "[state-shared]")
+                    .returns("""
+                            count
+                            1000
+                            """);
         });
     }
 

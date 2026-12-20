@@ -34,6 +34,7 @@ import io.questdb.cairo.security.AbstractPrincipalAwareSecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
@@ -101,7 +102,7 @@ public class LiveViewRefreshSqlExecutionContextTest extends AbstractCairoTest {
             final LiveViewRefreshSqlExecutionContext ctx = new LiveViewRefreshSqlExecutionContext(engine, 0);
             // The guard must not disturb an ordinary deterministic body: the refresh recompile
             // of a legitimate view compiles exactly as it does today.
-            ctx.setLiveViewCompile(true);
+            ctx.setLiveViewCompileMode(LiveViewCompileMode.REFRESH);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 final CompiledQuery cq = compiler.compile(
                         "SELECT ts, x, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM base",
@@ -109,7 +110,7 @@ public class LiveViewRefreshSqlExecutionContextTest extends AbstractCairoTest {
                 );
                 Misc.free(cq.getRecordCursorFactory());
             } finally {
-                ctx.setLiveViewCompile(false);
+                ctx.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         });
     }
@@ -161,9 +162,9 @@ public class LiveViewRefreshSqlExecutionContextTest extends AbstractCairoTest {
 
             // Compile the SELECT straight through the refresh context, the way the refresh
             // job's ensureCompiledFactory does, so the CREATE-time gate is out of the picture.
-            // With setLiveViewCompile armed the reject names the "live view" kind, not the mat
+            // With the refresh mode set the reject names the "live view" kind, not the mat
             // view, and identifies the offending function - here now(), in the projection.
-            ctx.setLiveViewCompile(true);
+            ctx.setLiveViewCompileMode(LiveViewCompileMode.REFRESH);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 CompiledQuery cq = null;
                 try {
@@ -177,7 +178,7 @@ public class LiveViewRefreshSqlExecutionContextTest extends AbstractCairoTest {
                     );
                 }
             } finally {
-                ctx.setLiveViewCompile(false);
+                ctx.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         });
     }
@@ -203,10 +204,10 @@ public class LiveViewRefreshSqlExecutionContextTest extends AbstractCairoTest {
             };
             Assert.assertFalse(sqlExecutionContext.isPartitionFormatChangeTolerated());
             Assert.assertTrue(ctx.isPartitionFormatChangeTolerated());
-            ctx.setLiveViewCompile(true);
+            ctx.setLiveViewCompileMode(LiveViewCompileMode.REFRESH);
             try (SqlCompiler compiler = engine.getSqlCompiler();
                  RecordCursorFactory factory = compiler.compile("SELECT ts, i FROM base WHERE i > 0", ctx).getRecordCursorFactory()) {
-                ctx.setLiveViewCompile(false);
+                ctx.setLiveViewCompileMode(LiveViewCompileMode.NONE);
                 readerBorrowCount.set(0);
                 execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
                 drainWalQueue();
@@ -220,7 +221,7 @@ public class LiveViewRefreshSqlExecutionContextTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals("format tolerance must reuse the borrowed reader", 1, readerBorrowCount.get());
             } finally {
-                ctx.setLiveViewCompile(false);
+                ctx.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         });
     }

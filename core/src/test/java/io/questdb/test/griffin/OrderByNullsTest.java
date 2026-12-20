@@ -149,6 +149,33 @@ public class OrderByNullsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDistinctAggregate() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            assertQuery("SELECT DISTINCT s, max(v) m FROM t GROUP BY s ORDER BY m NULLS LAST")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tm
+                            a\t10
+                            b\t20
+                            c\t30
+                            \tnull
+                            """);
+            assertQuery("SELECT DISTINCT s, max(v) m FROM t GROUP BY s ORDER BY m DESC NULLS FIRST")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tm
+                            \tnull
+                            c\t30
+                            b\t20
+                            a\t10
+                            """);
+        });
+    }
+
+    @Test
     public void testEveryType() throws Exception {
         // Rows enter as middle, NULL, lowest, highest, NULL, with ids 1 to 5.
         assertMemoryLeak(() -> {
@@ -206,15 +233,16 @@ public class OrderByNullsTest extends AbstractCairoTest {
 
     @Test
     public void testGroupingSetsOverSubquery() throws Exception {
-        // ROLLUP over SAMPLE BY needs the rows of the sub-query ordered by its designated timestamp
+        // ROLLUP over SAMPLE BY needs the rows of the sub-query ordered by its designated timestamp. The designated
+        // timestamp of a table holds no NULL, so either placement on it gives the plain order.
         assertMemoryLeak(() -> {
             createTables();
-            assertSqlCursors(
-                    "SELECT ts, s, sum(v) FROM (SELECT * FROM t ORDER BY ts) SAMPLE BY 1d ROLLUP(s)",
-                    "SELECT ts, s, sum(v) FROM (SELECT * FROM t ORDER BY ts NULLS FIRST) SAMPLE BY 1d ROLLUP(s)"
-            );
-            final String query = "SELECT ts, s, sum(v) FROM (SELECT * FROM t ORDER BY ts NULLS LAST) SAMPLE BY 1d ROLLUP(s)";
-            assertException(query, query.indexOf("(SELECT") + 1, "base query does not provide designated TIMESTAMP column");
+            final String query = "SELECT ts, s, sum(v) FROM (SELECT * FROM t ORDER BY ts%s) SAMPLE BY 1d ROLLUP(s)";
+            assertSqlCursors(String.format(query, ""), String.format(query, " NULLS FIRST"));
+            assertSqlCursors(String.format(query, ""), String.format(query, " NULLS LAST"));
+            // a timestamp that holds NULL keeps the placement, and the sorted rows have no designated timestamp
+            final String nullable = "SELECT ots, id, count() FROM (SELECT * FROM r ORDER BY ots NULLS LAST) SAMPLE BY 1d ROLLUP(id)";
+            assertException(nullable, nullable.indexOf("(SELECT") + 1, "base query does not provide designated TIMESTAMP column");
         });
     }
 
@@ -247,6 +275,38 @@ public class OrderByNullsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralOverPlacement() throws Exception {
+        // the decorrelated sub-query reads its own copy of the outer rows, sorted as the outer rows are
+        assertMemoryLeak(() -> {
+            createTables();
+            assertQuery("""
+                    SELECT a.id, l.c FROM (SELECT * FROM t ORDER BY v NULLS LAST, id LIMIT 4) a
+                    CROSS JOIN LATERAL (SELECT count() c FROM t b WHERE b.id <= a.id) l ORDER BY a.id""")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            2\t2
+                            3\t3
+                            4\t4
+                            """);
+            assertQuery("""
+                    SELECT a.id, l.c FROM (SELECT * FROM t ORDER BY v NULLS LAST, id) a
+                    LEFT JOIN LATERAL (SELECT max(b.v) c FROM t b WHERE b.id < a.id) l ON true""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tc
+                            3\t20
+                            1\tnull
+                            4\t20
+                            2\t20
+                            5\t30
+                            """);
+        });
+    }
+
+    @Test
     public void testLateNullsMeetThreshold() throws Exception {
         // Once a top K has seen a few thousand rows, it rejects a row by its key, before it keeps the row. The rows that
         // decide come after 10,000 equal ones, so the order holds only if that check also knows where NULL goes.
@@ -273,6 +333,19 @@ public class OrderByNullsTest extends AbstractCairoTest {
             }
             // a cast to SYMBOL has no static symbol table, so the key holds the text, not a rank
             assertLateNulls("(SELECT id, v::SYMBOL v FROM late_VARCHAR)");
+        });
+    }
+
+    @Test
+    public void testLimitAfterTimestamp() throws Exception {
+        // the rows arrive sorted by the timestamp, and the sort orders each run of equal timestamps by the later keys
+        assertMemoryLeak(() -> {
+            createTables();
+            assertIds("SELECT id FROM d ORDER BY ts, v NULLS LAST, id LIMIT 3", 3, 1, 4);
+            assertIds("SELECT id FROM d ORDER BY ts, v DESC NULLS FIRST, id LIMIT 3", 2, 5, 4);
+            assertQuery("SELECT id FROM d ORDER BY ts, v NULLS LAST, id LIMIT 3")
+                    .noLeakCheck()
+                    .assertsPlanContaining("keys: [ts, v nulls last, id]");
         });
     }
 
@@ -472,6 +545,41 @@ public class OrderByNullsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRowCount() throws Exception {
+        // a single row needs no sort
+        assertMemoryLeak(() -> {
+            createTables();
+            for (String query : new String[]{"SELECT count() c FROM t ORDER BY c NULLS LAST", "SELECT count() c FROM t WHERE v > 0 ORDER BY c DESC NULLS FIRST"}) {
+                assertSamePlan(query, query.substring(0, query.indexOf(" ORDER BY")));
+            }
+            assertQuery("SELECT count() c FROM t ORDER BY c NULLS LAST")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            c
+                            5
+                            """);
+        });
+    }
+
+    @Test
+    public void testReusedSubquery() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            assertQuery("WITH q AS (SELECT id, v FROM t ORDER BY v NULLS LAST, id LIMIT 4) SELECT id FROM q UNION ALL SELECT id FROM q")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(ids(3, 1, 4, 2, 3, 1, 4, 2));
+            assertQuery("WITH q AS (SELECT id, v FROM t ORDER BY v DESC NULLS FIRST, id) SELECT a.id FROM q a JOIN q b ON a.id = b.id")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(ids(2, 5, 4, 1, 3));
+        });
+    }
+
+    @Test
     public void testSampleByNeedsAscendingSubquery() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -485,8 +593,8 @@ public class OrderByNullsTest extends AbstractCairoTest {
 
     @Test
     public void testRangeWindow() throws Exception {
-        // A RANGE window needs the rows in the order of its own ORDER BY, which a DESC NULLS LAST on the designated
-        // timestamp gives and a DESC NULLS FIRST does not.
+        // A RANGE window needs the rows in the order of its own ORDER BY. The designated timestamp of a table holds no
+        // NULL, so either placement on it gives the plain DESC order.
         assertMemoryLeak(() -> {
             createTables();
             final String query = """
@@ -505,11 +613,7 @@ public class OrderByNullsTest extends AbstractCairoTest {
                             1\t15.0
                             """);
             assertSamePlan(query + " NULLS LAST", query);
-            assertException(
-                    query + " NULLS FIRST",
-                    query.indexOf("ts", query.indexOf("OVER")),
-                    "RANGE is supported only for queries ordered by designated timestamp"
-            );
+            assertSamePlan(query + " NULLS FIRST", query);
         });
     }
 
@@ -540,11 +644,48 @@ public class OrderByNullsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampProofThroughOperators() throws Exception {
+        // The operators that keep the values of their input's columns keep the designated timestamp free of NULL
+        assertMemoryLeak(() -> {
+            createTables();
+            for (String query : new String[]{
+                    "SELECT DISTINCT id, ts, sum(v) OVER (PARTITION BY s) sv FROM t ORDER BY ts DESC",
+                    "SELECT * FROM t LATEST ON ts PARTITION BY s ORDER BY ts",
+                    "SELECT id, ts, row_number() OVER (ORDER BY id DESC) rn FROM t ORDER BY ts DESC",
+                    "SELECT * FROM (SELECT id, ts tts FROM t WHERE v > 0 LIMIT 2) ORDER BY tts DESC",
+                    "SELECT * FROM (SELECT id, ts FROM t ORDER BY v) ORDER BY ts DESC"
+            }) {
+                assertSamePlan(query + " NULLS FIRST", query);
+                assertSamePlan(query + " NULLS LAST", query);
+                assertSqlCursors(query, query + " NULLS FIRST");
+                assertSqlCursors(query, query + " NULLS LAST");
+            }
+            // an aggregate key, a computed column and a cast column are no designated timestamp
+            assertQuery("SELECT DISTINCT id, ts FROM t ORDER BY ts DESC NULLS FIRST")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Encode sort", "keys: [ts desc nulls first]");
+            assertQuery("SELECT id, ts + 1 t1 FROM t ORDER BY t1 NULLS LAST")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Encode sort", "keys: [t1 nulls last]");
+            assertQuery("SELECT id, ts::TIMESTAMP_NS t1 FROM t ORDER BY t1 DESC NULLS FIRST")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Encode sort", "keys: [t1 desc nulls first]");
+        });
+    }
+
+    @Test
     public void testTimestampWithFilterAndLimit() throws Exception {
         // The LIMIT may go down to the filter only when the scan delivers the order of the ORDER BY
         assertMemoryLeak(() -> {
             createTables();
-            assertIds("SELECT id FROM t WHERE v IS NULL OR v > 0 ORDER BY ts DESC NULLS FIRST LIMIT 2", 5, 4);
+            // the designated timestamp holds no NULL, so the placement changes nothing
+            assertQuery("SELECT id FROM t WHERE v IS NULL OR v > 0 ORDER BY ts DESC NULLS FIRST LIMIT 2")
+                    .noLeakCheck()
+                    .returns(ids(5, 4));
+            assertSamePlan(
+                    "SELECT id FROM t WHERE v IS NULL OR v > 0 ORDER BY ts DESC NULLS FIRST LIMIT 2",
+                    "SELECT id FROM t WHERE v IS NULL OR v > 0 ORDER BY ts DESC LIMIT 2"
+            );
             // a placement on the designated timestamp changes nothing, and the scan takes the LIMIT
             assertQuery("SELECT id FROM t WHERE v IS NULL OR v > 0 ORDER BY ts NULLS LAST LIMIT 2")
                     .noLeakCheck()
@@ -601,6 +742,20 @@ public class OrderByNullsTest extends AbstractCairoTest {
             assertQuery(query + " NULLS FIRST LIMIT 1").noLeakCheck().assertsPlanContaining("Stream Group By");
             assertSamePlan(query + " NULLS LAST LIMIT 1", query + " LIMIT 1");
             assertQuery(query + " NULLS LAST LIMIT 1").noLeakCheck().assertsPlanContaining("Long Top K");
+        });
+    }
+
+    @Test
+    public void testTypeWithoutKeyEncoding() throws Exception {
+        // A sort that places NULLs encodes every key, and a NULL constant has no encoding
+        assertMemoryLeak(() -> {
+            createTables();
+            for (String query : new String[]{
+                    "SELECT id, NULL n FROM t ORDER BY n, v NULLS LAST",
+                    "SELECT id, NULL n FROM t ORDER BY v DESC NULLS FIRST, n"
+            }) {
+                assertException(query, query.lastIndexOf('n'), "NULL is not a supported type in ORDER BY clause");
+            }
         });
     }
 

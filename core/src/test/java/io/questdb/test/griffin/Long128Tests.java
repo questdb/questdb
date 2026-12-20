@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.std.Numbers;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -65,6 +66,44 @@ public class Long128Tests extends AbstractCairoTest {
                             00000000-0000-001e-0000-00000000000f\t00000000-0000-001e-0000-00000000000f\t2022-02-24T00:00:04.000000Z\t5
                             00000000-0000-0024-0000-000000000012\t00000000-0000-0024-0000-000000000012\t2022-02-24T00:00:05.000000Z\t6
                             """);
+        });
+    }
+
+    @Test
+    public void testFoldedConstantMatchesFunction() throws Exception {
+        // The binder folds to_long128() over constants to the value the function computes from
+        // columns and bind variables, and EXPLAIN prints it as the query does.
+        assertMemoryLeak(() -> {
+            final long[] values = {Numbers.LONG_NULL, Long.MIN_VALUE + 1, -1, 0, 1, Long.MAX_VALUE};
+            execute("CREATE TABLE t (lo LONG, hi LONG)");
+            final StringBuilder insert = new StringBuilder("INSERT INTO t VALUES ");
+            final StringBuilder columnValues = new StringBuilder("v\n");
+            for (long lo : values) {
+                for (long hi : values) {
+                    final String expected = long128Text(lo, hi);
+                    assertQuery("SELECT to_long128(" + sqlLong(lo) + ", " + sqlLong(hi) + ") v FROM long_sequence(1)")
+                            .noLeakCheck()
+                            .withPlan("""
+                                    VirtualRecord
+                                      functions: [#v]
+                                        long_sequence count: 1
+                                    """.replace("#v", expected.isEmpty() ? "null" : expected))
+                            .expectSize()
+                            .returns("v\n" + expected + "\n");
+                    bindVariableService.clear();
+                    bindVariableService.setLong(0, lo);
+                    bindVariableService.setLong(1, hi);
+                    assertQuery("SELECT to_long128($1, $2) v FROM long_sequence(1)")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("v\n" + expected + "\n");
+                    insert.append('(').append(sqlLong(lo)).append(", ").append(sqlLong(hi)).append("),");
+                    columnValues.append(expected).append('\n');
+                }
+            }
+            insert.setLength(insert.length() - 1);
+            execute(insert.toString());
+            assertQuery("SELECT to_long128(lo, hi) v FROM t").noLeakCheck().expectSize().returns(columnValues);
         });
     }
 
@@ -373,5 +412,18 @@ public class Long128Tests extends AbstractCairoTest {
                         uuid\tts1\ti
                         00000000-0000-0009-ffff-fffffffffff7\t2022-02-24T00:00:08.000000Z\t9
                         """);
+    }
+
+    // the high 64 bits, then the low 64 bits, as hex; nothing for NULL
+    private static String long128Text(long lo, long hi) {
+        if (lo == Numbers.LONG_NULL && hi == Numbers.LONG_NULL) {
+            return "";
+        }
+        final String hex = String.format("%016x%016x", hi, lo);
+        return hex.substring(0, 8) + '-' + hex.substring(8, 12) + '-' + hex.substring(12, 16) + '-' + hex.substring(16, 20) + '-' + hex.substring(20);
+    }
+
+    private static String sqlLong(long value) {
+        return value == Numbers.LONG_NULL ? "NULL" : Long.toString(value);
     }
 }

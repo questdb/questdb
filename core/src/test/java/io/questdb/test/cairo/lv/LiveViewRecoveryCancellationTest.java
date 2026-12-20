@@ -246,20 +246,20 @@ public class LiveViewRecoveryCancellationTest extends AbstractLiveViewTxTest {
     @Test
     public void testCancelledRederiveOverAnUnflushedLeadLosesNoRow() throws Exception {
         // A lead-eligible view holds two drained commits' rows in its un-flushed lead when the base loses its
-        // WAL. A shutdown cancels the re-derive the spent budget runs, which dropped the lead's row count
-        // ahead of its replay. Then a pass with FLUSH EVERY due, driven by a stale notification of the
-        // lead's own commit, so the pass has nothing to drain: its gate restores the runtime first, so the
-        // view drains the lost commits again, meets the lost segment and re-derives every row, rather than
-        // flushing an empty lead past the rows the lead held.
+        // WAL. The re-derive the spent budget runs cannot tell whether a lost commit removed base rows of
+        // the lead, so it stores the lead ahead of its replay, which a shutdown then cancels. Then a pass
+        // with FLUSH EVERY due, driven by a stale notification of the lead's own commit, so the pass has
+        // nothing to drain: its gate's restore has to replay the lost WAL between the root and the stored
+        // lead, which no retry gets past, so the gate rebuilds the view from the applied base, which
+        // commits every row, rather than flushing an empty lead past the rows the lead held.
         assertMemoryLeak(() -> assertCancelledRederiveOverAnUnflushedLeadLosesNoRow(false));
     }
 
     @Test
     public void testCancelledRederiveOverAnUnflushedLeadLosesNoRowAtTheDefaultCadence() throws Exception {
         // testCancelledRederiveOverAnUnflushedLeadLosesNoRow at the server's default checkpoint cadence, which
-        // seals the first boundary only, with a second flushed commit ahead of the lead. The gate's restore
-        // then has to replay the lost WAL above the root, which no retry gets past, so the gate rebuilds the
-        // view from the applied base, which commits every row.
+        // seals the first boundary only, with a second flushed commit ahead of the lead, whose lost WAL the
+        // gate's restore has to replay as well.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> assertCancelledRederiveOverAnUnflushedLeadLosesNoRow(true));
     }
@@ -738,7 +738,8 @@ public class LiveViewRecoveryCancellationTest extends AbstractLiveViewTxTest {
             }
             Assert.assertTrue("the re-derive must have met the breaker", isTripped.get());
             Assert.assertFalse("[reason=" + instance.getInvalidationReason() + ']', instance.isInvalid());
-            Assert.assertEquals("the re-derive dropped the lead's row count ahead of its replay", 0, instance.getLeadRowCount());
+            Assert.assertEquals("the re-derive stored the lead ahead of its replay", 0, instance.getLeadRowCount());
+            Assert.assertEquals(leadSeqTxn, instance.getLastProcessedSeqTxn());
             Assert.assertTrue("the cancelled re-derive leaves the debt", instance.isWindowStateDirty());
             Assert.assertEquals(leadSeqTxn, instance.getRefreshedUpToSeqTxn());
             Assert.assertEquals(1, events.count(LiveViewEvent.REDERIVE_CANCELLED, REDERIVE_CANCELLED_LINE + "false, invalid=false]"));
@@ -750,16 +751,11 @@ public class LiveViewRecoveryCancellationTest extends AbstractLiveViewTxTest {
             engine.getLiveViewStateStore().notifyBaseTableCommit(baseToken, leadSeqTxn);
             job.run();
             drainWalQueue();
-            if (isDefaultCadence) {
-                // The restore needs the lost WAL above the root, and rebuilds from the applied base instead.
-                Assert.assertEquals(restoresBefore, instance.getCheckpointRuntimeRestores());
-                events.assertNotLogged(LiveViewEvent.RUNTIME_RESTORED);
-                Assert.assertEquals(1, events.count(LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING, "[view=lv, cause=mid-drain refresh failure"));
-                Assert.assertEquals(1, events.count(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure"));
-            } else {
-                Assert.assertEquals("the gate restores before anything flushes", restoresBefore + 1, instance.getCheckpointRuntimeRestores());
-                Assert.assertEquals(1, events.count(LiveViewEvent.REDERIVED_AFTER_WAL_LOSS, "[view=lv"));
-            }
+            // The restore needs the lost WAL above the root, and rebuilds from the applied base instead.
+            Assert.assertEquals(restoresBefore, instance.getCheckpointRuntimeRestores());
+            events.assertNotLogged(LiveViewEvent.RUNTIME_RESTORED);
+            Assert.assertEquals(1, events.count(LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING, "[view=lv, cause=mid-drain refresh failure"));
+            Assert.assertEquals(1, events.count(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure"));
             Assert.assertFalse(instance.isInvalid());
             Assert.assertFalse(instance.isWindowStateDirty());
             Assert.assertEquals(0, instance.getFlushRetryCount());

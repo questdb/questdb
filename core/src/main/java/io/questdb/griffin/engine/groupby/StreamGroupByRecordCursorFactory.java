@@ -128,11 +128,6 @@ public class StreamGroupByRecordCursorFactory extends AbstractRecordCursorFactor
     }
 
     @Override
-    public boolean isRewindRecomputing() {
-        return true;
-    }
-
-    @Override
     public boolean isStableAcrossRewinds() {
         return RecordCursorFactory.areFunctionsStableWithinExecution(keyFunctions)
                 && RecordCursorFactory.areFunctionsStableWithinExecution(groupByFunctions)
@@ -141,7 +136,7 @@ public class StreamGroupByRecordCursorFactory extends AbstractRecordCursorFactor
     }
 
     @Override
-    public boolean isStableWithinExecution() {
+    public boolean isLegacyStableWithinExecution() {
         for (int i = 0, n = keyFunctions.size(); i < n; i++) {
             if (!keyFunctions.getQuick(i).isStableWithinExecution()) {
                 return false;
@@ -152,7 +147,12 @@ public class StreamGroupByRecordCursorFactory extends AbstractRecordCursorFactor
                 return false;
             }
         }
-        return base.isStableWithinExecution();
+        return base.isLegacyStableWithinExecution();
+    }
+
+    @Override
+    public boolean isRewindRecomputing() {
+        return true;
     }
 
     @Override
@@ -221,8 +221,8 @@ public class StreamGroupByRecordCursorFactory extends AbstractRecordCursorFactor
             mapCursor = null;
             th = Misc.freeBestEffort(th, segmentMap);
             th = Misc.freeBestEffort(th, memory);
-            Function.cursorClosed(recordFunctions);
-            Function.cursorClosed(keyFunctions);
+            th = Function.cursorClosedBestEffort(th, recordFunctions);
+            th = Function.cursorClosedBestEffort(th, keyFunctions);
             CairoException.rethrowCleanupFailure(th);
         }
 

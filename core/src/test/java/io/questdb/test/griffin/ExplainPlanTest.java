@@ -147,6 +147,7 @@ import io.questdb.griffin.engine.functions.rnd.RndIPv4CCFunctionFactory;
 import io.questdb.griffin.engine.functions.rnd.RndSymbolListFunctionFactory;
 import io.questdb.griffin.engine.functions.table.HydrateTableMetadataFunctionFactory;
 import io.questdb.griffin.engine.functions.table.ReadParquetFunctionFactory;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestSumXDoubleGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.window.LagDateFunctionFactory;
 import io.questdb.griffin.engine.functions.window.LagDoubleFunctionFactory;
@@ -216,22 +217,23 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 join table_2 as b2 on a.ts >= dateadd('m', -1, b2.ts) and b.age = 10\s""")
                 .assertsPlan("""
                         VirtualRecord
-                          functions: [name,age,address,ts,dateadd('m',-1,ts1),dateadd('m',1,ts1)]
-                            SelectedRecord
-                                Filter filter: a.ts>=dateadd('m',-1,b2.ts)
-                                    Cross Join
-                                        Filter filter: b.age=10
-                                            Nested Loop Left Join
-                                              filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: table_1
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: table_2
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: table_2
+                          functions: [a.name,a.age,b.address,a.ts,dateadd('m',-1,b.ts),dateadd('m',1,b.ts)]
+                            Filter filter: a.ts>=dateadd('m',-1,b2.ts)
+                                Cross Join
+                                    Filter filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
+                                        Cross Join
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: table_1
+                                            Materialize
+                                                Async JIT Filter workers: 1
+                                                  filter: age=10
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: table_2
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: table_2
                         """);
     }
 
@@ -245,21 +247,20 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 left join table_2 as b2 on a.ts >= dateadd('m', -1, b2.ts) and b.age = 10\s""")
                 .assertsPlan("""
                         VirtualRecord
-                          functions: [name,age,address,ts,dateadd('m',-1,ts1),dateadd('m',1,ts1)]
-                            SelectedRecord
+                          functions: [a.name,a.age,b.address,a.ts,dateadd('m',-1,b.ts),dateadd('m',1,b.ts)]
+                            Nested Loop Left Join
+                              filter: (a.ts>=dateadd('m',-1,b2.ts) and b.age=10)
                                 Nested Loop Left Join
-                                  filter: (a.ts>=dateadd('m',-1,b2.ts) and b.age=10)
-                                    Nested Loop Left Join
-                                      filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: table_1
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: table_2
+                                  filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: table_1
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: table_2
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: table_2
                         """);
     }
 
@@ -273,24 +274,23 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 join table_2 as b2 on a.ts >= dateadd('m', -1, b2.ts) and a.age = b.age\s""")
                 .assertsPlan("""
                         VirtualRecord
-                          functions: [name,age,address,ts,dateadd('m',-1,ts1),dateadd('m',1,ts1)]
-                            SelectedRecord
-                                Filter filter: a.ts>=dateadd('m',-1,b2.ts)
-                                    Cross Join
-                                        Hash Left Outer Join Light
-                                          condition: b.age=a.age
-                                          impliedKey: true
-                                          filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: table_1
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: table_2
+                          functions: [a.name,a.age,b.address,a.ts,dateadd('m',-1,b.ts),dateadd('m',1,b.ts)]
+                            Filter filter: a.ts>=dateadd('m',-1,b2.ts)
+                                Cross Join
+                                    Hash Left Outer Join Light
+                                      condition: b.age=a.age
+                                      impliedKey: true
+                                      filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
                                         PageFrame
                                             Row forward scan
-                                            Frame forward scan on: table_2
+                                            Frame forward scan on: table_1
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: table_2
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: table_2
                         """);
     }
 
@@ -303,16 +303,15 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 left join table_2 as b on a.ts >=  dateadd('m', -1, b.ts)  and a.ts <= dateadd('m', 1, b.ts) and a.age = 10\s""")
                 .assertsPlan("""
                         VirtualRecord
-                          functions: [name,age,address,ts,dateadd('m',-1,ts1),dateadd('m',1,ts1)]
-                            SelectedRecord
-                                Nested Loop Left Join
-                                  filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts and a.age=10)
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: table_1
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: table_2
+                          functions: [a.name,a.age,b.address,a.ts,dateadd('m',-1,b.ts),dateadd('m',1,b.ts)]
+                            Nested Loop Left Join
+                              filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts and a.age=10)
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: table_1
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: table_2
                         """);
     }
 
@@ -346,23 +345,26 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 where b.age = 10\s""")
                 .assertsPlan("""
                         VirtualRecord
-                          functions: [name,age,address,ts,dateadd('m',-1,ts1),dateadd('m',1,ts1)]
-                            SelectedRecord
-                                Filter filter: b.age=10
-                                    Nested Loop Left Join
-                                      filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: table_1
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: table_2
+                          functions: [a.name,a.age,b.address,a.ts,dateadd('m',-1,b.ts),dateadd('m',1,b.ts)]
+                            Filter filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
+                                Cross Join
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: table_1
+                                    Materialize
+                                        Async JIT Filter workers: 1
+                                          filter: age=10
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: table_2
                         """);
     }
 
     @Test
     public void test2686LeftJoinPushesWherePredicateToLeftJoinCondition() throws Exception {
         test2686Prepare();
+        // a.age * b.age = 10 drops each row the LEFT join NULL-extends, as its b.age is NULL, so the join runs
+        // as an INNER join, which evaluates its ON clause together with the WHERE clause
         assertQuery("""
                 select a.name, a.age, b.address, a.ts
                 from table_1 as a\s
@@ -370,7 +372,25 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 where a.age * b.age = 10""")
                 .assertsPlan("""
                         SelectedRecord
-                            Filter filter: a.age*b.age=10
+                            Filter filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts and a.age*b.age=10)
+                                Cross Join
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: table_1
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: table_2
+                        """);
+        // a NULL-extended row may pass a.age * coalesce(b.age, 1) = 10, so the LEFT join stays, and the WHERE
+        // clause filters its output instead of joining its ON clause
+        assertQuery("""
+                select a.name, a.age, b.address, a.ts
+                from table_1 as a\s
+                left join table_2 as b on a.ts >=  dateadd('m', -1, b.ts)  and a.ts <= dateadd('m', 1, b.ts) \
+                where a.age * coalesce(b.age, 1) = 10""")
+                .assertsPlan("""
+                        SelectedRecord
+                            Filter filter: a.age*coalesce(b.age,1)=10
                                 Nested Loop Left Join
                                   filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
                                     PageFrame
@@ -392,18 +412,17 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 where a.age = 10\s""")
                 .assertsPlan("""
                         VirtualRecord
-                          functions: [name,age,address,ts,dateadd('m',-1,ts1),dateadd('m',1,ts1)]
-                            SelectedRecord
-                                Nested Loop Left Join
-                                  filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
-                                    Async JIT Filter workers: 1
-                                      filter: age=10
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: table_1
+                          functions: [a.name,a.age,b.address,a.ts,dateadd('m',-1,b.ts),dateadd('m',1,b.ts)]
+                            Nested Loop Left Join
+                              filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
+                                Async JIT Filter workers: 1
+                                  filter: age=10
                                     PageFrame
                                         Row forward scan
-                                        Frame forward scan on: table_2
+                                        Frame forward scan on: table_1
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: table_2
                         """);
     }
 
@@ -861,7 +880,8 @@ public class ExplainPlanTest extends AbstractCairoTest {
             execute("create table tl (c int, k symbol index, ts timestamp) timestamp(ts) partition by day");
             execute("create table tr (k symbol)");
 
-            // Serial Conditional Filter over indexed DeferredSingleSymbolFilterPageFrame base
+            // the guard reads the conjunct over the NULL-extended row: when it holds, the open branch keeps every
+            // row of t0, otherwise the filtered branch runs the conjunct in the index scan
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
             assertQuery(
@@ -876,7 +896,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                       condition: t2.k=t0.k
                                         Hash Join Light
                                           condition: t1.k=t0.k
-                                            Conditional Filter filter: c=$0::int guard: c=$0::int
+                                            Conditional Filter guard: null=$0::int
+                                                PageFrame
+                                                    Index forward scan on: s deferred: true
+                                                      symbolFilter: s='a'
+                                                      filter: c=$0::int
+                                                    Frame forward scan on: t0
                                                 DeferredSingleSymbolFilterPageFrame
                                                     Index forward scan on: s deferred: true
                                                       filter: s='a'
@@ -891,7 +916,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                 Frame forward scan on: t2
                             """);
 
-            // Two-branch Conditional Filter switching between indexed DeferredSingleSymbolFilterPageFrame and full PageFrame
+            // the filtered branch reads the index of s, and the open branch scans t0 in full
             bindVariableService.clear();
             bindVariableService.setStr(0, "a");
             assertQuery("select t0.k, t2.k from t0 right join t2 on t2.k = t0.k where t0.s = $1")
@@ -901,7 +926,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 Filter filter: t0.s=$0::string
                                     Hash Right Outer Join Light
                                       condition: t2.k=t0.k
-                                        Conditional Filter guard: s=$0::string
+                                        Conditional Filter guard: null::symbol=$0::string
                                             DeferredSingleSymbolFilterPageFrame
                                                 Index forward scan on: s deferred: true
                                                   filter: s=$0::string
@@ -915,7 +940,8 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                 Frame forward scan on: t2
                             """);
 
-            // Serial Conditional Filter over indexed LatestByAllIndexed base
+            // LATEST ON picks its rows before the conjunct, so the conjunct runs over the rows of LatestByAllIndexed,
+            // and keeps each of them when the guard holds
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
             assertQuery(
@@ -929,7 +955,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     Hash Right Outer Join Light
                                       condition: tr.k=tl.k
                                       symbolKeyJoin: true
-                                        Conditional Filter filter: c=$0::int guard: c=$0::int
+                                        Filter filter: (c=$0::int unless null=$0::int)
                                             LatestByAllIndexed
                                                 Async index backward scan on: k workers: 2
                                                 Frame backward scan on: tl
@@ -939,7 +965,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                 Frame forward scan on: tr
                             """);
 
-            // Serial Conditional Filter over JIT-compiled subquery base
+            // the filtered branch runs the conjunct in the JIT-compiled filter of the sub-query
             bindVariableService.clear();
             bindVariableService.setInt(0, 0);
             assertQuery(
@@ -952,8 +978,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 Filter filter: sub.k=$0::int
                                     Hash Right Outer Join Light
                                       condition: t2.k=sub.k
-                                        Conditional Filter filter: k=$0::int guard: k=$0::int
-                                            SelectedRecord
+                                        SelectedRecord
+                                            Conditional Filter guard: null=$0::int
+                                                Async JIT Filter workers: 1
+                                                  filter: (0<c and k=$0::int)
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t0
                                                 Async JIT Filter workers: 1
                                                   filter: 0<c
                                                     PageFrame
@@ -1024,8 +1055,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select k, count(1) c1, " + "count(*) cstar, " + "count(i) ci, " + "count(l) cl, " + "count(d) cd, " + "count(dat) cdat, " + "count(ts) cts " + "from x")
                 .ddl("create table x " + "(" + " k int, " + " i int, " + " l long, " + " f float, " + " d double, " + " dat date, " + " ts timestamp " + ")")
                 .assertsPlan("""
-                        VirtualRecord
-                          functions: [k,c1,c1,ci,cl,cd,cdat,cts]
+                        SelectedRecord
                             GroupBy vectorized: true workers: 1
                               keys: [k]
                               values: [count(*),count(i),count(l),count(d),count(dat),count(ts)]
@@ -1240,7 +1270,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select * from x where id = 42 and dateadd('h', -1, ts2) = '2020-01-01T00:01'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Async Filter workers: 1
+                            Async JIT Filter workers: 1
                               filter: (id=42 and 2020-01-01T00:01:00.000000Z=dateadd('h',-1,ts2))
                                 PageFrame
                                     Row forward scan
@@ -1260,7 +1290,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select * from x where dateadd('d', 1, ts2) >= '2020-01-01T00:01' and id < 42")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Async Filter workers: 1
+                            Async JIT Filter workers: 1
                               filter: (dateadd('d',1,ts2)>=2020-01-01T00:01:00.000000Z and id<42)
                                 PageFrame
                                     Row forward scan
@@ -1280,7 +1310,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select * from x where id in (1,2,3) and dateadd('m', -1, ts2) between '2020-01-01T00:01' and '2020-01-01T00:02'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Async Filter workers: 1
+                            Async JIT Filter workers: 1
                               filter: (id in [1,2,3] and dateadd('m',-1,ts2) between 1577836860000000 and 1577836920000000)
                                 PageFrame
                                     Row forward scan
@@ -1816,15 +1846,15 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [ts]
-                                GroupBy vectorized: false
-                                  keys: [ts,id]
-                                  values: [last(val)]
-                                    DeferredSingleSymbolFilterPageFrame
-                                        Index forward scan on: id deferred: true
-                                          filter: id='XXX'
-                                        Frame forward scan on: tab
+                            Stream Group By
+                              segmentKey: timestamp_floor_utc('15m',ts)
+                              keys: [ts,id]
+                              keyFunctions: [timestamp_floor_utc('15m',ts)]
+                              values: [last(val)]
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: id deferred: true
+                                      filter: id='XXX'
+                                    Frame forward scan on: tab
                             """);
 
         });
@@ -2062,17 +2092,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             Update table: a
                                 VirtualRecord
-                                  functions: [1,d1]
-                                    SelectedRecord
-                                        Hash Join Light
-                                          condition: l2=l1
+                                  functions: [1,b.d2]
+                                    Hash Join Light
+                                      condition: l2=l1
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: b
+                                                Frame forward scan on: b
                             """);
         });
     }
@@ -2197,26 +2226,26 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 "Node Type": "SelectedRecord",
                                 "Plans": [
                                 {
-                                    "Node Type": "Filter",
-                                    "filter": "0<a.l+b.l",
+                                    "Node Type": "Hash Join",
+                                    "condition": "b.l=a.l",
                                     "Plans": [
                                     {
-                                        "Node Type": "Hash Join",
-                                        "condition": "b.l=a.l",
+                                        "Node Type": "PageFrame",
                                         "Plans": [
                                         {
-                                            "Node Type": "PageFrame",
-                                            "Plans": [
-                                            {
-                                                "Node Type": "Row forward scan"
-                                            },
-                                            {
-                                                "Node Type": "Frame forward scan",
-                                                "on": "a"
-                                            } ]
+                                            "Node Type": "Row forward scan"
                                         },
                                         {
-                                            "Node Type": "Hash",
+                                            "Node Type": "Frame forward scan",
+                                            "on": "a"
+                                        } ]
+                                    },
+                                    {
+                                        "Node Type": "Hash",
+                                        "Plans": [
+                                        {
+                                            "Node Type": "Filter",
+                                            "filter": "0<l+l",
                                             "Plans": [
                                             {
                                                 "Node Type": "Async JIT Filter",
@@ -2235,7 +2264,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                         "on": "a"
                                                     } ]
                                                 } ]
-                                        } ]
+                                            } ]
                                     } ]
                                 } ]
                             }
@@ -2427,6 +2456,28 @@ public class ExplainPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilterFoldingAggregateOperandPushedIntoGroupBy() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2024-03-10', '2024-01-01'),
+                    ('2024-03-12', '2024-01-02'),
+                    (null, '2024-01-03'),
+                    ('2024-03-10', '2024-01-04')
+                    """);
+            assertQuery("SELECT * FROM (SELECT k, count() cnt FROM t) WHERE cnt::BYTE IS NULL OR k < '2024-03-11'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("filter: k<2024-03-11T00:00:00.000000Z")
+                    .returns("""
+                            k	cnt
+                            2024-03-10T00:00:00.000000Z	2
+                            """);
+        });
+    }
+
+    @Test
     public void testFilterOnExcludedIndexedSymbolManyValues() throws Exception {
         assertMemoryLeak(() -> {
             execute("drop table if exists trips");
@@ -2440,9 +2491,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 GroupBy vectorized: false
                                   keys: [s]
                                   values: [count(*)]
-                                    FilterOnExcludedValues symbolOrder: desc
+                                    FilterOnExcludedValues
                                       symbolFilter: s not in [null]
-                                        Cursor-order scan
+                                        Table-order scan
                                         Frame forward scan on: trips
                             """);
 
@@ -2746,14 +2797,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     GroupBy vectorized: false
                       keys: [referencePriceType]
                       values: [count(*)]
-                        FilterOnValues symbolOrder: desc
-                            Cursor-order scan
+                        FilterOnValues
+                            Table-order scan
+                              filter: not (referencePriceType in [TYPE1])
                                 Index forward scan on: venue deferred: true
-                                  symbolFilter: venue='VENUE2'
-                                  filter: not (referencePriceType in [TYPE1])
+                                  filter: venue='VENUE2'
                                 Index forward scan on: venue deferred: true
-                                  symbolFilter: venue='VENUE1'
-                                  filter: not (referencePriceType in [TYPE1])
+                                  filter: venue='VENUE1'
                             Frame forward scan on: reference_prices
                     """;
 
@@ -2792,13 +2842,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .assertsPlan("""
                                 SelectedRecord
-                                    Filter filter: 0<a.l+b.l
-                                        Hash Join
-                                          condition: b.l=a.l
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                    Hash Join
+                                      condition: b.l=a.l
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            Filter filter: 0<l+l
                                                 Async JIT Filter workers: 1
                                                   limit: 4
                                                   filter: 10<l
@@ -2857,20 +2907,31 @@ public class ExplainPlanTest extends AbstractCairoTest {
         });
     }
 
-    @Test // FIXME:  abs(a2+1) = abs(b2) should be applied as left join filter  !
+    @Test
     public void testFullJoinWithEqualityAndExpressionsAhdWhere1() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table taba (a1 int, a2 long)");
             execute("create table tabb (b1 int, b2 long)");
-            String[] joinTypes = {"LEFT", "RIGHT", "FULL"};
-            String[] joinFactoryTypes = {"Hash Left Outer Join Light", "Hash Right Outer Join Light", "Hash Full Outer Join Light"};
-
-            for (int i = 0; i < joinTypes.length; i++) {
-                String joinType = joinTypes[i];
-                String factoryType = joinFactoryTypes[i];
+            // a1 + 10 < b1 - 10 drops each row the outer join NULL-extends, whichever side holds NULL, so every
+            // outer join runs as the INNER join does, which reads the keys a1 and a2 as b1 and b2 and so filters
+            // tabb before it hashes it
+            for (String joinType : new String[]{"LEFT", "RIGHT", "FULL", "INNER"}) {
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=b2 and abs(a2+1) = abs(b2) " + "where a1+10 < b1 - 10")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    Filter filter: taba.a1+10<tabb.b1-10\n" + "        " + factoryType + "\n" + "          condition: b2=a2 and b1=a1\n" + "          filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n");
+                        .assertsPlan("""
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: b1=a1 and b2=a2
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: taba
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: (abs(b2+1)=abs(b2) and b1+10<b1-10)
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tabb
+                                """);
             }
         });
     }
@@ -3207,7 +3268,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
 
                             // TODO: test with partition by, order by and various frame modes
                             if (factory.isWindow()) {
-                                sqlExecutionContext.configureWindowContext(null, null, null, false, PageFrameRecordCursorFactory.SCAN_DIRECTION_FORWARD, -1, true, WindowExpression.FRAMING_RANGE, Long.MIN_VALUE, (char) 0, 10, 10, 0, (char) 0, 20, 20, WindowExpression.EXCLUDE_NO_OTHERS, 0, -1, ColumnType.NULL, false, 0);
+                                sqlExecutionContext.configureWindowContext(null, null, null, false, PageFrameRecordCursorFactory.SCAN_DIRECTION_FORWARD, -1, WindowExpression.FRAMING_RANGE, Long.MIN_VALUE, (char) 0, 10, 10, 0, (char) 0, 20, 20, WindowExpression.EXCLUDE_NO_OTHERS, 0, -1, ColumnType.NULL, false, 0);
                             }
                             Function function = null;
                             try {
@@ -3382,8 +3443,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select min(d), hour(ts) from a group by hour(ts)")
                 .ddl("create table a (ts timestamp, d double)")
                 .assertsPlan("""
-                        VirtualRecord
-                          functions: [min,hour]
+                        SelectedRecord
                             GroupBy vectorized: true workers: 1
                               keys: [ts]
                               values: [min(d)]
@@ -3398,8 +3458,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select min(d), i from a group by i")
                 .ddl("create table a (i int, d double)")
                 .assertsPlan("""
-                        VirtualRecord
-                          functions: [min,i]
+                        SelectedRecord
                             GroupBy vectorized: true workers: 1
                               keys: [i]
                               values: [min(d)]
@@ -3414,8 +3473,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select i, i, min(d) from a group by i, i")
                 .ddl("create table a (i int, d double)")
                 .assertsPlan("""
-                        VirtualRecord
-                          functions: [i,i,min]
+                        SelectedRecord
                             GroupBy vectorized: true workers: 1
                               keys: [i]
                               values: [min(d)]
@@ -4110,9 +4168,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select y, c from (select y, z, count(*) c from di) order by c limit 42")
                 .ddl("create table di (x int, y long, z double)")
                 .assertsPlan("""
-                        Long Top K lo: 42
-                          keys: [c asc]
-                            SelectedRecord
+                        SelectedRecord
+                            Long Top K lo: 42
+                              keys: [c asc]
                                 Async Group By workers: 1
                                   keys: [y,z]
                                   values: [count(*)]
@@ -4132,7 +4190,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             Long Top K lo: 13
                               keys: [ts asc]
                                 Async Group By workers: 1
-                                  keys: [y,ts]
+                                  keys: [ts,y]
                                   values: [count(*)]
                                   filter: null
                                     PageFrame
@@ -4325,22 +4383,22 @@ public class ExplainPlanTest extends AbstractCairoTest {
             execute("create table b ( i int, s2 string)");
 
             // b.i < a.i reads the master key a.i, which the join equates with b.i, so the join evaluates it on
-            // b.i; a.s1 = b.s2 reads a master column that is no key and stays after the join
+            // b.i; a.s1 = b.s2 equates a column of each input, so the join keys on it, as it does when the WHERE
+            // clause filters the join itself
             assertQuery("select s1, s2 from (select a.s1, b.s2, b.i, a.i  from a join b on i) where i < i1 and s1 = s2")
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: a.s1=b.s2
-                                    Hash Join Light
-                                      condition: b.i=a.i
-                                      filter: b.i<b.i
+                                Hash Join Light
+                                  condition: b.i=a.i and b.s2=a.s1
+                                  filter: b.i<b.i
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    Hash
                                         PageFrame
                                             Row forward scan
-                                            Frame forward scan on: a
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: b
+                                            Frame forward scan on: b
                             """);
         });
     }
@@ -4402,18 +4460,29 @@ public class ExplainPlanTest extends AbstractCairoTest {
             execute("create table a ( i int)");
             execute("create table b ( i int)");
             String[] joinTypes = {"LEFT", "RIGHT", "FULL"};
-            String[] joinFactoryTypes = {"Hash Left Outer Join Light", "Hash Right Outer Join Light", "Hash Full Outer Join Light"};
+            String[] joinFactoryTypes = {"Hash Join Light", "Hash Right Outer Join Light", "Hash Right Outer Join Light"};
 
             for (int i = 0; i < joinTypes.length; i++) {
                 String joinType = joinTypes[i];
                 String factoryType = joinFactoryTypes[i];
-                // A RIGHT join preserves b, so the predicate filters b before the join. LEFT and FULL
-                // NULL-extend b, so it stays a filter above the join.
+                // The predicate rejects NULL, so it filters b's scan. It drops the rows that LEFT and FULL extend with a
+                // NULL b, which leaves an INNER and a RIGHT join.
                 assertQuery("select * from a " + joinType + " join b on i where b.i is not null")
                         .noLeakCheck()
-                        .assertsPlan("RIGHT".equals(joinType)
-                                ? "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b.i=a.i\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: a\n" + "        Hash\n" + "            Async JIT Filter workers: 1\n" + "              filter: i!=null\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: b\n"
-                                : "SelectedRecord\n" + "    Filter filter: b.i!=null\n" + "        " + factoryType + "\n" + "          condition: b.i=a.i\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: a\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: b\n");
+                        .assertsPlan("""
+                                SelectedRecord
+                                    %s
+                                      condition: b.i=a.i
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: i!=null
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: b
+                                """.formatted(factoryType));
             }
         });
     }
@@ -4663,6 +4732,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                             Frame forward scan on: b
                             """);
 
+            // the key table of the INNER join answers whether c holds the NULL key, so the LEFT join needs no gate
             assertQuery("select count() from a left join b on rnd_boolean() join c on a.k = c.k and b.k = c.k")
                     .noLeakCheck()
                     .assertsPlan("""
@@ -4672,6 +4742,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     Hash Left Outer Join Light
                                       condition: b.k=a.k
                                       impliedKey: true
+                                      keyTable: c.k=b.k
                                       filter: rnd_boolean()
                                         PageFrame
                                             Row forward scan
@@ -4736,10 +4807,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
     @Test
     public void testInnerJoinFilterOnSecondTablePushedThroughView() throws Exception {
         // A subquery wraps an INNER join. The WHERE filters by the SECOND (slave) table's join key.
-        // The predicate reaches the slave scan (tb: index scan, filter bkey='x'), but the first table
-        // stays a full scan - a constant pinned to the slave side is not propagated back to the
-        // master. This matches the plan of the equivalent inline query: the optimiser behaves the
-        // same with or without the enclosing view.
+        // The predicate reaches the slave scan (tb: index scan, filter bkey='x'), and the join key
+        // carries it back to the master scan (ta: index scan, filter akey='x'). This matches the plan
+        // of the equivalent inline query: the optimiser behaves the same with or without the view.
         assertQuery("""
                 SELECT * FROM (
                   SELECT a.akey AS ka, b.bkey AS kb, b.bv
@@ -4751,8 +4821,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             Hash Join Light
                               condition: b.bkey=a.akey
                               symbolKeyJoin: true
-                                PageFrame
-                                    Row forward scan
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: akey deferred: true
+                                      filter: akey='x'
                                     Frame forward scan on: ta
                                 Hash
                                     DeferredSingleSymbolFilterPageFrame
@@ -4867,7 +4938,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         "CREATE TABLE rc_b (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY"
                 )
                 .noRandomAccess()
-                .timestamp("ts")
                 .withPlanContaining("Interval forward scan on: rc_a", "Interval forward scan on: rc_b")
                 .returns("ts\tv\tts1\tv1\n");
     }
@@ -5175,7 +5245,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   functions: [timestamp,cluster,alias,timestamp-timestamp1,octets-octets1*8,packets-packets1]
                                     SelectedRecord
                                         Lt Join Light
-                                          condition: maps.cluster=_xQdbA3.cluster and maps.alias=_xQdbA3.alias
+                                          condition: maps.alias=_xQdbA3.alias and maps.cluster=_xQdbA3.cluster
                                             LatestByAllSymbolsFiltered
                                               jit: true
                                               filter: cluster in [cluster10]
@@ -5478,6 +5548,35 @@ public class ExplainPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLatestOn17() throws Exception {
+        // The scan stops once it has seen as many key combinations as the filter admits: an equality with a constant or
+        // bind variable admits one value of its key and IN lists one per value. A comparison it cannot count, of a key
+        // with another column, a NOT of a key, an IN over a sub-query or an OR, admits any value of every key.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (i INT, s1 SYMBOL INDEX, s2 SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts)");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "S1");
+            final String[][] cases = {
+                    {"s1 = $1 AND s2 IN ('S2', 'S3') AND i > 0", "2"},
+                    {"'S1' = s1 AND s2 IN ('S2', 'S3')", "2"},
+                    {"s1 = 'S1' AND NOT (i IN (1, 2))", "2147483647"},
+                    {"s1 = 'S1' AND i != 3", "2147483647"},
+                    {"s1 = 'S1' AND s2 != 'S3'", "4611686014132420609"},
+                    {"s1 = 'S1' AND s2 <> 'S3'", "4611686014132420609"},
+                    {"s1 = 'S1' AND s2 NOT IN ('S3', 'S4')", "4611686014132420609"},
+                    {"s1 = 'S1' AND (s2 = 'S3' OR i > 0)", "4611686014132420609"},
+                    {"s1 = 'S1' AND s2 = s1", "4611686014132420609"},
+                    {"s1 = 'S1' AND s2 IN (SELECT s1 FROM a)", "4611686014132420609"}
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT s1, s2, i, ts FROM a WHERE " + c[0] + " LATEST ON ts PARTITION BY s1, s2")
+                        .noLeakCheck()
+                        .assertsPlanContaining("LatestByAllSymbolsFiltered", "expectedSymbolsCount: " + c[1] + "\n");
+            }
+        });
+    }
+
+    @Test
     public void testLatestOn1a() throws Exception {
         assertQuery("select * from (select ts, i as i1, i as i2 from a ) where 0 < i1 and i2 < 10 latest on ts partition by i1")
                 .ddl("create table a ( i int, ts timestamp) timestamp(ts);")
@@ -5610,26 +5709,25 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select a, s, ts, ts2 from (select * from a2 timestamp(ts2)) latest on ts2 partition by s")
                 .ddl("create table a2 ( a int, s symbol index, ts timestamp, ts2 timestamp) timestamp(ts);")
                 .assertsPlan("""
-                        LatestBy light order_by_timestamp: true
+                        LatestBy light order_by_timestamp: false
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: a2
                         """);
     }
 
-    // Negative: when the LATEST ON model itself carries a JOIN, latest-by applies to the join output;
-    // the hoist must not fire (it would apply latest-by to the table before the join, changing results
-    // whenever the join multiplies rows per key).
+    // Negative: LATEST ON in a join block applies to the leading input before the join, so only
+    // the inner LatestBy runs under Hash Join Light; wrapping the join in a sub-query applies
+    // LATEST ON to the join output and must stay unhoisted above Hash Join Light.
     @Test
     public void testLatestOnSubqueryWithJoinStaysUnhoisted() throws Exception {
-        assertQuery("select * from (select * from a) join b on s2 = s latest on ts partition by s")
-                .ddl(
-                        "create table a ( i int, s symbol index, ts timestamp) timestamp(ts);",
-                        "create table b ( s2 symbol, v double );"
-                )
-                .assertsPlan("""
-                        SelectedRecord
-                            LatestBy
+        assertMemoryLeak(() -> {
+            execute("create table a ( i int, s symbol index, ts timestamp) timestamp(ts);");
+            execute("create table b ( s2 symbol, v double );");
+            assertQuery("select * from (select * from a) join b on s2 = s latest on ts partition by s")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
                                 Hash Join Light
                                   condition: s2=s
                                   symbolKeyJoin: true
@@ -5641,7 +5739,24 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: b
-                        """);
+                            """);
+            assertQuery("select * from (select a.*, b.* from a join b on s2 = s) latest on ts partition by s")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            LatestBy
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: s2=s
+                                      symbolKeyJoin: true
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                            """);
+        });
     }
 
     // An alias-qualified column in the sub-query WHERE (x.i) must not trigger the direct-table rewrite:
@@ -5972,17 +6087,18 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("CREATE TABLE ta (akey SYMBOL INDEX, av STRING)", "CREATE TABLE tb (bkey SYMBOL INDEX, bv STRING)")
                 .assertsPlan("""
                         SelectedRecord
-                            Filter filter: b.bkey='x'
-                                Hash Left Outer Join Light
-                                  condition: b.bkey=a.akey
-                                  symbolKeyJoin: true
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: ta
-                                    Hash
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tb
+                            Hash Join Light
+                              condition: b.bkey=a.akey
+                              symbolKeyJoin: true
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: akey deferred: true
+                                      filter: akey='x'
+                                    Frame forward scan on: ta
+                                Hash
+                                    DeferredSingleSymbolFilterPageFrame
+                                        Index forward scan on: bkey deferred: true
+                                          filter: bkey='x'
+                                        Frame forward scan on: tb
                         """);
     }
 
@@ -6036,11 +6152,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
-                                  condition: related_event.id=e.last_event_id and related_event.entity_id=e.id
+                                  condition: related_event.entity_id=e.id and related_event.id=e.last_event_id
                                   symbolKeyJoin: true
                                   filter: related_event.event_type='terminal'
                                     Hash Left Outer Join Light
-                                      condition: decision_event.created_at=e.created_at and decision_event.entity_id=e.id
+                                      condition: decision_event.entity_id=e.id and decision_event.created_at=e.created_at
                                       symbolKeyJoin: true
                                       filter: decision_event.event_type='decision'
                                         DeferredSingleSymbolFilterPageFrame
@@ -6176,11 +6292,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
-                                  condition: related_event.id=e.last_event_id and related_event.entity_id=e.id
+                                  condition: related_event.entity_id=e.id and related_event.id=e.last_event_id
                                   symbolKeyJoin: true
                                   filter: related_event.event_type='terminal'
                                     Hash Left Outer Join Light
-                                      condition: decision_event.created_at=e.created_at and decision_event.entity_id=e.id
+                                      condition: decision_event.entity_id=e.id and decision_event.created_at=e.created_at
                                       symbolKeyJoin: true
                                       filter: decision_event.event_type='decision'
                                         DeferredSingleSymbolFilterPageFrame
@@ -6204,9 +6320,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
     @Test
     public void testLeftJoinFilterStacksWithSubQueryInternalWhere() throws Exception {
         // The subquery already carries its own internal WHERE (a.av='keep'), processed during
-        // optimiseJoins. The consumer then adds WHERE k='x', which moveWhereInsideSubQueries pushes
+        // JoinBinder.bindJoins. The consumer then adds WHERE k='x', which FilterPushdown.pushDownFilters pushes
         // into the same nested model. The pushed predicate must AND with the pre-existing internal
-        // filter (concatFilters), not clobber it, while still deriving bkey='x' on the slave. Only the
+        // filter, not clobber it, while still deriving bkey='x' on the slave. Only the
         // ('x','keep') master row survives both filters, and it attaches the matching tb row.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ta (akey SYMBOL INDEX, av STRING)");
@@ -6274,19 +6390,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
         });
     }
 
-    @Test // FIXME: join and where clause filters should be separated
+    @Test
     public void testLeftJoinWithEquality4() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table taba (a1 int, a2 long)");
             execute("create table tabb (b1 int, b2 long)");
 
+            // a1 > b2 drops each row the LEFT join NULL-extends, as its b2 is NULL, so the join runs as JOIN does
             assertQuery("select * from taba left join tabb on a1=b1  or a2=b2 where a1 > b2")
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: tabb.b2<taba.a1
-                                    Nested Loop Left Join
-                                      filter: (taba.a1=tabb.b1 or taba.a2=tabb.b2)
+                                Filter filter: ((taba.a1=tabb.b1 or taba.a2=tabb.b2) and tabb.b2<taba.a1)
+                                    Cross Join
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: taba
@@ -6441,15 +6557,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
             for (int i = 0; i < 3; i++) {
                 String joinType = joinTypes[i];
                 String factoryType = joinFactoryTypes[i];
-                // RIGHT and FULL OUTER NULL-extend T1, so SqlOptimiser keeps T1.value=1 post-join and
-                // copies it onto T1's scan. Since T1.value=1 rejects NULL T1, codegen downgrades RIGHT
-                // to INNER and FULL to LEFT OUTER and elides the duplicate post-join filter.
-                boolean isLeftNulled = "RIGHT".equals(joinType) || "FULL".equals(joinType);
-                String downgradedFactoryType = "RIGHT".equals(joinType)
-                        ? "Hash Join Light"
-                        : "FULL".equals(joinType)
-                          ? "Hash Left Outer Join Light"
-                          : factoryType;
                 // The three-input queries below keep the ordinary plan; the two parent-model
                 // ones are two-input joins that the fused hash join GROUP BY takes, except for the
                 // RIGHT join's predicate on T2, its preserved side.
@@ -6457,16 +6564,68 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 boolean isSwapped = "RIGHT".equals(joinType);
                 boolean isT2Fused = isFused && !isSwapped;
 
+                // A T1 predicate that rejects NULL filters T1's scan and drops the rows that RIGHT and FULL extend with
+                // a NULL T1, which leaves an INNER and a LEFT join.
+                String leftFilteredFactoryType = switch (joinType) {
+                    case "RIGHT" -> "Hash Join Light";
+                    case "FULL" -> "Hash Left Outer Join Light";
+                    default -> factoryType;
+                };
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T1.value=1")
                         .noLeakCheck()
-                        .assertsPlan("Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + downgradedFactoryType + "\n" + "          condition: T2.created=T1.created\n" + "            Async JIT Filter workers: 1\n" + "              filter: value=1\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n");
+                        .assertsPlan("""
+                                Count
+                                    Hash Join Light
+                                      condition: T3.created=T2.created
+                                        %s
+                                          condition: T2.created=T1.created
+                                            Async JIT Filter workers: 1
+                                              filter: value=1
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tab
+                                """.formatted(leftFilteredFactoryType));
 
-                // A RIGHT join preserves T2, so the predicate narrows T2's scan to an interval.
+                // A T2 predicate that rejects NULL narrows T2's scan to an interval and drops the rows that LEFT and
+                // FULL extend with a NULL T2. LEFT becomes an INNER join, across whose keys the predicate copies onto
+                // T1 and T3.
+                final String intervalScan = """
+                        Interval forward scan on: tab
+                          intervals: [("1970-01-01T00:00:00.000001Z","1970-01-01T00:00:00.000001Z")]
+                        """;
+                final String innerScan = "LEFT".equals(joinType) ? intervalScan : "Frame forward scan on: tab\n";
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T2.created=1")
                         .noLeakCheck()
-                        .assertsPlan(isSwapped
-                                ? "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Interval forward scan on: tab\n" + "                      intervals: [(\"1970-01-01T00:00:00.000001Z\",\"1970-01-01T00:00:00.000001Z\")]\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n"
-                                : "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        Filter filter: 1=T2.created\n" + "            " + factoryType + "\n" + "              condition: T2.created=T1.created\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "                Hash\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n");
+                        .assertsPlan("""
+                                Count
+                                    Hash Join Light
+                                      condition: T3.created=T2.created
+                                        %s
+                                          condition: T2.created=T1.created
+                                            PageFrame
+                                                Row forward scan
+                                """.formatted("LEFT".equals(joinType) ? "Hash Join Light" : "Hash Right Outer Join Light")
+                                + innerScan.indent(16)
+                                + """
+                                Hash
+                                    PageFrame
+                                        Row forward scan
+                                """.indent(12)
+                                + intervalScan.indent(20)
+                                + """
+                                Hash
+                                    PageFrame
+                                        Row forward scan
+                                """.indent(8)
+                                + innerScan.indent(16));
 
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T3.value=1")
                         .noLeakCheck()
@@ -6480,18 +6639,17 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 : isSwapped
                                   ? """
                                 Count
-                                    SelectedRecord
-                                        Hash Right Outer Join Light
-                                          condition: T2.created=T1.created
+                                    Hash Right Outer Join Light
+                                      condition: T2.created=T1.created
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
+                                        Hash
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: tab
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: tab
                                 """
-                                  : "Count\n" + "    SelectedRecord\n" + "        Filter filter: T2.value=T2.value\n" + "            " + factoryType + "\n" + "              condition: T2.created=T1.created\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "                Hash\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n");
+                                  : "Count\n" + "    Filter filter: T2.value=T2.value\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n");
 
                 // value is T1 (the master): RIGHT/FULL OUTER NULL-extend it, so the tautological
                 // not value<>value (T1.value=T1.value) stays a post-join filter instead of pushing
@@ -6500,9 +6658,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .assertsPlan(isFused
                                 ? fusedCountPlan(isSwapped, isSwapped ? "postJoinFilter: T1.value=T1.value" : null, false)
-                                : isLeftNulled
-                                  ? "Count\n" + "    SelectedRecord\n" + "        Filter filter: T1.value=T1.value\n" + "            " + factoryType + "\n" + "              condition: T2.created=T1.created\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "                Hash\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n"
-                                  : "Count\n" + "    SelectedRecord\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n");
+                                : "Count\n" + "    Filter filter: T1.value=T1.value\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n");
             }
         });
     }
@@ -6591,8 +6747,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .assertsPlan("""
                                 Limit value: 10 skip-rows-max: 0 take-rows-max: 10
-                                    VirtualRecord
-                                      functions: [a.x,h.offset,b.y]
+                                    SelectedRecord
                                         Async JIT Horizon Join Projection workers: 1 offsets: 1
                                           filter: v=0
                                             PageFrame
@@ -7035,6 +7190,40 @@ public class ExplainPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNegativeLimitOverJoinReadsNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, x * 0.001 d, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s (k INT)");
+            // the master filter counts the master rows it reads; the plan is the same whether the last master rows
+            // join a slave row or not
+            final String query = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE d < 0.9 AND test_latched_counter()) m JOIN s ON m.i = s.k LIMIT -10";
+            final String plan = """
+                    Limit value: -10 skip-rows: baseRows-10 take-rows-max: 10
+                        SelectedRecord
+                            Hash Join Light
+                              condition: s.k=m.i
+                                SelectedRecord
+                                    Async JIT Filter workers: 1
+                                      limit: 10
+                                      filter: (d<0.9 and test_latched_counter())
+                                        PageFrame
+                                            Row backward scan
+                                            Frame backward scan on: m
+                                Hash
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: s
+                    """;
+            TestLatchedCounterFunctionFactory.reset(null);
+            execute("INSERT INTO s SELECT (2_000 + x)::INT FROM long_sequence(3)");
+            assertQuery(query).noLeakCheck().assertsPlan(plan);
+            execute("INSERT INTO s SELECT (890 - x)::INT FROM long_sequence(20)");
+            assertQuery(query).noLeakCheck().assertsPlan(plan);
+            assertEquals(0, TestLatchedCounterFunctionFactory.getCount());
+        });
+    }
+
+    @Test
     public void testNestedLoopLeftJoinWithSort1() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table t (x int, ts timestamp) timestamp(ts)");
@@ -7283,11 +7472,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: r1
-                                        Async JIT Filter workers: 1
-                                          filter: 15<x
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: m
+                                        Materialize
+                                            Async JIT Filter workers: 1
+                                              filter: 15<x
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: m
                             """)
                     .returns("""
                             ak\tr1k\tmk
@@ -7304,12 +7494,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             Encode sort
                               keys: [ak, r1k, l1k, r2k, mk]
                                 SelectedRecord
-                                    Filter filter: 0<l1.x
-                                        Hash Join Light
-                                          condition: m.k=r2.k
-                                            Nested Loop Right Join
-                                              filter: l1.x<r2.x
-                                                Hash Left Outer Join Light
+                                    Hash Join Light
+                                      condition: m.k=r2.k
+                                        Filter filter: l1.x<r2.x
+                                            Cross Join
+                                                Hash Join Light
                                                   condition: l1.k=r1.k
                                                     Nested Loop Right Join
                                                       filter: a.x<r1.x
@@ -7320,16 +7509,18 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                             Row forward scan
                                                             Frame forward scan on: r1
                                                     Hash
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: l1
+                                                        Async JIT Filter workers: 1
+                                                          filter: 0<x
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: l1
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: r2
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: m
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: m
                             """)
                     .returns("""
                             ak\tr1k\tl1k\tr2k\tmk
@@ -7347,19 +7538,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     Filter filter: 0<q.v
                                         Hash Join Light
                                           condition: m.k=r1.k
-                                            Nested Loop Right Join
-                                              filter: a.x<r1.x
-                                                AsOf Join Fast
-                                                  condition: q.k=a.k
+                                            Filter filter: a.x<r1.x
+                                                Cross Join
+                                                    AsOf Join Fast
+                                                      condition: q.k=a.k
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: a
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: q
                                                     PageFrame
                                                         Row forward scan
-                                                        Frame forward scan on: a
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: q
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: r1
+                                                        Frame forward scan on: r1
                                             Hash
                                                 PageFrame
                                                     Row forward scan
@@ -7390,11 +7581,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
 
     @Test
     public void testOrderByAdvicePushdown() throws Exception {
-        // TODO: improve :
-        // - limit propagation to async filter factory
-        // - negative limit rewrite
-        // if order by is via alias of designated timestamp
-
         assertMemoryLeak(() -> {
             execute("create table device_data " + "( " + "  timestamp timestamp, " + "  val double, " + "  id symbol " + ") timestamp(timestamp)");
 
@@ -7407,14 +7593,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlan("""
                             VirtualRecord
-                              functions: [date,val,val+1]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      limit: 1
-                                      filter: id='12345678'
-                                        PageFrame
-                                            Row backward scan
-                                            Frame backward scan on: device_data
+                              functions: [timestamp,val,val+1]
+                                Async JIT Filter workers: 1
+                                  limit: 1
+                                  filter: id='12345678'
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: device_data
                             """)
                     .returns("""
                             date\tval\tcolumn
@@ -7427,14 +7612,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlan("""
                             VirtualRecord
-                              functions: [date,val,val+1]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      limit: 1
-                                      filter: id='12345678'
-                                        PageFrame
-                                            Row backward scan
-                                            Frame backward scan on: device_data
+                              functions: [timestamp,val,val+1]
+                                Async JIT Filter workers: 1
+                                  limit: 1
+                                  filter: id='12345678'
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: device_data
                             """)
                     .returns("""
                             date\tval\tcolumn
@@ -7447,14 +7631,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .withPlan("""
                             VirtualRecord
-                              functions: [date,val,val+1]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      limit: 2
-                                      filter: id='12345678'
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: device_data
+                              functions: [timestamp,val,val+1]
+                                Async JIT Filter workers: 1
+                                  limit: 2
+                                  filter: id='12345678'
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: device_data
                             """)
                     .returns("""
                             date\tval\tcolumn
@@ -7469,13 +7652,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .withPlan("""
                             Limit left: 1 right: 3 skip-rows-max: 1 take-rows-max: 2
                                 VirtualRecord
-                                  functions: [date,val,val+1]
-                                    SelectedRecord
-                                        Async JIT Filter workers: 1
-                                          filter: id='12345678'
-                                            PageFrame
-                                                Row backward scan
-                                                Frame backward scan on: device_data
+                                  functions: [timestamp,val,val+1]
+                                    Async JIT Filter workers: 1
+                                      filter: id='12345678'
+                                        PageFrame
+                                            Row backward scan
+                                            Frame backward scan on: device_data
                             """)
                     .returns("""
                             date\tval\tcolumn
@@ -7530,15 +7712,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .timestampDesc("date")
                     .sizeMayVary()
                     .withPlan("""
-                            Limit value: 1 skip-rows-max: 0 take-rows-max: 1
-                                VirtualRecord
-                                  functions: [date,val,val+1]
-                                    SelectedRecord
-                                        Async JIT Filter workers: 1
-                                          filter: id='12345678'
-                                            PageFrame
-                                                Row backward scan
-                                                Frame backward scan on: device_data
+                            VirtualRecord
+                              functions: [timestamp,val,val+1]
+                                Async JIT Filter workers: 1
+                                  limit: 1
+                                  filter: id='12345678'
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: device_data
                             """)
                     .returns("""
                             date\tval\tcolumn
@@ -7550,15 +7731,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .timestamp("date")
                     .sizeMayVary()
                     .withPlan("""
-                            Limit value: -1 skip-rows: baseRows-1 take-rows-max: 1
-                                VirtualRecord
-                                  functions: [date,val,val+1]
-                                    SelectedRecord
-                                        Async JIT Filter workers: 1
-                                          filter: id='12345678'
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: device_data
+                            VirtualRecord
+                              functions: [timestamp,val,val+1]
+                                Async JIT Filter workers: 1
+                                  limit: 1
+                                  filter: id='12345678'
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: device_data
                             """)
                     .returns("""
                             date\tval\tcolumn
@@ -7570,15 +7750,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .timestampDesc("date")
                     .sizeMayVary()
                     .withPlan("""
-                            Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
-                                VirtualRecord
-                                  functions: [date,val,val+1]
-                                    SelectedRecord
-                                        Async JIT Filter workers: 1
-                                          filter: id='12345678'
-                                            PageFrame
-                                                Row backward scan
-                                                Frame backward scan on: device_data
+                            VirtualRecord
+                              functions: [timestamp,val,val+1]
+                                Async JIT Filter workers: 1
+                                  limit: 2
+                                  filter: id='12345678'
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: device_data
                             """)
                     .returns("""
                             date\tval\tcolumn
@@ -7593,13 +7772,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .withPlan("""
                             Limit left: 1 right: 3 skip-rows-max: 1 take-rows-max: 2
                                 VirtualRecord
-                                  functions: [date,val,val+1]
-                                    SelectedRecord
-                                        Async JIT Filter workers: 1
-                                          filter: id='12345678'
-                                            PageFrame
-                                                Row backward scan
-                                                Frame backward scan on: device_data
+                                  functions: [timestamp,val,val+1]
+                                    Async JIT Filter workers: 1
+                                      filter: id='12345678'
+                                        PageFrame
+                                            Row backward scan
+                                            Frame backward scan on: device_data
                             """)
                     .returns("""
                             date\tval\tcolumn
@@ -7847,7 +8025,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=b2")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b2=a2 and b1=a1\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
+                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b1=a1 and b2=a2\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
             }
         });
     }
@@ -7905,7 +8083,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=b2 and abs(a2+1) = abs(b2)")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b2=a2 and b1=a1\n" + "      filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
+                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b1=a1 and b2=a2\n" + "      filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
             }
         });
     }
@@ -7923,7 +8101,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=b2 and a2+5 = b2+10")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b2=a2 and b1=a1\n" + "      filter: taba.a2+5=tabb.b2+10\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
+                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b1=a1 and b2=a2\n" + "      filter: taba.a2+5=tabb.b2+10\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
             }
         });
     }
@@ -7939,7 +8117,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Left Outer Join Light
-                                  condition: b2=a2 and b1=a1
+                                  condition: b1=a1 and b2=a2
                                   filter: false
                                     PageFrame
                                         Row forward scan
@@ -7952,7 +8130,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Right Outer Join Light
-                                  condition: b2=a2 and b1=a1
+                                  condition: b1=a1 and b2=a2
                                   filter: false
                                     Empty table
                                     Hash
@@ -7965,7 +8143,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Full Outer Join Light
-                                  condition: b2=a2 and b1=a1
+                                  condition: b1=a1 and b2=a2
                                   filter: false
                                     PageFrame
                                         Row forward scan
@@ -8046,7 +8224,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=b2 and abs(a2+1) = abs(b2) where a1=b1")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    Filter filter: taba.a1=tabb.b1\n" + "        " + factoryType + "\n" + "          condition: b2=a2 and b1=a1\n" + "          filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n");
+                        .assertsPlan("SelectedRecord\n" + "    Filter filter: taba.a1=tabb.b1\n" + "        " + factoryType + "\n" + "          condition: b1=a1 and b2=a2\n" + "          filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n");
             }
         });
     }
@@ -8230,7 +8408,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   values: [max(a_long)]
                                   filter: null
                                     parquet page frame scan
-                                      columns: a_str,a_long
+                                      columns: a_long,a_str
                                 """);
             }
         });
@@ -8923,7 +9101,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan(expected);
 
-
             // no where clause, distinct constant
             expected = """
                     Async Group By workers: 1
@@ -8961,7 +9138,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
             // with where clause, distinct column
             expected = """
                     Count
-                        Async Group By workers: 1
+                        Async JIT Group By workers: 1
                           keys: [s]
                           filter: (s like %abc% and s is not null)
                             PageFrame
@@ -9014,7 +9191,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
             // where clause, distinct expression 3, function name clash with column name
             expected = """
                     Count
-                        Async Group By workers: 1
+                        Async JIT Group By workers: 1
                           keys: [substring]
                           keyFunctions: [substring(s,1,1)]
                           filter: (s like %abc% and substring is not null and substring(s,1,1) is not null)
@@ -9166,9 +9343,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select \"x1.a\", sum(\"x1.b\") from x \"x1\" sample by 2m order by \"x1.a\"")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Encode sort
-                                  keys: [a]
+                            Encode sort
+                              keys: [a]
+                                SelectedRecord
                                     Async Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('2m',ts)
                                       keys: [a,ts]
@@ -9182,9 +9359,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select \"x1.a\", sum(\"x1.b\") from x \"x1\" sample by 2m align to calendar time zone 'Europe/Paris' order by \"x1.a\"")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Encode sort
-                                  keys: [a]
+                            Encode sort
+                              keys: [a]
+                                SelectedRecord
                                     Async Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')
                                       keys: [a,ts]
@@ -9214,9 +9391,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select x1.a, sum(x1.b) from x x1 sample by 2m align to calendar time zone 'Europe/Paris' order by 1 desc")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Encode sort
-                                  keys: [a desc]
+                            Encode sort
+                              keys: [a desc]
+                                SelectedRecord
                                     Async Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')
                                       keys: [a,ts]
@@ -9230,9 +9407,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select 10*x1.a as a10, sum(x1.b) from x x1 sample by 2m align to calendar time zone 'Europe/Paris' order by a10")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Encode sort
-                                  keys: [a10]
+                            Encode sort
+                              keys: [a10]
+                                SelectedRecord
                                     Async Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')
                                       keys: [a10,ts]
@@ -9252,12 +9429,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     Async Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')
                                       keys: [a0,ts,column]
-                                      keyFunctions: [timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris'),10*a0]
+                                      keyFunctions: [timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris'),10*a]
                                       values: [sum(b)]
-                                        SelectedRecord
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
                             """);
 
             assertQuery("select x1.a as a0, sum(x1.b), x1.ts from x x1 sample by 2m align to calendar time zone 'Europe/Paris' order by 10*x1.a desc, 1 asc")
@@ -9269,12 +9445,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     Async Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')
                                       keys: [a0,ts,column]
-                                      keyFunctions: [timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris'),10*a0]
+                                      keyFunctions: [timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris'),10*a]
                                       values: [sum(b)]
-                                        SelectedRecord
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
                             """);
 
             assertQuery("select x1.ts, to_utc(x1.ts, 'Europe/Berlin') berlin_ts, x1.a as a0, sum(x1.b) from x x1 sample by 2m align to calendar time zone 'Europe/Paris' order by 10*x1.a desc, 3 asc, berlin_ts desc")
@@ -9283,12 +9458,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             SelectedRecord
                                 Encode sort
                                   keys: [column desc, a0, berlin_ts desc]
-                                    Async Stream Group By workers: 1
-                                      segmentKey: timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')
-                                      keys: [ts,berlin_ts,a0,column]
-                                      keyFunctions: [timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris'),to_utc(ts),10*a0]
-                                      values: [sum(b)]
-                                        SelectedRecord
+                                    VirtualRecord
+                                      functions: [ts,to_utc(ts),a0,sum,10*a0]
+                                        Async Stream Group By workers: 1
+                                          segmentKey: timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')
+                                          keys: [ts,a0]
+                                          keyFunctions: [timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')]
+                                          values: [sum(b)]
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: x
@@ -9370,12 +9546,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .ddl("create table a ( i int, ts timestamp) timestamp(ts);")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By
-                              fill: null
-                              values: [first(i)]
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: a
+                            SelectedRecord
+                                Sample By Fill
+                                  stride: '1h'
+                                  fill: null
+                                    Sample By
+                                      fill: none
+                                      values: [first(i)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
                             """);
 
             assertQuery("select first(i) from a sample by 1h fill(null) align to calendar with offset '10:00'")
@@ -9420,13 +9600,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .ddl("create table a ( i int, s symbol, ts timestamp) timestamp(ts);")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By
-                              fill: prev
-                              keys: [s]
-                              values: [first(i)]
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: a
+                            SelectedRecord
+                                Sample By Fill
+                                  stride: '1h'
+                                  fill: prev
+                                    Sample By
+                                      keys: [s,ts]
+                                      values: [first(i)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
                             """);
 
             assertQuery("select s, first(i) from a sample by 1h fill(prev) align to calendar")
@@ -9482,12 +9665,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .ddl("create table a (i int, ts timestamp) timestamp(ts);")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By
-                              fill: prev
-                              values: [first(i)]
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: a
+                            SelectedRecord
+                                Sample By Fill
+                                  stride: '1h'
+                                  fill: prev
+                                    Sample By
+                                      fill: none
+                                      values: [first(i)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
                             """);
 
             assertQuery("select first(i) from a sample by 1h fill(prev) align to calendar")
@@ -9517,15 +9704,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                       keys: [ts]
                                         GroupBy vectorized: false
                                           keys: [ts]
-                                          values: [first(i)]
-                                            SelectedRecord
-                                                AsOf Join Fast
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: a
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: a
+                                          values: [first(a1.i)]
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
                             """);
 
             // PREV(col_ref) cross-column on a non-keyed query: fill aggregate `b`
@@ -9561,13 +9747,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .ddl("create table a ( i int, s symbol, ts timestamp) timestamp(ts);")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By
-                              fill: value
-                              keys: [s]
-                              values: [first(i)]
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: a
+                            SelectedRecord
+                                Sample By Fill
+                                  stride: '1h'
+                                  fill: value
+                                    Sample By
+                                      keys: [s,ts]
+                                      values: [first(i)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
                             """);
 
             assertQuery("select s, first(i) from a sample by 1h fill(1) align to calendar")
@@ -9597,12 +9786,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .ddl("create table a (i int, ts timestamp) timestamp(ts);")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By
-                              fill: value
-                              values: [first(i)]
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: a
+                            SelectedRecord
+                                Sample By Fill
+                                  stride: '1h'
+                                  fill: value
+                                    Sample By
+                                      fill: none
+                                      values: [first(i)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
                             """);
 
             assertQuery("select first(i) from a sample by 1h fill(1) align to calendar with offset '10:00'")
@@ -9644,7 +9837,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
     public void testSampleByFillWithConstantProjection() throws Exception {
         // Locks in that SELECT-list CONSTANT projections hoist into the outer
         // VirtualRecord and never reach the inner sample-by bottomUpColumns.
-        // SqlCodeGenerator.generateFill walks bottomUpColumns to map factory
+        // SampleByFactoryGenerator.generateFill walks bottomUpColumns to map factory
         // columns to user-fill value slots; if a constant ever leaked into
         // bottomUpColumns, aggNonKeyCount would over-count and per-column FILL
         // values would shift onto the wrong aggregate. The plan makes the
@@ -9709,16 +9902,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Encode sort light
-                                  keys: [ts]
-                                    GroupBy vectorized: false
-                                      keys: [sym,ts]
-                                      values: [first(i),last(s),first(l)]
-                                        DeferredSingleSymbolFilterPageFrame
-                                            Index forward scan on: sym deferred: true
-                                              filter: sym='S'
-                                            Interval forward scan on: a
-                                              intervals: [("1970-01-01T00:00:00.000001Z","1970-01-01T00:00:00.000099Z")]
+                                Stream Group By
+                                  segmentKey: timestamp_floor_utc('1h',ts)
+                                  keys: [sym,ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [first(i),last(s),first(l)]
+                                    DeferredSingleSymbolFilterPageFrame
+                                        Index forward scan on: sym deferred: true
+                                          filter: sym='S'
+                                        Interval forward scan on: a
+                                          intervals: [("1970-01-01T00:00:00.000001Z","1970-01-01T00:00:00.000099Z")]
                             """);
         });
     }
@@ -9749,80 +9942,91 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select x1.a, sum(x1.b) from x x1 asof join x x2 sample by 2m order by x1.a")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Encode sort light
-                                  keys: [a]
+                            Encode sort light
+                              keys: [a]
+                                SelectedRecord
                                     GroupBy vectorized: false
                                       keys: [a,ts]
-                                      values: [sum(b)]
-                                        SelectedRecord
-                                            AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                      values: [sum(x1.b)]
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """);
 
             assertQuery("select x1.a, sum(x1.b) from x x1 asof join x x2 sample by 2m align to calendar time zone 'Europe/Paris' order by x1.a")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Encode sort light
-                                  keys: [a]
+                            Encode sort light
+                              keys: [a]
+                                SelectedRecord
                                     GroupBy vectorized: false
                                       keys: [a,ts]
-                                      values: [sum(b)]
-                                        SelectedRecord
-                                            AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                      values: [sum(x1.b)]
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """);
 
             assertQuery("select x1.a, sum(x1.b) from x x1 asof join x x2 sample by 2m align to calendar time zone 'Europe/Paris' order by 10*x1.a")
-                    .fails(116, "Ambiguous column [name=a]");
-
-            assertQuery("select x1.a, sum(x1.b) from x x1 asof join x x2 sample by 2m align to calendar time zone 'Europe/Paris' order by 1 desc")
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
                                 Encode sort light
-                                  keys: [a desc]
+                                  keys: [column]
+                                    GroupBy vectorized: false
+                                      keys: [a,ts,column]
+                                      values: [sum(x1.b)]
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                            """);
+
+            assertQuery("select x1.a, sum(x1.b) from x x1 asof join x x2 sample by 2m align to calendar time zone 'Europe/Paris' order by 1 desc")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort light
+                              keys: [a desc]
+                                SelectedRecord
                                     GroupBy vectorized: false
                                       keys: [a,ts]
-                                      values: [sum(b)]
-                                        SelectedRecord
-                                            AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                      values: [sum(x1.b)]
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """);
 
             assertQuery("select 10*x1.a as a10, sum(x1.b) from x x1 asof join x x2 sample by 2m align to calendar time zone 'Europe/Paris' order by a10")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Encode sort light
-                                  keys: [a10]
+                            Encode sort light
+                              keys: [a10]
+                                SelectedRecord
                                     GroupBy vectorized: false
                                       keys: [a10,ts]
-                                      values: [sum(b)]
-                                        SelectedRecord
-                                            AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                      values: [sum(x1.b)]
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """);
 
             assertQuery("select x1.a as a0, sum(x1.b) from x x1 asof join x x2 sample by 2m align to calendar time zone 'Europe/Paris' order by 10*x1.a desc, 1 asc")
@@ -9833,15 +10037,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   keys: [column desc, a0]
                                     GroupBy vectorized: false
                                       keys: [a0,ts,column]
-                                      values: [sum(b)]
-                                        SelectedRecord
-                                            AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                      values: [sum(x1.b)]
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """);
 
             assertQuery("select x1.a as a0, sum(x1.b), x1.ts from x x1 asof join x x2 sample by 2m align to calendar time zone 'Europe/Paris' order by 10*x1.a desc, 1 asc")
@@ -9852,15 +10055,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   keys: [column desc, a0]
                                     GroupBy vectorized: false
                                       keys: [a0,ts,column]
-                                      values: [sum(b)]
-                                        SelectedRecord
-                                            AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                      values: [sum(x1.b)]
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """);
 
             assertQuery("select x1.ts, to_utc(x1.ts, 'Europe/Berlin') berlin_ts, x1.a as a0, sum(x1.b) from x x1 asof join x x2 sample by 2m align to calendar time zone 'Europe/Paris' order by 10*x1.a desc, 3 asc, berlin_ts desc")
@@ -9869,10 +10071,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             SelectedRecord
                                 Encode sort light
                                   keys: [column desc, a0, berlin_ts desc]
-                                    GroupBy vectorized: false
-                                      keys: [ts,berlin_ts,a0,column]
-                                      values: [sum(b)]
-                                        SelectedRecord
+                                    VirtualRecord
+                                      functions: [ts,to_utc(ts),a0,sum,10*a0]
+                                        GroupBy vectorized: false
+                                          keys: [ts,a0]
+                                          values: [sum(x1.b)]
                                             AsOf Join Fast
                                                 PageFrame
                                                     Row forward scan
@@ -9953,13 +10156,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .ddl("create table a ( i int, l long, ts timestamp) timestamp(ts);")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By
-                              fill: null
-                              keys: [l]
-                              values: [first(i)]
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: a
+                            SelectedRecord
+                                Sample By Fill
+                                  stride: '1h'
+                                  fill: null
+                                    Sample By
+                                      keys: [l,ts]
+                                      values: [first(i)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
                             """);
 
             assertQuery("select l, first(i) from a sample by 1h fill(null) align to calendar")
@@ -10057,13 +10263,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .ddl("create table a ( i int, l long, ts timestamp) timestamp(ts);")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By
-                              fill: value
-                              keys: [l]
-                              values: [first(i),last(i)]
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: a
+                            SelectedRecord
+                                Sample By Fill
+                                  stride: '1d'
+                                  fill: value
+                                    Sample By
+                                      keys: [l,ts]
+                                      values: [first(i),last(i)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
                             """);
 
             assertQuery("select l, first(i), last(i) from a sample by 1d fill(1,2) align to calendar")
@@ -10093,13 +10302,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .ddl("create table a ( i int, l long, ts timestamp) timestamp(ts);")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By
-                              fill: value
-                              keys: [l]
-                              values: [first(i),last(i)]
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: a
+                            SelectedRecord
+                                Sample By Fill
+                                  stride: '1d'
+                                  fill: prev
+                                    Sample By
+                                      keys: [l,ts]
+                                      values: [first(i),last(i)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
                             """);
 
             assertQuery("select l, first(i), last(i) from a sample by 1d fill(prev,prev) align to calendar")
@@ -10143,9 +10355,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select a, sum(b) from x sample by 2m order by a")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Encode sort
-                                  keys: [a]
+                            Encode sort
+                              keys: [a]
+                                SelectedRecord
                                     Async Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('2m',ts)
                                       keys: [a,ts]
@@ -10159,9 +10371,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select a, sum(b) from x sample by 2m align to calendar time zone 'Europe/Paris' order by a")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Encode sort
-                                  keys: [a]
+                            Encode sort
+                              keys: [a]
+                                SelectedRecord
                                     Async Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')
                                       keys: [a,ts]
@@ -10191,9 +10403,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select a, sum(b) from x sample by 2m align to calendar time zone 'Europe/Paris' order by 1 desc")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Encode sort
-                                  keys: [a desc]
+                            Encode sort
+                              keys: [a desc]
+                                SelectedRecord
                                     Async Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')
                                       keys: [a,ts]
@@ -10207,9 +10419,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select 10*a as a10, sum(b) from x sample by 2m align to calendar time zone 'Europe/Paris' order by a10")
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Encode sort
-                                  keys: [a10]
+                            Encode sort
+                              keys: [a10]
+                                SelectedRecord
                                     Async Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')
                                       keys: [a10,ts]
@@ -10229,12 +10441,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     Async Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')
                                       keys: [a0,ts,column]
-                                      keyFunctions: [timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris'),10*a0]
+                                      keyFunctions: [timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris'),10*a]
                                       values: [sum(b)]
-                                        SelectedRecord
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
                             """);
 
             assertQuery("select a as a0, sum(b), ts from x sample by 2m align to calendar time zone 'Europe/Paris' order by 10*a desc, 1 asc")
@@ -10246,12 +10457,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     Async Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris')
                                       keys: [a0,ts,column]
-                                      keyFunctions: [timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris'),10*a0]
+                                      keyFunctions: [timestamp_floor_utc('2m',ts,null,'00:00','Europe/Paris'),10*a]
                                       values: [sum(b)]
-                                        SelectedRecord
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
                             """);
 
             assertQuery("select ts, to_utc(ts, 'Europe/Berlin') berlin_ts, a as a0, sum(b) from x sample by 2m align to calendar time zone 'Europe/Paris' order by 10*a desc, 3 asc, berlin_ts desc")
@@ -10390,11 +10600,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .assertsPlan("""
                         Count
                             Limit value: 1 skip-rows: 0 take-rows: 0
-                                VirtualRecord
-                                  functions: [1]
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: a
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
                         """);
     }
 
@@ -10404,14 +10612,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("create table a ( i int, ts timestamp ) timestamp(ts)")
                 .assertsPlan("""
                         Count
-                            SelectedRecord
-                                Lt Join Fast
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: a
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: a
+                            Lt Join Fast
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
                         """);
     }
 
@@ -10421,14 +10628,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("create table a ( i int, ts timestamp ) timestamp(ts)")
                 .assertsPlan("""
                         Count
-                            SelectedRecord
-                                AsOf Join Fast
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: a
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: a
+                            AsOf Join Fast
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
                         """);
     }
 
@@ -10438,14 +10644,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("create table a ( i int, ts timestamp ) timestamp(ts)")
                 .assertsPlan("""
                         Count
-                            SelectedRecord
-                                Cross Join
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: a
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: a
+                            Cross Join
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
                         """);
     }
 
@@ -10546,15 +10751,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("create table a ( i int, s symbol index)")
                 .assertsPlan("""
                         Count
-                            UnionSymbolCast
-                              functions: [i,s::symbol]
-                                Union All
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: a
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: a
+                            Union All
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
                         """);
     }
 
@@ -11078,8 +11281,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
     @Test
     public void testSelectIndexedSymbols01a() throws Exception {
         assertMemoryLeak(() -> {
-            // ordering by the symbol column always needs a sort: the index cursor restarts its key walk
-            // on every page frame, so the scan cannot promise a globally ordered result
             testSelectIndexedSymbol("");
             testSelectIndexedSymbol("timestamp(ts)");
             testSelectIndexedSymbolWithIntervalFilter();
@@ -11101,8 +11302,8 @@ public class ExplainPlanTest extends AbstractCairoTest {
             String expectedPlan = """
                     Encode sort light lo: 5
                       keys: [s#ORDER#]
-                        FilterOnValues symbolOrder: desc
-                            Cursor-order scan
+                        FilterOnValues
+                            Table-order scan
                                 Index forward scan on: s deferred: true
                                   filter: s=:s2::string
                                 Index forward scan on: s deferred: true
@@ -11146,8 +11347,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select ts, s from a where s in ('S1', 'S2') and length(s) = 2 order by s desc limit 1")
                 .ddl("create table a ( s symbol index, ts timestamp) timestamp(ts) ;")
                 .assertsPlan("""
-                        Encode sort light lo: 1
-                          keys: [s desc]
+                        Limit value: 1 skip-rows-max: 0 take-rows-max: 1
                             FilterOnValues symbolOrder: desc
                                 Cursor-order scan
                                     Index forward scan on: s deferred: true
@@ -11214,7 +11414,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     VirtualRecord
                                       functions: ['S2']
                                         long_sequence count: 1
-                                Frame backward scan on: a
+                                Frame forward scan on: a
                         """);
     }
 
@@ -11234,7 +11434,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     VirtualRecord
                                       functions: ['S2']
                                         long_sequence count: 1
-                                Frame backward scan on: a
+                                Frame forward scan on: a
                         """);
     }
 
@@ -11269,23 +11469,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
     public void testSelectIndexedSymbols07NonPartitioned() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table a ( s symbol index)");
-            // the scan drains one symbol key at a time per page frame, so the sort above it is what
-            // makes the result globally ordered
             String expectedPlan = """
-                    Encode sort light
-                      keys: [s#SORT#]
-                        FilterOnExcludedValues symbolOrder: #ORDER#
-                          symbolFilter: s not in ['S1']
-                          filter: length(s)=2
-                            Cursor-order scan
-                            Frame forward scan on: a
+                    FilterOnExcludedValues symbolOrder: #ORDER#
+                      symbolFilter: s not in ['S1']
+                      filter: length(s)=2
+                        Cursor-order scan
+                        Frame forward scan on: a
                     """;
             assertQuery("select * from a where s != 'S1' and length(s) = 2 order by s ")
                     .noLeakCheck()
-                    .assertsPlan(expectedPlan.replace("#SORT#", "").replace("#ORDER#", "asc"));
+                    .assertsPlan(expectedPlan.replace("#ORDER#", "asc"));
             assertQuery("select * from a where s != 'S1' and length(s) = 2 order by s desc")
                     .noLeakCheck()
-                    .assertsPlan(expectedPlan.replace("#SORT#", " desc").replace("#ORDER#", "desc"));
+                    .assertsPlan(expectedPlan.replace("#ORDER#", "desc"));
         });
     }
 
@@ -11295,26 +11491,22 @@ public class ExplainPlanTest extends AbstractCairoTest {
             execute("create table a ( s symbol index, ts timestamp) timestamp(ts) partition by day");
 
             String query = "select * from a where s != 'S1' and length(s) = 2 and ts in '2023-03-15' order by s #ORDER#";
-            // a single-day interval no longer buys the scan an ordering claim: one calendar day can hold
-            // several page frames, and the key walk restarts on each of them
             String expectedPlan = """
-                    Encode sort light
-                      keys: [s#SORT#]
-                        FilterOnExcludedValues symbolOrder: #ORDER#
-                          symbolFilter: s not in ['S1']
-                          filter: length(s)=2
-                            Cursor-order scan
-                            Interval forward scan on: a
-                              intervals: [("2023-03-15T00:00:00.000000Z","2023-03-15T23:59:59.999999Z")]
+                    FilterOnExcludedValues symbolOrder: #ORDER#
+                      symbolFilter: s not in ['S1']
+                      filter: length(s)=2
+                        Cursor-order scan
+                        Interval forward scan on: a
+                          intervals: [("2023-03-15T00:00:00.000000Z","2023-03-15T23:59:59.999999Z")]
                     """;
 
             assertQuery(query.replace("#ORDER#", "asc"))
                     .noLeakCheck()
-                    .assertsPlan(expectedPlan.replace("#SORT#", "").replace("#ORDER#", "asc"));
+                    .assertsPlan(expectedPlan.replace("#ORDER#", "asc"));
 
             assertQuery(query.replace("#ORDER#", "desc"))
                     .noLeakCheck()
-                    .assertsPlan(expectedPlan.replace("#SORT#", " desc").replace("#ORDER#", "desc"));
+                    .assertsPlan(expectedPlan.replace("#ORDER#", "desc"));
         });
     }
 
@@ -11328,18 +11520,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [s]
-                                FilterOnExcludedValues symbolOrder: asc
-                                  symbolFilter: s not in ['a']
-                                    Cursor-order scan
-                                        Index forward scan on: s
-                                          filter: s=0
-                                        Index forward scan on: s
-                                          filter: s=3
-                                        Index forward scan on: s
-                                          filter: s=2
-                                    Frame forward scan on: a
+                            FilterOnExcludedValues symbolOrder: asc
+                              symbolFilter: s not in ['a']
+                                Cursor-order scan
+                                    Index forward scan on: s
+                                      filter: s=0
+                                    Index forward scan on: s
+                                      filter: s=3
+                                    Index forward scan on: s
+                                      filter: s=2
+                                Frame forward scan on: a
                             """);
 
             assertQuery(query)
@@ -11351,18 +11541,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [s desc]
-                                FilterOnExcludedValues symbolOrder: desc
-                                  symbolFilter: s not in ['a']
-                                    Cursor-order scan
-                                        Index forward scan on: s
-                                          filter: s=2
-                                        Index forward scan on: s
-                                          filter: s=3
-                                        Index forward scan on: s
-                                          filter: s=0
-                                    Frame forward scan on: a
+                            FilterOnExcludedValues symbolOrder: desc
+                              symbolFilter: s not in ['a']
+                                Cursor-order scan
+                                    Index forward scan on: s
+                                      filter: s=2
+                                    Index forward scan on: s
+                                      filter: s=3
+                                    Index forward scan on: s
+                                      filter: s=0
+                                Frame forward scan on: a
                             """);
 
             assertQuery(query)
@@ -11378,18 +11566,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [s desc]
-                                FilterOnExcludedValues symbolOrder: desc
-                                  symbolFilter: s not in [null]
-                                    Cursor-order scan
-                                        Index forward scan on: s
-                                          filter: s=2
-                                        Index forward scan on: s
-                                          filter: s=3
-                                        Index forward scan on: s
-                                          filter: s=1
-                                    Frame forward scan on: a
+                            FilterOnExcludedValues symbolOrder: desc
+                              symbolFilter: s not in [null]
+                                Cursor-order scan
+                                    Index forward scan on: s
+                                      filter: s=2
+                                    Index forward scan on: s
+                                      filter: s=3
+                                    Index forward scan on: s
+                                      filter: s=1
+                                Frame forward scan on: a
                             """);
 
             assertQuery(query)
@@ -11409,12 +11595,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select * from a where ts >= 0::timestamp and ts < 100::timestamp order by s asc")
                 .ddl("create table a ( s symbol index, ts timestamp) timestamp(ts) partition by year ;")
                 .assertsPlan("""
-                        Encode sort light
-                          keys: [s]
-                            PageFrame
-                                Row forward scan
-                                Interval forward scan on: a
-                                  intervals: [("1970-01-01T00:00:00.000000Z","1970-01-01T00:00:00.000099Z")]
+                        SortedSymbolIndex
+                            Index forward scan on: s
+                              symbolOrder: asc
+                            Interval forward scan on: a
+                              intervals: [("1970-01-01T00:00:00.000000Z","1970-01-01T00:00:00.000099Z")]
                         """);
     }
 
@@ -11526,13 +11711,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select * from a " + "where s1 = 'S1' " + "and ts > 0::timestamp and ts < 9::timestamp  " + "order by s1,ts desc")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [s1, ts desc]
-                                DeferredSingleSymbolFilterPageFrame
-                                    Index forward scan on: s1 deferred: true
-                                      filter: s1='S1'
-                                    Interval forward scan on: a
-                                      intervals: [("1970-01-01T00:00:00.000001Z","1970-01-01T00:00:00.000008Z")]
+                            DeferredSingleSymbolFilterPageFrame
+                                Index backward scan on: s1 deferred: true
+                                  filter: s1='S1'
+                                Interval backward scan on: a
+                                  intervals: [("1970-01-01T00:00:00.000001Z","1970-01-01T00:00:00.000008Z")]
                             """);
         });
     }
@@ -11545,16 +11728,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select * from a " + "where s1 in ('S1', 'S2') " + "and ts > 0::timestamp and ts < 9::timestamp  " + "order by s1,ts desc")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [s1, ts desc]
-                                FilterOnValues symbolOrder: desc
-                                    Cursor-order scan
-                                        Index forward scan on: s1 deferred: true
-                                          filter: s1='S2'
-                                        Index forward scan on: s1 deferred: true
-                                          filter: s1='S1'
-                                    Interval forward scan on: a
-                                      intervals: [("1970-01-01T00:00:00.000001Z","1970-01-01T00:00:00.000008Z")]
+                            FilterOnValues symbolOrder: asc
+                                Cursor-order scan
+                                    Index backward scan on: s1 deferred: true
+                                      filter: s1='S1'
+                                    Index backward scan on: s1 deferred: true
+                                      filter: s1='S2'
+                                Interval backward scan on: a
+                                  intervals: [("1970-01-01T00:00:00.000001Z","1970-01-01T00:00:00.000008Z")]
                             """);
         });
     }
@@ -11618,13 +11799,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select s from a where s != 'S1' and length(s) = 2 order by s ")
                 .ddl("create table a ( ts timestamp, s symbol index) timestamp(ts);")
                 .assertsPlan("""
-                        Encode sort light
-                          keys: [s]
-                            FilterOnExcludedValues symbolOrder: asc
-                              symbolFilter: s not in ['S1']
-                              filter: length(s)=2
-                                Cursor-order scan
-                                Frame forward scan on: a
+                        FilterOnExcludedValues symbolOrder: asc
+                          symbolFilter: s not in ['S1']
+                          filter: length(s)=2
+                            Cursor-order scan
+                            Frame forward scan on: a
                         """);
     }
 
@@ -12196,18 +12375,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         """);
     }
 
-    @Test // memoized passthrough column at ORDER BY position must still hit top-K
-    public void testSelectWhereOrderByLimit_memoizedPassthrough() throws Exception {
-        // generateSelectVirtual wraps slot 0's `x` ColumnFunction in a memoizer
-        // because alias `a` is referenced more than once. translateOrderByColumnToBase
-        // and getLongTopKColumnIndex must peel the wrapper via ColumnFunction.unwrap;
-        // otherwise the gate falls back to Sort light.
+    @Test // repeated passthrough column at ORDER BY position must still hit top-K
+    public void testSelectWhereOrderByLimit_repeatedPassthrough() throws Exception {
+        // The sort reads `a` through the projection from its input column, so the
+        // passthrough is not memoized and the ORDER BY still reaches top-K.
         allowFunctionMemoization();
         assertQuery("select x + 1 as xp, x as a, x as b, str from xx where str is not null order by a desc limit 10")
                 .ddl("create table xx ( x long, str varchar ) ")
                 .assertsPlan("""
                         VirtualRecord
-                          functions: [x+1,memoize(x),x,str]
+                          functions: [x+1,x,x,str]
                             Async JIT Top K lo: 10 workers: 1
                               filter: str is not null
                               keys: [x desc]
@@ -12253,10 +12430,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
     public void testSelectWhereOrderByLimit_virtualRecordPeel() throws Exception {
         // ORDER BY str references a column absent from the SELECT list, forcing the
         // optimizer to keep str inside VirtualRecord for the sort but project it away on top.
-        // The top-K gate fires while recordCursorFactory is the VirtualRecord wrapper:
-        // translateOrderByColumnToBase peels VirtualRecord -> JIT filter leaf in a single step.
-        // The outer SelectedRecord visible in the plan is added afterwards by generateSelectChoose
-        // and is not what the gate inspects.
+        // The parallel top-K builds the VirtualRecord over itself and reads its sort key from the
+        // scan under the JIT filter it steals. The outer SelectedRecord visible in the plan is added
+        // afterwards by ProjectionFactoryGenerator.
         assertQuery("select x + 1 as xp, x from xx where str is not null order by str desc limit 10")
                 .ddl("create table xx ( x long, str varchar ) ")
                 .assertsPlan("""
@@ -13123,10 +13299,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select i2, i1, ts1 from " + "(select ts as ts1, l as l1, i as i1, i as i2 " + "from a " + "order by ts, l1 " + "limit 100 ) " + "where i1*i2 != 0")
                 .ddl("create table a ( i int, l long, ts timestamp) timestamp(ts) ;")
                 .assertsPlan("""
-                        Filter filter: i1*i2!=0
-                            SelectedRecord
+                        SelectedRecord
+                            Filter filter: i1*i2!=0
                                 Encode sort light lo: 100 partiallySorted: true
-                                  keys: [ts, l1]
+                                  keys: [ts1, l1]
                                     SelectedRecord
                                         PageFrame
                                             Row forward scan
@@ -13191,7 +13367,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           keys: [k]
                           values: [max(ts)]
                             SelectedRecord
-                                Async Filter workers: 1
+                                Async JIT Filter workers: 1
                                   filter: (l::short<i and l<0)
                                     PageFrame
                                         Row forward scan
@@ -13204,14 +13380,15 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select mil, k, minl, mini from " + "( select ts as k, max(i*l) as mil, min(i) as mini, min(l) as minl  " + "from a where l::short<i ) " + "where mil + mini> 1 ")
                 .ddl("create table a ( i int, l long, ts timestamp) timestamp(ts) ;")
                 .assertsPlan("""
-                        Filter filter: 1<mil+mini
-                            Async Stream Group By workers: 1
-                              keys: [k]
-                              values: [max(i*l),min(l),min(i)]
-                              filter: l::short<i
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: a
+                        SelectedRecord
+                            Filter filter: 1<mil+mini
+                                Async Stream Group By workers: 1
+                                  keys: [k]
+                                  values: [max(i*l),min(i),min(l)]
+                                  filter: l::short<i
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
                         """);
     }
 
@@ -13220,7 +13397,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
         // Regression lock-in for a self-join wrapped in a subquery: both join instances reference the
         // same table and the same column name 'k'. The constant pinned to the master instance
         // (a.k='x') must propagate to the slave instance (b.k) without conflating the two
-        // identically-named columns - addTransitiveFilters matches on both name AND join-model index,
+        // identically-named columns - FilterPushdown.deriveTransitiveFilters matches on both name AND join-model index,
         // so only the slave's own key is filtered. ORDER BY makes the hash-join output deterministic.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (k SYMBOL INDEX, v STRING)");
@@ -13627,7 +13804,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 long_sequence count: 1
                             """);
 
-
             assertQuery("select '{}'::double[][][] from long_sequence(1)")
                     .noLeakCheck()
                     .assertsPlan("""
@@ -13666,29 +13842,30 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 AsOf Join Fast
                                     Hash Join Light
                                       condition: a2.t=a3.tn
-                                        Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                        Hash Join Light
+                                          condition: a1.l=a3.l and a1.t=a3.t
                                             Hash Join Light
-                                              condition: a1.t=a3.t and a1.l=a3.l
+                                              condition: a3.s=a4.s
+                                              symbolKeyJoin: true
                                                 Hash Join Light
-                                                  condition: a3.s=a4.s
-                                                  symbolKeyJoin: true
-                                                    Hash Join Light
-                                                      condition: a4.k=a0.k
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: trades
-                                                        Hash
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: accts
+                                                  condition: a4.k=a0.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
                                                     Hash
                                                         PageFrame
                                                             Row forward scan
-                                                            Frame forward scan on: routes
+                                                            Frame forward scan on: accts
                                                 Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: books
+                                                    Async Filter workers: 1
+                                                      filter: __timestamp_key_eq(t,tn)
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: routes
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: books
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -13710,29 +13887,30 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                       condition:\s
                                         Hash Join
                                           condition: a2.t=a3.tn
-                                            Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                            Hash Join
+                                              condition: a1.l=a3.l and a1.t=a3.t
                                                 Hash Join
-                                                  condition: a1.t=a3.t and a1.l=a3.l
+                                                  condition: a3.s=a4.s
+                                                  symbolKeyJoin: true
                                                     Hash Join
-                                                      condition: a3.s=a4.s
-                                                      symbolKeyJoin: true
-                                                        Hash Join
-                                                          condition: a4.k=a0.k
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: trades
-                                                            Hash
-                                                                PageFrame
-                                                                    Row forward scan
-                                                                    Frame forward scan on: accts
+                                                      condition: a4.k=a0.k
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
                                                         Hash
                                                             PageFrame
                                                                 Row forward scan
-                                                                Frame forward scan on: routes
+                                                                Frame forward scan on: accts
                                                     Hash
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: books
+                                                        Async Filter workers: 1
+                                                          filter: __timestamp_key_eq(t,tn)
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: routes
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: books
                                             Hash
                                                 PageFrame
                                                     Row forward scan
@@ -13755,22 +13933,23 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 AsOf Join Fast
                                     Hash Join Light
                                       condition: a2.t=a3.tn
-                                        Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                        Hash Join Light
+                                          condition: a1.t=a3.t
                                             Hash Join Light
-                                              condition: a1.t=a3.t
-                                                Hash Join Light
-                                                  condition: a3.k=a0.k
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: trades
-                                                    Hash
+                                              condition: a3.k=a0.k
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: trades
+                                                Hash
+                                                    Async Filter workers: 1
+                                                      filter: __timestamp_key_eq(t,tn)
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: routes
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: books
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: books
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -13796,31 +13975,32 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 AsOf Join Fast
                                     Hash Join Light
                                       condition: a2.t=a3.tn
-                                        Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                        Hash Join Light
+                                          condition: a1.l=a3.l and a1.t=a3.t
                                             Hash Join Light
-                                              condition: a1.t=a3.t and a1.l=a3.l
+                                              condition: a3.s=a4.s
+                                              symbolKeyJoin: true
                                                 Hash Join Light
-                                                  condition: a3.s=a4.s
-                                                  symbolKeyJoin: true
-                                                    Hash Join Light
-                                                      condition: a4.k=a0.k
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: trades
-                                                        Hash
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: accts
+                                                  condition: a4.k=a0.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
                                                     Hash
                                                         PageFrame
                                                             Row forward scan
-                                                            Frame forward scan on: routes
+                                                            Frame forward scan on: accts
                                                 Hash
-                                                    VirtualRecord
-                                                      functions: [dateadd('s',0,t),l]
+                                                    Async Filter workers: 1
+                                                      filter: __timestamp_key_eq(t,tn)
                                                         PageFrame
                                                             Row forward scan
-                                                            Frame forward scan on: books
+                                                            Frame forward scan on: routes
+                                            Hash
+                                                VirtualRecord
+                                                  functions: [dateadd('s',0,t),l]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: books
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -13845,10 +14025,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             SelectedRecord
                                 AsOf Join Fast
                                     Hash Join Light
-                                      condition: a2.t=a3.t
+                                      condition: a2.t=a1.t
                                         Hash Join Light
-                                          condition: a1.t=a3.T and a1.l=a3.l
-                                          filter: __timestamp_key_eq(a1.tn,a1.t)
+                                          condition: a1.l=a3.l and a1.t=a3.T
                                             Hash Join Light
                                               condition: a3.s=a4.s
                                               symbolKeyJoin: true
@@ -13866,9 +14045,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: books
                                             Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: routes
+                                                Async Filter workers: 1
+                                                  filter: __timestamp_key_eq(tn,t)
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: routes
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -13894,30 +14075,31 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 AsOf Join Fast
                                     Hash Join Light
                                       condition: a2.s=a3.v
-                                        Filter filter: a1.s=a3.v
+                                        Hash Join Light
+                                          condition: a1.l=a3.l and a1.s=a3.s
+                                          symbolKeyJoin: true
                                             Hash Join Light
-                                              condition: a1.s=a3.s and a1.l=a3.l
+                                              condition: a3.s=a4.s
                                               symbolKeyJoin: true
                                                 Hash Join Light
-                                                  condition: a3.s=a4.s
-                                                  symbolKeyJoin: true
-                                                    Hash Join Light
-                                                      condition: a4.k=a0.k
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: trades
-                                                        Hash
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: accts
+                                                  condition: a4.k=a0.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
                                                     Hash
                                                         PageFrame
                                                             Row forward scan
-                                                            Frame forward scan on: routes
+                                                            Frame forward scan on: accts
                                                 Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: books
+                                                    Async Filter workers: 1
+                                                      filter: s=v
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: routes
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: books
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -13959,13 +14141,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
-                              tail-window: true
                                 SelectedRecord
                                     Hash Join Light
                                       condition: w.k=t.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t
+                                        Last Rows
+                                          limit: 10000
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -14009,13 +14192,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Limit left: -10000 right: -2 skip-rows: baseRows-10000 take-rows-max: 9998
-                              tail-window: true
                                 SelectedRecord
                                     Hash Join Light
                                       condition: w.k=t.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t
+                                        Last Rows
+                                          limit: 10000
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -14043,13 +14227,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
-                              tail-window: true
                                 SelectedRecord
                                     Filter filter: 0<q.v
                                         AsOf Join Fast
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t
+                                            Last Rows
+                                              limit: 10000
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: t
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: q
@@ -14083,15 +14268,15 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .assertsPlan(String.format("""
                                     Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
-                                      tail-window: true
                                         SelectedRecord
                                             Hash Join Light
                                               condition: w.k=t.k
                                                 %s workers: 1
+                                                  limit: 10000
                                                   filter: 1<x
                                                     PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t
+                                                        Row backward scan
+                                                        Frame backward scan on: t
                                                 Hash
                                                     PageFrame
                                                         Row forward scan
@@ -14117,7 +14302,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     """, filterNode));
                 }
 
-                // Bind-variable LIMIT :n toggles tail-window: true dynamically at the maxNegativeLimit boundary.
+                // Bind-variable LIMIT :n reads the last rows of t up to the maxNegativeLimit boundary, all of them past it.
                 final String bindSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT :n";
                 bindVariableService.clear();
                 bindVariableService.setLong("n", -10_000);
@@ -14125,13 +14310,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .assertsPlan("""
                                 Limit value: :n::long[-10000] skip-rows: baseRows-10000 take-rows-max: 10000
-                                  tail-window: true
                                     SelectedRecord
                                         Filter filter: 0<q.v
                                             AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t
+                                                Last Rows
+                                                  limit: 10000
+                                                    PageFrame
+                                                        Row backward scan
+                                                        Frame backward scan on: t
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: q
@@ -14145,9 +14331,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     SelectedRecord
                                         Filter filter: 0<q.v
                                             AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t
+                                                Last Rows
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: q
@@ -14161,16 +14348,17 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     SelectedRecord
                                         Filter filter: 0<q.v
                                             AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t
+                                                Last Rows
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: q
                                 """);
                 bindVariableService.clear();
 
-                // RIGHT JOIN is excluded from tail-windowing.
+                // a RIGHT JOIN returns the rows of w without a match last, so it reads every row of t
                 assertQuery("SELECT t.id, w.k FROM t RIGHT JOIN w ON t.k = w.k LIMIT -10")
                         .noLeakCheck()
                         .assertsPlan("""
@@ -14187,7 +14375,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                     Frame forward scan on: w
                                 """);
 
-                // Tight per-query memory limit (200 KiB < 240_016 B at LIMIT -10_000) preserves tail-window: true.
+                // The last rows are read within 200 KiB: the LIMIT of 10_000 rows reserves no memory for rows t does not hold.
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 200 * 1024L);
                 assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000")
                         .noLeakCheck()
@@ -14196,13 +14384,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlan("""
                                 Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
-                                  tail-window: true
                                     SelectedRecord
                                         Filter filter: 0<q.v
                                             AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t
+                                                Last Rows
+                                                  limit: 10000
+                                                    PageFrame
+                                                        Row backward scan
+                                                        Frame backward scan on: t
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: q
@@ -14429,13 +14618,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("create table t as ( select x l, x::string str, x::timestamp ts from long_sequence(100))")
                 .assertsPlan("""
                         CachedWindowLight
-                          orderedFunctions: [[str] => [row_number() over (partition by [l1,ts])]]
+                          orderedFunctions: [[str] => [row_number() over (partition by [l,ts])]]
                             VirtualRecord
-                              functions: [str,ts,l1,ts::long+l1]
-                                SelectedRecord
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: t
+                              functions: [str,ts,l,ts::long+l]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t
                         """);
     }
 
@@ -14581,7 +14769,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 Encode sort
                                   keys: [column desc, a0]
                                     VirtualRecord
-                                      functions: [a0,sum,10*a0]
+                                      functions: [a,sum,10*a]
                                         Async Window Join workers: 1
                                           vectorized: false
                                           window lo: 1000000 preceding (include prevailing)
@@ -14601,7 +14789,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 Encode sort
                                   keys: [column desc, a0]
                                     VirtualRecord
-                                      functions: [a0,sum,ts,10*a0]
+                                      functions: [a,sum,ts,10*a]
                                         Async Window Join workers: 1
                                           vectorized: false
                                           window lo: 1000000 preceding (include prevailing)
@@ -14621,7 +14809,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 Encode sort
                                   keys: [column desc, a0, berlin_ts desc]
                                     VirtualRecord
-                                      functions: [ts,to_utc(ts),a0,sum,10*a0]
+                                      functions: [ts,to_utc(ts),a,sum,10*a]
                                         Async Window Join workers: 1
                                           vectorized: false
                                           window lo: 1000000 preceding (include prevailing)
@@ -14688,18 +14876,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     ) order by sm\s""")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort
-                              keys: [sm]
-                                GroupBy vectorized: false
-                                  values: [sum(avg),sum(sum),sum(first_value)]
-                                    Window
-                                      functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
+                            GroupBy vectorized: false
+                              values: [sum(avg),sum(sum),sum(first_value)]
+                                Window
+                                  functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)\
                             ]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: cpu_ts
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: cpu_ts
                             """);
         });
     }
@@ -14726,15 +14912,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select sum(avg), sum(sum), first(first_value) from ( " + "select ts, hostname, usage_system, " + "avg(usage_system) over(partition by hostname order by ts desc rows between 100 preceding and current row) avg, " + "sum(usage_system) over(partition by hostname order by ts desc rows between 100 preceding and current row) sum, " + "first_value(usage_system) over(partition by hostname order by ts desc rows between 100 preceding and current row) first_value " + "from (select * from cpu_ts order by ts desc) " + ") order by 1 desc")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort
-                              keys: [sum desc]
-                                GroupBy vectorized: false
-                                  values: [sum(avg),sum(sum),first(first_value)]
-                                    Window
-                                      functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)]
-                                        PageFrame
-                                            Row backward scan
-                                            Frame backward scan on: cpu_ts
+                            GroupBy vectorized: false
+                              values: [sum(avg),sum(sum),first(first_value)]
+                                Window
+                                  functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)]
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: cpu_ts
                             """);
 
             assertQuery("select sum(avg), sum(sum), count(first_value) from ( " +
@@ -14746,15 +14930,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     ") order by 1 desc")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort
-                              keys: [sum desc]
-                                GroupBy vectorized: false
-                                  values: [sum(avg),sum(sum),count(first_value)]
-                                    CachedWindowLight
-                                      orderedFunctions: [[ts desc] => [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)]]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: cpu_ts
+                            GroupBy vectorized: false
+                              values: [sum(avg),sum(sum),count(first_value)]
+                                CachedWindowLight
+                                  orderedFunctions: [[ts desc] => [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)]]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: cpu_ts
                             """);
         });
     }
@@ -14770,14 +14952,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             Encode sort
                               keys: [ts]
-                                Limit value: 9223372036854775807L skip-rows: 0 take-rows: 0
-                                    Window
-                                      functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
+                                Window
+                                  functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)]
-                                        PageFrame
-                                            Row backward scan
-                                            Frame backward scan on: cpu_ts
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: cpu_ts
                             """);
 
             assertQuery("select * from " + "( " + "select ts, hostname, usage_system, " + "avg(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) avg, " + "sum(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) sum, " + "first_value(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) first_value " + "from cpu_ts " + "order by ts asc " + ") order by ts desc")
@@ -14785,14 +14966,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             Encode sort
                               keys: [ts desc]
-                                Limit value: 9223372036854775807L skip-rows: 0 take-rows: 0
-                                    Window
-                                      functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
+                                Window
+                                  functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: cpu_ts
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: cpu_ts
                             """);
 
             assertQuery("select * from " + "( " + "select ts, hostname, usage_system, " + "avg(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) avg, " + "sum(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) sum, " + "first_value(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) first_value " + "from cpu_ts " + "order by ts asc " + ") order by hostname")
@@ -14800,14 +14980,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             Encode sort
                               keys: [hostname]
-                                Limit value: 9223372036854775807L skip-rows: 0 take-rows: 0
-                                    Window
-                                      functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
+                                Window
+                                  functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: cpu_ts
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: cpu_ts
                             """);
 
             assertQuery("select * from " + "( " + "select ts, hostname, usage_system, " + "avg(usage_system) over(partition by hostname order by ts desc rows between 100 preceding and current row) avg, " + "sum(usage_system) over(partition by hostname order by ts desc rows between 100 preceding and current row) sum, " + "first_value(usage_system) over(partition by hostname order by ts desc rows between 100 preceding and current row) first_value " + "from (select * from cpu_ts order by ts desc) " + ") order by ts asc ")
@@ -14867,14 +15046,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             Encode sort
                               keys: [ts]
-                                Limit value: 9223372036854775807L skip-rows: 0 take-rows: 0
-                                    Window
-                                      functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
+                                Window
+                                  functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)]
-                                        PageFrame
-                                            Row backward scan
-                                            Frame backward scan on: cpu_ts
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: cpu_ts
                             """);
 
             assertQuery("select * from " + "( " + "select ts, hostname, usage_system, " + "avg(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) avg, " + "sum(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) sum, " + "first_value(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) first_value " + "from (select * from cpu_ts order by ts desc) " + "order by ts asc " + ") order by ts desc ")
@@ -14882,14 +15060,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             Encode sort
                               keys: [ts desc]
-                                Limit value: 9223372036854775807L skip-rows: 0 take-rows: 0
-                                    Window
-                                      functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
+                                Window
+                                  functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: cpu_ts
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: cpu_ts
                             """);
 
             assertQuery("select * from " + "( " + "select ts, hostname, usage_system, " + "avg(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) avg, " + "sum(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) sum, " + "first_value(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) first_value " + "from (select * from cpu_ts order by ts desc ) " + "order by ts asc " + ") order by hostname ")
@@ -14897,14 +15074,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             Encode sort
                               keys: [hostname]
-                                Limit value: 9223372036854775807L skip-rows: 0 take-rows: 0
-                                    Window
-                                      functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
+                                Window
+                                  functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                             first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: cpu_ts
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: cpu_ts
                             """);
         });
     }
@@ -14941,14 +15117,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan(expectedForwardPlan);
 
             String expectedForwardLimitPlan = """
-                    Limit value: 9223372036854775807L skip-rows: 0 take-rows: 0
-                        Window
-                          functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
+                    Window
+                      functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                     sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                     first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)]
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: cpu_ts
+                        PageFrame
+                            Row forward scan
+                            Frame forward scan on: cpu_ts
                     """;
 
             assertQuery("select * from " + "( " + "select ts, hostname, usage_system, " + "avg(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) avg, " + "sum(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) sum, " + "first_value(usage_system) over(partition by hostname order by ts asc rows between 100 preceding and current row) first_value " + "from cpu_ts " + "order by ts asc  " + ") order by ts asc")
@@ -14985,14 +15160,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan(expectedBackwardPlan);
 
             String expectedBackwardLimitPlan = """
-                    Limit value: 9223372036854775807L skip-rows: 0 take-rows: 0
-                        Window
-                          functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
+                    Window
+                      functions: [avg(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                     sum(usage_system) over (partition by [hostname] rows between 100 preceding and current row),\
                     first_value(usage_system) over (partition by [hostname] rows between 100 preceding and current row)]
-                            PageFrame
-                                Row backward scan
-                                Frame backward scan on: cpu_ts
+                        PageFrame
+                            Row backward scan
+                            Frame backward scan on: cpu_ts
                     """;
 
             assertQuery("select * from " + "( " + "select ts, hostname, usage_system, " + "avg(usage_system) over(partition by hostname order by ts desc rows between 100 preceding and current row) avg, " + "sum(usage_system) over(partition by hostname order by ts desc rows between 100 preceding and current row) sum, " + "first_value(usage_system) over(partition by hostname order by ts desc rows between 100 preceding and current row) first_value " + "from cpu_ts " + "order by ts desc  " + ") order by ts desc")
@@ -15280,6 +15454,28 @@ public class ExplainPlanTest extends AbstractCairoTest {
         execute("create table tabc (c1 int, c2 long, ts3 timestamp) timestamp(ts3)");
 
         String asofJoinType = isFastAsOfJoin ? " Fast" : (isLight ? "Light" : "");
+        String masterAsOfJoin = isLight
+                ? """
+                        AsOf Join%s
+                          condition: b1=a1
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: taba
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: tabb
+                """.formatted(asofJoinType)
+                : """
+                        SelectedRecord
+                            AsOf Join
+                              condition: b1=a1
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: taba
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: tabb
+                """;
         assertQuery("select * " + "from taba " + "left join tabb on a1=b1 " + "asof join tabc on b1=c1")
                 .withCompiler(compiler)
                 .noLeakCheck()
@@ -15287,11 +15483,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select * " + "from taba " + "asof join tabb on a1=b1 " + "right join tabc on b1=c1")
                 .withCompiler(compiler)
                 .noLeakCheck()
-                .assertsPlan("SelectedRecord\n" + "    Hash Right Outer Join" + (isLight ? " Light" : "") + "\n" + "      condition: c1=b1\n" + "        AsOf Join" + asofJoinType + "\n" + "          condition: b1=a1\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabc\n");
+                .assertsPlan("SelectedRecord\n" + "    Hash Right Outer Join" + (isLight ? " Light" : "") + "\n" + "      condition: c1=b1\n" + masterAsOfJoin + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabc\n");
         assertQuery("select * " + "from taba " + "asof join tabb on a1=b1 " + "full join tabc on b1=c1")
                 .withCompiler(compiler)
                 .noLeakCheck()
-                .assertsPlan("SelectedRecord\n" + "    Hash Full Outer Join" + (isLight ? " Light" : "") + "\n" + "      condition: c1=b1\n" + "        AsOf Join" + asofJoinType + "\n" + "          condition: b1=a1\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabc\n");
+                .assertsPlan("SelectedRecord\n" + "    Hash Full Outer Join" + (isLight ? " Light" : "") + "\n" + "      condition: c1=b1\n" + masterAsOfJoin + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabc\n");
     }
 
     private void testSelectIndexedSymbol(String timestampAndPartitionByClause) throws Exception {
@@ -15309,8 +15505,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery(query)
                 .noLeakCheck()
                 .assertsPlan("""
-                        Encode sort light lo: 5
-                          keys: [s desc]
+                        Limit value: 5 skip-rows-max: 0 take-rows-max: 5
                             FilterOnValues symbolOrder: desc
                                 Cursor-order scan
                                     Index forward scan on: s deferred: true
@@ -15322,7 +15517,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
 
         assertQuery(query)
                 .noLeakCheck()
-                .expectSize()
                 .returns("""
                         s\tts
                         S2\t1970-01-01T00:00:00.000000Z
@@ -15336,8 +15530,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery(query)
                 .noLeakCheck()
                 .assertsPlan("""
-                        Encode sort light lo: 5
-                          keys: [s]
+                        Limit value: 5 skip-rows-max: 0 take-rows-max: 5
                             FilterOnValues symbolOrder: asc
                                 Cursor-order scan
                                     Index forward scan on: s deferred: true
@@ -15349,7 +15542,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
 
         assertQuery(query)
                 .noLeakCheck()
-                .expectSize()
                 .returns("""
                         s\tts
                         S1\t1970-01-01T00:00:00.000001Z
@@ -15374,8 +15566,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery(query)
                 .noLeakCheck()
                 .assertsPlan("""
-                        Encode sort light lo: 5
-                          keys: [s desc]
+                        Limit value: 5 skip-rows-max: 0 take-rows-max: 5
                             FilterOnValues symbolOrder: desc
                                 Cursor-order scan
                                     Index forward scan on: s deferred: true
@@ -15388,7 +15579,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
 
         assertQuery(query)
                 .noLeakCheck()
-                .expectSize()
                 .returns("""
                         s\tts
                         S2\t1970-01-01T00:00:00.000000Z
@@ -15402,8 +15592,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery(query)
                 .noLeakCheck()
                 .assertsPlan("""
-                        Encode sort light lo: 5
-                          keys: [s]
+                        Limit value: 5 skip-rows-max: 0 take-rows-max: 5
                             FilterOnValues symbolOrder: asc
                                 Cursor-order scan
                                     Index forward scan on: s deferred: true
@@ -15416,7 +15605,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
 
         assertQuery(query)
                 .noLeakCheck()
-                .expectSize()
                 .returns("""
                         s\tts
                         S1\t1970-01-01T00:00:00.000001Z
@@ -15464,8 +15652,8 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .assertsPlan("""
                         Encode sort light lo: 5
                           keys: [ts desc]
-                            FilterOnValues symbolOrder: desc
-                                Cursor-order scan
+                            FilterOnValues
+                                Table-order scan
                                     Index forward scan on: s deferred: true
                                       filter: s=:s2::string
                                     Index forward scan on: s deferred: true

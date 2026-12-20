@@ -1302,9 +1302,10 @@ public final class Numbers {
         // removes any leading dots
         if (notDigit(sign)) {
             if (sign == '.') {
+                // Bounded: a value of only dots must not read past its end.
                 do {
                     lo++;
-                } while (sequence.charAt(lo) == '.');
+                } while (lo < lim && sequence.charAt(lo) == '.');
             } else {
                 throw NumericException.instance().put("invalid IPv4 address: ").put(sequence);
             }
@@ -2398,11 +2399,12 @@ public final class Numbers {
     }
 
     /**
-     * Returns {@code a + b} for two non-negative longs, saturated at {@link Long#MAX_VALUE}
-     * instead of wrapping. A negative operand is outside the contract.
+     * Returns {@code a + b} for a non-negative {@code a}, saturated at {@link Long#MAX_VALUE}
+     * instead of wrapping. A negative {@code a} is outside the contract; {@code b} may be any
+     * long, and a negative {@code b} never saturates.
      *
-     * @param a first non-negative term
-     * @param b second non-negative term
+     * @param a non-negative term
+     * @param b any term
      * @return {@code a + b}, or {@code Long.MAX_VALUE} when that does not fit in a long
      */
     public static long saturatedAddNonNegative(long a, long b) {

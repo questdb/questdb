@@ -33,14 +33,21 @@ import io.questdb.cairo.O3PartitionPurgeJob;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.PartitionDeltaWriter;
 import io.questdb.cairo.RecoveryCoordinator;
+import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
+import io.questdb.cairo.pool.PoolListener;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCR;
+import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.Log;
 import io.questdb.mp.MCSequence;
 import io.questdb.mp.MPSequence;
@@ -78,10 +85,13 @@ import org.junit.runners.Parameterized;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
 
@@ -134,6 +144,26 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
         } finally {
             super.tearDown();
         }
+    }
+
+    @Test
+    public void testActiveReaderReloadMovesPartitionUsage() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table tbl as (select x, cast('1970-01-10T10' as " + timestampType.getTypeName() + ") ts from long_sequence(1)) timestamp(ts) partition by DAY");
+            execute("insert into tbl select 4, '1970-01-10T09'");
+
+            try (TableReader rdr = getReader("tbl")) {
+                execute("insert into tbl select 5, '1970-01-10T08'");
+                Assert.assertTrue(rdr.reload());
+                runPartitionPurgeJobs();
+                execute("insert into tbl select 6, '1970-01-10T07'");
+                runPartitionPurgeJobs();
+                rdr.openPartition(0);
+                Assert.assertEquals(3, rdr.size());
+            }
+            runPartitionPurgeJobs();
+            Assert.assertEquals("0 partition purge errors expected", 0, engine.getPartitionOverwriteControl().getErrorCount());
+        });
     }
 
     @Test
@@ -805,6 +835,148 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConcurrentDropRecreateAndO3Purge() throws Exception {
+        // Simulates Windows directory-lock semantics on every OS: if O3PartitionPurgeJob holds an
+        // active scan, _txn handle, or partition unlink on a table directory while DROP TABLE runs
+        // unlinkOrRemove on that table directory, fail unlinkOrRemove with errno=5.
+        final AtomicInteger activePurgeOps = new AtomicInteger();
+        final AtomicInteger totalPurgeOps = new AtomicInteger();
+        final AtomicLong purgeFindPtr = new AtomicLong(-1);
+        final AtomicLong purgeTxnFd = new AtomicLong(-1);
+        final AtomicReference<Thread> purgeThreadRef = new AtomicReference<>();
+        final AtomicReference<String> watchedDirName = new AtomicReference<>("");
+        final AtomicBoolean windowsAccessDenied = new AtomicBoolean();
+        final FilesFacade testFf = new TestFilesFacadeImpl() {
+            private boolean isPurgeThreadOnWatchedDir(CharSequence path) {
+                if (Thread.currentThread() != purgeThreadRef.get()) {
+                    return false;
+                }
+                final String dir = watchedDirName.get();
+                return !dir.isEmpty() && Chars.contains(path, dir);
+            }
+
+            @Override
+            public boolean close(long fd) {
+                if (fd > -1 && purgeTxnFd.compareAndSet(fd, -1)) {
+                    activePurgeOps.decrementAndGet();
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public int errno() {
+                if (windowsAccessDenied.compareAndSet(true, false)) {
+                    return 5;
+                }
+                return super.errno();
+            }
+
+            @Override
+            public long findClose(long findPtr) {
+                if (findPtr > 0 && purgeFindPtr.compareAndSet(findPtr, -1)) {
+                    activePurgeOps.decrementAndGet();
+                }
+                return super.findClose(findPtr);
+            }
+
+            @Override
+            public long findFirst(LPSZ path) {
+                final boolean track = isPurgeThreadOnWatchedDir(path.asAsciiCharSequence());
+                final long ptr = super.findFirst(path);
+                if (track && ptr > 0) {
+                    purgeFindPtr.set(ptr);
+                    activePurgeOps.incrementAndGet();
+                    totalPurgeOps.incrementAndGet();
+                }
+                return ptr;
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final boolean track = isPurgeThreadOnWatchedDir(name.asAsciiCharSequence()) && Utf8s.endsWithAscii(name, TXN_FILE_NAME);
+                final long fd = super.openRO(name);
+                if (track && fd > -1) {
+                    purgeTxnFd.set(fd);
+                    activePurgeOps.incrementAndGet();
+                    totalPurgeOps.incrementAndGet();
+                }
+                return fd;
+            }
+
+            @Override
+            public boolean unlinkOrRemove(Path path, Log LOG) {
+                final String dir = watchedDirName.get();
+                if (!dir.isEmpty() && Thread.currentThread() != purgeThreadRef.get() && Utf8s.endsWithAscii(path, dir)) {
+                    if (activePurgeOps.get() > 0) {
+                        windowsAccessDenied.set(true);
+                        return false;
+                    }
+                }
+                final boolean track = isPurgeThreadOnWatchedDir(path.asAsciiCharSequence());
+                if (track) {
+                    activePurgeOps.incrementAndGet();
+                    totalPurgeOps.incrementAndGet();
+                }
+                try {
+                    return super.unlinkOrRemove(path, LOG);
+                } finally {
+                    if (track) {
+                        activePurgeOps.decrementAndGet();
+                    }
+                }
+            }
+        };
+
+        assertMemoryLeak(testFf, () -> {
+            final AtomicBoolean stop = new AtomicBoolean();
+            final CountDownLatch purgeStarted = new CountDownLatch(1);
+            final AtomicReference<Throwable> purgeError = new AtomicReference<>();
+            final Thread purgeThread = new Thread(() -> {
+                try (O3PartitionPurgeJob job = new O3PartitionPurgeJob(engine)) {
+                    purgeStarted.countDown();
+                    while (!stop.get()) {
+                        if (!job.run()) {
+                            Os.pause();
+                        }
+                    }
+                } catch (Throwable th) {
+                    purgeError.set(th);
+                    purgeStarted.countDown();
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            }, "o3-purge-stress");
+            purgeThreadRef.set(purgeThread);
+            purgeThread.start();
+            try {
+                Assert.assertTrue("purge thread did not start", purgeStarted.await(10, TimeUnit.SECONDS));
+                for (int i = 0; i < 40; i++) {
+                    execute("CREATE TABLE tbl (ts " + timestampType.getTypeName() + ", x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                    final TableToken token = engine.verifyTableName("tbl");
+                    watchedDirName.set(token.getDirName());
+                    execute("INSERT INTO tbl VALUES ('2026-01-01T00:00:00', 1), ('2026-01-02T00:00:10', 2)");
+                    try (TableReader rdr = getReader("tbl")) {
+                        rdr.openPartition(0);
+                        execute("INSERT INTO tbl VALUES ('2026-01-02T00:00:01', 3)");
+                    }
+                    engine.releaseInactive();
+                    execute("DROP TABLE tbl");
+                }
+            } finally {
+                stop.set(true);
+                purgeThread.join();
+                purgeThreadRef.set(null);
+            }
+            if (purgeError.get() != null) {
+                throw new AssertionError("purge thread failed", purgeError.get());
+            }
+            Assert.assertTrue("expected purge thread to execute at least one watched purge op", totalPurgeOps.get() > 0);
+            Assert.assertEquals(0, activePurgeOps.get());
+            Assert.assertEquals("0 partition purge errors expected", 0, engine.getPartitionOverwriteControl().getErrorCount());
+        });
+    }
+
+    @Test
     public void testDedupWithPartitionPurge() throws Exception {
         Assume.assumeTrue(timestampType == TestTimestampType.MICRO);
         assertMemoryLeak(() -> {
@@ -883,6 +1055,580 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                             202	1970-01-10T11:00:00.000000Z
                             """);
         });
+    }
+
+    @Test
+    public void testDropAndRecreateDifferentCaseFencesPurge() throws Exception {
+        // Part 1: WAL table "tbl" is dropped while O3PartitionPurgeJob holds createTableLock("tbl")
+        // during findFirst; concurrent CREATE TABLE TBL (uppercase) must wait on case-insensitive
+        // createTableLock until the purge pass completes.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+            final AtomicBoolean armHook = new AtomicBoolean();
+            final AtomicReference<Thread> purgeThreadRef = new AtomicReference<>();
+            final AtomicReference<String> walDirName = new AtomicReference<>("");
+            final CountDownLatch purgeEntered = new CountDownLatch(1);
+            final CountDownLatch createLockedName = new CountDownLatch(1);
+            final CountDownLatch createReachedFs = new CountDownLatch(1);
+
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long findFirst(LPSZ path) {
+                    final long ptr = super.findFirst(path);
+                    final String dir = walDirName.get();
+                    if (ptr > 0
+                            && !dir.isEmpty()
+                            && Thread.currentThread() == purgeThreadRef.get()
+                            && Utf8s.endsWithAscii(path, dir)
+                            && armHook.compareAndSet(true, false)) {
+                        purgeEntered.countDown();
+                        try {
+                            awaitDropWaiting(createLockedName, createReachedFs);
+                        } catch (Throwable th) {
+                            super.findClose(ptr);
+                            throw th;
+                        }
+                    }
+                    return ptr;
+                }
+
+                @Override
+                public int mkdirs(Path path, int mode) {
+                    if (Thread.currentThread() != purgeThreadRef.get() && Utf8s.containsAscii(path, "TBL~")) {
+                        createReachedFs.countDown();
+                    }
+                    return super.mkdirs(path, mode);
+                }
+            };
+
+            execute("CREATE TABLE tbl (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO tbl VALUES (1, '1970-01-10T10'), (2, '1970-01-11T10')");
+            drainWalQueue();
+            walDirName.set(engine.verifyTableName("tbl").getDirName());
+            try (TableReader rdr = getReader("tbl")) {
+                rdr.openPartition(0);
+                execute("ALTER TABLE tbl DROP PARTITION LIST '1970-01-10'");
+                drainWalQueue();
+            }
+            engine.releaseInactive();
+
+            final AtomicReference<Throwable> purgeError = new AtomicReference<>();
+            final Thread purgeThread = new Thread(() -> {
+                try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine)) {
+                    purge.drain(0);
+                } catch (Throwable th) {
+                    purgeError.set(th);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            }, "purge-case-wal");
+            purgeThreadRef.set(purgeThread);
+
+            final AtomicReference<Throwable> createError = new AtomicReference<>();
+            final Thread createThread = new Thread(() -> {
+                try {
+                    execute("CREATE TABLE TBL AS (SELECT 99L AS x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+                } catch (Throwable th) {
+                    createError.set(th);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            }, "create-upper-tbl");
+
+            boolean isPurgeStarted = false;
+            boolean isCreateStarted = false;
+            try {
+                armHook.set(true);
+                purgeThread.start();
+                isPurgeStarted = true;
+                Assert.assertTrue("purge did not enter findFirst", purgeEntered.await(10, TimeUnit.SECONDS));
+
+                // WAL DROP removes "tbl" from tableNameRegistry immediately while purge holds createTableLock("tbl").
+                execute("DROP TABLE tbl");
+
+                createThread.start();
+                isCreateStarted = true;
+                // Wait until CREATE TABLE TBL has reserved "TBL" in tableNameRegistry (LOCKED_TOKEN).
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (!isTableNameLocked("TBL") && System.nanoTime() < deadline) {
+                    Os.pause();
+                }
+                Assert.assertTrue("CREATE TABLE TBL did not lock table name", isTableNameLocked("TBL"));
+                createLockedName.countDown();
+
+                purgeThread.join();
+                createThread.join();
+            } finally {
+                createLockedName.countDown();
+                if (isPurgeStarted) {
+                    purgeThread.join();
+                }
+                if (isCreateStarted) {
+                    createThread.join();
+                }
+                purgeThreadRef.set(null);
+            }
+
+            if (purgeError.get() != null) {
+                throw new AssertionError("purge thread failed", purgeError.get());
+            }
+            if (createError.get() != null) {
+                throw new AssertionError("CREATE TABLE TBL failed", createError.get());
+            }
+
+            assertQuery("SELECT x FROM TBL")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("x\n99\n");
+            execute("DROP TABLE TBL");
+            drainWalQueue();
+            Assert.assertEquals("0 partition purge errors expected", 0, engine.getPartitionOverwriteControl().getErrorCount());
+        });
+
+        // Part 2: non-WAL DROP TABLE TBL (uppercase SQL) waits for in-flight purge of "tbl".
+        final AtomicBoolean armHook = new AtomicBoolean();
+        final CountDownLatch purgeEntered = new CountDownLatch(1);
+        final CountDownLatch dropLockedMetadata = new CountDownLatch(1);
+        final CountDownLatch dropReachedUnlink = new CountDownLatch(1);
+        final AtomicBoolean purgeActive = new AtomicBoolean();
+        final AtomicBoolean windowsAccessDenied = new AtomicBoolean();
+        final AtomicReference<String> tableDirName = new AtomicReference<>("");
+        final AtomicReference<Thread> purgeThreadRef = new AtomicReference<>();
+
+        final FilesFacade testFf = new TestFilesFacadeImpl() {
+            @Override
+            public int errno() {
+                if (windowsAccessDenied.compareAndSet(true, false)) {
+                    return 5;
+                }
+                return super.errno();
+            }
+
+            @Override
+            public boolean unlinkOrRemove(Path path, Log LOG) {
+                if (Thread.currentThread() == purgeThreadRef.get()
+                        && Utf8s.endsWithAscii(path, "1970-01-10")
+                        && armHook.compareAndSet(true, false)) {
+                    purgeActive.set(true);
+                    purgeEntered.countDown();
+                    try {
+                        awaitDropWaiting(dropLockedMetadata, dropReachedUnlink);
+                        return super.unlinkOrRemove(path, LOG);
+                    } finally {
+                        purgeActive.set(false);
+                    }
+                }
+                final String dir = tableDirName.get();
+                if (Thread.currentThread() != purgeThreadRef.get() && !dir.isEmpty() && Utf8s.endsWithAscii(path, dir)) {
+                    dropReachedUnlink.countDown();
+                    if (purgeActive.get()) {
+                        windowsAccessDenied.set(true);
+                        return false;
+                    }
+                }
+                return super.unlinkOrRemove(path, LOG);
+            }
+        };
+
+        assertMemoryLeak(testFf, () -> {
+            execute("CREATE TABLE tbl AS (SELECT x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+            tableDirName.set(engine.verifyTableName("tbl").getDirName());
+            try (TableReader rdr = getReader("tbl")) {
+                rdr.openPartition(0);
+                execute("INSERT INTO tbl SELECT 4, '1970-01-10T07'");
+            }
+            engine.releaseInactive();
+
+            final AtomicReference<Throwable> purgeError = new AtomicReference<>();
+            final Thread purgeThread = new Thread(() -> {
+                try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine)) {
+                    purge.drain(0);
+                } catch (Throwable th) {
+                    purgeError.set(th);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            }, "purge-case-test");
+            purgeThreadRef.set(purgeThread);
+
+            engine.setPoolListener((factoryType, thread, name, event, segment, position) -> {
+                if (factoryType == PoolListener.SRC_TABLE_METADATA && event == PoolListener.EV_LOCK_SUCCESS && name != null && Chars.equalsIgnoreCase(name.getTableName(), "tbl")) {
+                    dropLockedMetadata.countDown();
+                }
+            });
+
+            final AtomicReference<Throwable> ddlError = new AtomicReference<>();
+            final Thread ddlThread = new Thread(() -> {
+                try {
+                    execute("DROP TABLE TBL");
+                    execute("CREATE TABLE TBL AS (SELECT 99L AS x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+                } catch (Throwable th) {
+                    ddlError.set(th);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            }, "drop-recreate-upper");
+
+            boolean isPurgeStarted = false;
+            boolean isDdlStarted = false;
+            try {
+                armHook.set(true);
+                purgeThread.start();
+                isPurgeStarted = true;
+                Assert.assertTrue("purge did not reach unlinkOrRemove", purgeEntered.await(10, TimeUnit.SECONDS));
+
+                ddlThread.start();
+                isDdlStarted = true;
+                purgeThread.join();
+                ddlThread.join();
+            } finally {
+                dropLockedMetadata.countDown();
+                if (isPurgeStarted) {
+                    purgeThread.join();
+                }
+                if (isDdlStarted) {
+                    ddlThread.join();
+                }
+                engine.setPoolListener(null);
+                purgeThreadRef.set(null);
+            }
+
+            if (purgeError.get() != null) {
+                throw new AssertionError("purge thread failed", purgeError.get());
+            }
+            if (ddlError.get() != null) {
+                throw new AssertionError("DROP/CREATE TBL failed", ddlError.get());
+            }
+
+            assertQuery("SELECT x FROM TBL")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("x\n99\n");
+            Assert.assertEquals("0 partition purge errors expected", 0, engine.getPartitionOverwriteControl().getErrorCount());
+        });
+    }
+
+    @Test
+    public void testDropTableReleasesCreateLockOnUnlinkFailure() throws Exception {
+        final AtomicBoolean failDropUnlink = new AtomicBoolean();
+        final AtomicBoolean windowsAccessDenied = new AtomicBoolean();
+        final AtomicReference<String> tableDirName = new AtomicReference<>("");
+        final FilesFacade testFf = new TestFilesFacadeImpl() {
+            @Override
+            public int errno() {
+                if (windowsAccessDenied.compareAndSet(true, false)) {
+                    return 5;
+                }
+                return super.errno();
+            }
+
+            @Override
+            public boolean unlinkOrRemove(Path path, Log LOG) {
+                final String dir = tableDirName.get();
+                if (!dir.isEmpty() && Utf8s.endsWithAscii(path, dir) && failDropUnlink.compareAndSet(true, false)) {
+                    windowsAccessDenied.set(true);
+                    return false;
+                }
+                return super.unlinkOrRemove(path, LOG);
+            }
+        };
+
+        assertMemoryLeak(testFf, () -> {
+            execute("CREATE TABLE tbl AS (SELECT x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+            final TableToken token = engine.verifyTableName("tbl");
+            tableDirName.set(token.getDirName());
+            try (TableReader rdr = getReader("tbl")) {
+                rdr.openPartition(0);
+                execute("INSERT INTO tbl SELECT 4, '1970-01-10T07'");
+            }
+            engine.releaseInactive();
+
+            failDropUnlink.set(true);
+            try {
+                execute("DROP TABLE tbl");
+                Assert.fail("expected DROP TABLE to fail when unlinkOrRemove returns false");
+            } catch (CairoException e) {
+                Assert.assertEquals(5, e.getErrno());
+                TestUtils.assertContains(e.getFlyweightMessage(), "could not remove table");
+            }
+
+            // Failed DROP must release both pool locks and createTableLock so purge and retry DROP succeed.
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine); Path path = new Path()) {
+                path.of(configuration.getDbRoot()).concat(token).concat("1970-01-10").$();
+                Assert.assertTrue("stale partition must exist before purge", Files.exists(path.$()));
+                purge.drain(0);
+                Assert.assertFalse("purge must delete stale partition after failed DROP releases createTableLock", Files.exists(path.$()));
+            }
+            execute("DROP TABLE tbl");
+            Assert.assertNull(engine.getTableTokenIfExists("tbl"));
+            Assert.assertEquals("0 partition purge errors expected", 0, engine.getPartitionOverwriteControl().getErrorCount());
+        });
+    }
+
+    @Test
+    public void testDropTableStaleTokenUnderLockAllDoesNotDeleteRecreatedTable() throws Exception {
+        for (boolean isRecreated : new boolean[]{true, false}) {
+            assertMemoryLeak(() -> {
+                final AtomicBoolean armed = new AtomicBoolean();
+                final AtomicReference<TableToken> oldTokenRef = new AtomicReference<>();
+                final AtomicReference<TableToken> newTokenRef = new AtomicReference<>();
+                try (CairoEngine customEngine = new CairoEngine(configuration) {
+                    @Override
+                    public void verifyTableToken(TableToken tableToken) {
+                        super.verifyTableToken(tableToken);
+                        if (tableToken.equals(oldTokenRef.get()) && armed.compareAndSet(true, false)) {
+                            // Drop (and optionally recreate) t right after L2346 verifyTableToken,
+                            // before first-attempt lockAllAfterViewCompiles (waitedReason == null).
+                            try (Path p = new Path()) {
+                                dropTableOrViewOrMatView(p, tableToken);
+                                if (isRecreated) {
+                                    execute("CREATE TABLE t (y LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+                                    execute("INSERT INTO t VALUES (999, '1970-01-10T10')");
+                                    releaseInactive();
+                                    newTokenRef.set(verifyTableName("t"));
+                                }
+                            } catch (Exception e) {
+                                throw new AssertionError(e);
+                            }
+                        }
+                    }
+                }; Path path = new Path()) {
+                    customEngine.execute("CREATE TABLE t (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+                    customEngine.execute("INSERT INTO t VALUES (1, '1970-01-10T10')");
+                    customEngine.releaseInactive();
+
+                    final TableToken oldToken = customEngine.verifyTableName("t");
+                    oldTokenRef.set(oldToken);
+                    armed.set(true);
+                    try {
+                        customEngine.dropTableOrViewOrMatView(path, oldToken);
+                        Assert.fail("expected stale-token DROP to fail (isRecreated=" + isRecreated + ")");
+                    } catch (TableReferenceOutOfDateException e) {
+                        Assert.assertTrue("expected TableReferenceOutOfDateException only when recreated", isRecreated);
+                    } catch (CairoException e) {
+                        Assert.assertFalse("expected tableDoesNotExist only when not recreated", isRecreated);
+                        TestUtils.assertContains(e.getFlyweightMessage(), "table does not exist");
+                    }
+
+                    Assert.assertEquals(0, customEngine.getBusyReaderCount());
+                    Assert.assertEquals(0, customEngine.getBusyWriterCount());
+                    if (isRecreated) {
+                        final TableToken newToken = newTokenRef.get();
+                        Assert.assertNotNull(newToken);
+                        Assert.assertEquals(oldToken.getDirName(), newToken.getDirName());
+                        Assert.assertNotEquals(oldToken.getTableId(), newToken.getTableId());
+                        Assert.assertEquals(newToken, customEngine.verifyTableName("t"));
+                        Assert.assertTrue("createTableLock must not be leaked", customEngine.lockTableCreate(newToken));
+                        customEngine.unlockTableCreate(newToken);
+                        try (SqlExecutionContextImpl customCtx = new SqlExecutionContextImpl(customEngine, 1)) {
+                            customCtx.with(AllowAllSecurityContext.INSTANCE);
+                            assertQuery("SELECT y FROM t")
+                                    .withEngine(customEngine)
+                                    .withContext(customCtx)
+                                    .noLeakCheck()
+                                    .expectSize()
+                                    .returns("y\n999\n");
+                        }
+                        customEngine.releaseInactive();
+                        customEngine.execute("DROP TABLE t");
+                    } else {
+                        Assert.assertNull(customEngine.getTableTokenIfExists("t"));
+                        Assert.assertTrue("createTableLock must not be leaked", customEngine.lockTableCreate(oldToken));
+                        customEngine.unlockTableCreate(oldToken);
+                    }
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testDropTableWaitsForInFlightPurge() throws Exception {
+        for (int phase = 0; phase < 3; phase++) {
+            final int pausePhase = phase;
+            final AtomicBoolean armHook = new AtomicBoolean();
+            final AtomicBoolean purgeActive = new AtomicBoolean();
+            final AtomicBoolean windowsAccessDenied = new AtomicBoolean();
+            final AtomicReference<Thread> purgeThreadRef = new AtomicReference<>();
+            final AtomicReference<String> tableDirName = new AtomicReference<>("");
+            final CountDownLatch purgeEntered = new CountDownLatch(1);
+            final CountDownLatch dropLockedPools = new CountDownLatch(1);
+            final CountDownLatch dropReachedUnlink = new CountDownLatch(1);
+            final AtomicLong trackedTxnFd = new AtomicLong(-1);
+
+            final FilesFacade testFf = new TestFilesFacadeImpl() {
+                @Override
+                public boolean close(long fd) {
+                    final boolean res = super.close(fd);
+                    if (pausePhase == 1 && fd == trackedTxnFd.get()) {
+                        trackedTxnFd.set(-1);
+                        purgeActive.set(false);
+                    }
+                    return res;
+                }
+
+                @Override
+                public int errno() {
+                    if (windowsAccessDenied.compareAndSet(true, false)) {
+                        return 5;
+                    }
+                    return super.errno();
+                }
+
+                @Override
+                public long findClose(long findPtr) {
+                    final long res = super.findClose(findPtr);
+                    if (pausePhase == 0 && Thread.currentThread() == purgeThreadRef.get()) {
+                        purgeActive.set(false);
+                    }
+                    return res;
+                }
+
+                @Override
+                public long findFirst(LPSZ path) {
+                    final long ptr = super.findFirst(path);
+                    if (pausePhase == 0
+                            && ptr > 0
+                            && Thread.currentThread() == purgeThreadRef.get()
+                            && armHook.compareAndSet(true, false)) {
+                        purgeActive.set(true);
+                        purgeEntered.countDown();
+                        try {
+                            awaitDropWaiting(dropLockedPools, dropReachedUnlink);
+                        } catch (Throwable th) {
+                            purgeActive.set(false);
+                            super.findClose(ptr);
+                            throw th;
+                        }
+                    }
+                    return ptr;
+                }
+
+                @Override
+                public long openRO(LPSZ name) {
+                    final long fd = super.openRO(name);
+                    if (pausePhase == 1
+                            && fd > -1
+                            && Thread.currentThread() == purgeThreadRef.get()
+                            && Utf8s.endsWithAscii(name, TXN_FILE_NAME)
+                            && armHook.compareAndSet(true, false)) {
+                        trackedTxnFd.set(fd);
+                        purgeActive.set(true);
+                        purgeEntered.countDown();
+                        try {
+                            awaitDropWaiting(dropLockedPools, dropReachedUnlink);
+                        } catch (Throwable th) {
+                            trackedTxnFd.set(-1);
+                            purgeActive.set(false);
+                            super.close(fd);
+                            throw th;
+                        }
+                    }
+                    return fd;
+                }
+
+                @Override
+                public boolean unlinkOrRemove(Path path, Log LOG) {
+                    final String dir = tableDirName.get();
+                    if (Thread.currentThread() != purgeThreadRef.get() && !dir.isEmpty() && Utf8s.endsWithAscii(path, dir)) {
+                        dropReachedUnlink.countDown();
+                        if (purgeActive.get()) {
+                            windowsAccessDenied.set(true);
+                            return false;
+                        }
+                        return super.unlinkOrRemove(path, LOG);
+                    }
+                    if (pausePhase == 2
+                            && Thread.currentThread() == purgeThreadRef.get()
+                            && Utf8s.endsWithAscii(path, "1970-01-10")
+                            && armHook.compareAndSet(true, false)) {
+                        purgeActive.set(true);
+                        purgeEntered.countDown();
+                        awaitDropWaiting(dropLockedPools, dropReachedUnlink);
+                        try {
+                            return super.unlinkOrRemove(path, LOG);
+                        } finally {
+                            purgeActive.set(false);
+                        }
+                    }
+                    return super.unlinkOrRemove(path, LOG);
+                }
+            };
+
+            assertMemoryLeak(testFf, () -> {
+                execute("CREATE TABLE tbl AS (SELECT x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+                final TableToken token = engine.verifyTableName("tbl");
+                tableDirName.set(token.getDirName());
+
+                try (TableReader rdr = getReader("tbl")) {
+                    rdr.openPartition(0);
+                    execute("INSERT INTO tbl SELECT 4, '1970-01-10T07'");
+                }
+                engine.releaseInactive();
+
+                engine.setPoolListener((factoryType, thread, name, event, segment, position) -> {
+                    if (factoryType == PoolListener.SRC_TABLE_METADATA && event == PoolListener.EV_LOCK_SUCCESS && token.equals(name)) {
+                        dropLockedPools.countDown();
+                    }
+                });
+
+                final AtomicReference<Throwable> purgeError = new AtomicReference<>();
+                final Thread purgeThread = new Thread(() -> {
+                    try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine)) {
+                        purge.drain(0);
+                    } catch (Throwable th) {
+                        purgeError.set(th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                }, "purge-phase-" + pausePhase);
+                purgeThreadRef.set(purgeThread);
+
+                final AtomicReference<Throwable> dropError = new AtomicReference<>();
+                final Thread dropThread = new Thread(() -> {
+                    try {
+                        execute("DROP TABLE tbl");
+                    } catch (Throwable th) {
+                        dropError.set(th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                }, "drop-phase-" + pausePhase);
+
+                boolean isPurgeStarted = false;
+                boolean isDropStarted = false;
+                try {
+                    armHook.set(true);
+                    purgeThread.start();
+                    isPurgeStarted = true;
+                    Assert.assertTrue("phase=" + pausePhase + " purge did not enter hook", purgeEntered.await(10, TimeUnit.SECONDS));
+
+                    dropThread.start();
+                    isDropStarted = true;
+                    purgeThread.join();
+                    dropThread.join();
+                } finally {
+                    dropLockedPools.countDown();
+                    if (isPurgeStarted) {
+                        purgeThread.join();
+                    }
+                    if (isDropStarted) {
+                        dropThread.join();
+                    }
+                    engine.setPoolListener(null);
+                    purgeThreadRef.set(null);
+                }
+
+                if (purgeError.get() != null) {
+                    throw new AssertionError("phase=" + pausePhase + " purge failed", purgeError.get());
+                }
+                if (dropError.get() != null) {
+                    throw new AssertionError("phase=" + pausePhase + " DROP TABLE failed", dropError.get());
+                }
+                Assert.assertNull("table must be dropped for phase=" + pausePhase, engine.getTableTokenIfExists("tbl"));
+                Assert.assertFalse(purgeActive.get());
+                Assert.assertEquals("0 partition purge errors expected", 0, engine.getPartitionOverwriteControl().getErrorCount());
+            });
+        }
     }
 
     @Test
@@ -1379,6 +2125,503 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPurgeAbortsWhenTableChangedBeforeCreateLock() throws Exception {
+        // Case A: non-WAL table dropped right before lockTableCreate.
+        assertMemoryLeak(() -> {
+            final AtomicInteger scans = new AtomicInteger();
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long findFirst(LPSZ path) {
+                    if (Utf8s.containsAscii(path, "tbl~")) {
+                        scans.incrementAndGet();
+                    }
+                    return super.findFirst(path);
+                }
+            };
+            setCurrentMicros(0);
+            execute("CREATE TABLE tbl AS (SELECT x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+            try (TableReader rdr = getReader("tbl")) {
+                rdr.openPartition(0);
+                execute("INSERT INTO tbl SELECT 4, '1970-01-10T07'");
+            }
+            engine.releaseInactive();
+
+            final AtomicBoolean armed = new AtomicBoolean(true);
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine) {
+                @Override
+                protected boolean lockTableCreate(TableToken tableToken) {
+                    if (armed.compareAndSet(true, false)) {
+                        try {
+                            execute("DROP TABLE tbl");
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return super.lockTableCreate(tableToken);
+                }
+            }) {
+                scans.set(0);
+                purge.drain(0);
+                Assert.assertEquals(0, scans.get());
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+            }
+        });
+
+        // Case B: non-WAL table dropped and recreated right before lockTableCreate.
+        assertMemoryLeak(() -> {
+            final AtomicInteger scans = new AtomicInteger();
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long findFirst(LPSZ path) {
+                    if (Utf8s.containsAscii(path, "tbl~")) {
+                        scans.incrementAndGet();
+                    }
+                    return super.findFirst(path);
+                }
+            };
+            setCurrentMicros(0);
+            execute("CREATE TABLE tbl AS (SELECT x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+            try (TableReader rdr = getReader("tbl")) {
+                rdr.openPartition(0);
+                execute("INSERT INTO tbl SELECT 4, '1970-01-10T07'");
+            }
+            engine.releaseInactive();
+
+            final AtomicBoolean armed = new AtomicBoolean(true);
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine) {
+                @Override
+                protected boolean lockTableCreate(TableToken tableToken) {
+                    if (armed.compareAndSet(true, false)) {
+                        try {
+                            execute("DROP TABLE tbl");
+                            execute("CREATE TABLE tbl AS (SELECT 77L AS x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+                            scans.set(0);
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return super.lockTableCreate(tableToken);
+                }
+            }) {
+                scans.set(0);
+                purge.drain(0);
+                Assert.assertEquals(0, scans.get());
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+            }
+            assertQuery("SELECT x FROM tbl").noLeakCheck().expectSize().returns("x\n77\n");
+            engine.releaseInactive();
+            execute("DROP TABLE tbl");
+        });
+
+        // Case C: WAL table dropped right before lockTableCreate.
+        assertMemoryLeak(() -> {
+            final AtomicInteger scans = new AtomicInteger();
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long findFirst(LPSZ path) {
+                    if (Utf8s.containsAscii(path, "wal_drop~")) {
+                        scans.incrementAndGet();
+                    }
+                    return super.findFirst(path);
+                }
+            };
+            setCurrentMicros(0);
+            execute("CREATE TABLE wal_drop (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO wal_drop VALUES (1, '1970-01-10T10')");
+            drainWalQueue();
+            try (TableReader rdr = getReader("wal_drop")) {
+                rdr.openPartition(0);
+                execute("INSERT INTO wal_drop VALUES (2, '1970-01-10T07')");
+                drainWalQueue();
+            }
+            engine.releaseInactive();
+
+            final AtomicBoolean armed = new AtomicBoolean(true);
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine) {
+                @Override
+                protected boolean lockTableCreate(TableToken tableToken) {
+                    if (armed.compareAndSet(true, false)) {
+                        try {
+                            execute("DROP TABLE wal_drop");
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return super.lockTableCreate(tableToken);
+                }
+            }) {
+                scans.set(0);
+                purge.drain(0);
+                Assert.assertEquals(0, scans.get());
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+            }
+            drainWalQueue();
+        });
+
+        // Case D: WAL table renamed right before lockTableCreate -> defers without scanning and purges on retry under new name.
+        assertMemoryLeak(() -> {
+            final AtomicInteger scans = new AtomicInteger();
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long findFirst(LPSZ path) {
+                    if (Utf8s.containsAscii(path, "wal_ren~")) {
+                        scans.incrementAndGet();
+                    }
+                    return super.findFirst(path);
+                }
+            };
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+            setCurrentMicros(0);
+            execute("CREATE TABLE wal_ren (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO wal_ren VALUES (1, '1970-01-10T10'), (2, '1970-01-11T10')");
+            drainWalQueue();
+            TableToken token = engine.verifyTableName("wal_ren");
+            try (TableReader rdr = getReader("wal_ren")) {
+                rdr.openPartition(0);
+                execute("ALTER TABLE wal_ren DROP PARTITION LIST '1970-01-10'");
+                drainWalQueue();
+            }
+            engine.releaseInactive();
+
+            final AtomicBoolean armed = new AtomicBoolean(true);
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine) {
+                @Override
+                protected boolean lockTableCreate(TableToken tableToken) {
+                    if (armed.compareAndSet(true, false)) {
+                        try {
+                            execute("RENAME TABLE wal_ren TO wal_ren2");
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return super.lockTableCreate(tableToken);
+                }
+            }; Path path = new Path()) {
+                path.of(configuration.getDbRoot()).concat(token).concat("1970-01-10").$();
+                Assert.assertTrue("old partition must exist before purge", Files.exists(path.$()));
+
+                scans.set(0);
+                // Drain single task from ring queue (not all, since reader close also queued one).
+                Assert.assertTrue(purge.run());
+                // First pass must defer before discoverPartitions because token changed before lockTableCreate.
+                Assert.assertEquals("deferred WAL-rename pass must not scan table directory", 0, scans.get());
+                Assert.assertTrue("old partition must still exist after deferred pass", Files.exists(path.$()));
+
+                // Discard any duplicate ring-queue notification from reader close so only retryQueue purges it.
+                discardQueuedPurgeTasks();
+
+                currentMicros += 60_000_000L;
+                Assert.assertTrue(purge.run());
+                Assert.assertEquals("retry pass must scan table directory once", 1, scans.get());
+                Assert.assertFalse("retry must purge old partition under renamed token", Files.exists(path.$()));
+
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+            }
+            assertQuery("SELECT x FROM wal_ren2 ORDER BY x").noLeakCheck().expectSize().returns("x\n2\n");
+            execute("DROP TABLE wal_ren2");
+            drainWalQueue();
+        });
+
+        // Case E: WAL table renamed AND dropped right before lockTableCreate -> exits without retry.
+        assertMemoryLeak(() -> {
+            final AtomicInteger scans = new AtomicInteger();
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long findFirst(LPSZ path) {
+                    if (Utf8s.containsAscii(path, "wal_rd~")) {
+                        scans.incrementAndGet();
+                    }
+                    return super.findFirst(path);
+                }
+            };
+            setCurrentMicros(0);
+            execute("CREATE TABLE wal_rd (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO wal_rd VALUES (1, '1970-01-10T10')");
+            drainWalQueue();
+            try (TableReader rdr = getReader("wal_rd")) {
+                rdr.openPartition(0);
+                execute("INSERT INTO wal_rd VALUES (2, '1970-01-10T07')");
+                drainWalQueue();
+            }
+            engine.releaseInactive();
+
+            final AtomicBoolean armed = new AtomicBoolean(true);
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine) {
+                @Override
+                protected boolean lockTableCreate(TableToken tableToken) {
+                    if (armed.compareAndSet(true, false)) {
+                        try {
+                            execute("RENAME TABLE wal_rd TO wal_rd2");
+                            execute("DROP TABLE wal_rd2");
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return super.lockTableCreate(tableToken);
+                }
+            }) {
+                scans.set(0);
+                purge.drain(0);
+                Assert.assertEquals(0, scans.get());
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+            }
+            drainWalQueue();
+        });
+    }
+
+    @Test
+    public void testPurgeDefersWhenDropTableHoldsCreateLock() throws Exception {
+        final AtomicBoolean armDropHook = new AtomicBoolean();
+        final AtomicInteger purgeScans = new AtomicInteger();
+        final AtomicInteger purgeTxnOpens = new AtomicInteger();
+        final AtomicInteger purgePartitionUnlinks = new AtomicInteger();
+        final AtomicReference<Thread> dropThreadRef = new AtomicReference<>();
+        final AtomicReference<String> tableDirName = new AtomicReference<>("");
+        final CountDownLatch dropInUnlink = new CountDownLatch(1);
+        final CountDownLatch allowDropFinish = new CountDownLatch(1);
+
+        final FilesFacade testFf = new TestFilesFacadeImpl() {
+            @Override
+            public long findFirst(LPSZ path) {
+                final String dir = tableDirName.get();
+                if (!dir.isEmpty() && Thread.currentThread() != dropThreadRef.get() && Utf8s.endsWithAscii(path, dir)) {
+                    purgeScans.incrementAndGet();
+                }
+                return super.findFirst(path);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final String dir = tableDirName.get();
+                if (!dir.isEmpty()
+                        && Thread.currentThread() != dropThreadRef.get()
+                        && Utf8s.containsAscii(name, dir)
+                        && Utf8s.endsWithAscii(name, TXN_FILE_NAME)) {
+                    purgeTxnOpens.incrementAndGet();
+                }
+                return super.openRO(name);
+            }
+
+            @Override
+            public boolean unlinkOrRemove(Path path, Log LOG) {
+                final String dir = tableDirName.get();
+                if (Thread.currentThread() == dropThreadRef.get()
+                        && !dir.isEmpty()
+                        && Utf8s.endsWithAscii(path, dir)
+                        && armDropHook.compareAndSet(true, false)) {
+                    dropInUnlink.countDown();
+                    try {
+                        Assert.assertTrue("timed out waiting to finish DROP", allowDropFinish.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                    return super.unlinkOrRemove(path, LOG);
+                }
+                if (Thread.currentThread() != dropThreadRef.get() && Utf8s.endsWithAscii(path, "1970-01-10")) {
+                    purgePartitionUnlinks.incrementAndGet();
+                }
+                return super.unlinkOrRemove(path, LOG);
+            }
+        };
+
+        assertMemoryLeak(testFf, () -> {
+            setCurrentMicros(0);
+            execute("CREATE TABLE tbl AS (SELECT x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+            tableDirName.set(engine.verifyTableName("tbl").getDirName());
+            try (TableReader rdr = getReader("tbl")) {
+                rdr.openPartition(0);
+                execute("INSERT INTO tbl SELECT 4, '1970-01-10T07'");
+            }
+            engine.releaseInactive();
+
+            final AtomicReference<Throwable> dropError = new AtomicReference<>();
+            final Thread dropThread = new Thread(() -> {
+                try {
+                    execute("DROP TABLE tbl");
+                } catch (Throwable th) {
+                    dropError.set(th);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            }, "drop-holds-lock");
+            dropThreadRef.set(dropThread);
+
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine)) {
+                purgeScans.set(0);
+                purgeTxnOpens.set(0);
+                purgePartitionUnlinks.set(0);
+
+                armDropHook.set(true);
+                dropThread.start();
+                Assert.assertTrue("DROP did not enter unlinkOrRemove", dropInUnlink.await(10, TimeUnit.SECONDS));
+
+                // While DROP TABLE holds createTableLock, purge must defer without touching the table dir.
+                purge.drain(0);
+                Assert.assertEquals(0, purgeScans.get());
+                Assert.assertEquals(0, purgeTxnOpens.get());
+                Assert.assertEquals(0, purgePartitionUnlinks.get());
+
+                allowDropFinish.countDown();
+                dropThread.join();
+
+                if (dropError.get() != null) {
+                    throw new AssertionError("DROP TABLE failed", dropError.get());
+                }
+
+                // Deferred retry sees the dropped table and exits cleanly without scanning disk.
+                currentMicros += 60_000_000L;
+                Assert.assertTrue(purge.run());
+                Assert.assertEquals(0, purgeScans.get());
+                Assert.assertEquals(0, purgeTxnOpens.get());
+                Assert.assertEquals(0, purgePartitionUnlinks.get());
+
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+            } finally {
+                allowDropFinish.countDown();
+                dropThread.join();
+                dropThreadRef.set(null);
+            }
+        });
+    }
+
+    @Test
+    public void testPurgeDefersWhenRenameTableHoldsCreateLock() throws Exception {
+        final AtomicBoolean armRenameHook = new AtomicBoolean();
+        final AtomicInteger purgeScans = new AtomicInteger();
+        final AtomicInteger purgeTxnOpens = new AtomicInteger();
+        final AtomicReference<Thread> renameThreadRef = new AtomicReference<>();
+        final AtomicReference<String> tableDirName = new AtomicReference<>("");
+        final CountDownLatch renameInFs = new CountDownLatch(1);
+        final CountDownLatch allowRenameFinish = new CountDownLatch(1);
+
+        final FilesFacade testFf = new TestFilesFacadeImpl() {
+            @Override
+            public long findFirst(LPSZ path) {
+                final String dir = tableDirName.get();
+                if (!dir.isEmpty() && Thread.currentThread() != renameThreadRef.get() && Utf8s.endsWithAscii(path, dir)) {
+                    purgeScans.incrementAndGet();
+                }
+                return super.findFirst(path);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final String dir = tableDirName.get();
+                if (!dir.isEmpty()
+                        && Thread.currentThread() != renameThreadRef.get()
+                        && Utf8s.containsAscii(name, dir)
+                        && Utf8s.endsWithAscii(name, TXN_FILE_NAME)) {
+                    purgeTxnOpens.incrementAndGet();
+                }
+                return super.openRO(name);
+            }
+
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                final String dir = tableDirName.get();
+                if (Thread.currentThread() == renameThreadRef.get()
+                        && !dir.isEmpty()
+                        && Utf8s.endsWithAscii(from, dir)
+                        && armRenameHook.compareAndSet(true, false)) {
+                    renameInFs.countDown();
+                    try {
+                        Assert.assertTrue("timed out waiting to finish RENAME", allowRenameFinish.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+                return super.rename(from, to);
+            }
+        };
+
+        assertMemoryLeak(testFf, () -> {
+            setCurrentMicros(0);
+            execute("CREATE TABLE tbl AS (SELECT x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+            final TableToken oldToken = engine.verifyTableName("tbl");
+            tableDirName.set(oldToken.getDirName());
+            try (TableReader rdr = getReader("tbl")) {
+                rdr.openPartition(0);
+                execute("INSERT INTO tbl SELECT 4, '1970-01-10T07'");
+            }
+            engine.releaseInactive();
+
+            final AtomicBoolean observedOldTokenAtUnlock = new AtomicBoolean();
+            final AtomicBoolean observedOldDirAtUnlock = new AtomicBoolean();
+            final AtomicBoolean sawReaderUnlock = new AtomicBoolean();
+            engine.setPoolListener((factoryType, thread, name, event, segment, position) -> {
+                if (factoryType == PoolListener.SRC_READER && event == PoolListener.EV_UNLOCKED && oldToken.equals(name)) {
+                    sawReaderUnlock.set(true);
+                    observedOldTokenAtUnlock.set(engine.getTableTokenIfExists("tbl") != null);
+                    observedOldDirAtUnlock.set(engine.getUpdatedTableToken(oldToken) != null);
+                }
+            });
+
+            final AtomicReference<Throwable> renameError = new AtomicReference<>();
+            final Thread renameThread = new Thread(() -> {
+                try {
+                    execute("RENAME TABLE tbl TO tbl_renamed");
+                } catch (Throwable th) {
+                    renameError.set(th);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            }, "rename-holds-lock");
+            renameThreadRef.set(renameThread);
+
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine)) {
+                purgeScans.set(0);
+                purgeTxnOpens.set(0);
+
+                armRenameHook.set(true);
+                renameThread.start();
+                Assert.assertTrue("RENAME did not enter ff.rename", renameInFs.await(10, TimeUnit.SECONDS));
+
+                // While RENAME TABLE holds createTableLock, purge must defer without touching the old dir.
+                purge.drain(0);
+                Assert.assertEquals(0, purgeScans.get());
+                Assert.assertEquals(0, purgeTxnOpens.get());
+
+                allowRenameFinish.countDown();
+                renameThread.join();
+
+                if (renameError.get() != null) {
+                    throw new AssertionError("RENAME TABLE failed", renameError.get());
+                }
+                Assert.assertTrue("expected readerPool unlock event for oldToken", sawReaderUnlock.get());
+                Assert.assertFalse("fromTableToken must already be dropped from registry before pools unlock", observedOldTokenAtUnlock.get());
+                Assert.assertFalse("fromTableToken dirName must already be dropped before pools unlock", observedOldDirAtUnlock.get());
+
+                // Deferred retry sees old token gone and exits cleanly without scanning the old dir.
+                currentMicros += 60_000_000L;
+                Assert.assertTrue(purge.run());
+                Assert.assertEquals(0, purgeScans.get());
+                Assert.assertEquals(0, purgeTxnOpens.get());
+
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+            } finally {
+                allowRenameFinish.countDown();
+                renameThread.join();
+                engine.setPoolListener(null);
+                renameThreadRef.set(null);
+            }
+
+            assertQuery("SELECT x FROM tbl_renamed ORDER BY x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("x\n1\n4\n");
+        });
+    }
+
+    @Test
     public void testPurgeRetriesUntilSuccess() throws Exception {
         assertMemoryLeak(() -> {
             AtomicInteger deleteAttempts = new AtomicInteger();
@@ -1809,6 +3052,412 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRenameAndDropHoldCreateLockUntilPoolsUnlocked() throws Exception {
+        for (boolean isRename : new boolean[]{true, false}) {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE a (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO a VALUES (1, '1970-01-10T10')");
+                execute("CREATE TABLE c (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO c VALUES (2, '1970-01-10T10')");
+                engine.releaseInactive();
+
+                final TableToken tokenA = engine.verifyTableName("a");
+                final CountDownLatch pausedMidUnlock = new CountDownLatch(1);
+                final CountDownLatch allowUnlockFinish = new CountDownLatch(1);
+                final CountDownLatch swapFinished = new CountDownLatch(1);
+                final AtomicBoolean armed = new AtomicBoolean(true);
+
+                // Pause Session 1 inside unlockTableUnsafe(a), right after readerPool.unlock while
+                // writerPool and tableMetadataPool are still locked. Because createTableLock("a") is
+                // released AFTER unlockTableUnsafe(a), concurrent RENAME TABLE c TO a must wait until
+                // all 4 pools of "a" are unlocked.
+                engine.setPoolListener((factoryType, thread, name, event, segment, position) -> {
+                    if (factoryType == PoolListener.SRC_READER
+                            && event == PoolListener.EV_UNLOCKED
+                            && tokenA.equals(name)
+                            && armed.compareAndSet(true, false)) {
+                        pausedMidUnlock.countDown();
+                        try {
+                            Assert.assertTrue("timed out waiting to finish unlock", allowUnlockFinish.await(10, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                    }
+                });
+
+                final AtomicReference<Throwable> t1Error = new AtomicReference<>();
+                final Thread t1 = new Thread(() -> {
+                    try (SqlExecutionContextImpl t1Ctx = new SqlExecutionContextImpl(engine, 1)) {
+                        t1Ctx.with(AllowAllSecurityContext.INSTANCE);
+                        engine.execute(isRename ? "RENAME TABLE a TO b" : "DROP TABLE a", t1Ctx);
+                    } catch (Throwable th) {
+                        t1Error.set(th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                }, "ddl-mid-unlock");
+
+                final AtomicReference<Throwable> t2Error = new AtomicReference<>();
+                final Thread t2 = new Thread(() -> {
+                    try (SqlExecutionContextImpl t2Ctx = new SqlExecutionContextImpl(engine, 1)) {
+                        t2Ctx.with(AllowAllSecurityContext.INSTANCE);
+                        engine.execute("RENAME TABLE c TO a", t2Ctx);
+                        swapFinished.countDown();
+                        // Immediately after RENAME TABLE c TO a succeeds, reader and writer on "a" must succeed.
+                        try (TableReader rdr = engine.getReader("a")) {
+                            Assert.assertEquals(1, rdr.size());
+                        }
+                        engine.execute("INSERT INTO a VALUES (99, '1970-01-10T11')", t2Ctx);
+                    } catch (Throwable th) {
+                        t2Error.set(th);
+                        swapFinished.countDown();
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                }, "concurrent-rename-into-a");
+
+                boolean isT1Started = false;
+                boolean isT2Started = false;
+                try {
+                    t1.start();
+                    isT1Started = true;
+                    Assert.assertTrue("DDL did not pause inside unlockTableUnsafe", pausedMidUnlock.await(10, TimeUnit.SECONDS));
+
+                    t2.start();
+                    isT2Started = true;
+                    // Wait until RENAME TABLE c TO a has reserved "a" in tableNameRegistry and is spinning on createTableLock.
+                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    while (!isTableNameLocked("a") && System.nanoTime() < deadline) {
+                        Os.pause();
+                    }
+                    Assert.assertTrue("RENAME TABLE c TO a did not reserve name 'a'", isTableNameLocked("a"));
+                    Assert.assertFalse(
+                            "RENAME TABLE c TO a must not finish while pools of old 'a' are still locked",
+                            swapFinished.await(50, TimeUnit.MILLISECONDS)
+                    );
+
+                    allowUnlockFinish.countDown();
+                    t1.join();
+                    t2.join();
+                } finally {
+                    allowUnlockFinish.countDown();
+                    if (isT1Started) {
+                        t1.join();
+                    }
+                    if (isT2Started) {
+                        t2.join();
+                    }
+                    engine.setPoolListener(null);
+                }
+
+                if (t1Error.get() != null) {
+                    throw new AssertionError("t1 failed (isRename=" + isRename + ")", t1Error.get());
+                }
+                if (t2Error.get() != null) {
+                    throw new AssertionError("t2 failed (isRename=" + isRename + ")", t2Error.get());
+                }
+                sqlExecutionContext.getSimpleCircuitBreaker().statefulThrowExceptionIfTripped();
+                assertQuery("SELECT x FROM a ORDER BY x")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("x\n2\n99\n");
+                engine.releaseInactive();
+                execute("DROP TABLE a");
+                if (isRename) {
+                    assertQuery("SELECT x FROM b").noLeakCheck().expectSize().returns("x\n1\n");
+                    engine.releaseInactive();
+                    execute("DROP TABLE b");
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testRenameTableStaleTokenUnderLockAllDoesNotHijackRecreatedTable() throws Exception {
+        for (boolean isRecreated : new boolean[]{true, false}) {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE t (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO t VALUES (1, '1970-01-10T10')");
+                engine.releaseInactive();
+
+                final TableToken oldToken = engine.verifyTableName("t");
+                final AtomicBoolean armed = new AtomicBoolean(true);
+                final AtomicReference<TableToken> newTokenRef = new AtomicReference<>();
+
+                // SecurityContext.authorizeTableRename runs inside CairoEngine.rename right between
+                // verifyTableName("t") and first-attempt lockAllAfterViewCompiles (waitedReason == null).
+                final AllowAllSecurityContext racingSecurityContext = new AllowAllSecurityContext() {
+                    @Override
+                    public void authorizeTableRename(TableToken tableToken) {
+                        if (oldToken.equals(tableToken) && armed.compareAndSet(true, false)) {
+                            final AtomicReference<Throwable> racerErr = new AtomicReference<>();
+                            final Thread racer = new Thread(() -> {
+                                try {
+                                    execute("DROP TABLE t");
+                                    if (isRecreated) {
+                                        execute("CREATE TABLE t (y LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+                                        execute("INSERT INTO t VALUES (999, '1970-01-10T10')");
+                                        engine.releaseInactive();
+                                        newTokenRef.set(engine.verifyTableName("t"));
+                                    }
+                                } catch (Throwable th) {
+                                    racerErr.set(th);
+                                } finally {
+                                    Path.clearThreadLocals();
+                                }
+                            }, "racer-rename-stale");
+                            racer.start();
+                            try {
+                                racer.join();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(e);
+                            }
+                            if (racerErr.get() != null) {
+                                throw new AssertionError("racer failed", racerErr.get());
+                            }
+                        }
+                    }
+                };
+
+                try (Path fromPath = new Path(); Path toPath = new Path(); MemoryMARW mem = Vm.getCMARWInstance()) {
+                    engine.rename(racingSecurityContext, fromPath, mem, "t", toPath, "u");
+                    Assert.fail("expected stale-token RENAME to fail (isRecreated=" + isRecreated + ")");
+                } catch (TableReferenceOutOfDateException e) {
+                    Assert.assertTrue("expected TableReferenceOutOfDateException only when recreated", isRecreated);
+                } catch (CairoException e) {
+                    Assert.assertFalse("expected tableDoesNotExist only when not recreated", isRecreated);
+                    TestUtils.assertContains(e.getFlyweightMessage(), "table does not exist");
+                }
+
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+                Assert.assertEquals(0, engine.getBusyWriterCount());
+                Assert.assertNull("u must not be created", engine.getTableTokenIfExists("u"));
+                if (isRecreated) {
+                    final TableToken newToken = newTokenRef.get();
+                    Assert.assertNotNull(newToken);
+                    Assert.assertEquals(oldToken.getDirName(), newToken.getDirName());
+                    Assert.assertNotEquals(oldToken.getTableId(), newToken.getTableId());
+                    Assert.assertEquals(newToken, engine.verifyTableName("t"));
+                    Assert.assertTrue("createTableLock must not be leaked", engine.lockTableCreate(newToken));
+                    engine.unlockTableCreate(newToken);
+                    assertQuery("SELECT y FROM t")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("y\n999\n");
+                    engine.releaseInactive();
+                    execute("DROP TABLE t");
+                } else {
+                    Assert.assertNull(engine.getTableTokenIfExists("t"));
+                    Assert.assertTrue("createTableLock must not be leaked", engine.lockTableCreate(oldToken));
+                    engine.unlockTableCreate(oldToken);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testRenameTableWaitsForInFlightPurge() throws Exception {
+        for (int phase = 0; phase < 3; phase++) {
+            final int pausePhase = phase;
+            final AtomicBoolean armHook = new AtomicBoolean();
+            final AtomicBoolean purgeActive = new AtomicBoolean();
+            final AtomicBoolean windowsAccessDenied = new AtomicBoolean();
+            final AtomicReference<Thread> purgeThreadRef = new AtomicReference<>();
+            final AtomicReference<String> tableDirName = new AtomicReference<>("");
+            final CountDownLatch purgeEntered = new CountDownLatch(1);
+            final CountDownLatch renameLockedPools = new CountDownLatch(1);
+            final CountDownLatch renameReachedFs = new CountDownLatch(1);
+            final AtomicLong trackedTxnFd = new AtomicLong(-1);
+
+            final FilesFacade testFf = new TestFilesFacadeImpl() {
+                @Override
+                public boolean close(long fd) {
+                    final boolean res = super.close(fd);
+                    if (pausePhase == 1 && fd == trackedTxnFd.get()) {
+                        trackedTxnFd.set(-1);
+                        purgeActive.set(false);
+                    }
+                    return res;
+                }
+
+                @Override
+                public int errno() {
+                    if (windowsAccessDenied.compareAndSet(true, false)) {
+                        return 5;
+                    }
+                    return super.errno();
+                }
+
+                @Override
+                public long findClose(long findPtr) {
+                    final long res = super.findClose(findPtr);
+                    if (pausePhase == 0 && Thread.currentThread() == purgeThreadRef.get()) {
+                        purgeActive.set(false);
+                    }
+                    return res;
+                }
+
+                @Override
+                public long findFirst(LPSZ path) {
+                    final long ptr = super.findFirst(path);
+                    if (pausePhase == 0
+                            && ptr > 0
+                            && Thread.currentThread() == purgeThreadRef.get()
+                            && armHook.compareAndSet(true, false)) {
+                        purgeActive.set(true);
+                        purgeEntered.countDown();
+                        try {
+                            awaitDropWaiting(renameLockedPools, renameReachedFs);
+                        } catch (Throwable th) {
+                            purgeActive.set(false);
+                            super.findClose(ptr);
+                            throw th;
+                        }
+                    }
+                    return ptr;
+                }
+
+                @Override
+                public long openRO(LPSZ name) {
+                    final long fd = super.openRO(name);
+                    if (pausePhase == 1
+                            && fd > -1
+                            && Thread.currentThread() == purgeThreadRef.get()
+                            && Utf8s.endsWithAscii(name, TXN_FILE_NAME)
+                            && armHook.compareAndSet(true, false)) {
+                        trackedTxnFd.set(fd);
+                        purgeActive.set(true);
+                        purgeEntered.countDown();
+                        try {
+                            awaitDropWaiting(renameLockedPools, renameReachedFs);
+                        } catch (Throwable th) {
+                            trackedTxnFd.set(-1);
+                            purgeActive.set(false);
+                            super.close(fd);
+                            throw th;
+                        }
+                    }
+                    return fd;
+                }
+
+                @Override
+                public int rename(LPSZ from, LPSZ to) {
+                    final String dir = tableDirName.get();
+                    if (Thread.currentThread() != purgeThreadRef.get() && !dir.isEmpty() && Utf8s.endsWithAscii(from, dir)) {
+                        renameReachedFs.countDown();
+                        if (purgeActive.get()) {
+                            windowsAccessDenied.set(true);
+                            return Files.FILES_RENAME_ERR_OTHER;
+                        }
+                    }
+                    return super.rename(from, to);
+                }
+
+                @Override
+                public boolean unlinkOrRemove(Path path, Log LOG) {
+                    if (pausePhase == 2
+                            && Thread.currentThread() == purgeThreadRef.get()
+                            && Utf8s.endsWithAscii(path, "1970-01-10")
+                            && armHook.compareAndSet(true, false)) {
+                        purgeActive.set(true);
+                        purgeEntered.countDown();
+                        awaitDropWaiting(renameLockedPools, renameReachedFs);
+                        try {
+                            return super.unlinkOrRemove(path, LOG);
+                        } finally {
+                            purgeActive.set(false);
+                        }
+                    }
+                    return super.unlinkOrRemove(path, LOG);
+                }
+            };
+
+            assertMemoryLeak(testFf, () -> {
+                execute("CREATE TABLE tbl AS (SELECT x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+                final TableToken token = engine.verifyTableName("tbl");
+                tableDirName.set(token.getDirName());
+
+                try (TableReader rdr = getReader("tbl")) {
+                    rdr.openPartition(0);
+                    execute("INSERT INTO tbl SELECT 4, '1970-01-10T07'");
+                }
+                engine.releaseInactive();
+
+                engine.setPoolListener((factoryType, thread, name, event, segment, position) -> {
+                    if (factoryType == PoolListener.SRC_TABLE_METADATA && event == PoolListener.EV_LOCK_SUCCESS && token.equals(name)) {
+                        renameLockedPools.countDown();
+                    }
+                });
+
+                final AtomicReference<Throwable> purgeError = new AtomicReference<>();
+                final Thread purgeThread = new Thread(() -> {
+                    try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine)) {
+                        purge.drain(0);
+                    } catch (Throwable th) {
+                        purgeError.set(th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                }, "purge-rename-phase-" + pausePhase);
+                purgeThreadRef.set(purgeThread);
+
+                final AtomicReference<Throwable> renameError = new AtomicReference<>();
+                final Thread renameThread = new Thread(() -> {
+                    try {
+                        execute("RENAME TABLE tbl TO tbl_renamed");
+                    } catch (Throwable th) {
+                        renameError.set(th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                }, "rename-phase-" + pausePhase);
+
+                boolean isPurgeStarted = false;
+                boolean isRenameStarted = false;
+                try {
+                    armHook.set(true);
+                    purgeThread.start();
+                    isPurgeStarted = true;
+                    Assert.assertTrue("phase=" + pausePhase + " purge did not enter hook", purgeEntered.await(10, TimeUnit.SECONDS));
+
+                    renameThread.start();
+                    isRenameStarted = true;
+                    purgeThread.join();
+                    renameThread.join();
+                } finally {
+                    renameLockedPools.countDown();
+                    if (isPurgeStarted) {
+                        purgeThread.join();
+                    }
+                    if (isRenameStarted) {
+                        renameThread.join();
+                    }
+                    engine.setPoolListener(null);
+                    purgeThreadRef.set(null);
+                }
+
+                if (purgeError.get() != null) {
+                    throw new AssertionError("phase=" + pausePhase + " purge failed", purgeError.get());
+                }
+                if (renameError.get() != null) {
+                    throw new AssertionError("phase=" + pausePhase + " RENAME TABLE failed", renameError.get());
+                }
+                Assert.assertNull("old table must be gone for phase=" + pausePhase, engine.getTableTokenIfExists("tbl"));
+                assertQuery("SELECT x FROM tbl_renamed ORDER BY x")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("x\n1\n4\n");
+                engine.releaseInactive();
+                execute("DROP TABLE tbl_renamed");
+                Assert.assertFalse(purgeActive.get());
+                Assert.assertEquals("0 partition purge errors expected", 0, engine.getPartitionOverwriteControl().getErrorCount());
+            });
+        }
+    }
+
+    @Test
     public void testRollbackWithActiveReaders() throws Exception {
         FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
@@ -1889,15 +3538,185 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStaleDropAndRenameDoNotBlockConcurrentCreateTable() throws Exception {
+        // Verifies that non-WAL DROP and RENAME call verifyTableToken BEFORE spinning on createTableLock:
+        // when concurrent CREATE TABLE holds lockTableName("t") + createTableLock("t") and enters
+        // lockAllOfNewTable while stale-token DROP/RENAME holds all 4 pools of "t", verifyTableToken
+        // must fail immediately and unlock the pools so CREATE TABLE succeeds without hitting spinLockTimeout.
+        for (boolean isRename : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                final AtomicBoolean armStaleHook = new AtomicBoolean();
+                final AtomicBoolean armCreateLockHook = new AtomicBoolean();
+                final AtomicBoolean armPoolListener = new AtomicBoolean();
+                final AtomicBoolean isCreateStarted = new AtomicBoolean();
+                final AtomicReference<TableToken> oldTokenRef = new AtomicReference<>();
+                final AtomicReference<Thread> createThreadRef = new AtomicReference<>();
+                final AtomicReference<Throwable> createError = new AtomicReference<>();
+                final CountDownLatch createHoldsCreateLock = new CountDownLatch(1);
+                final CountDownLatch allowCreateEnterLockAll = new CountDownLatch(1);
+
+                final AtomicReference<CairoEngine> engineRef = new AtomicReference<>();
+                final Thread createThread = new Thread(() -> {
+                    final CairoEngine ce = engineRef.get();
+                    try (SqlExecutionContextImpl createCtx = new SqlExecutionContextImpl(ce, 1)) {
+                        createCtx.with(AllowAllSecurityContext.INSTANCE);
+                        ce.execute("CREATE TABLE t (y LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY", createCtx);
+                        ce.execute("INSERT INTO t VALUES (999, '1970-01-10T10')", createCtx);
+                    } catch (Throwable th) {
+                        createError.set(th);
+                        createHoldsCreateLock.countDown();
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                }, "concurrent-create-t");
+                createThreadRef.set(createThread);
+
+                try (CairoEngine customEngine = new CairoEngine(configuration) {
+                    @Override
+                    public boolean lockTableCreate(TableToken tableToken) {
+                        final boolean locked = super.lockTableCreate(tableToken);
+                        if (locked
+                                && Thread.currentThread() == createThreadRef.get()
+                                && Chars.equalsIgnoreCase(tableToken.getTableName(), "t")
+                                && armCreateLockHook.compareAndSet(true, false)) {
+                            createHoldsCreateLock.countDown();
+                            try {
+                                Assert.assertTrue(
+                                        "timed out waiting for stale DDL to lock pools",
+                                        allowCreateEnterLockAll.await(10, TimeUnit.SECONDS)
+                                );
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(e);
+                            }
+                        }
+                        return locked;
+                    }
+
+                    @Override
+                    public void verifyTableToken(TableToken tableToken) {
+                        super.verifyTableToken(tableToken);
+                        if (!isRename
+                                && tableToken.equals(oldTokenRef.get())
+                                && armStaleHook.compareAndSet(true, false)) {
+                            try (Path p = new Path()) {
+                                dropTableOrViewOrMatView(p, tableToken);
+                            }
+                            armCreateLockHook.set(true);
+                            createThread.start();
+                            isCreateStarted.set(true);
+                            try {
+                                Assert.assertTrue(
+                                        "CREATE TABLE did not acquire createTableLock",
+                                        createHoldsCreateLock.await(10, TimeUnit.SECONDS)
+                                );
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(e);
+                            }
+                            armPoolListener.set(true);
+                        }
+                    }
+                }) {
+                    engineRef.set(customEngine);
+                    try (SqlExecutionContextImpl setupCtx = new SqlExecutionContextImpl(customEngine, 1)) {
+                        setupCtx.with(AllowAllSecurityContext.INSTANCE);
+                        customEngine.execute("CREATE TABLE t (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY", setupCtx);
+                        customEngine.execute("INSERT INTO t VALUES (1, '1970-01-10T10')", setupCtx);
+                        customEngine.releaseInactive();
+
+                        final TableToken oldToken = customEngine.verifyTableName("t");
+                        oldTokenRef.set(oldToken);
+
+                        customEngine.setPoolListener((factoryType, thread, name, event, segment, position) -> {
+                            if (factoryType == PoolListener.SRC_READER
+                                    && event == PoolListener.EV_LOCK_SUCCESS
+                                    && oldToken.equals(name)
+                                    && armPoolListener.compareAndSet(true, false)) {
+                                // Stale DROP/RENAME now holds all 4 pools of "t"; release CREATE TABLE into lockAllOfNewTable.
+                                allowCreateEnterLockAll.countDown();
+                            }
+                        });
+
+                        try {
+                            armStaleHook.set(true);
+                            if (isRename) {
+                                final AllowAllSecurityContext racingSecCtx = new AllowAllSecurityContext() {
+                                    @Override
+                                    public void authorizeTableRename(TableToken tableToken) {
+                                        if (oldToken.equals(tableToken) && armStaleHook.compareAndSet(true, false)) {
+                                            try (Path p = new Path()) {
+                                                customEngine.dropTableOrViewOrMatView(p, tableToken);
+                                            }
+                                            armCreateLockHook.set(true);
+                                            createThread.start();
+                                            isCreateStarted.set(true);
+                                            try {
+                                                Assert.assertTrue(
+                                                        "CREATE TABLE did not acquire createTableLock",
+                                                        createHoldsCreateLock.await(10, TimeUnit.SECONDS)
+                                                );
+                                            } catch (InterruptedException e) {
+                                                Thread.currentThread().interrupt();
+                                                throw new AssertionError(e);
+                                            }
+                                            armPoolListener.set(true);
+                                        }
+                                    }
+                                };
+                                try (Path fromPath = new Path(); Path toPath = new Path(); MemoryMARW mem = Vm.getCMARWInstance()) {
+                                    customEngine.rename(racingSecCtx, fromPath, mem, "t", toPath, "u");
+                                    Assert.fail("expected stale RENAME to fail with tableDoesNotExist");
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "table does not exist");
+                                }
+                            } else {
+                                try (Path path = new Path()) {
+                                    customEngine.dropTableOrViewOrMatView(path, oldToken);
+                                    Assert.fail("expected stale DROP to fail with tableDoesNotExist");
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "table does not exist");
+                                }
+                            }
+                            Assert.assertTrue("CREATE TABLE thread must have started", isCreateStarted.get());
+                            createThread.join();
+                        } finally {
+                            allowCreateEnterLockAll.countDown();
+                            if (isCreateStarted.get()) {
+                                createThread.join();
+                            }
+                            customEngine.setPoolListener(null);
+                        }
+
+                        if (createError.get() != null) {
+                            throw new AssertionError("CREATE TABLE failed (isRename=" + isRename + ")", createError.get());
+                        }
+                        assertQuery("SELECT y FROM t")
+                                .withEngine(customEngine)
+                                .withContext(setupCtx)
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("y\n999\n");
+                        customEngine.releaseInactive();
+                        customEngine.execute("DROP TABLE t", setupCtx);
+                    }
+                }
+            });
+        }
+    }
+
+    @Test
     public void testTableRecreatedInBeforePartitionDirDelete() throws Exception {
-        //Windows sometimes fails to drop the table on CI, and it's not easily reproducible locally
-        Assume.assumeFalse(Os.isWindows());
         AtomicBoolean dropTable = new AtomicBoolean();
+        AtomicBoolean recreateStarted = new AtomicBoolean();
+        AtomicReference<Throwable> recreateError = new AtomicReference<>();
         Thread recreateTable = new Thread(() -> {
-            try {
-                execute("drop table tbl");
-                execute("create table tbl as (select x, cast('1970-01-10T10' as " + timestampType.getTypeName() + ") ts from long_sequence(1)) timestamp(ts) partition by DAY");
+            try (SqlExecutionContextImpl recreateCtx = new SqlExecutionContextImpl(engine, 1)) {
+                recreateCtx.with(AllowAllSecurityContext.INSTANCE);
+                engine.execute("drop table tbl", recreateCtx);
+                engine.execute("create table tbl as (select x, cast('1970-01-10T10' as " + timestampType.getTypeName() + ") ts from long_sequence(1)) timestamp(ts) partition by DAY", recreateCtx);
             } catch (Throwable e) {
+                recreateError.set(e);
                 LOG.info().$("Failed to recreate table: ").$(e).$();
             } finally {
                 Path.clearThreadLocals();
@@ -1909,6 +3728,7 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
             public boolean unlinkOrRemove(Path path, Log LOG) {
                 if (dropTable.get() && Utf8s.endsWithAscii(path, "1970-01-10")) {
                     dropTable.set(false);
+                    recreateStarted.set(true);
                     recreateTable.start();
                     Os.sleep(50);
                 }
@@ -1928,9 +3748,18 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                 execute("insert into tbl select 4, '1970-01-10T07'");
             }
 
-            dropTable.set(true);
-            purgeJob.drain(0);
-            recreateTable.join();
+            try {
+                dropTable.set(true);
+                purgeJob.drain(0);
+            } finally {
+                if (recreateStarted.get()) {
+                    recreateTable.join();
+                }
+            }
+            Assert.assertTrue("recreate hook did not fire", recreateStarted.get());
+            if (recreateError.get() != null) {
+                throw new AssertionError("recreate thread failed", recreateError.get());
+            }
 
             try (TableReader rdr = getReader("tbl")) {
                 rdr.openPartition(0);
@@ -1941,15 +3770,17 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
 
     @Test
     public void testTableRecreatedViaRenameInBeforePartitionDirDelete() throws Exception {
-        // Windows sometimes fails to drop the table on CI, and it's not easily reproducible locally
-        Assume.assumeFalse(Os.isWindows());
         AtomicBoolean dropTable = new AtomicBoolean();
+        AtomicBoolean recreateStarted = new AtomicBoolean();
+        AtomicReference<Throwable> recreateError = new AtomicReference<>();
         Thread recreateTable = new Thread(() -> {
-            try {
-                execute("drop table tbl");
-                execute("create table tbl1 as (select x, cast('1970-01-10T10' as " + timestampType.getTypeName() + ") ts from long_sequence(1)) timestamp(ts) partition by DAY");
-                execute("rename table tbl1 to tbl");
+            try (SqlExecutionContextImpl recreateCtx = new SqlExecutionContextImpl(engine, 1)) {
+                recreateCtx.with(AllowAllSecurityContext.INSTANCE);
+                engine.execute("drop table tbl", recreateCtx);
+                engine.execute("create table tbl1 as (select x, cast('1970-01-10T10' as " + timestampType.getTypeName() + ") ts from long_sequence(1)) timestamp(ts) partition by DAY", recreateCtx);
+                engine.execute("rename table tbl1 to tbl", recreateCtx);
             } catch (Throwable e) {
+                recreateError.set(e);
                 LOG.info().$("Failed to recreate table: ").$(e).$();
             } finally {
                 Path.clearThreadLocals();
@@ -1960,6 +3791,8 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
             @Override
             public boolean unlinkOrRemove(Path path, Log LOG) {
                 if (dropTable.get() && Utf8s.endsWithAscii(path, "1970-01-10")) {
+                    dropTable.set(false);
+                    recreateStarted.set(true);
                     recreateTable.start();
                     Os.sleep(50);
                 }
@@ -1979,10 +3812,19 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                 execute("insert into tbl select 4, '1970-01-10T07'");
             }
 
-            dropTable.set(true);
-            purgeJob.drain(0);
-            dropTable.set(false);
-            recreateTable.join();
+            try {
+                dropTable.set(true);
+                purgeJob.drain(0);
+            } finally {
+                dropTable.set(false);
+                if (recreateStarted.get()) {
+                    recreateTable.join();
+                }
+            }
+            Assert.assertTrue("recreate hook did not fire", recreateStarted.get());
+            if (recreateError.get() != null) {
+                throw new AssertionError("recreate thread failed", recreateError.get());
+            }
 
             try (TableReader rdr = getReader("tbl")) {
                 rdr.openPartition(0);
@@ -2090,6 +3932,120 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWalTableRenamedOrDroppedMidPurgeAbortsPartitionDelete() throws Exception {
+        // Case A: WAL table renamed mid-scan before purgePartition -> aborts and retries under new name.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+            final AtomicBoolean armed = new AtomicBoolean();
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long findFirst(LPSZ path) {
+                    final long ptr = super.findFirst(path);
+                    if (ptr > 0 && Utf8s.containsAscii(path, "wal_mid_ren~") && armed.compareAndSet(true, false)) {
+                        try {
+                            execute("RENAME TABLE wal_mid_ren TO wal_mid_ren2");
+                        } catch (Throwable th) {
+                            super.findClose(ptr);
+                            throw new AssertionError(th);
+                        }
+                    }
+                    return ptr;
+                }
+            };
+            setCurrentMicros(0);
+            execute("CREATE TABLE wal_mid_ren (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO wal_mid_ren VALUES (1, '1970-01-10T10'), (2, '1970-01-11T10')");
+            drainWalQueue();
+            TableToken token = engine.verifyTableName("wal_mid_ren");
+            try (TableReader rdr = getReader("wal_mid_ren")) {
+                rdr.openPartition(0);
+                execute("ALTER TABLE wal_mid_ren DROP PARTITION LIST '1970-01-10'");
+                drainWalQueue();
+            }
+            engine.releaseInactive();
+
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine); Path path = new Path()) {
+                path.of(configuration.getDbRoot()).concat(token).concat("1970-01-10").$();
+                Assert.assertTrue(Files.exists(path.$()));
+
+                armed.set(true);
+                Assert.assertTrue(purge.run());
+                Assert.assertTrue("aborted pass must leave partition for retry", Files.exists(path.$()));
+
+                // Discard duplicate ring-queue notification from reader close so only retryQueue purges it.
+                discardQueuedPurgeTasks();
+
+                currentMicros += 60_000_000L;
+                Assert.assertTrue(purge.run());
+                Assert.assertFalse("retry must purge partition under new token", Files.exists(path.$()));
+
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+            }
+            assertQuery("SELECT x FROM wal_mid_ren2 ORDER BY x").noLeakCheck().expectSize().returns("x\n2\n");
+            execute("DROP TABLE wal_mid_ren2");
+            drainWalQueue();
+        });
+
+        // Case B: WAL table dropped mid-scan before purgePartition -> aborts without deleting, retry clears.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+            final AtomicBoolean armed = new AtomicBoolean();
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long findFirst(LPSZ path) {
+                    final long ptr = super.findFirst(path);
+                    if (ptr > 0 && Utf8s.containsAscii(path, "wal_mid_drop~") && armed.compareAndSet(true, false)) {
+                        try {
+                            execute("DROP TABLE wal_mid_drop");
+                        } catch (Throwable th) {
+                            super.findClose(ptr);
+                            throw new AssertionError(th);
+                        }
+                    }
+                    return ptr;
+                }
+            };
+            setCurrentMicros(0);
+            execute("CREATE TABLE wal_mid_drop (x LONG, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO wal_mid_drop VALUES (1, '1970-01-10T10'), (2, '1970-01-11T10')");
+            drainWalQueue();
+            TableToken token = engine.verifyTableName("wal_mid_drop");
+            try (TableReader rdr = getReader("wal_mid_drop")) {
+                rdr.openPartition(0);
+                execute("ALTER TABLE wal_mid_drop DROP PARTITION LIST '1970-01-10'");
+                drainWalQueue();
+            }
+            engine.releaseInactive();
+
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine); Path path = new Path()) {
+                path.of(configuration.getDbRoot()).concat(token).concat("1970-01-10").$();
+                Assert.assertTrue(Files.exists(path.$()));
+
+                armed.set(true);
+                purge.drain(0);
+                Assert.assertTrue("aborted pass must not delete partition of dropped WAL table", Files.exists(path.$()));
+
+                currentMicros += 60_000_000L;
+                Assert.assertTrue(purge.run());
+                currentMicros += 60_000_000L;
+                Assert.assertFalse(purge.run());
+            }
+            drainWalQueue();
+        });
+    }
+
+    private static void awaitDropWaiting(CountDownLatch ddlLockedPools, CountDownLatch ddlReachedFs) {
+        try {
+            Assert.assertTrue("DDL did not acquire table pools", ddlLockedPools.await(10, TimeUnit.SECONDS));
+            Assert.assertFalse("DDL entered filesystem operation while purge was still active", ddlReachedFs.await(50, TimeUnit.MILLISECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
     private static void checkOnDisk(StringSink failures, String context, TableToken tt, ObjList<String> dirs, boolean expected) {
         for (int i = 0, n = dirs.size(); i < n; i++) {
             if (java.nio.file.Files.exists(java.nio.file.Path.of(configuration.getDbRoot(), tt.getDirName(), dirs.getQuick(i))) != expected) {
@@ -2133,6 +4089,19 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
         execute("INSERT INTO " + table + " VALUES ('2024-01-03T01:00:00.000000Z', 3)");
         drainWalQueue();
         return engine.verifyTableName(table);
+    }
+
+    private void discardQueuedPurgeTasks() {
+        final MCSequence subSeq = engine.getMessageBus().getO3PurgeDiscoverySubSeq();
+        long cursor;
+        while ((cursor = subSeq.next()) > -1) {
+            subSeq.done(cursor);
+        }
+    }
+
+    private boolean isTableNameLocked(CharSequence tableName) {
+        final TableToken token = engine.getTableNameRegistry().getTableToken(tableName);
+        return token != null && TableNameRegistry.isLocked(token);
     }
 
     private void runPartitionPurgeJobs() {

@@ -143,11 +143,8 @@ class AsyncMultiHorizonJoinRecordCursor implements RecordCursor {
                 // freeObjListBestEffort nulls the freed slots, so a reopen-breach re-close finds null instead of a stale freed cursor.
                 cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, slaveFrameCursors);
                 cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, slaveTimeFrameStates);
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, nonGroupByFunctions);
                 isOpen = false;
-                // a failed constructor calls close() before it assigns the functions
-                if (nonGroupByFunctions != null) {
-                    Function.cursorClosed(nonGroupByFunctions);
-                }
             }
             CairoException.rethrowCleanupFailure(cleanupFailure);
         }

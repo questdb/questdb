@@ -46,6 +46,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
@@ -81,6 +82,11 @@ public class WalTransactionsFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
         return true;
     }
@@ -98,11 +104,11 @@ public class WalTransactionsFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        CharSequence tableName = args.get(0).getStrA(null);
+        final CharSequence tableName = SqlUtil.getTableName(args.getQuick(0), argPositions.getQuick(0));
         final SqlExecutionContext.TableFunctionView view = sqlExecutionContext.getTableFunctionView();
         final TableToken tableToken = getWalTableToken(sqlExecutionContext, tableName, argPositions.get(0), view, true);
         final int timestampType = getTimestampType(sqlExecutionContext.getCairoEngine(), tableToken);
-        final Function result = new CursorFunction(new WalTransactionsCursorFactory(tableToken, timestampType, argPositions.get(0), view));
+        final Function result = new CursorFunction(new WalTransactionsCursorFactory(tableToken, timestampType, argPositions.get(0), view), true);
         Misc.free(args.getQuick(0));
         return result;
     }
@@ -143,13 +149,13 @@ public class WalTransactionsFunctionFactory implements FunctionFactory {
     // SecurityContext.isWalTableVisible(). Inside a view, the view's authority decides as usual, but only
     // for a table the view's definition names, see SqlExecutionContext.TableFunctionView.isDependency().
     private static boolean isVisible(SqlExecutionContext executionContext, TableToken tableToken, SqlExecutionContext.TableFunctionView view) {
-        return view != null && view.isDependency(tableToken)
+        return view != null && view.isDependency(tableToken, executionContext.getCairoEngine())
                 ? executionContext.isTableFunctionVisible(tableToken, view)
                 : executionContext.getSecurityContext().isWalTableVisible(tableToken);
     }
 
     private static boolean isVisibleAtCompile(SqlExecutionContext executionContext, TableToken tableToken, SqlExecutionContext.TableFunctionView view) {
-        return view != null && view.isDependency(tableToken)
+        return view != null && view.isDependency(tableToken, executionContext.getCairoEngine())
                 ? executionContext.isTableFunctionVisibleAtCompile(tableToken, view)
                 : executionContext.getSecurityContext().isWalTableVisible(tableToken);
     }

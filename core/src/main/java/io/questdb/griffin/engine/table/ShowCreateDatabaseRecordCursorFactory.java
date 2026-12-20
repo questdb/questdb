@@ -52,7 +52,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.model.ExecutionModel;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Interval;
@@ -373,11 +373,18 @@ public class ShowCreateDatabaseRecordCursorFactory extends AbstractRecordCursorF
         final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
         executionContext.setViewMetadataSubquery(false);
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            // Compile the mat view SQL once: build the execution model, then derive the factory
-            // from that same model. The two walks below need different artifacts but share one
-            // parse+optimise instead of paying for it twice.
-            final ExecutionModel model = compiler.generateExecutionModel(definition.getMatViewSql(), executionContext);
-            final IQueryModel queryModel = model.getQueryModel();
+            // Under the new planner, compile the mat view SQL once: build the execution model, then
+            // derive the factory from that same model. The two walks below need different artifacts but
+            // share one parse+optimise instead of paying for it twice. generateExecutionModel() plans
+            // with the new planner whatever the legacy switch says, so under the switch the model comes
+            // from a parse, which expands the views and plans nothing, and the legacy planner compiles
+            // the factory from the text.
+            final String matViewSql = definition.getMatViewSql();
+            final boolean isLegacyPlanner = engine.getConfiguration().isSqlLegacyPlannerEnabled();
+            final ExecutionModel model = isLegacyPlanner
+                    ? compiler.parseExecutionModel(matViewSql, executionContext)
+                    : compiler.generateExecutionModel(matViewSql, executionContext);
+            final QueryModel queryModel = model.getQueryModel();
             if (queryModel != null) {
                 // a view referenced by the mat view is inlined during compilation, so the plan walk
                 // below only sees the view's physical base tables, never the view itself. Collect the
@@ -399,7 +406,11 @@ public class ShowCreateDatabaseRecordCursorFactory extends AbstractRecordCursorF
                 // the plan walk is the only one that sees a table reached through a table function or a
                 // model the optimiser rewrote away. So do not collapse this into a single
                 // collectAllTableAndViewNames(.., false).
-                try (RecordCursorFactory factory = SqlUtil.generateFactory(compiler, model, executionContext)) {
+                try (
+                        RecordCursorFactory factory = isLegacyPlanner
+                                ? compiler.generateViewFactory(matViewSql, executionContext)
+                                : SqlUtil.generateFactory(compiler, model, executionContext)
+                ) {
                     if (factory != null) {
                         tableTokenCollector.collect(factory, executionContext);
                         final ObjList<TableToken> collected = tableTokenCollector.tables.getList();

@@ -31,12 +31,13 @@ import org.jetbrains.annotations.NotNull;
 
 import java.util.Arrays;
 
-public class IntList implements Mutable, Sinkable {
+public class IntList implements Sinkable, Trimmable {
     public static final int NO_ENTRY_VALUE = -1;
     private static final int DEFAULT_ARRAY_SIZE = 16;
     private static final int[] EMPTY_ARRAY = new int[0];
     private final int initialCapacity;
     private int[] data;
+    private int peakSize;
     private int pos = 0;
 
     public IntList() {
@@ -100,6 +101,7 @@ public class IntList implements Mutable, Sinkable {
         return scanSearch(v, low, high + 1);
     }
 
+    @Override
     public int capacity() {
         return data.length;
     }
@@ -119,11 +121,17 @@ public class IntList implements Mutable, Sinkable {
      * Use <code>clear(0)</code> to overwrite it.
      */
     public void clear() {
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = 0;
     }
 
     public void clear(int capacity) {
         checkCapacity(capacity);
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = 0;
         Arrays.fill(data, NO_ENTRY_VALUE);
     }
@@ -247,12 +255,19 @@ public class IntList implements Mutable, Sinkable {
         if (move > 0) {
             System.arraycopy(data, index + 1, data, index, move);
         }
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         int index1 = --pos;
         data[index1] = NO_ENTRY_VALUE;
     }
 
+    @Override
     public void restoreInitialCapacity() {
         data = new int[initialCapacity];
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = 0;
     }
 
@@ -303,12 +318,18 @@ public class IntList implements Mutable, Sinkable {
 
     public void setAll(int capacity, int value) {
         checkCapacity(capacity);
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = capacity;
         Arrays.fill(data, 0, pos, value);
     }
 
     public void setPos(int position) {
         checkCapacity(position);
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = position;
     }
 
@@ -328,6 +349,13 @@ public class IntList implements Mutable, Sinkable {
 
     public int size() {
         return pos;
+    }
+
+    @Override
+    public int takePeakSize() {
+        final int peak = Math.max(peakSize, pos);
+        peakSize = 0;
+        return peak;
     }
 
     public int[] toArray() {
@@ -420,8 +448,12 @@ public class IntList implements Mutable, Sinkable {
         return -(high + 1);
     }
 
+    // the sort uses the room past the values as its stack, which the list needs as if it held that many values
     int[] resetCapacityInternal(int intCapacity) {
         checkCapacity(intCapacity);
+        if (intCapacity > peakSize) {
+            peakSize = intCapacity;
+        }
         return data;
     }
 }

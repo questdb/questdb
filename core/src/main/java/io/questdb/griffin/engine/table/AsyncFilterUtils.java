@@ -37,10 +37,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.bind.CompiledFilterSymbolBindVariable;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.std.DirectLongList;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
 /**
  * Utils for filtering page frames.
@@ -50,42 +48,6 @@ import org.jetbrains.annotations.Nullable;
 public class AsyncFilterUtils {
 
     private AsyncFilterUtils() {
-    }
-
-    public static void applyCompiledFilter(
-            @NotNull CompiledFilter compiledFilter,
-            @NotNull MemoryCARW bindVarMemory,
-            @NotNull ObjList<Function> bindVarFunctions,
-            @NotNull PageFrameReduceTask task
-    ) {
-        applyCompiledFilter(null, compiledFilter, bindVarMemory, bindVarFunctions, task);
-    }
-
-    public static void applyCompiledFilter(
-            @Nullable PageFrameMemory frameMemory,
-            @NotNull CompiledFilter compiledFilter,
-            @NotNull MemoryCARW bindVarMemory,
-            @NotNull ObjList<Function> bindVarFunctions,
-            @NotNull PageFrameReduceTask task
-    ) {
-        if (frameMemory == null) {
-            task.populateJitData();
-        } else {
-            task.populateJitData(frameMemory);
-        }
-        final DirectLongList data = task.getDataAddresses();
-        final DirectLongList varSizeAux = task.getAuxAddresses();
-        final DirectLongList rows = task.getFilteredRows();
-        long hi = compiledFilter.call(
-                data.getAddress(),
-                data.size(),
-                varSizeAux.getAddress(),
-                bindVarMemory.getAddress(),
-                bindVarFunctions.size(),
-                rows.getAddress(),
-                task.getFrameRowCount()
-        );
-        rows.setPos(hi);
     }
 
     public static void applyCompiledFilter(
@@ -131,6 +93,26 @@ public class AsyncFilterUtils {
         }
     }
 
+    /**
+     * Keeps in {@code rows}, in their order, the rows of the frame {@code record} reads that {@code filter} passes as
+     * well: the residual filter, over the rows a partial compiled filter kept, see {@link CompiledFilter#isPartial}.
+     */
+    public static void applyResidualFilter(
+            @NotNull Function filter,
+            @NotNull DirectLongList rows,
+            @NotNull PageFrameMemoryRecord record
+    ) {
+        long kept = 0;
+        for (long i = 0, n = rows.size(); i < n; i++) {
+            final long row = rows.get(i);
+            record.setRowIndex(row);
+            if (filter.getBool(record)) {
+                rows.set(kept++, row);
+            }
+        }
+        rows.setPos(kept);
+    }
+
     public static void prepareBindVarMemory(
             SqlExecutionContext executionContext,
             SymbolTableSource symbolTableSource,
@@ -145,26 +127,6 @@ public class AsyncFilterUtils {
                 writeBindVarFunction(bindVarMemory, function, symbolTableSource, executionContext);
             }
         }
-    }
-
-    static Throwable cursorClosedBestEffort(@Nullable Throwable failure, @Nullable Function function) {
-        if (function != null) {
-            try {
-                function.cursorClosed();
-            } catch (Throwable th) {
-                failure = Misc.foldCleanupFailure(failure, th);
-            }
-        }
-        return failure;
-    }
-
-    static Throwable cursorClosedBestEffort(@Nullable Throwable failure, @Nullable ObjList<? extends Function> functions) {
-        if (functions != null) {
-            for (int i = 0, n = functions.size(); i < n; i++) {
-                failure = cursorClosedBestEffort(failure, functions.getQuick(i));
-            }
-        }
-        return failure;
     }
 
     private static void writeBindVarFunction(

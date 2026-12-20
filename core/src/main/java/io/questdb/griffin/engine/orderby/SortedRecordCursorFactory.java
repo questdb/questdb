@@ -85,9 +85,9 @@ public class SortedRecordCursorFactory extends AbstractRecordCursorFactory {
             rankMaps = SortKeyEncoder.createRankMaps(metadata, sortColumnFilter);
             this.cursor = new SortedRecordCursor(chain, comparator, rankMaps);
         } catch (Throwable th) {
-            Misc.free(chain);
-            Misc.freeObjList(rankMaps);
-            close();
+            Misc.free(chain, th);
+            Misc.freeObjList(rankMaps, th);
+            Misc.free(this, th);
             throw th;
         }
     }
@@ -137,8 +137,8 @@ public class SortedRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
-    public boolean isStableWithinExecution() {
-        return base.isStableWithinExecution();
+    public boolean isLegacyStableWithinExecution() {
+        return base.isLegacyStableWithinExecution();
     }
 
     @Override
