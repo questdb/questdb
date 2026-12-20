@@ -674,7 +674,7 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
             drainWalQueue();
             assertQuery("SELECT count() FROM inlock_tab").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
 
-            // 2. TableUpdateDetails.closeNoLock() and releaseWriter(true) with commitOnClose=true
+            // 2. TableUpdateDetails.closeNoLock() with commitOnClose=true
             //    must NOT commit uncommitted rows when managedSession is revoked.
             execute("CREATE TABLE close_adm_tab (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final TableToken closeToken = engine.verifyTableName("close_adm_tab");
@@ -1105,6 +1105,20 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
                 Assert.assertFalse(state.commitBatch());
                 state.abandonCommitBatch();
                 state.clear();
+
+                // 4. Revoked managed session opening a NEW commit batch (!isCommitBatchPending)
+                //    after prepareMessage() succeeded must also refuse immediately without checking out a writer.
+                joinAdmitted.set(true);
+                feedMessage(state, oneRowMessage("join_pending_t1", 30L, 3_000_000L));
+                state.prepareMessage();
+                Assert.assertTrue(state.isOk());
+                joinAdmitted.set(false);
+                Assert.assertFalse("revoked managed session must not open new commit batch", state.joinCommitBatch(2));
+                Assert.assertFalse(state.isOk());
+                Assert.assertTrue(state.isRoleChangeClosePending());
+                Assert.assertEquals(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, state.getStatus());
+                Assert.assertEquals("refused new commit batch must not check out WalWriter", 0, engine.getBusyWalWriterCount());
+                state.clear();
             }
             drainWalQueue();
             assertQuery("SELECT count() FROM join_pending_t1").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
@@ -1288,8 +1302,128 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
                 Assert.assertEquals("onDisconnected after beginCloseDrain must not double-close session", 1, drainCloseCount.get());
             }
 
+            // 5. deferRoleChangeClose() must release WalWriters immediately and close delegating
+            //    sessions immediately, while keeping direct-watermark sessions open until CLOSE is sent.
+            final AtomicInteger busyAtDeferClose = new AtomicInteger(-1);
+            final AtomicInteger deferCloseCount = new AtomicInteger();
+            try (QwpIngressProcessorState state5 = new QwpIngressProcessorState(
+                    RECV_BUFFER_SIZE,
+                    httpConfig.getSendBufferSize(),
+                    engine,
+                    httpConfig.getLineHttpProcessorConfiguration()
+            )) {
+                state5.of(-1, AllowAllSecurityContext.INSTANCE);
+                state5.setDurableAckEnabled(true);
+                state5.setManagedSession(new QwpManagedUpgradeValidator.ManagedQwpSession() {
+                    @Override
+                    public @NotNull String canonicalBindingHeader() {
+                        return SAMPLE_BINDING_B64;
+                    }
+
+                    @Override
+                    public @NotNull String canonicalFormatHeader() {
+                        return QwpManagedUpgradeValidator.FORMAT_MC1;
+                    }
+
+                    @Override
+                    public void close() {
+                        busyAtDeferClose.set(engine.getBusyWalWriterCount());
+                        deferCloseCount.incrementAndGet();
+                    }
+
+                    @Override
+                    public boolean isWriteAdmitted() {
+                        return true;
+                    }
+                });
+                feedMessage(state5, deferred(oneRowMessage("drain_disc_tab", 5L, 5_000_000L)));
+                state5.prepareMessage();
+                state5.processPreparedMessage();
+                Assert.assertEquals(1, engine.getBusyWalWriterCount());
+
+                state5.deferRoleChangeClose("demote");
+                Assert.assertEquals("deferRoleChangeClose must release WalWriters before session.close()", 0, busyAtDeferClose.get());
+                Assert.assertEquals("deferRoleChangeClose must close delegating managed session immediately", 1, deferCloseCount.get());
+                Assert.assertEquals(0, engine.getBusyWalWriterCount());
+                Assert.assertTrue(state5.isRoleChangeCloseDeferred());
+                state5.onDisconnected();
+                Assert.assertEquals(1, deferCloseCount.get());
+            }
+
+            // 6. Direct-watermark session under deferRoleChangeClose() + onFatalCloseBlocked() releases
+            //    WalWriters immediately, keeps session alive for pre-CLOSE readFrontier(), and closes on
+            //    onFatalCloseSendBlocked().
+            final AtomicInteger directDeferCloseCount = new AtomicInteger();
+            final AtomicLong directWatermark = new AtomicLong(0L);
+            try (QwpIngressProcessorState state6 = new QwpIngressProcessorState(
+                    RECV_BUFFER_SIZE,
+                    httpConfig.getSendBufferSize(),
+                    engine,
+                    httpConfig.getLineHttpProcessorConfiguration()
+            )) {
+                state6.of(-1, AllowAllSecurityContext.INSTANCE);
+                state6.setDurableAckEnabled(true);
+                state6.setManagedSession(new StubManagedSession(
+                        SAMPLE_BINDING_B64, new AtomicBoolean(true), directDeferCloseCount, directWatermark
+                ));
+                feedMessage(state6, oneRowMessage("drain_disc_tab", 6L, 6_000_000L));
+                state6.prepareMessage();
+                state6.processPreparedMessage();
+                state6.commit();
+                Assert.assertEquals(1, engine.getBusyWalWriterCount());
+
+                state6.deferRoleChangeClose("demote");
+                Assert.assertEquals("deferRoleChangeClose must release WalWriters even for direct-watermark session",
+                        0, engine.getBusyWalWriterCount());
+                Assert.assertEquals("direct-watermark session stays open during upload grace for readFrontier()",
+                        0, directDeferCloseCount.get());
+
+                // Pre-CLOSE blocked ACK + fatal close still keeps direct-watermark session alive for final flush
+                state6.onDurableAckBlocked();
+                state6.onFatalCloseBlocked(1012, "demote");
+                Assert.assertEquals(0, directDeferCloseCount.get());
+
+                // Once CLOSE frame send itself blocks, neither writes nor readFrontier() can run again -> close now.
+                state6.onFatalCloseSendBlocked();
+                Assert.assertEquals("onFatalCloseSendBlocked must close direct-watermark session immediately",
+                        1, directDeferCloseCount.get());
+                state6.onDisconnected();
+                Assert.assertEquals(1, directDeferCloseCount.get());
+            }
+
+            // 7. onClientCloseBlockedBehindAck() and onCloseResponseSendBlocked() release WalWriters & session.
+            final AtomicInteger clientCloseBlockCount = new AtomicInteger();
+            try (QwpIngressProcessorState state7 = new QwpIngressProcessorState(
+                    RECV_BUFFER_SIZE,
+                    httpConfig.getSendBufferSize(),
+                    engine,
+                    httpConfig.getLineHttpProcessorConfiguration()
+            )) {
+                state7.of(-1, AllowAllSecurityContext.INSTANCE);
+                state7.setManagedSession(new StubManagedSession(
+                        SAMPLE_BINDING_B64, new AtomicBoolean(true), clientCloseBlockCount, new AtomicLong(0L)
+                ));
+                feedMessage(state7, deferred(oneRowMessage("drain_disc_tab", 7L, 7_000_000L)));
+                state7.prepareMessage();
+                state7.processPreparedMessage();
+                Assert.assertEquals(1, engine.getBusyWalWriterCount());
+
+                state7.onDurableAckBlocked();
+                state7.onClientCloseBlockedBehindAck(1000);
+                Assert.assertEquals("onClientCloseBlockedBehindAck must release WalWriters immediately",
+                        0, engine.getBusyWalWriterCount());
+                Assert.assertEquals("direct-watermark session stays open for pre-close-response ACK flush",
+                        0, clientCloseBlockCount.get());
+
+                state7.onCloseResponseSendBlocked();
+                Assert.assertEquals("onCloseResponseSendBlocked must close managed session immediately",
+                        1, clientCloseBlockCount.get());
+                state7.onDisconnected();
+                Assert.assertEquals(1, clientCloseBlockCount.get());
+            }
+
             drainWalQueue();
-            assertQuery("SELECT count() FROM drain_disc_tab").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertQuery("SELECT v FROM drain_disc_tab").noLeakCheck().expectSize().returns("v\n6\n");
         });
     }
 

@@ -51,7 +51,7 @@ public interface QwpManagedUpgradeValidator {
     String HEADER_FORMAT = "X-QWP-Managed-Format";
     int MAX_BINDING_HEADER_BYTES = 5462;
     int MAX_BINDING_JSON_BYTES = 4096;
-    int MIN_HTTP_HEADER_CAPACITY_BYTES = 16384;
+    int MIN_HTTP_HEADER_CAPACITY_BYTES = 16_384;
 
     /**
      * Validates a managed QWP HTTP upgrade request BEFORE emitting HTTP 101 Switching Protocols.

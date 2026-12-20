@@ -1152,6 +1152,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             if (reason != null) {
                 roleChangeCloseReason.put(reason);
             }
+            releaseWritersAndDelegatingManagedSessionForClosing();
         }
     }
 
@@ -1503,6 +1504,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
      */
     public void onCloseResponseSendBlocked() {
         sendState = SEND_STATE_RESUME_CLOSE_RESPONSE;
+        releaseManagedSessionAndWritersForPostCloseWait();
     }
 
     /**
@@ -1521,6 +1523,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         } else if (sendState == SEND_STATE_RESUME_DURABLE_ACK) {
             sendState = SEND_STATE_RESUME_DURABLE_ACK_THEN_CLOSE_RESPONSE;
         }
+        releaseWritersAndDelegatingManagedSessionForClosing();
     }
 
     public int getPendingCloseResponseCode() {
@@ -1702,6 +1705,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     public void onFatalCloseSendBlocked() {
         clearDeferredClose();
         sendState = SEND_STATE_RESUME_CLOSE;
+        releaseManagedSessionAndWritersForPostCloseWait();
     }
 
     /**
@@ -1752,6 +1756,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             clearDeferredError();
             sendState = SEND_STATE_RESUME_DRAIN_THEN_CLOSE;
         }
+        releaseWritersAndDelegatingManagedSessionForClosing();
     }
 
     /**
@@ -2765,6 +2770,24 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             if (retired.highestWireSeqTxn <= reportedSeqTxn && Chars.equals(retired.tableName, tableName)) {
                 retiredIncarnations.remove(i);
                 incarnationPool.add(retired.clear());
+            }
+        }
+    }
+
+    // Releases checked-out WalWriters immediately once a connection enters a terminal closing
+    // path where no further writes can occur (deferred role-change close or send-blocked
+    // pre-CLOSE flush). Also closes registry-delegating managed sessions immediately because
+    // readFrontier() never consults them; direct-watermark sessions stay open only until the
+    // CLOSE frame is written and releaseManagedSessionAndWritersForPostCloseWait() closes them.
+    private void releaseWritersAndDelegatingManagedSessionForClosing() {
+        if (managedSession != null) {
+            try {
+                clear();
+                tudCache.reset();
+            } finally {
+                if (!managedSessionSuppliesWatermarks) {
+                    closeManagedSession();
+                }
             }
         }
     }
