@@ -55,6 +55,7 @@ import io.questdb.cutlass.qwp.protocol.QwpTableBlockCursor;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.LowerCaseUtf8SequenceIntHashMap;
 import io.questdb.std.LowerCaseUtf8SequenceObjHashMap;
 import io.questdb.std.Misc;
@@ -112,6 +113,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // reportCommittedTxn() before acknowledging the frame.
     private CommittedTxnConsumer committedTxnConsumer;
     private MemoryMARW ddlMem;
+    private LowerCaseCharSequenceObjHashMap<String> failedSchemaFeedback;
     // Latched when any materialized view commits rows on this connection until
     // QwpIngressProcessorState advances the cumulative ack watermark over them (or
     // clears/resets the cache). A managed-zone refusal while committed view rows stay
@@ -292,9 +294,13 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 }
             } catch (CommitFailedException e) {
                 if (!e.isTableDropped()) {
+                    recordFailedSchemaFeedback(tud);
                     throw e.getReason();
                 }
                 tud.setIsDropped();
+            } catch (Throwable th) {
+                recordFailedSchemaFeedback(tud);
+                throw th;
             }
 
             if (tud.isDropped()) {
@@ -307,8 +313,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 // loss). Propagate after the loop so the client replays the
                 // group (at-least-once) rather than losing the rows; any other
                 // tables committed above stay durable and are simply re-sent.
-                if (hadBufferedRows && discardedTableName == null) {
-                    discardedTableName = tableName;
+                if (hadBufferedRows) {
+                    recordFailedSchemaFeedback(tud);
+                    if (discardedTableName == null) {
+                        discardedTableName = tableName;
+                    }
                 }
                 Misc.free(tud);
             } else {
@@ -469,9 +478,13 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 }
             } catch (CommitFailedException e) {
                 if (!e.isTableDropped()) {
+                    recordFailedSchemaFeedback(tud);
                     throw e.getReason();
                 }
                 tud.setIsDropped();
+            } catch (Throwable th) {
+                recordFailedSchemaFeedback(tud);
+                throw th;
             }
 
             if (tud.isDropped()) {
@@ -481,8 +494,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 // dropped table's buffered rows must not let the deferred-ack
                 // clamp release, or the group-closing commit would phantom-ack
                 // the discarded rows. Propagate so the client replays.
-                if (hadBufferedRows && discardedTableName == null) {
-                    discardedTableName = tableName;
+                if (hadBufferedRows) {
+                    recordFailedSchemaFeedback(tud);
+                    if (discardedTableName == null) {
+                        discardedTableName = tableName;
+                    }
                 }
                 Misc.free(tud);
             } else {
@@ -835,6 +851,10 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
 
     public void setDistressed() {
         this.isDistressed = true;
+    }
+
+    public void setFailedSchemaFeedback(LowerCaseCharSequenceObjHashMap<String> failedSchemaFeedback) {
+        this.failedSchemaFeedback = failedSchemaFeedback;
     }
 
     public void setManagedSession(@Nullable QwpManagedUpgradeValidator.ManagedQwpSession managedSession) {
@@ -1247,6 +1267,13 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         cachedTableCount = tableUpdateDetails.size();
         if (tud == lastCachedTud) {
             lastCachedTud = null;
+        }
+    }
+
+    private void recordFailedSchemaFeedback(WalTableUpdateDetails tud) {
+        if (failedSchemaFeedback != null) {
+            String name = tud.getTableToken().getTableName();
+            failedSchemaFeedback.put(name, name);
         }
     }
 
