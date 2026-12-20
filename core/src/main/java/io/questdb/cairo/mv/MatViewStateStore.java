@@ -141,6 +141,17 @@ public interface MatViewStateStore extends QuietCloseable, Mutable {
 
     void requestPendingInvalidationReenqueue(MatViewState viewState);
 
+    default void syncViewDefinition(
+            @NotNull TableToken matViewToken,
+            @NotNull MatViewState state,
+            @NotNull MatViewDefinition expected,
+            @NotNull MatViewDefinition updated
+    ) {
+        if (state.compareAndSetViewDefinition(expected, updated)) {
+            updateViewDefinition(matViewToken, updated);
+        }
+    }
+
     boolean tryDequeueRefreshTask(MatViewRefreshTask task);
 
     void updateViewDefinition(@NotNull TableToken matViewToken, @NotNull MatViewDefinition newDefinition);

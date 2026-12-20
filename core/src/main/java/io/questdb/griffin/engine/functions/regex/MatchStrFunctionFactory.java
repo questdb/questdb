@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 
@@ -61,8 +62,10 @@ public class MatchStrFunctionFactory implements FunctionFactory {
         if (pattern.isConstant()) {
             Matcher matcher = RegexUtils.createMatcher(pattern, patternPosition);
             if (matcher == null) {
+                Misc.freeObjList(args);
                 return BooleanConstant.FALSE;
             }
+            Misc.free(pattern);
             return new MatchStrConstPatternFunction(value, matcher);
         } else if (pattern.isRuntimeConstant()) {
             return new MatchStrRuntimeConstPatternFunction(value, pattern, patternPosition);
@@ -124,6 +127,18 @@ public class MatchStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void close() {
+            UnaryFunction.super.close();
+            Misc.free(pattern);
+        }
+
+        @Override
+        public void cursorClosed() {
+            UnaryFunction.super.cursorClosed();
+            pattern.cursorClosed();
+        }
+
+        @Override
         public Function getArg() {
             return fun;
         }
@@ -166,7 +181,7 @@ public class MatchStrFunctionFactory implements FunctionFactory {
 
         @Override
         public void toPlan(PlanSink sink) {
-            sink.val(fun).val(" ~ ").val(pattern.toString());
+            sink.val(fun).val(" ~ ").val(pattern);
         }
     }
 }

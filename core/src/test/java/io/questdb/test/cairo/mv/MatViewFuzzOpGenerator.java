@@ -70,6 +70,13 @@ import io.questdb.std.datetime.microtime.Micros;
  * SET EXPIRE whose policy reads a column the view lacks is refused. It uses no engine, so
  * {@link MatViewFuzzOpGeneratorCoverageTest} can pin the shapes it draws.
  * <p>
+ * A generator of {@link #withColumnChangeForms()} draws a view ADD or DROP COLUMN in one of three forms, see
+ * {@link #COLUMN_CHANGE_EXECUTED}: executed; compiled and closed without executing, as pg-wire Parse and Describe
+ * compile a statement, which changes nothing; and executed while the statement's WAL writer fails to apply the change
+ * to itself after the view's sequencer took it, which fails the statement and changes the view's columns. A refusal
+ * comes at the compile, in each form. The other generators draw the executed form only, so that their draws stay those
+ * that {@link MatViewFuzzOpGeneratorCoverageTest} pins.
+ * <p>
  * Every policy it draws hides no row of a view: a WHEN predicate that compares a column with a value below every
  * value it holds, or with the column's own minimum over all rows; a KEEP policy partitioned by the view's ts and sym,
  * which hold one row each. So the oracle's checks stay as they are, and every read of the view goes through the
@@ -78,6 +85,12 @@ import io.questdb.std.datetime.microtime.Micros;
  * Every column name of the SQL stands for one aggregate, so a view row computed under any SQL holds the value the
  * name stands for, see {@link #CATALOGUE_NAMES}. The view's own columns can take another type with an implicit cast,
  * and the view can have columns no SQL produces.
+ * <p>
+ * A round of {@link #forPositionalAfterDropRound(int, boolean)} also draws an ALTER ... AS whose SQL copies by
+ * position on a view that dropped a column, whose table keeps the column's slot, so that refresh copies onto the view's
+ * columns past the slot. The other rounds draw such a SQL only while the view never dropped a column, so that their
+ * draws stay those that {@link MatViewFuzzOpGeneratorCoverageTest} pins. A SQL that copies by position takes the view's
+ * columns only when one of them is a catalogue column, whose aggregate SAMPLE BY needs.
  * <p>
  * A bare-name round, see {@link #forBareNameRound(int, boolean)}, drives
  * {@link MatViewFuzzTest#testBareNameSwitchResume()} instead: a view as the versions before the explicit-name rule
@@ -105,6 +118,12 @@ public final class MatViewFuzzOpGenerator {
     public static final String[] CATALOGUE_NAMES = {"price", "qty", "cnt", "hi"};
     // The view column types each name can take: the aggregate's type and the types it casts to implicitly.
     public static final String[][] CATALOGUE_VIEW_TYPES = {{"DOUBLE"}, {"LONG", "DOUBLE"}, {"LONG", "DOUBLE"}, {"DOUBLE"}};
+    // The forms of a view ADD or DROP COLUMN, see Op.columnChangeForm: compiled and closed without executing, as pg-wire
+    // Parse and Describe compile a statement; executed; executed while the statement's WAL writer fails to apply the
+    // change to itself after the view's sequencer took it, which the test makes its DDL listener do.
+    public static final int COLUMN_CHANGE_COMPILED_ONLY = 1;
+    public static final int COLUMN_CHANGE_EXECUTED = 0;
+    public static final int COLUMN_CHANGE_WRITER_APPLY_FAILING = 2;
     // View columns that no SQL produces; they hold NULL in every row.
     public static final String[] EXTRA_NAMES = {"note", "flag"};
     public static final String[] EXTRA_TYPES = {"VARCHAR", "INT"};
@@ -206,6 +225,9 @@ public final class MatViewFuzzOpGenerator {
     private final boolean[] gapDays;
     private final boolean isBareNameRound;
     private final boolean isPeriodView;
+    // the round also draws an ALTER ... AS whose SQL copies by position on a view that dropped a column, see
+    // forPositionalAfterDropRound()
+    private final boolean isPositionalAfterDropRound;
     // the round draws seals of view partitions, see forSealingRound()
     private final boolean isSealing;
     // the columns the view's last accepted SET EXPIRE reads, none without a policy
@@ -234,6 +256,12 @@ public final class MatViewFuzzOpGenerator {
     private boolean isBareNameViewInvalid;
     // a base column change switched the bare count of the bare-name round's SQL, and no FULL rebuilt the view since
     private boolean isBareNameSwitchStanding;
+    // the weight of BASE_RANGE_OP_BATCH_FAILURE when withBaseRangeOpBatchFailures() is enabled
+    private static final int BASE_RANGE_OP_BATCH_FAILURE_WEIGHT = 4;
+    // the generator draws BASE_RANGE_OP_BATCH_FAILURE, see withBaseRangeOpBatchFailures()
+    private boolean isBaseRangeOpBatchFailureDrawn;
+    // the generator draws the forms of a view ADD or DROP COLUMN, see withColumnChangeForms()
+    private boolean isColumnChangeFormDrawn;
     // the test ran a view ADD or DROP COLUMN and has not applied the view's WAL since, as far as it has told
     private boolean isColumnChangePending;
     // the test ran an ALTER ... AS and has not applied the view's WAL since, as far as it has told
@@ -254,13 +282,20 @@ public final class MatViewFuzzOpGenerator {
     private int totalWeight;
 
     public MatViewFuzzOpGenerator(int dayCount, boolean isPeriodView) {
-        this(dayCount, isPeriodView, false, false);
+        this(dayCount, isPeriodView, false, false, false);
     }
 
-    private MatViewFuzzOpGenerator(int dayCount, boolean isPeriodView, boolean isBareNameRound, boolean isSealing) {
+    private MatViewFuzzOpGenerator(
+            int dayCount,
+            boolean isPeriodView,
+            boolean isBareNameRound,
+            boolean isPositionalAfterDropRound,
+            boolean isSealing
+    ) {
         this.dayCount = dayCount;
         this.isPeriodView = isPeriodView;
         this.isBareNameRound = isBareNameRound;
+        this.isPositionalAfterDropRound = isPositionalAfterDropRound;
         this.isSealing = isSealing;
         this.attachableDays = new boolean[dayCount];
         this.baseDays = new boolean[dayCount];
@@ -298,16 +333,28 @@ public final class MatViewFuzzOpGenerator {
     // IMMEDIATE DEFERRED, so it completes no refresh until the round's first operation builds it, see
     // isBareNameViewBuilt().
     public static MatViewFuzzOpGenerator forBareNameRound(int dayCount, boolean isViewDeferred) {
-        final MatViewFuzzOpGenerator generator = new MatViewFuzzOpGenerator(dayCount, false, true, false);
+        final MatViewFuzzOpGenerator generator = new MatViewFuzzOpGenerator(dayCount, false, true, false, false);
         generator.isBareNameViewBuilt = !isViewDeferred;
         return generator;
+    }
+
+    // A generator of a round that also draws an ALTER ... AS whose SQL copies by position on a view that dropped a
+    // column, whose table keeps the column's slot, so that refresh copies onto the view's columns past the slot.
+    public static MatViewFuzzOpGenerator forPositionalAfterDropRound(int dayCount, boolean isPeriodView) {
+        return new MatViewFuzzOpGenerator(dayCount, isPeriodView, false, true, false);
+    }
+
+    // A generator of a round of MatViewFuzzTest#testViewAndBaseOperations(): that of forPositionalAfterDropRound(),
+    // forSealingRound(), both, or of the constructor.
+    public static MatViewFuzzOpGenerator forRound(int dayCount, boolean isPeriodView, boolean isPositionalAfterDropRound, boolean isSealing) {
+        return new MatViewFuzzOpGenerator(dayCount, isPeriodView, false, isPositionalAfterDropRound, isSealing);
     }
 
     // A generator of a round that also draws seals of view partitions, see Kind.VIEW_SEAL_PARTITION. A generator of
     // the constructor draws none, and its draws are those of the versions before seals, which
     // MatViewFuzzOpGeneratorCoverageTest pins.
     public static MatViewFuzzOpGenerator forSealingRound(int dayCount, boolean isPeriodView) {
-        return new MatViewFuzzOpGenerator(dayCount, isPeriodView, false, true);
+        return new MatViewFuzzOpGenerator(dayCount, isPeriodView, false, false, true);
     }
 
     public static String catalogueExpression(String name) {
@@ -417,6 +464,8 @@ public final class MatViewFuzzOpGenerator {
             case BASE_ATTACH_PARTITION -> 8;
             // so does a reload of the base, which needs one of a complete day in a period view's round
             case BASE_TRUNCATE_ATTACH_UPDATE -> 8;
+            // only rounds of withBaseRangeOpBatchFailures() draw it
+            case BASE_RANGE_OP_BATCH_FAILURE -> 0;
             case BASE_DROP_PARTITION_LIST, BASE_DETACH_PARTITION, VIEW_DROP_COLUMN, VIEW_DROP_PARTITION_LIST,
                  VIEW_RANGE, VIEW_RESUME -> 3;
             case BASE_DROP_PARTITION_WHERE, VIEW_DROP_PARTITION_WHERE, VIEW_FULL, BACKLOG_UPDATE, PURGE_WAL -> 2;
@@ -646,7 +695,7 @@ public final class MatViewFuzzOpGenerator {
         } else {
             int pick = rnd.nextInt(totalWeight);
             for (Kind k : Kind.values()) {
-                pick -= isBareNameRound ? bareNameRoundWeight(k) : weight(k, isPeriodView, isSealing);
+                pick -= isBareNameRound ? bareNameRoundWeight(k) : kindWeight(k);
                 if (pick < 0) {
                     kind = k;
                     break;
@@ -716,6 +765,42 @@ public final class MatViewFuzzOpGenerator {
                     return insteadInsert(rnd, op);
                 }
             }
+            case BASE_RANGE_OP_BATCH_FAILURE -> {
+                final int newest = newestBaseDay();
+                if (newest <= 0) {
+                    return insteadInsert(rnd, op);
+                }
+                op.dayHi = newest;
+                op.isBatchFailureParquet = rnd.nextBoolean();
+                final int attachDay = pickAttachableDay(rnd, newest);
+                if (attachDay > -1 && rnd.nextBoolean()) {
+                    op.day = attachDay;
+                    op.isBatchFailureAttach = true;
+                } else {
+                    final int limit = isPeriodView && completeDays > 0 ? Math.min(completeDays, newest) : newest;
+                    op.day = -1;
+                    if (limit > 0) {
+                        final int start = rnd.nextInt(limit);
+                        for (int i = 0; i < limit; i++) {
+                            final int day = (start + i) % limit;
+                            if (baseDays[day]) {
+                                op.day = day;
+                                break;
+                            }
+                        }
+                    }
+                    if (op.day < 0) {
+                        if (attachDay > -1) {
+                            op.day = attachDay;
+                            op.isBatchFailureAttach = true;
+                        } else {
+                            return insteadInsert(rnd, op);
+                        }
+                    } else {
+                        op.isBatchFailureAttach = false;
+                    }
+                }
+            }
             case BASE_SET_TTL -> op.day = 1 + rnd.nextInt(dayCount - 1);
             case BASE_REPLACE, BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART -> {
                 // the new base has rows in a random set of days
@@ -747,6 +832,7 @@ public final class MatViewFuzzOpGenerator {
                 }
                 // a column change would shift the columns of a SQL that copies by position
                 op.isRefused = isSqlPositional;
+                op.columnChangeForm = drawColumnChangeForm(rnd);
             }
             case VIEW_DROP_COLUMN -> {
                 final ObjList<String> candidates = new ObjList<>();
@@ -763,18 +849,20 @@ public final class MatViewFuzzOpGenerator {
                 // the view's EXPIRE ROWS policy reads the column, which the statement checks first, or the view's SQL
                 // copies by position
                 op.isRefused = policyColumns.indexOf(op.column) > -1 || isSqlPositional;
+                op.columnChangeForm = drawColumnChangeForm(rnd);
             }
             case VIEW_SET_EXPIRE -> generatePolicy(rnd, op);
             case VIEW_ALTER_AS -> {
                 op.sqlColumns.clear();
-                // Steers clear of a known bug until it is fixed: ALTER ... AS takes a SQL that copies by position on a
-                // view that dropped a column, whose slot the view's table keeps, and every refresh then fails on the
-                // slot. So a SQL that copies by position comes only while the view never dropped a column. Remove the
-                // steering with the fix.
-                op.isPositional = !hasDroppedViewColumn && rnd.nextInt(3) == 0;
-                // A view created with a column list can lack every catalogue column, and a SQL of the view's columns
-                // would then have no aggregate, which the statement refuses before the checks whose refusal the
-                // generator predicts. Such a view takes a random SQL, as below.
+                // The rounds of forPositionalAfterDropRound() also draw a SQL that copies by position on a view that
+                // dropped a column. The other rounds draw one only while the view never dropped a column, so that their
+                // draws, which MatViewFuzzOpGeneratorCoverageTest#testEveryOperationAndShape and
+                // #testRestartShapesOverViewWal pin, stay as they were.
+                op.isPositional = (isPositionalAfterDropRound || !hasDroppedViewColumn) && rnd.nextInt(3) == 0;
+                // A SQL of the view's columns needs a catalogue column, whose aggregate SAMPLE BY needs: a SQL of ts and
+                // sym alone has none, and the statement refuses it. So a view without one, of a column list or one that
+                // dropped its catalogue columns, takes the random columns of the else branch, which the statement
+                // refuses on the column count, or at the same position, as isRefusedByPositionalCopy() predicts.
                 if (op.isPositional && isEveryViewColumnProducible() && hasCatalogueViewColumn()) {
                     // the view's columns in their order, which the statement takes, or with two of them swapped, or
                     // with one replaced by a column the view lacks; a random column list, as below, would rarely be
@@ -923,6 +1011,30 @@ public final class MatViewFuzzOpGenerator {
         isPolicyChangePending = false;
     }
 
+    // Makes the generator draw BASE_RANGE_OP_BATCH_FAILURE operations (committed base UPDATE or ATTACH followed by a
+    // failing later txn in the same WAL apply batch).
+    public MatViewFuzzOpGenerator withBaseRangeOpBatchFailures() {
+        if (!isBaseRangeOpBatchFailureDrawn) {
+            isBaseRangeOpBatchFailureDrawn = true;
+            totalWeight += BASE_RANGE_OP_BATCH_FAILURE_WEIGHT;
+        }
+        return this;
+    }
+
+    // Makes the generator draw a view ADD or DROP COLUMN in each of its forms, see COLUMN_CHANGE_*, rather than the
+    // executed form only.
+    public MatViewFuzzOpGenerator withColumnChangeForms() {
+        isColumnChangeFormDrawn = true;
+        return this;
+    }
+
+    private int kindWeight(Kind kind) {
+        if (kind == Kind.BASE_RANGE_OP_BATCH_FAILURE) {
+            return isBaseRangeOpBatchFailureDrawn ? BASE_RANGE_OP_BATCH_FAILURE_WEIGHT : 0;
+        }
+        return weight(kind, isPeriodView, isSealing);
+    }
+
     // Adds a random racer to the raced change: one CREATE of mv2 at most, a second draw of it runs the refresh job.
     private static void addRacer(Rnd rnd, Op op) {
         final int racer = rnd.nextInt(RACER_COUNT);
@@ -1017,6 +1129,12 @@ public final class MatViewFuzzOpGenerator {
                 baseDays[op.day] = true;
                 attachableDays[op.day] = false;
             }
+            case BASE_RANGE_OP_BATCH_FAILURE -> {
+                if (op.isBatchFailureAttach) {
+                    baseDays[op.day] = true;
+                    attachableDays[op.day] = false;
+                }
+            }
             case BASE_REPLACE, BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART -> {
                 for (int d = 0; d < dayCount; d++) {
                     baseDays[d] = false;
@@ -1027,13 +1145,13 @@ public final class MatViewFuzzOpGenerator {
                 }
             }
             case VIEW_ADD_COLUMN -> {
-                if (!op.isRefused) {
+                if (op.isColumnChanged()) {
                     viewColumns.add(op.column);
                     viewColumnTypes.add(op.columnType);
                 }
             }
             case VIEW_DROP_COLUMN -> {
-                if (!op.isRefused) {
+                if (op.isColumnChanged()) {
                     final int index = viewColumns.indexOf(op.column);
                     viewColumns.remove(index);
                     viewColumnTypes.remove(index);
@@ -1287,16 +1405,7 @@ public final class MatViewFuzzOpGenerator {
         }
     }
 
-    private Op insteadInsert(Rnd rnd, Op op) {
-        op.clear();
-        op.kind = Kind.INSERT;
-        generateRows(rnd, op, 1 + rnd.nextInt(5), -1);
-        keepOffOpenGapDays(op);
-        apply(op);
-        return op;
-    }
-
-    // Whether the view has a catalogue column, one that an aggregate of the SQL produces.
+    // Whether a view column is a catalogue column, which an aggregate produces.
     private boolean hasCatalogueViewColumn() {
         for (int i = 0, n = viewColumns.size(); i < n; i++) {
             if (isCatalogueName(viewColumns.getQuick(i))) {
@@ -1304,6 +1413,29 @@ public final class MatViewFuzzOpGenerator {
             }
         }
         return false;
+    }
+
+    // The form of a view ADD or DROP COLUMN, see COLUMN_CHANGE_*: a generator of withColumnChangeForms() draws a quarter
+    // that only compile and a quarter whose WAL writer fails to apply the change to itself, the others the executed form
+    // only, with no draw.
+    private int drawColumnChangeForm(Rnd rnd) {
+        if (!isColumnChangeFormDrawn) {
+            return COLUMN_CHANGE_EXECUTED;
+        }
+        return switch (rnd.nextInt(4)) {
+            case 0 -> COLUMN_CHANGE_COMPILED_ONLY;
+            case 1 -> COLUMN_CHANGE_WRITER_APPLY_FAILING;
+            default -> COLUMN_CHANGE_EXECUTED;
+        };
+    }
+
+    private Op insteadInsert(Rnd rnd, Op op) {
+        op.clear();
+        op.kind = Kind.INSERT;
+        generateRows(rnd, op, 1 + rnd.nextInt(5), -1);
+        keepOffOpenGapDays(op);
+        apply(op);
+        return op;
     }
 
     // Whether a SQL can produce every view column: ts, sym and the catalogue columns, but none of EXTRA_NAMES.
@@ -1423,7 +1555,10 @@ public final class MatViewFuzzOpGenerator {
         RESET_VIEW_TRACKER,
         VIEW_SUSPEND_WAL,
         // RESUME WAL of the view, or RESUME WAL FROM TXN past the pending definition event alone, see Op.isSkipDefinition
-        VIEW_RESUME_WAL
+        VIEW_RESUME_WAL,
+        // a committed base UPDATE or ATTACH PARTITION followed by a failing txn in the same WAL apply batch, recovered
+        // via plain RESUME WAL (transient I/O fault cleared) or RESUME WAL FROM TXN (parquet UPDATE skipped + CONVERT TO NATIVE)
+        BASE_RANGE_OP_BATCH_FAILURE
     }
 
     public static final class Op {
@@ -1440,6 +1575,8 @@ public final class MatViewFuzzOpGenerator {
         // the SQL of an ALTER ... AS of the bare-name round, one of BARE_NAME_SQL_*
         public int bareNameSql;
         public String column;
+        // the form of a VIEW_ADD_COLUMN or VIEW_DROP_COLUMN, one of COLUMN_CHANGE_*
+        public int columnChangeForm;
         public String columnType;
         public int day;
         public int dayHi;
@@ -1448,6 +1585,10 @@ public final class MatViewFuzzOpGenerator {
         // the shape of a VIEW_INVALIDATE, one of INVALIDATE_*, and of the invalidation that follows a BASE_UPDATE or
         // BASE_ATTACH_PARTITION, INVALIDATE_NONE for none
         public int invalidationShape;
+        // a BASE_RANGE_OP_BATCH_FAILURE runs ATTACH PARTITION on op.day (when true) or UPDATE on op.day (when false)
+        public boolean isBatchFailureAttach;
+        // a BASE_RANGE_OP_BATCH_FAILURE fails via parquet UPDATE + RESUME WAL FROM TXN (when true) or transient openRW + RESUME WAL (when false)
+        public boolean isBatchFailureParquet;
         // a BASE_RACED_BARE_NAME_COLUMN_CHANGE adds the column count, rather than drops it
         public boolean isColumnAdded;
         // a VIEW_SEAL_PARTITION converts the partition to Parquet before it seals it
@@ -1475,6 +1616,7 @@ public final class MatViewFuzzOpGenerator {
         public void clear() {
             kind = null;
             bareNameSql = BARE_NAME_SQL_BARE;
+            columnChangeForm = COLUMN_CHANGE_EXECUTED;
             racedViewOutcome = RACED_VIEW_NONE;
             resumeOutcome = RESUME_ACCEPTED;
             sealRace = SEAL_RACE_NONE;
@@ -1484,6 +1626,8 @@ public final class MatViewFuzzOpGenerator {
             columnType = null;
             expireClause = null;
             invalidationShape = INVALIDATE_NONE;
+            isBatchFailureAttach = false;
+            isBatchFailureParquet = false;
             isColumnAdded = false;
             isConvertedToParquet = false;
             isPositional = false;
@@ -1500,6 +1644,14 @@ public final class MatViewFuzzOpGenerator {
             rowSyms.clear();
             rowPrices.clear();
             rowQtys.clear();
+        }
+
+        // Whether a VIEW_ADD_COLUMN or VIEW_DROP_COLUMN changes the view's columns: the statement is not refused, and
+        // it executes, also when its WAL writer fails to apply the change to itself after the view's sequencer took it.
+        public boolean isColumnChanged() {
+            return (kind == Kind.VIEW_ADD_COLUMN || kind == Kind.VIEW_DROP_COLUMN)
+                    && !isRefused
+                    && columnChangeForm != COLUMN_CHANGE_COMPILED_ONLY;
         }
     }
 }

@@ -34,6 +34,7 @@ import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.str.Utf8Sequence;
 
@@ -49,6 +50,8 @@ public class ContainsEqIPv4Utils {
         if (strFunc.isConstant()) {
             final CharSequence constValue = strFunc.getStrA(null);
             if (constValue == null) {
+                Misc.free(ipv4Func);
+                Misc.free(strFunc);
                 return BooleanConstant.FALSE;
             }
 
@@ -56,6 +59,7 @@ public class ContainsEqIPv4Utils {
                 long subnetAndNetmask = getIPv4Subnet(constValue);
                 int subnet = (int) (subnetAndNetmask >> 32);
                 int netmask = (int) subnetAndNetmask;
+                Misc.free(strFunc);
                 return new ConstStrFunc(ipv4Func, subnet & netmask, netmask);
             } catch (NumericException ne) {
                 throw SqlException.$(strFuncPosition, "invalid argument: ").put(constValue);
@@ -70,6 +74,8 @@ public class ContainsEqIPv4Utils {
         if (varcharFunc.isConstant()) {
             final CharSequence constValue = varcharFunc.getStrA(null);
             if (constValue == null) {
+                Misc.free(ipv4Func);
+                Misc.free(varcharFunc);
                 return BooleanConstant.FALSE;
             }
 
@@ -77,6 +83,7 @@ public class ContainsEqIPv4Utils {
                 long subnetAndNetmask = getIPv4Subnet(constValue);
                 int subnet = (int) (subnetAndNetmask >> 32);
                 int netmask = (int) subnetAndNetmask;
+                Misc.free(varcharFunc);
                 return new ConstStrFunc(ipv4Func, subnet & netmask, netmask);
             } catch (NumericException ne) {
                 throw SqlException.$(varcharFuncPosition, "invalid argument: ").put(constValue);

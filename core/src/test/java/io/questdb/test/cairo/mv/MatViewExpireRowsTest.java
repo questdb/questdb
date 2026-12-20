@@ -1179,7 +1179,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 final int retriedBorrows = createMatView("CREATE MATERIALIZED VIEW retried" + i + " " + definitions[i], true);
                 assertTrue(definitions[i] + ": the CREATE must run a second pass", retriedBorrows > onePassBorrows);
                 drainWalAndMatViewQueues();
-                assertEquals(definitions[i], describeMatView("once" + i), describeMatView("retried" + i));
+                assertSameMatView(definitions[i], "once" + i, "retried" + i);
             }
         });
     }
@@ -3348,11 +3348,13 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 }
                 assertEquals(viewSqls[i], created, sortedDependencies(dependencies));
             }
-            // the "*" of v0 lets the view cover columns added to t later; v1 and v2 read mv through the
-            // policy's synthetic "SELECT * FROM mv WHERE ...", which adds the policy column v
-            assertDependencies("v0", "{t=[*, k, status, ts, x]}");
-            assertDependencies("v1", "{mv=[*, k, v]}");
-            assertDependencies("v2", "{mv=[*, k, v], t=[k, status, ts]}");
+            // The "*" of v0 lets the view cover columns added to t later, and lends every column of t, so t
+            // lists no other column. v1 and v2 read mv through the policy's synthetic
+            // "SELECT * FROM mv WHERE ...", which adds the policy column v. That wildcard sits under a SELECT
+            // list that names the columns it keeps, so the views read only those of mv, and no "*".
+            assertDependencies("v0", "{t=[*]}");
+            assertDependencies("v1", "{mv=[k, v]}");
+            assertDependencies("v2", "{mv=[k, v], t=[k, status, ts]}");
         });
     }
 
@@ -3483,23 +3485,29 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         drainWalAndMatViewQueues();
     }
 
-    // Everything a CREATE pass decides about a view, with the view's own name masked so two views compare
-    // equal: the DDL, every column's type and index (type, capacity, INCLUDE list), partitioning, the stored
-    // SQL and the rows.
-    private static String describeMatView(String viewName) throws Exception {
-        final StringBuilder description = new StringBuilder();
-        for (String sql : new String[]{
-                "SHOW CREATE MATERIALIZED VIEW " + viewName,
-                "SELECT * FROM table_columns('" + viewName + "')",
-                "SELECT partitionBy, designatedTimestamp FROM tables() WHERE table_name = '" + viewName + "'",
-                "SELECT view_sql FROM materialized_views() WHERE view_name = '" + viewName + "'",
-                "SELECT * FROM " + viewName,
-        }) {
-            sink.clear();
-            printSql(sql);
-            description.append(sink.toString().replace(viewName, "<view>"));
+    // Asserts that a view is everything a CREATE pass decides about the expected view, but for the view's own name:
+    // the DDL, every column's type and index (type, capacity, INCLUDE list), partitioning, the stored SQL and the
+    // rows. The expected view's output, with its name changed, is the oracle.
+    private void assertSameMatView(String definition, String expectedViewName, String viewName) throws Exception {
+        final String[] catalogueQueries = {
+                "SHOW CREATE MATERIALIZED VIEW %s",
+                "SELECT * FROM table_columns('%s')",
+                "SELECT partitionBy, designatedTimestamp FROM tables() WHERE table_name = '%s'",
+                "SELECT view_sql FROM materialized_views() WHERE view_name = '%s'",
+        };
+        try {
+            for (String query : catalogueQueries) {
+                printSql(query.formatted(expectedViewName));
+                assertQuery(query.formatted(viewName))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(sink.toString().replace(expectedViewName, viewName));
+            }
+            printSql("SELECT * FROM " + expectedViewName);
+            assertQuery("SELECT * FROM " + viewName).noLeakCheck().timestamp("ts").expectSize().returns(sink.toString());
+        } catch (AssertionError e) {
+            throw new AssertionError(definition, e);
         }
-        return description.toString();
     }
 
     private void assertTtlKept(String viewName, int expectedDays) {

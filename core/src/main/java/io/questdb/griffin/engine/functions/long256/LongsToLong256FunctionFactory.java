@@ -55,7 +55,9 @@ public final class LongsToLong256FunctionFactory implements FunctionFactory {
         final Function l3 = args.getQuick(3);
 
         if (l0.isConstant() && l1.isConstant() && l2.isConstant() && l3.isConstant()) {
-            return new Long256Constant(l0.getLong(null), l1.getLong(null), l2.getLong(null), l3.getLong(null));
+            final Function result = new Long256Constant(l0.getLong(null), l1.getLong(null), l2.getLong(null), l3.getLong(null));
+            Misc.freeObjList(args);
+            return result;
         }
         return new LongsToLong256Function(l0, l1, l2, l3);
     }

@@ -40,6 +40,7 @@ public class CastDateToLong256FunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 

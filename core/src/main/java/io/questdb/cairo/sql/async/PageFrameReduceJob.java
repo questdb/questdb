@@ -329,7 +329,7 @@ public class PageFrameReduceJob implements Job, QuietCloseable {
                     .$(", active=").$(frameSequence.isActive())
                     .$(", cursor=").$(cursor)
                     .I$();
-            if (frameSequence.isActive()) {
+            if (frameSequence.isTaskActive(task.getTaskIndex())) {
                 // always initialize the circuit breaker
                 circuitBreaker.init(frameSequence.getCircuitBreaker());
                 reduce(workerId, record, circuitBreaker, task, frameSequence, stealingFrameSequence);

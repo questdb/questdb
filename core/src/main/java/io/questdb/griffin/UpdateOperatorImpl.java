@@ -95,6 +95,9 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
         this.tableWriter = tableWriter;
         this.rootLen = rootLen;
         this.purgingOperator = purgingOperator;
+        // The builder keeps its default NOSYNC commit mode: the update rebuilds its indexes under new column name
+        // txns, and under SYNC finishPartitionUpdate() fsyncs the partition directory before the commit that names
+        // them.
         this.indexBuilder = new IndexBuilder(configuration);
         this.dataAppendPageSize = tableWriter.getDataAppendPageSize();
         this.fileOpenOpts = configuration.getWriterFileOpenOpts();
@@ -120,7 +123,6 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             final RecordCursorFactory factory = op.getFactory();
 
             purgingOperator.clear();
-            op.setRewrittenPartitionTimestamps(Numbers.LONG_NULL, Numbers.LONG_NULL);
             if (tableWriter.inTransaction()) {
                 assert !tableWriter.getTableToken().isWal();
                 LOG.info().$("committing current transaction before UPDATE execution [table=").$(tableToken).$(" instance=").$(op.getCorrelationId()).I$();
@@ -254,8 +256,17 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
 
                 if (partitionIndex > -1) {
                     op.forceTestTimeout();
-                    tableWriter.commit();
-                    op.setRewrittenPartitionTimestamps(rewrittenPartitionTimestampLo, rewrittenPartitionTimestampHi);
+                    final long committedTxnBefore = tableWriter.getCommittedTxn();
+                    try {
+                        tableWriter.commit();
+                    } finally {
+                        if (tableWriter.getCommittedTxn() != committedTxnBefore) {
+                            tableWriter.recordCommittedChangedPartitionTimestamps(
+                                    rewrittenPartitionTimestampLo,
+                                    rewrittenPartitionTimestampHi
+                            );
+                        }
+                    }
                     tableWriter.openLastPartition();
                     purgingOperator.purge(
                             path.trimTo(rootLen),

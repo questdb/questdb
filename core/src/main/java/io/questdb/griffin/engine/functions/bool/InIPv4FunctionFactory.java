@@ -41,6 +41,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.LongHashSet;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -62,6 +63,7 @@ public final class InIPv4FunctionFactory implements FunctionFactory {
     ) throws SqlException {
         final int n = args.size();
         if (n == 1) {
+            Misc.freeObjList(args);
             return BooleanConstant.FALSE;
         }
 
@@ -97,7 +99,12 @@ public final class InIPv4FunctionFactory implements FunctionFactory {
 
             Function keyFunc = args.getQuick(0);
             if (keyFunc.isConstant()) {
-                return BooleanConstant.of(set.contains(keyFunc.getIPv4(null)));
+                final boolean isContained = set.contains(keyFunc.getIPv4(null));
+                Misc.freeObjList(args);
+                return BooleanConstant.of(isContained);
+            }
+            for (int i = 1; i < n; i++) {
+                Misc.free(args.getQuick(i));
             }
             return new InIPv4ConstFunction(keyFunc, set);
         }

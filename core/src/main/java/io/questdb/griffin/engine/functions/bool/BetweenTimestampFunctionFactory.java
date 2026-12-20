@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -65,8 +66,11 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
                 long fromFnTimestamp = fromFn.getTimestamp(null);
                 long toFnTimestamp = toFn.getTimestamp(null);
                 if (fromFnTimestamp == Numbers.LONG_NULL || toFnTimestamp == Numbers.LONG_NULL) {
+                    Misc.freeObjList(args);
                     return BooleanConstant.FALSE;
                 }
+                Misc.free(fromFn);
+                Misc.free(toFn);
                 return new ConstFunc(arg, fromFnTimestamp, toFnTimestamp);
             }
             return new VarBetweenFunction(arg, fromFn, toFn, null, fromType, toType);
@@ -79,8 +83,11 @@ public class BetweenTimestampFunctionFactory implements FunctionFactory {
             long fromFnTimestamp = driver.from(fromFn.getTimestamp(null), fromType);
             long toFnTimestamp = driver.from(toFn.getTimestamp(null), toType);
             if (fromFnTimestamp == Numbers.LONG_NULL || toFnTimestamp == Numbers.LONG_NULL) {
+                Misc.freeObjList(args);
                 return BooleanConstant.FALSE;
             }
+            Misc.free(fromFn);
+            Misc.free(toFn);
             return new ConstFunc(arg, fromFnTimestamp, toFnTimestamp);
         }
         boolean leftNeedConvert = fromType != argType;

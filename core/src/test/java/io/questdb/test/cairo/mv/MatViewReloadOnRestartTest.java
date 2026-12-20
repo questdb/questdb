@@ -43,6 +43,7 @@ import io.questdb.cutlass.http.processors.LineHttpProcessorState;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.network.Net;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.MicrosecondClock;
@@ -477,9 +478,9 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
                 drainWalQueue(main1.getEngine());
 
                 // Backfill R = 09-10T18:00 (frozen below the 09-11T12:00 boundary). The INSERT commits
-                // to the WAL (validator accepts, advances main1's in-memory frontier) but we deliberately
-                // DO NOT drainWalQueue -> the txn is never applied, so _mv.s is never updated. Closing
-                // main1 here = a crash between commit and apply.
+                // to the WAL (validator accepts, advances main1's in-memory accepted-backfill frontier) but
+                // we deliberately DO NOT drainWalQueue -> the txn is never applied, so _mv.s is never
+                // updated. Closing main1 here = a crash between commit and apply.
                 testClock.micros.set(parseFloorPartialTimestamp("2024-09-13T12:30:00.000000Z"));
                 execute(main1, "insert into price_1h values('a', 1.0, '2024-09-10T18:00')");
                 // no drainWalQueue: simulate crash before apply
@@ -531,6 +532,65 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
                                 """),
                         "price_1h order by ts"
                 );
+            }
+        });
+    }
+
+    // A backfill accepted and sequenced, not applied when the server stops: the boot load seeds the accepted-backfill
+    // frontier from the view's unapplied WAL, so a refresh after the restart that runs before the view's WAL applies the
+    // backfill keeps its bucket, although the base's newest partition is gone and max(base_ts) moved back.
+    @Test
+    public void testBackfillSurvivesRestartBeforeApply() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TestMicroClock testClock = new TestMicroClock(parseFloorPartialTimestamp("2024-09-11T06:00:00.000000Z"));
+            // bucket end 09-10T12:00 + 1h
+            final long expectedFrontier = timestampType.getDriver().parseFloorLiteral("2024-09-10T13:00:00.000000Z");
+            try (final TestServerMain main1 = startMainPortsDisabled(testClock)) {
+                executeWithRewriteTimestamp(main1);
+                execute(
+                        main1,
+                        "insert into base_price values('a', 1.0, '2024-09-10T10:30')" +
+                                ",('a', 2.0, '2024-09-10T11:00')" +
+                                ",('a', 3.0, '2024-09-11T05:00')"
+                );
+                execute(
+                        main1,
+                        "create materialized view price_1h refresh manual deferred as " +
+                                "select sym, last(price) as price, ts from base_price sample by 1h;"
+                );
+                execute(main1, "alter materialized view price_1h set refresh limit 1 hour;");
+                drainWalQueue(main1.getEngine());
+                // the view's WAL keeps the backfill unapplied up to the stop
+                execute(main1, "alter materialized view price_1h suspend wal");
+                // floor: min(09-11T05:00, 09-11T06:00) - 1h = 09-11T04:00
+                execute(main1, "insert into price_1h values('b', 99.0, '2024-09-10T11:20')");
+                final MatViewState viewState = main1.getEngine().getMatViewStateStore().getViewState(main1.getEngine().verifyTableName("price_1h"));
+                Assert.assertEquals(expectedFrontier, viewState.getAcceptedBackfillFrontier());
+                execute(main1, "alter table base_price drop partition list '2024-09-11'");
+                drainWalQueue(main1.getEngine());
+            }
+
+            try (final TestServerMain main2 = startMainPortsDisabled(testClock)) {
+                final CairoEngine engine = main2.getEngine();
+                final MatViewState viewState = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h"));
+                Assert.assertEquals(expectedFrontier, viewState.getAcceptedBackfillFrontier());
+                Assert.assertEquals(Long.MIN_VALUE, viewState.getBackfillFrontier());
+                // the FULL anchors on max(base_ts) 09-10T11:00; the seeded frontier keeps its boundary at 12:00
+                try (MatViewRefreshJob refreshJob = createMatViewRefreshJob(engine)) {
+                    execute(main2, "refresh materialized view price_1h full;");
+                    drainMatViewQueue(refreshJob);
+                }
+                execute(main2, "alter materialized view price_1h resume wal");
+                drainWalQueue(engine);
+                assertSql(
+                        main2,
+                        replaceExpectedTimestamp("""
+                                sym\tprice\tts
+                                b\t99.0\t2024-09-10T11:20:00.000000Z
+                                """),
+                        "price_1h order by ts"
+                );
+                Assert.assertEquals(expectedFrontier, viewState.getBackfillFrontier());
             }
         });
     }
@@ -955,6 +1015,46 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
                                 0
                                 """,
                         "select count() from materialized_views();"
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewsReloadOnServerStartUnreadableDefinitionFile() throws Exception {
+        // The view's _mv file is cut inside its header: the load logs the read failure and skips the view, creating no
+        // state for it, while the other view loads.
+        TestUtils.assertMemoryLeak(() -> {
+            String viewDirName;
+            try (final TestServerMain main1 = startMainPortsDisabled()) {
+                executeWithRewriteTimestamp(main1);
+                createMatView(main1);
+                execute(main1, "create materialized view price_1d as (select sym, last(price) as price, ts from base_price sample by 1d) partition by month");
+                execute(main1, "insert into base_price values('gbpusd', 1.320, '2024-09-10T12:01')");
+                drainWalAndMatViewQueues(main1.getEngine());
+                viewDirName = main1.getEngine().verifyTableName("price_1h").getDirName();
+            }
+
+            final FilesFacade ff = TestFilesFacadeImpl.INSTANCE;
+            final long fd = ff.openRW(dbPath.trimTo(dbPathLen).concat(viewDirName).concat(MatViewDefinition.MAT_VIEW_DEFINITION_FILE_NAME).$(), CairoConfiguration.O_NONE);
+            Assert.assertTrue(fd > -1);
+            try {
+                Assert.assertTrue(ff.truncate(fd, 8));
+            } finally {
+                ff.close(fd);
+            }
+
+            try (final TestServerMain main2 = startMainPortsDisabled()) {
+                capture.waitForRegex("could not load materialized view \\[view=price_1h~\\d+, msg=block file too small");
+                Assert.assertNull(main2.getEngine().getMatViewStateStore().getViewState(main2.getEngine().verifyTableName("price_1h")));
+                drainMatViewQueue(main2.getEngine());
+                assertSql(
+                        main2,
+                        """
+                                view_name
+                                price_1d
+                                """,
+                        "select view_name from materialized_views();"
                 );
             }
         });

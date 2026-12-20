@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -60,13 +61,18 @@ public class CastTimestampToTimestampFunctionFactory implements FunctionFactory 
                 // Return it unwrapped so that callers inspecting the argument
                 // (e.g. ColumnFunction.unwrap for twap(price, ts::timestamp))
                 // can still recognize a plain designated-timestamp column.
+                Misc.free(args.getQuick(1));
                 return arg;
             }
-            return new Func(arg, leftTimestampType, rightTimestampType);
+            final Function result = new Func(arg, leftTimestampType, rightTimestampType);
+            Misc.free(args.getQuick(1));
+            return result;
         }
         // Non-timestamp source (e.g. long): reinterpret its raw value as the
         // target timestamp type.
-        return new CastLongToTimestampFunctionFactory.Func(arg, rightTimestampType);
+        final Function result = new CastLongToTimestampFunctionFactory.Func(arg, rightTimestampType);
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     public static class Func extends AbstractCastToTimestampFunction implements MonotonicTimestampFunction {

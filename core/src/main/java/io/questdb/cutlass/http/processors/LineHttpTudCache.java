@@ -33,6 +33,7 @@ import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.WalWriter;
@@ -253,6 +254,12 @@ public class LineHttpTudCache implements QuietCloseable {
         // A mat view with a REFRESH LIMIT accepts direct backfill into its frozen zone,
         // so it is the one non-TABLE kind this gate lets through.
         if (tableToken != null && tableToken.getType() != TableToken.Type.TABLE && !engine.isBackfillableMatView(tableToken)) {
+            if (engine.isMatViewBackfillOpening(tableToken)) {
+                // an ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT waits in the view's WAL, and its apply opens this
+                // gate without user action: LineHttpProcessorState answers the marked refusal with a status the client
+                // retries
+                throw MatViewBackfillValidator.refreshLimitPendingRefusal(tableToken);
+            }
             throw parseException.of("cannot modify " + tableToken.getType().keyword(), tableToken.getTableName());
         }
         return tableToken;

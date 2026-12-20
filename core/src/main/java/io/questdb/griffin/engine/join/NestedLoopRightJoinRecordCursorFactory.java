@@ -112,13 +112,15 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
         final Function filter = this.filter;
         this.filter = null;
         Throwable failure = closeJoinOwnersBestEffort();
-        failure = Misc.freeBestEffort(failure, filter);
+        // the cursor releases the filter's cursor state on close, so it closes before the filter
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, filter);
         CairoException.rethrowCleanupFailure(failure);
     }
 
     private static class NestedLoopRightRecordCursor extends AbstractJoinCursor {
         private final Function filter;
+        private final JoinSymbolTableSource filterSymbolTableSource;
         private final RightOuterJoinRecord record;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean isMatch;
@@ -129,7 +131,14 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
             super(columnSplit);
             this.record = new RightOuterJoinRecord(columnSplit, nullRecord);
             this.filter = filter;
+            this.filterSymbolTableSource = new JoinSymbolTableSource(columnSplit);
             this.isMatch = false;
+        }
+
+        @Override
+        public void close() {
+            super.close();
+            filter.cursorClosed();
         }
 
         @Override
@@ -192,12 +201,16 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
         }
 
         void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext executionContext) throws SqlException {
-            this.masterCursor = masterCursor;
-            this.slaveCursor = slaveCursor;
-            filter.init(this, executionContext);
+            // filter.init() resolves symbols through a source over the master/slave cursors. Adopt the
+            // cursors last so an init() throw leaves them unset: the getCursor() catch closes them, and
+            // close() must not close them again after the child factories freed their functions.
+            filterSymbolTableSource.of(masterCursor, slaveCursor);
+            filter.init(filterSymbolTableSource, executionContext);
             record.of(masterCursor.getRecord(), slaveCursor.getRecord());
             isSlaveHasNextPending = true;
             circuitBreaker = executionContext.getCircuitBreaker();
+            this.masterCursor = masterCursor;
+            this.slaveCursor = slaveCursor;
         }
     }
 }

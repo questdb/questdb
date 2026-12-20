@@ -39,6 +39,7 @@ import io.questdb.cairo.PostingSealPurgeJob;
 import io.questdb.cairo.PostingSealPurgeOperator;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.idx.BitpackUtils;
@@ -3937,7 +3938,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 for (int b = 0; b < batches && bgError.get() == null; b++) {
                     // O3-insert 'A' rows (price 1.0) into a random subset of the parquet
                     // days: one commit -> a partition task per touched day, run across the
-                    // pool, each calling deferParquetPostingSealPurges (covering: .pv + .pc).
+                    // pool, each calling deferPostingSealPurges (covering: .pv + .pc).
                     final StringBuilder sql = new StringBuilder("INSERT INTO t_cov VALUES ");
                     int added = 0;
                     for (int d = 1; d <= dayCount; d++) {
@@ -4478,7 +4479,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     }
 
     /**
-     * Exercises the concurrent deposit into deferParquetPostingSealPurges: a real
+     * Exercises the concurrent deposit into deferPostingSealPurges: a real
      * WorkerPool runs O3PartitionJob on multiple threads, and one O3 insert that
      * touches every parquet partition dispatches a partition task per day, so
      * several workers run updateParquetIndexes -> commitDense -> seal -> the
@@ -5560,7 +5561,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             try (Path path = new Path().of(configuration.getDbRoot())) {
                 final int plen = path.size();
                 try (PostingIndexWriter writer = new PostingIndexWriter(configuration)) {
-                    writer.setO3PathContext(path.trimTo(plen), name, COLUMN_NAME_TXN_NONE, upcomingTxn);
+                    writer.setO3PathContext(path.trimTo(plen), name, COLUMN_NAME_TXN_NONE, upcomingTxn, false);
                     writer.openFromO3Context(/* isInit */ true);
                     writer.add(0, 0);
                     writer.add(1, 1);
@@ -5698,13 +5699,98 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testOrphanPurgeKeepsReusedGenerationOfOpenReader() throws Exception {
+    public void testOrphanPurgeAfterFailedReservationWaitsForNextReseal() throws Exception {
+        pinSealFlushingCommitMode();
+        // A failed reseal that cannot sync the reservation of its staged sealTxn S to the .pk queues no purge of the
+        // staged files: a crash could lose the reservation and let the next reseal take S again. The next reseal
+        // finds S reserved, takes the sealTxn after it, and queues the purge of the staged files.
+        final PcThenPkSyncFailingFacade pcSync = new PcThenPkSyncFailingFacade();
+        ff = pcSync;
+        node1.setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 1);
+        assertMemoryLeak(ff, () -> {
+            createPostingRecoveryTable();
+            final long stagedSealTxn = headSealTxnOfRecoveryPartition() + 1;
+            final Throwable failure = failRecoveryPartitionSwitch(pcSync, true);
+            Assert.assertNotNull("the reseal must fail", failure);
+            TestUtils.assertContains(failure.getMessage(), "[test] staged .pc sync failed");
+            Assert.assertEquals("the reservation must fail to sync", 1, pcSync.pkFailureCount());
+            engine.releaseAllReaders();
+            try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
+                runPostingSealPurgeJob(purgeJob);
+            }
+            Assert.assertTrue("no purge of the staged generation", isRecoveryValueFilePresent(stagedSealTxn));
+
+            execute(insertPostingRowsSql(35, 40));
+            execute("INSERT INTO posting_o3_recovery VALUES ('2022-02-26T00:00:00.000000Z', 'next', 'S', 200)");
+            Assert.assertEquals(stagedSealTxn + 1, headSealTxnOfRecoveryPartition());
+            engine.releaseAllReaders();
+            try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
+                runPostingSealPurgeJob(purgeJob);
+            }
+            Assert.assertFalse(isRecoveryValueFilePresent(stagedSealTxn));
+            Assert.assertTrue(isRecoveryValueFilePresent(stagedSealTxn + 1));
+            assertRecoveryTableIndexRows("34 35 36 37 38 39");
+        });
+    }
+
+    @Test
+    public void testOrphanPurgeDuringNextResealKeepsItsGeneration() throws Exception {
+        pinSealFlushingCommitMode();
+        // A failed reseal queues the purge of the generation it staged at sealTxn S. The next reseal of the partition
+        // writes its own generation, and the purge job runs before the commit publishes it. The reseal must not have
+        // taken S: the purge would delete its files, and the commit would publish a head naming a deleted file.
+        final AtomicReference<String> nextResealValueFile = new AtomicReference<>();
+        final AtomicReference<String> stagedValueFile = new AtomicReference<>();
+        final AtomicReference<PostingSealPurgeJob> purgeJob = new AtomicReference<>();
+        final PcSyncFailingFacade pcSync = new PcSyncFailingFacade() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                final PostingSealPurgeJob job = purgeJob.get();
+                if (job != null && (Utf8s.equalsAscii(stagedValueFile.get(), name) || Utf8s.equalsAscii(nextResealValueFile.get(), name))
+                        && purgeJob.compareAndSet(job, null)) {
+                    runPostingSealPurgeJob(job);
+                }
+                return fd;
+            }
+        };
+        ff = pcSync;
+        node1.setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 1);
+        assertMemoryLeak(ff, () -> {
+            createPostingRecoveryTable();
+            final long stagedSealTxn = headSealTxnOfRecoveryPartition() + 1;
+            try (Path path = new Path()) {
+                final long postingColumnNameTxn = recoveryPostingColumnNameTxn();
+                stagedValueFile.set(Utf8s.stringFromUtf8Bytes(PostingIndexUtils.valueFileName(recoveryPartitionPath(path), "new_col_11", postingColumnNameTxn, stagedSealTxn)));
+                nextResealValueFile.set(Utf8s.stringFromUtf8Bytes(PostingIndexUtils.valueFileName(recoveryPartitionPath(path), "new_col_11", postingColumnNameTxn, stagedSealTxn + 1)));
+            }
+            final Throwable failure = failRecoveryPartitionSwitch(pcSync, true);
+            Assert.assertNotNull("the reseal must fail", failure);
+            TestUtils.assertContains(failure.getMessage(), "[test] staged .pc sync failed");
+            Assert.assertTrue(isRecoveryValueFilePresent(stagedSealTxn));
+            engine.releaseAllReaders();
+
+            try (PostingSealPurgeJob job = new PostingSealPurgeJob(engine)) {
+                purgeJob.set(job);
+                execute(insertPostingRowsSql(35, 40));
+                execute("INSERT INTO posting_o3_recovery VALUES ('2022-02-26T00:00:00.000000Z', 'next', 'S', 200)");
+                Assert.assertNull("the purge job must have run while the next reseal wrote its generation", purgeJob.get());
+            }
+            Assert.assertEquals(stagedSealTxn + 1, headSealTxnOfRecoveryPartition());
+            Assert.assertFalse(isRecoveryValueFilePresent(stagedSealTxn));
+            Assert.assertTrue(isRecoveryValueFilePresent(stagedSealTxn + 1));
+            assertRecoveryTableIndexRows("34 35 36 37 38 39");
+        });
+    }
+
+    @Test
+    public void testOrphanPurgeKeepsNextGenerationOfOpenReader() throws Exception {
         pinSealFlushingCommitMode();
         // A failed reseal queues the purge of the generation it staged at sealTxn S, with a reader window that ends
-        // there. Before the purge job runs, the next writer reseals at S again, the generation counter of the chain
-        // having not moved, and an out-of-order append supersedes that reused generation while a reader of it is
-        // open. The orphan purge must leave the files of that reader alone: the supersession queued their purge with
-        // its own reader window, which removes them once the reader closes.
+        // there. Before the purge job runs, the next writer reseals past S, and an out-of-order append supersedes
+        // that generation while a reader of it is open. The orphan purge removes the staged generation and leaves the
+        // files of the reader alone: the supersession queued their purge with its own reader window, which removes
+        // them once the reader closes.
         final PcSyncFailingFacade pcSync = new PcSyncFailingFacade();
         ff = pcSync;
         node1.setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 1);
@@ -5716,27 +5802,28 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             TestUtils.assertContains(failure.getMessage(), "[test] staged .pc sync failed");
             Assert.assertTrue(isRecoveryValueFilePresent(stagedSealTxn));
 
-            // no purge job runs yet, and the next reseal of 2022-02-25 takes the staged sealTxn again
+            // no purge job runs yet, and the next reseal of 2022-02-25 takes the sealTxn after the staged one
             execute(insertPostingRowsSql(35, 40));
             execute("INSERT INTO posting_o3_recovery VALUES ('2022-02-26T00:00:00.000000Z', 'next', 'S', 200)");
-            Assert.assertEquals(stagedSealTxn, headSealTxnOfRecoveryPartition());
+            Assert.assertEquals(stagedSealTxn + 1, headSealTxnOfRecoveryPartition());
             try (TableReader reader = getReader("posting_o3_recovery")) {
                 Assert.assertEquals("34 35 36 37 38 39", indexRowIdsOfRecoveryPartition(reader, "XPHI"));
-                // an out-of-order append to 2022-02-25 supersedes the reused generation
+                // an out-of-order append to 2022-02-25 supersedes the generation of the reader
                 execute(insertPostingRowsSql(40, 45));
-                Assert.assertEquals(stagedSealTxn + 1, headSealTxnOfRecoveryPartition());
+                Assert.assertEquals(stagedSealTxn + 2, headSealTxnOfRecoveryPartition());
                 try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
                     runPostingSealPurgeJob(purgeJob);
                 }
-                Assert.assertTrue(isRecoveryValueFilePresent(stagedSealTxn));
+                Assert.assertFalse(isRecoveryValueFilePresent(stagedSealTxn));
+                Assert.assertTrue(isRecoveryValueFilePresent(stagedSealTxn + 1));
                 Assert.assertEquals("34 35 36 37 38 39", indexRowIdsOfRecoveryPartition(reader, "XPHI"));
             }
 
             try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
                 runPostingSealPurgeJob(purgeJob);
             }
-            Assert.assertFalse(isRecoveryValueFilePresent(stagedSealTxn));
-            Assert.assertTrue(isRecoveryValueFilePresent(stagedSealTxn + 1));
+            Assert.assertFalse(isRecoveryValueFilePresent(stagedSealTxn + 1));
+            Assert.assertTrue(isRecoveryValueFilePresent(stagedSealTxn + 2));
             assertRecoveryTableIndexRows("34 35 36 37 38 39 40 41 42 43 44");
         });
     }
@@ -5937,7 +6024,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     /**
      * Concurrent-read integration test for the parquet reseal value-file reclaim
-     * (deferParquetPostingSealPurges -> scoreboard-gated PostingSealPurgeJob).
+     * (deferPostingSealPurges -> scoreboard-gated PostingSealPurgeJob).
      * Background threads continuously query the posting index on a parquet
      * partition while the main thread repeatedly O3-rewrites it under a tiny
      * spill budget, so every rewrite drives commitDense -> seal -> a deferred
@@ -6573,17 +6660,20 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     public void testPurgeKeepsGenerationVisibleAboveWindow() throws Exception {
         pinSealFlushingCommitMode();
         // A purge deletes a generation only when no reader at or above the end of the window its scoreboard check
-        // covers can see it. The reused generation of a failed reseal, superseded since, is visible from its
+        // covers can see it. The generation of the reseal after a failed one, superseded since, is visible from its
         // txnAtSeal up to the txnAtSeal of the generation that superseded it: a purge whose window ends below that
-        // span or inside it keeps the files of the generation, and a purge whose window covers it deletes them.
+        // span or inside it keeps the files of the generation, and a purge whose window covers it deletes them. A
+        // purge of a failed reseal that a build before the reservation of its sealTxn logged, replayed after the
+        // next reseal reused the sealTxn, is such a purge.
         final PcSyncFailingFacade pcSync = new PcSyncFailingFacade();
         ff = pcSync;
         node1.setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 1);
         assertMemoryLeak(ff, () -> {
             createPostingRecoveryTable();
-            final long sealTxn = headSealTxnOfRecoveryPartition() + 1;
+            // the failed reseal stages and reserves the sealTxn past the head, the next one takes the one after
+            final long sealTxn = headSealTxnOfRecoveryPartition() + 2;
             Assert.assertNotNull("the reseal must fail", failRecoveryPartitionSwitch(pcSync, true));
-            // the next reseal of 2022-02-25 takes sealTxn again, and an out-of-order append supersedes it
+            // the next reseal of 2022-02-25 takes sealTxn, and an out-of-order append supersedes it
             execute(insertPostingRowsSql(35, 40));
             execute("INSERT INTO posting_o3_recovery VALUES ('2022-02-26T00:00:00.000000Z', 'next', 'S', 200)");
             execute(insertPostingRowsSql(40, 45));
@@ -9795,6 +9885,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 IntList coverTypes = new IntList();
                 coverTypes.add(ColumnType.LONG);
 
+                createCoveredLongColumnFile(path.trimTo(plen), 100);
                 try (PostingIndexWriter writer = new PostingIndexWriter(
                         configuration, path.trimTo(plen), name, COLUMN_NAME_TXN_NONE)) {
                     writer.configureCovering(coverNames, coverNameTxns, coverTops, coverShifts, coverIndices, coverTypes, -1);
@@ -10024,6 +10115,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 IntList coverTypes = new IntList();
                 coverTypes.add(ColumnType.LONG);
 
+                createCoveredLongColumnFile(path.trimTo(plen), 100);
                 try (PostingIndexWriter writer = new PostingIndexWriter(
                         configuration, path.trimTo(plen), name, COLUMN_NAME_TXN_NONE)) {
                     writer.configureCovering(
@@ -10655,6 +10747,21 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 cursor.close();
             }
         });
+    }
+
+    @Test
+    public void testSealAfterPurgeOfReservedGenerationQueuesNoPurge() throws Exception {
+        assertSealFailingToGrowKeyFile(false, true);
+    }
+
+    @Test
+    public void testSealFailingToGrowKeyFileReservesStagedSealTxn() throws Exception {
+        assertSealFailingToGrowKeyFile(false, false);
+    }
+
+    @Test
+    public void testSealFailingToRemapKeyFileQueuesNoOrphanPurge() throws Exception {
+        assertSealFailingToGrowKeyFile(true, false);
     }
 
     /**
@@ -12375,11 +12482,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSwitchPartitionResealDataSyncFailureUnderSyncReusesGenerationAfterRestart() throws Exception {
+    public void testSwitchPartitionResealDataSyncFailureUnderSyncPurgesStagedGenerationAfterRestart() throws Exception {
         // Under SYNC a failed flush of a sidecar that the reseal of a partition switch staged stops the engine, and
-        // no purge of the staged generation outlives the process. After the restart the generation counter of the
-        // chain has not moved, so the next reseal takes the sealTxn of the staged generation again and replaces its
-        // files, and the index serves every row.
+        // no purge of the staged generation outlives the process. The failed reseal reserved the sealTxn of the staged
+        // generation in the .pk, so after the restart the next reseal takes the sealTxn after it and queues the purge
+        // of the staged files again, and the index serves every row.
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         final PcSyncFailingFacade pcSync = new PcSyncFailingFacade();
         ff = pcSync;
@@ -12406,13 +12513,14 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
             execute(insertPostingRowsSql(35, 40));
             execute("INSERT INTO posting_o3_recovery VALUES ('2022-02-26T00:00:00.000000Z', 'next', 'S', 200)");
-            Assert.assertEquals(headSealTxn + 1, headSealTxnOfRecoveryPartition());
+            Assert.assertEquals(headSealTxn + 2, headSealTxnOfRecoveryPartition());
             engine.releaseAllReaders();
             try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
                 runPostingSealPurgeJob(purgeJob);
             }
             Assert.assertFalse(isRecoveryValueFilePresent(headSealTxn));
-            Assert.assertTrue(isRecoveryValueFilePresent(headSealTxn + 1));
+            Assert.assertFalse(isRecoveryValueFilePresent(headSealTxn + 1));
+            Assert.assertTrue(isRecoveryValueFilePresent(headSealTxn + 2));
             assertRecoveryTableIndexRows("34 35 36 37 38 39");
         });
     }
@@ -13093,10 +13201,41 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         }
     }
 
+    // Commits two generations of 4 rows each, the key of a row its row id modulo 4. Returns the next row id.
+    private static int commitTwoGenerations(PostingIndexWriter writer, int rowId) {
+        for (int gen = 0; gen < 2; gen++) {
+            for (int i = 0; i < 4; i++, rowId++) {
+                writer.add(rowId & 3, rowId);
+            }
+            writer.setMaxValue(rowId - 1);
+            writer.commit();
+        }
+        return rowId;
+    }
+
     private static void completeDurableEpoch(String tableName) {
         // Advancing just once leaves the older recovery generation pinned to the superseded posting files.
         try (TableWriter writer = getWriter(tableName)) {
             writer.completeDurableEpochAfter("test posting seal cleanup");
+        }
+    }
+
+    // The writer reads the covered column by name and refuses to publish NULL for a row the column holds, so the
+    // column needs its file: rowCount longs, all zero.
+    private static void createCoveredLongColumnFile(Path partitionDir, int rowCount) {
+        final FilesFacade ff = configuration.getFilesFacade();
+        final int dirLen = partitionDir.size();
+        final long fd = TableUtils.openRW(
+                ff,
+                TableUtils.dFile(partitionDir, "covered_long", COLUMN_NAME_TXN_NONE),
+                LOG,
+                configuration.getWriterFileOpenOpts()
+        );
+        try {
+            Assert.assertTrue(ff.truncate(fd, (long) rowCount * Long.BYTES));
+        } finally {
+            ff.close(fd);
+            partitionDir.trimTo(dirLen);
         }
     }
 
@@ -13108,6 +13247,15 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         }
         cursor.close();
         return count;
+    }
+
+    private static boolean hasPendingPurge(PostingIndexWriter writer, long sealTxn) {
+        for (int i = 0, n = writer.getPendingPurgesSizeForTesting(); i < n; i++) {
+            if (writer.getPendingPurgeSealTxnForTesting(i) == sealTxn) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // The row ids of symbol in 2022-02-25 of posting_o3_recovery that the index of new_col_11 returns to reader
@@ -13533,6 +13681,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     // Asserts the row ids of XPHI in 2022-02-25 that the posting index of posting_o3_recovery serves, and that an
     // indexed lookup of A and XPHI returns what a scan of the table returns
+
     private void assertRecoveryTableIndexRows(String expectedXphiRowIds) throws Exception {
         try (TableReader reader = getReader("posting_o3_recovery")) {
             Assert.assertEquals(expectedXphiRowIds, indexRowIdsOfRecoveryPartition(reader, "XPHI"));
@@ -13543,6 +13692,76 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                     "SELECT ts, new_col_11, marker FROM posting_o3_recovery WHERE new_col_11 = '" + symbol + "'"
             );
         }
+    }
+
+    /**
+     * Seals an index until a seal has to grow the .pk after it switched value files, and fails to: the disk is full,
+     * or, with {@code isRemapFailing}, the remap after the growth fails and closes the .pk. The writer is poisoned.
+     * With the .pk open, it reserves the sealTxn S of the staged files and queues their purge, and a reopened writer
+     * seals past S and queues their purge again, in case the first one died with its process; with
+     * {@code isPurgedBeforeReopen}, the first purge removed them, and the reopened writer queues none. With the .pk
+     * closed, it reserves nothing and queues no purge, and a reopened writer seals at S again, over the staged files.
+     */
+    private void assertSealFailingToGrowKeyFile(boolean isRemapFailing, boolean isPurgedBeforeReopen) throws Exception {
+        final KeyFileGrowthFailingFacade growthFf = new KeyFileGrowthFailingFacade(isRemapFailing);
+        ff = growthFf;
+        assertMemoryLeak(ff, () -> {
+            final String name = "seal_pk_growth_fail";
+            final FilesFacade filesFacade = configuration.getFilesFacade();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                final int plen = path.size();
+                long stagedSealTxn = -1;
+                int rowCount = 0;
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path.trimTo(plen), name, COLUMN_NAME_TXN_NONE)) {
+                    for (int attempt = 0; attempt < 1_000 && stagedSealTxn < 0; attempt++) {
+                        rowCount = commitTwoGenerations(writer, rowCount);
+                        final long headSealTxn = PostingIndexUtils.readSealTxnFromKeyFile(
+                                filesFacade, PostingIndexUtils.keyFileName(path.trimTo(plen), name, COLUMN_NAME_TXN_NONE));
+                        growthFf.arm();
+                        try {
+                            writer.seal();
+                        } catch (CairoException e) {
+                            stagedSealTxn = headSealTxn + 1;
+                        } finally {
+                            growthFf.disarm();
+                        }
+                    }
+                    Assert.assertTrue("a seal must fail to grow the .pk", stagedSealTxn > 0);
+                    assertPoisonedRejects("seal", writer::seal);
+                    Assert.assertTrue(filesFacade.exists(PostingIndexUtils.valueFileName(path.trimTo(plen), name, COLUMN_NAME_TXN_NONE, stagedSealTxn)));
+                    // the seals before it left the purges of the generations they superseded in the outbox
+                    Assert.assertEquals(!isRemapFailing, hasPendingPurge(writer, stagedSealTxn));
+                }
+                if (isPurgedBeforeReopen) {
+                    Assert.assertTrue(filesFacade.removeQuiet(PostingIndexUtils.valueFileName(path.trimTo(plen), name, COLUMN_NAME_TXN_NONE, stagedSealTxn)));
+                }
+
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration)) {
+                    writer.of(path.trimTo(plen), name, COLUMN_NAME_TXN_NONE, false);
+                    writer.setNextTxnAtSeal(0L);
+                    rowCount = commitTwoGenerations(writer, rowCount);
+                    writer.seal();
+                    Assert.assertEquals(
+                            isRemapFailing ? stagedSealTxn : stagedSealTxn + 1,
+                            PostingIndexUtils.readSealTxnFromKeyFile(filesFacade, PostingIndexUtils.keyFileName(path.trimTo(plen), name, COLUMN_NAME_TXN_NONE))
+                    );
+                    Assert.assertEquals(!isRemapFailing && !isPurgedBeforeReopen, hasPendingPurge(writer, stagedSealTxn));
+                }
+
+                try (PostingIndexFwdReader reader = new PostingIndexFwdReader(
+                        configuration, path.trimTo(plen), name, COLUMN_NAME_TXN_NONE, 0, 0)) {
+                    for (int key = 0; key < 4; key++) {
+                        try (RowCursor cursor = reader.getCursor(key, 0L, Long.MAX_VALUE)) {
+                            for (long rowId = key; rowId < rowCount; rowId += 4) {
+                                Assert.assertTrue("row lost [key=" + key + ", rowId=" + rowId + ']', cursor.hasNext());
+                                Assert.assertEquals(rowId, cursor.next());
+                            }
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                    }
+                }
+            }
+        });
     }
 
     private int countPostingValueFiles(String tableName, String indexColumnName, long partitionTimestamp) {
@@ -14357,6 +14576,124 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         }
     }
 
+    // Fails the growth of a .pk while armed: the disk space it allocates or, with isRemapFailing, the remap after it
+    private static class KeyFileGrowthFailingFacade extends TestFilesFacadeImpl {
+        private final AtomicBoolean armed = new AtomicBoolean();
+        private final boolean isRemapFailing;
+        private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> pkFds = new java.util.concurrent.ConcurrentHashMap<>();
+
+        KeyFileGrowthFailingFacade(boolean isRemapFailing) {
+            this.isRemapFailing = isRemapFailing;
+        }
+
+        @Override
+        public boolean allocate(long fd, long allocatedSize, long size) {
+            if (!isRemapFailing && pkFds.containsKey(fd) && armed.compareAndSet(true, false)) {
+                return false;
+            }
+            return super.allocate(fd, allocatedSize, size);
+        }
+
+        @Override
+        public boolean allocate(long fd, long size) {
+            if (!isRemapFailing && pkFds.containsKey(fd) && armed.compareAndSet(true, false)) {
+                return false;
+            }
+            return super.allocate(fd, size);
+        }
+
+        @Override
+        public boolean close(long fd) {
+            pkFds.remove(fd);
+            return super.close(fd);
+        }
+
+        @Override
+        public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+            if (isRemapFailing && pkFds.containsKey(fd) && armed.compareAndSet(true, false)) {
+                return FilesFacade.MAP_FAILED;
+            }
+            return super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+        }
+
+        @Override
+        public long openRW(LPSZ name, int opts) {
+            final long fd = super.openRW(name, opts);
+            if (fd != -1 && name != null && Utf8s.containsAscii(name, ".pk")) {
+                pkFds.put(fd, Boolean.TRUE);
+            }
+            return fd;
+        }
+
+        void arm() {
+            armed.set(true);
+        }
+
+        void disarm() {
+            armed.set(false);
+        }
+    }
+
+    /**
+     * The live mappings of the files a facade tracks, so that the facade can tell whether an msync targets one of
+     * them. The facade passes it the tracked files it opens and every mapping call.
+     */
+    private static final class MappedFileTracker {
+        private final ConcurrentHashMap<Long, Boolean> fds = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Long, Long> mappings = new ConcurrentHashMap<>();
+
+        void clear() {
+            fds.clear();
+            mappings.clear();
+        }
+
+        boolean hasMapping() {
+            return !mappings.isEmpty();
+        }
+
+        boolean isMapped(long addr) {
+            for (var mapping : mappings.entrySet()) {
+                final long base = mapping.getKey();
+                if (addr >= base && addr < base + mapping.getValue()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void onClose(long fd) {
+            fds.remove(fd);
+        }
+
+        void onMmap(long fd, long addr, long len) {
+            if (addr != -1 && fds.containsKey(fd)) {
+                mappings.put(addr, len);
+            }
+        }
+
+        void onMremap(long addr, long newAddr, long newSize) {
+            if (mappings.remove(addr) != null && newAddr != -1) {
+                mappings.put(newAddr, newSize);
+            }
+        }
+
+        void onMunmap(long addr) {
+            mappings.remove(addr);
+        }
+
+        void track(long fd) {
+            if (fd != -1) {
+                fds.put(fd, Boolean.TRUE);
+            }
+        }
+
+        void trackIfNamed(LPSZ name, String marker, long fd) {
+            if (name != null && Utf8s.containsAscii(name, marker)) {
+                track(fd);
+            }
+        }
+    }
+
     private static class PcOpenFailingFacade extends TestFilesFacadeImpl {
         private final AtomicBoolean armed = new AtomicBoolean(false);
         private final AtomicInteger failures = new AtomicInteger(0);
@@ -14388,57 +14725,47 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     private static class PcSyncFailingFacade extends TestFilesFacadeImpl {
         private final AtomicBoolean armed = new AtomicBoolean(false);
         private final AtomicInteger failures = new AtomicInteger(0);
-        private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> pcFds = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.concurrent.ConcurrentHashMap<Long, Long> pcMappings = new java.util.concurrent.ConcurrentHashMap<>();
+        private final MappedFileTracker pc = new MappedFileTracker();
         private volatile boolean isDataSyncFailure;
         private volatile boolean isStagedOnly;
 
         @Override
         public boolean close(long fd) {
-            pcFds.remove(fd);
+            pc.onClose(fd);
             return super.close(fd);
         }
 
         @Override
         public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
-            long addr = super.mmap(fd, len, offset, flags, memoryTag);
-            if (addr != -1 && pcFds.containsKey(fd)) {
-                pcMappings.put(addr, len);
-            }
+            final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+            pc.onMmap(fd, addr, len);
             return addr;
         }
 
         @Override
         public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
-            long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
-            if (pcMappings.remove(addr) != null && newAddr != -1) {
-                pcMappings.put(newAddr, newSize);
-            }
+            final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            pc.onMremap(addr, newAddr, newSize);
             return newAddr;
         }
 
         @Override
         public void msync(long addr, long len, boolean async) {
-            if (armed.get()) {
-                for (var mapping : pcMappings.entrySet()) {
-                    long base = mapping.getKey();
-                    if (addr >= base && addr < base + mapping.getValue()) {
-                        armed.set(false);
-                        failures.incrementAndGet();
-                        if (isDataSyncFailure) {
-                            // what FilesFacadeImpl.msync() raises for a failed synchronous msync
-                            throw CairoException.dataSyncFailureOfMapping(this, addr, 5, "msync", "[test] could not msync");
-                        }
-                        throw CairoException.critical(0).put("[test] staged .pc sync failed");
-                    }
+            if (armed.get() && pc.isMapped(addr)) {
+                armed.set(false);
+                failures.incrementAndGet();
+                if (isDataSyncFailure) {
+                    // what FilesFacadeImpl.msync() raises for a failed synchronous msync
+                    throw CairoException.dataSyncFailureOfMapping(this, addr, 5, "msync", "[test] could not msync");
                 }
+                throw CairoException.critical(0).put("[test] staged .pc sync failed");
             }
             super.msync(addr, len, async);
         }
 
         @Override
         public void munmap(long address, long size, int memoryTag) {
-            pcMappings.remove(address);
+            pc.onMunmap(address);
             super.munmap(address, size, memoryTag);
         }
 
@@ -14447,9 +14774,9 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             final boolean isPc0 = name != null && Utf8s.containsAscii(name, ".pc0");
             // a seal stages its sidecar under a new sealTxn, so in a file that does not exist yet
             final boolean isTarget = isPc0 && (!isStagedOnly || !exists(name));
-            long fd = super.openRW(name, opts);
-            if (fd != -1 && isTarget) {
-                pcFds.put(fd, Boolean.TRUE);
+            final long fd = super.openRW(name, opts);
+            if (isTarget) {
+                pc.track(fd);
             }
             return fd;
         }
@@ -14465,8 +14792,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
          * would fail instead.
          */
         void armStaged() {
-            pcFds.clear();
-            pcMappings.clear();
+            pc.clear();
             isStagedOnly = true;
             arm();
         }
@@ -14488,6 +14814,59 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         }
     }
 
+    // A PcSyncFailingFacade that also fails the first msync of a .pk after the .pc sync failed: the sync of the
+    // reservation that the failed reseal writes into the .pk
+    private static class PcThenPkSyncFailingFacade extends PcSyncFailingFacade {
+        private final MappedFileTracker pk = new MappedFileTracker();
+        private final AtomicInteger pkFailures = new AtomicInteger();
+
+        @Override
+        public boolean close(long fd) {
+            pk.onClose(fd);
+            return super.close(fd);
+        }
+
+        @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+            pk.onMmap(fd, addr, len);
+            return addr;
+        }
+
+        @Override
+        public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+            final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            pk.onMremap(addr, newAddr, newSize);
+            return newAddr;
+        }
+
+        @Override
+        public void msync(long addr, long len, boolean async) {
+            if (failureCount() > 0 && pkFailures.get() == 0 && pk.isMapped(addr)) {
+                pkFailures.incrementAndGet();
+                throw CairoException.critical(0).put("[test] .pk sync failed");
+            }
+            super.msync(addr, len, async);
+        }
+
+        @Override
+        public void munmap(long address, long size, int memoryTag) {
+            pk.onMunmap(address);
+            super.munmap(address, size, memoryTag);
+        }
+
+        @Override
+        public long openRW(LPSZ name, int opts) {
+            final long fd = super.openRW(name, opts);
+            pk.trackIfNamed(name, ".pk", fd);
+            return fd;
+        }
+
+        int pkFailureCount() {
+            return pkFailures.get();
+        }
+    }
+
     /**
      * Counts msync calls that target the posting index .pk mapping while
      * armed. The openRW/mmap/mremap/munmap overrides map the .pk file's fd
@@ -14499,59 +14878,46 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     private static class PkSyncCountingFacade extends TestFilesFacadeImpl {
         private final AtomicBoolean armed = new AtomicBoolean(false);
         private final AtomicInteger armedPkSyncs = new AtomicInteger(0);
-        private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> pkFds = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.concurrent.ConcurrentHashMap<Long, Long> pkMappings = new java.util.concurrent.ConcurrentHashMap<>();
+        private final MappedFileTracker pk = new MappedFileTracker();
 
         @Override
         public boolean close(long fd) {
-            pkFds.remove(fd);
+            pk.onClose(fd);
             return super.close(fd);
         }
 
         @Override
         public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
-            long addr = super.mmap(fd, len, offset, flags, memoryTag);
-            if (addr != -1 && pkFds.containsKey(fd)) {
-                pkMappings.put(addr, len);
-            }
+            final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+            pk.onMmap(fd, addr, len);
             return addr;
         }
 
         @Override
         public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
-            long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
-            if (pkMappings.remove(addr) != null && newAddr != -1) {
-                pkMappings.put(newAddr, newSize);
-            }
+            final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            pk.onMremap(addr, newAddr, newSize);
             return newAddr;
         }
 
         @Override
         public void msync(long addr, long len, boolean async) {
-            if (armed.get()) {
-                for (var mapping : pkMappings.entrySet()) {
-                    long base = mapping.getKey();
-                    if (addr >= base && addr < base + mapping.getValue()) {
-                        armedPkSyncs.incrementAndGet();
-                        break;
-                    }
-                }
+            if (armed.get() && pk.isMapped(addr)) {
+                armedPkSyncs.incrementAndGet();
             }
             super.msync(addr, len, async);
         }
 
         @Override
         public void munmap(long address, long size, int memoryTag) {
-            pkMappings.remove(address);
+            pk.onMunmap(address);
             super.munmap(address, size, memoryTag);
         }
 
         @Override
         public long openRW(LPSZ name, int opts) {
-            long fd = super.openRW(name, opts);
-            if (fd != -1 && name != null && Utf8s.containsAscii(name, ".pk")) {
-                pkFds.put(fd, Boolean.TRUE);
-            }
+            final long fd = super.openRW(name, opts);
+            pk.trackIfNamed(name, ".pk", fd);
             return fd;
         }
 
@@ -14569,7 +14935,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         }
 
         boolean hasPkMapping() {
-            return !pkMappings.isEmpty();
+            return pk.hasMapping();
         }
     }
 
@@ -14582,60 +14948,48 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     private static class PkSyncFailingFacade extends TestFilesFacadeImpl {
         private final AtomicBoolean armed = new AtomicBoolean(false);
         private final AtomicInteger failures = new AtomicInteger(0);
-        private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> pkFds = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.concurrent.ConcurrentHashMap<Long, Long> pkMappings = new java.util.concurrent.ConcurrentHashMap<>();
+        private final MappedFileTracker pk = new MappedFileTracker();
 
         @Override
         public boolean close(long fd) {
-            pkFds.remove(fd);
+            pk.onClose(fd);
             return super.close(fd);
         }
 
         @Override
         public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
-            long addr = super.mmap(fd, len, offset, flags, memoryTag);
-            if (addr != -1 && pkFds.containsKey(fd)) {
-                pkMappings.put(addr, len);
-            }
+            final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+            pk.onMmap(fd, addr, len);
             return addr;
         }
 
         @Override
         public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
-            long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
-            if (pkMappings.remove(addr) != null && newAddr != -1) {
-                pkMappings.put(newAddr, newSize);
-            }
+            final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            pk.onMremap(addr, newAddr, newSize);
             return newAddr;
         }
 
         @Override
         public void msync(long addr, long len, boolean async) {
-            if (armed.get()) {
-                for (var mapping : pkMappings.entrySet()) {
-                    long base = mapping.getKey();
-                    if (addr >= base && addr < base + mapping.getValue()) {
-                        armed.set(false);
-                        failures.incrementAndGet();
-                        throw CairoException.critical(0).put("[test] .pk sync failed");
-                    }
-                }
+            if (armed.get() && pk.isMapped(addr)) {
+                armed.set(false);
+                failures.incrementAndGet();
+                throw CairoException.critical(0).put("[test] .pk sync failed");
             }
             super.msync(addr, len, async);
         }
 
         @Override
         public void munmap(long address, long size, int memoryTag) {
-            pkMappings.remove(address);
+            pk.onMunmap(address);
             super.munmap(address, size, memoryTag);
         }
 
         @Override
         public long openRW(LPSZ name, int opts) {
-            long fd = super.openRW(name, opts);
-            if (fd != -1 && name != null && Utf8s.containsAscii(name, ".pk")) {
-                pkFds.put(fd, Boolean.TRUE);
-            }
+            final long fd = super.openRW(name, opts);
+            pk.trackIfNamed(name, ".pk", fd);
             return fd;
         }
 
@@ -14667,59 +15021,49 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     private static class PvSyncFailingFacade extends TestFilesFacadeImpl {
         private final AtomicBoolean armed = new AtomicBoolean(false);
         private final AtomicInteger failures = new AtomicInteger(0);
-        private final java.util.concurrent.ConcurrentHashMap<Long, Long> pvMappings = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> stagedPvFds = new java.util.concurrent.ConcurrentHashMap<>();
+        private final MappedFileTracker stagedPv = new MappedFileTracker();
 
         @Override
         public boolean close(long fd) {
-            stagedPvFds.remove(fd);
+            stagedPv.onClose(fd);
             return super.close(fd);
         }
 
         @Override
         public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
-            long addr = super.mmap(fd, len, offset, flags, memoryTag);
-            if (addr != -1 && stagedPvFds.containsKey(fd)) {
-                pvMappings.put(addr, len);
-            }
+            final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+            stagedPv.onMmap(fd, addr, len);
             return addr;
         }
 
         @Override
         public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
-            long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
-            if (pvMappings.remove(addr) != null && newAddr != -1) {
-                pvMappings.put(newAddr, newSize);
-            }
+            final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            stagedPv.onMremap(addr, newAddr, newSize);
             return newAddr;
         }
 
         @Override
         public void msync(long addr, long len, boolean async) {
-            if (armed.get()) {
-                for (var mapping : pvMappings.entrySet()) {
-                    long base = mapping.getKey();
-                    if (addr >= base && addr < base + mapping.getValue()) {
-                        armed.set(false);
-                        failures.incrementAndGet();
-                        throw CairoException.critical(0).put("[test] staged .pv sync failed");
-                    }
-                }
+            if (armed.get() && stagedPv.isMapped(addr)) {
+                armed.set(false);
+                failures.incrementAndGet();
+                throw CairoException.critical(0).put("[test] staged .pv sync failed");
             }
             super.msync(addr, len, async);
         }
 
         @Override
         public void munmap(long address, long size, int memoryTag) {
-            pvMappings.remove(address);
+            stagedPv.onMunmap(address);
             super.munmap(address, size, memoryTag);
         }
 
         @Override
         public long openRW(LPSZ name, int opts) {
-            long fd = super.openRW(name, opts);
-            if (fd != -1 && armed.get() && name != null && Utf8s.containsAscii(name, ".pv")) {
-                stagedPvFds.put(fd, Boolean.TRUE);
+            final long fd = super.openRW(name, opts);
+            if (armed.get()) {
+                stagedPv.trackIfNamed(name, ".pv", fd);
             }
             return fd;
         }

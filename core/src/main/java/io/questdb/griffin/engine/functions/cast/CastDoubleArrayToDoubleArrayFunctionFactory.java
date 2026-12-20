@@ -75,8 +75,10 @@ public final class CastDoubleArrayToDoubleArrayFunctionFactory implements Functi
         }
         if (dimsToAdd == 0) {
             // nothing to do
+            Misc.free(args.getQuick(1));
             return fromFunc;
         }
+        Misc.free(args.getQuick(1));
         return new Func(fromFunc, toType, dimsToAdd);
     }
 

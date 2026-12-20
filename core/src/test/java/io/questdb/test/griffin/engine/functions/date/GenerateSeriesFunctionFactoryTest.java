@@ -511,6 +511,24 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testLongSubQueryArgument() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE y (c LONG)");
+            execute("INSERT INTO y VALUES (5), (7)");
+            // The series owns its arguments. Only a BOOLEAN sub-query cast to a number compiles as one, and the largest
+            // c is 7, so the series ends at 2.
+            assertQuery("generate_series(1, (SELECT max(c) > 5 FROM y)::long + 1, 1);")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            generate_series
+                            1
+                            2
+                            """);
+        });
+    }
+
+    @Test
     public void testLongWithLimit() throws Exception {
         assertQuery("generate_series(1L, 10000000L) LIMIT 1")
                 .expectSize()

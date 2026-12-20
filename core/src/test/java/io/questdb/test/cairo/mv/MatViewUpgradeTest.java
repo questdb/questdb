@@ -25,14 +25,9 @@
 package io.questdb.test.cairo.mv;
 
 import io.questdb.cairo.CairoEngine;
-import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.mv.MatViewState;
-import io.questdb.cairo.sql.RecordCursor;
-import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
@@ -289,11 +284,12 @@ public class MatViewUpgradeTest extends AbstractCairoTest {
                 // writes the bare call with its parentheses and each generated name as an alias of its view column.
                 // Both views stay valid and keep their rows, and the view that relied on generated names maps its
                 // columns by name from then on.
-                Assert.assertEquals("SELECT ts, sym, count() AS count FROM trades SAMPLE BY 1h", showCreateSql(restarted, "count_mv"));
-                Assert.assertEquals("SELECT ts, sym, avg(price) AS avg, max(amount) AS max FROM trades SAMPLE BY 1h", showCreateSql(restarted, "gen_mv"));
-                for (String view : new String[]{"count_mv", "gen_mv"}) {
-                    restarted.execute("ALTER MATERIALIZED VIEW " + view + " AS (" + showCreateSql(restarted, view) + ")");
-                }
+                final String countSql = "SELECT ts, sym, count() AS count FROM trades SAMPLE BY 1h";
+                final String genSql = "SELECT ts, sym, avg(price) AS avg, max(amount) AS max FROM trades SAMPLE BY 1h";
+                assertShowCreate(restarted, "count_mv", countSql);
+                assertShowCreate(restarted, "gen_mv", genSql);
+                restarted.execute("ALTER MATERIALIZED VIEW count_mv AS (" + countSql + ")");
+                restarted.execute("ALTER MATERIALIZED VIEW gen_mv AS (" + genSql + ")");
                 drainWalAndMatViewQueues(restarted);
                 restarted.execute("INSERT INTO trades VALUES ('a', 9.5, 90.0, '2024-01-01T00:55:00.000000Z')");
                 drainWalAndMatViewQueues(restarted);
@@ -319,25 +315,6 @@ public class MatViewUpgradeTest extends AbstractCairoTest {
         Assert.assertNull(viewName, state.getRecordProjectionForTesting());
     }
 
-    // The SQL that SHOW CREATE MATERIALIZED VIEW prints for the view, between "AS (" and ")".
-    private static String showCreateSql(CairoEngine engine, String viewName) throws SqlException {
-        final StringSink sink = new StringSink();
-        try (
-                SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 1);
-                SqlCompiler compiler = engine.getSqlCompiler();
-                RecordCursorFactory factory = compiler.compile("SHOW CREATE MATERIALIZED VIEW " + viewName, context).getRecordCursorFactory();
-                RecordCursor cursor = factory.getCursor(context)
-        ) {
-            Assert.assertTrue(cursor.hasNext());
-            CursorPrinter.printColumn(cursor.getRecord(), factory.getMetadata(), 0, sink);
-        }
-        final String ddl = sink.toString();
-        final int lo = ddl.indexOf("AS (\n") + "AS (\n".length();
-        final int hi = ddl.indexOf("\n)", lo);
-        Assert.assertTrue(ddl, lo > "AS (\n".length() - 1 && hi > lo);
-        return ddl.substring(lo, hi);
-    }
-
     private static void unzipFixture(String root) throws IOException {
         final byte[] buffer = new byte[64 * 1024];
         try (InputStream is = MatViewUpgradeTest.class.getResourceAsStream(FIXTURE)) {
@@ -361,6 +338,19 @@ public class MatViewUpgradeTest extends AbstractCairoTest {
                     zip.closeEntry();
                 }
             }
+        }
+    }
+
+    // Asserts SHOW CREATE of a view of the fixture, which reads trades with the default REFRESH IMMEDIATE and PARTITION
+    // BY DAY, see the class comment.
+    private void assertShowCreate(CairoEngine engine, String viewName, String expectedSql) throws Exception {
+        try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 1)) {
+            assertQuery("SHOW CREATE MATERIALIZED VIEW " + viewName)
+                    .withEngine(engine)
+                    .withContext(context)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("ddl\nCREATE MATERIALIZED VIEW '" + viewName + "' WITH BASE 'trades' REFRESH IMMEDIATE AS (\n" + expectedSql + "\n) PARTITION BY DAY;\n");
         }
     }
 

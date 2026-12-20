@@ -805,6 +805,17 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         ex.put(ColumnType.nameOf(arg.getType()));
     }
 
+    /**
+     * Puts the converted argument in place of the original one. A conversion that produces a
+     * constant keeps nothing of the original, so this method closes the original.
+     */
+    private static void setConvertedArg(ObjList<Function> args, int index, Function original, Function converted) {
+        args.setQuick(index, converted);
+        if (converted != original && converted instanceof ConstantFunction) {
+            Misc.free(original);
+        }
+    }
+
     private Function checkAndCreateFunction(
             FunctionFactory factory,
             @Transient ObjList<Function> args,
@@ -1551,78 +1562,85 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                 }
             }
         }
-        // resolve previously UNDEFINED function types
-        for (int i = 0, n = undefinedVariables.size(); i < n; i++) {
-            final int pos = undefinedVariables.getQuick(i);
-            if (pos < candidateSigArgCount) {
-                // assign arguments based on the candidate function descriptor
-                int t = candidateDescriptor.getArgTypeWithFlags(pos);
-                final short sigArgType = FunctionFactoryDescriptor.toTypeTag(t);
-                final int argType;
-                if (FunctionFactoryDescriptor.isArray(t)) {
-                    // allow varchar array only if the element type in signature is varchar
-                    argType = ColumnType.encodeArrayTypeWithWeakDims(sigArgType, sigArgType != ColumnType.VARCHAR);
+        // The arguments are off the function stack, so a failure to type or convert one closes
+        // them here, as the checks above do.
+        try {
+            // resolve previously UNDEFINED function types
+            for (int i = 0, n = undefinedVariables.size(); i < n; i++) {
+                final int pos = undefinedVariables.getQuick(i);
+                if (pos < candidateSigArgCount) {
+                    // assign arguments based on the candidate function descriptor
+                    int t = candidateDescriptor.getArgTypeWithFlags(pos);
+                    final short sigArgType = FunctionFactoryDescriptor.toTypeTag(t);
+                    final int argType;
+                    if (FunctionFactoryDescriptor.isArray(t)) {
+                        // allow varchar array only if the element type in signature is varchar
+                        argType = ColumnType.encodeArrayTypeWithWeakDims(sigArgType, sigArgType != ColumnType.VARCHAR);
+                    } else {
+                        argType = sigArgType;
+                    }
+                    args.getQuick(pos).assignType(argType, sqlExecutionContext.getBindVariableService());
                 } else {
-                    argType = sigArgType;
+                    // in case of vararg it is possible that we have more undefined variables than args in the function descriptor,
+                    // assign type to all remaining undefined variables based on the preference of the candidate function factory
+                    int type = candidate.resolvePreferredVariadicType(argPositions.getQuick(pos), pos, args);
+                    args.getQuick(pos).assignType(type, sqlExecutionContext.getBindVariableService());
                 }
-                args.getQuick(pos).assignType(argType, sqlExecutionContext.getBindVariableService());
-            } else {
-                // in case of vararg it is possible that we have more undefined variables than args in the function descriptor,
-                // assign type to all remaining undefined variables based on the preference of the candidate function factory
-                int type = candidate.resolvePreferredVariadicType(argPositions.getQuick(pos), pos, args);
-                args.getQuick(pos).assignType(type, sqlExecutionContext.getBindVariableService());
             }
-        }
 
-        for (int k = 0; k < candidateSigArgCount; k++) {
-            final Function arg = args.getQuick(k);
-            final int sigArgType = candidateDescriptor.getArgTypeWithFlags(k);
-            final short sigArgTypeTag = FunctionFactoryDescriptor.toTypeTag(sigArgType);
-            final short argTypeTag = ColumnType.tagOf(arg.getType());
+            for (int k = 0; k < candidateSigArgCount; k++) {
+                final Function arg = args.getQuick(k);
+                final int sigArgType = candidateDescriptor.getArgTypeWithFlags(k);
+                final short sigArgTypeTag = FunctionFactoryDescriptor.toTypeTag(sigArgType);
+                final short argTypeTag = ColumnType.tagOf(arg.getType());
 
-            if (isUntypedEmptyArrayLiteral(arg) && FunctionFactoryDescriptor.isArray(sigArgType)) {
-                // type the ARRAY[] literal the same way ARRAY[]::DOUBLE[] does
-                arg.assignType(
-                        ColumnType.encodeArrayType(sigArgTypeTag, ColumnType.decodeArrayDimensionality(arg.getType())),
-                        sqlExecutionContext.getBindVariableService()
-                );
-            } else if (argTypeTag == ColumnType.DOUBLE && arg.isConstant() && Numbers.isNull(arg.getDouble(null))) {
-                // substitute NaNs with appropriate types
-                if (sigArgTypeTag == ColumnType.LONG) {
-                    args.setQuick(k, LongConstant.NULL);
-                } else if (sigArgTypeTag == ColumnType.INT) {
-                    args.setQuick(k, IntConstant.NULL);
+                if (isUntypedEmptyArrayLiteral(arg) && FunctionFactoryDescriptor.isArray(sigArgType)) {
+                    // type the ARRAY[] literal the same way ARRAY[]::DOUBLE[] does
+                    arg.assignType(
+                            ColumnType.encodeArrayType(sigArgTypeTag, ColumnType.decodeArrayDimensionality(arg.getType())),
+                            sqlExecutionContext.getBindVariableService()
+                    );
+                } else if (argTypeTag == ColumnType.DOUBLE && arg.isConstant() && Numbers.isNull(arg.getDouble(null))) {
+                    // substitute NaNs with appropriate types
+                    if (sigArgTypeTag == ColumnType.LONG) {
+                        setConvertedArg(args, k, arg, LongConstant.NULL);
+                    } else if (sigArgTypeTag == ColumnType.INT) {
+                        setConvertedArg(args, k, arg, IntConstant.NULL);
+                    }
+                } else if ((argTypeTag == ColumnType.STRING || argTypeTag == ColumnType.SYMBOL || argTypeTag == ColumnType.VARCHAR) && arg.isConstant()) {
+                    if (sigArgTypeTag == ColumnType.TIMESTAMP) {
+                        int position = argPositions.getQuick(k);
+                        CharSequence timestampStr = arg.getStrA(null);
+                        // Adaptive precision: prefer nano if the string has nanosecond precision
+                        int adaptiveType = getAdaptiveTimestampType(timestampStr, sigArgType);
+                        long timestamp = parseTimestamp(adaptiveType, timestampStr, position);
+                        setConvertedArg(args, k, arg, TimestampConstant.newInstance(timestamp, adaptiveType));
+                    } else if (sigArgTypeTag == ColumnType.DATE) {
+                        int position = argPositions.getQuick(k);
+                        long millis = parseDate(arg.getStrA(null), position);
+                        setConvertedArg(args, k, arg, DateConstant.newInstance(millis));
+                    }
+                } else if (argTypeTag == ColumnType.UUID && sigArgTypeTag == ColumnType.STRING) {
+                    args.setQuick(k, new CastUuidToStrFunctionFactory.Func(arg));
+                } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.STRING) {
+                    args.setQuick(k, new CastIPv4ToStrFunctionFactory.Func(arg));
+                } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.VARCHAR) {
+                    args.setQuick(k, new CastIPv4ToVarcharFunctionFactory.Func(arg));
+                } else if (argTypeTag == ColumnType.INTERVAL && sigArgTypeTag == ColumnType.STRING) {
+                    args.setQuick(k, new CastIntervalToStrFunctionFactory.Func(arg));
+                } else if (argTypeTag == ColumnType.INT && sigArgTypeTag == ColumnType.DECIMAL) {
+                    setConvertedArg(args, k, arg, CastIntToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
+                } else if (argTypeTag == ColumnType.LONG && sigArgTypeTag == ColumnType.DECIMAL) {
+                    setConvertedArg(args, k, arg, CastLongToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext.getDecimal256()));
+                } else if (argTypeTag == ColumnType.SHORT && sigArgTypeTag == ColumnType.DECIMAL) {
+                    setConvertedArg(args, k, arg, CastShortToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
+                } else if (argTypeTag == ColumnType.BYTE && sigArgTypeTag == ColumnType.DECIMAL) {
+                    setConvertedArg(args, k, arg, CastByteToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
                 }
-            } else if ((argTypeTag == ColumnType.STRING || argTypeTag == ColumnType.SYMBOL || argTypeTag == ColumnType.VARCHAR) && arg.isConstant()) {
-                if (sigArgTypeTag == ColumnType.TIMESTAMP) {
-                    int position = argPositions.getQuick(k);
-                    CharSequence timestampStr = arg.getStrA(null);
-                    // Adaptive precision: prefer nano if the string has nanosecond precision
-                    int adaptiveType = getAdaptiveTimestampType(timestampStr, sigArgType);
-                    long timestamp = parseTimestamp(adaptiveType, timestampStr, position);
-                    args.set(k, TimestampConstant.newInstance(timestamp, adaptiveType));
-                } else if (sigArgTypeTag == ColumnType.DATE) {
-                    int position = argPositions.getQuick(k);
-                    long millis = parseDate(arg.getStrA(null), position);
-                    args.set(k, DateConstant.newInstance(millis));
-                }
-            } else if (argTypeTag == ColumnType.UUID && sigArgTypeTag == ColumnType.STRING) {
-                args.setQuick(k, new CastUuidToStrFunctionFactory.Func(arg));
-            } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.STRING) {
-                args.setQuick(k, new CastIPv4ToStrFunctionFactory.Func(arg));
-            } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.VARCHAR) {
-                args.setQuick(k, new CastIPv4ToVarcharFunctionFactory.Func(arg));
-            } else if (argTypeTag == ColumnType.INTERVAL && sigArgTypeTag == ColumnType.STRING) {
-                args.setQuick(k, new CastIntervalToStrFunctionFactory.Func(arg));
-            } else if (argTypeTag == ColumnType.INT && sigArgTypeTag == ColumnType.DECIMAL) {
-                args.setQuick(k, CastIntToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
-            } else if (argTypeTag == ColumnType.LONG && sigArgTypeTag == ColumnType.DECIMAL) {
-                args.setQuick(k, CastLongToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext.getDecimal256()));
-            } else if (argTypeTag == ColumnType.SHORT && sigArgTypeTag == ColumnType.DECIMAL) {
-                args.setQuick(k, CastShortToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
-            } else if (argTypeTag == ColumnType.BYTE && sigArgTypeTag == ColumnType.DECIMAL) {
-                args.setQuick(k, CastByteToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
             }
+        } catch (Throwable th) {
+            Misc.freeObjList(args, th);
+            throw th;
         }
         // An untyped NULL literal as the value argument of a polymorphic window function (lead, min,
         // sum, nth_value, ...) is ambiguous: it ties across every typed variant (NULL to any type has

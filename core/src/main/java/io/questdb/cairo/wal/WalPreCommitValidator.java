@@ -25,7 +25,8 @@
 package io.questdb.cairo.wal;
 
 /**
- * Optional hook that {@link WalWriter} consults right before sealing a transaction.
+ * Optional hook that {@link WalWriter} consults right before sealing a transaction, and through
+ * {@link #precheck} when an ingestion protocol checks rows before any table of its request commits.
  * <p>
  * Rejection must be signalled by throwing {@link io.questdb.cairo.CairoException};
  * the writer then rolls the transaction back and rethrows. Any other Throwable
@@ -36,11 +37,23 @@ package io.questdb.cairo.wal;
  * intentionally throw non-CairoException to "reject" will permanently distress
  * the writer they are attached to.
  * <p>
- * Implementations must be fast and side-effect free -- a slow validator
- * stretches every commit on the table it is attached to.
+ * Implementations must be fast -- a slow validator stretches every commit on the table it is
+ * attached to. {@link #validate} may record what it accepts, as a materialized view's check records
+ * an accepted backfill so that a refresh keeps it frozen. The commit can still fail after the check,
+ * so such a record must only ever keep more of a view frozen. {@link #precheck} records nothing.
  */
 @FunctionalInterface
 public interface WalPreCommitValidator {
+    /**
+     * Checks user rows as a commit of them would, without recording them: the rows commit later
+     * through {@link #validate}, which records what it accepts, and a request that a later check
+     * refuses must leave no record. The default runs {@link #validate}, for a validator that
+     * records nothing. Parameters as for {@link #validate}.
+     */
+    default void precheck(byte txnType, byte dedupMode, long txnMinTs, long txnMaxTs) {
+        validate(txnType, dedupMode, txnMinTs, txnMaxTs);
+    }
+
     /**
      * @param txnType   one of {@link WalTxnType} constants -- the validator
      *                  typically only cares about {@link WalTxnType#DATA}.

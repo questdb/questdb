@@ -199,7 +199,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // execution and every session, so the cleanup job may reclaim under it. Any other operator or
     // function leaves the policy FILTER_ONLY: that costs disk, while the read filter keeps results correct.
     private static final LowerCaseCharSequenceHashSet EXPIRY_ROW_ONLY_FUNCTIONS = new LowerCaseCharSequenceHashSet();
-    private static final Log LOG = LogFactory.getLog(SqlCompilerImpl.class);
     // A materialized view is a WAL table, and a WAL table takes one structural change per statement.
     private static final String MAT_VIEW_ONE_COLUMN_PER_STATEMENT = "materialized views accept one column per statement";
     // A materialized view's columns follow its SQL by name, so a view column cannot be renamed in place.
@@ -210,6 +209,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // introduces. Shared so the two cannot drift apart.
     private static final String UPDATE_WITH_JOIN_NOT_SUPPORTED = "UPDATE statements with join are not supported yet for WAL tables";
     private static final boolean[][] columnConversionSupport = new boolean[ColumnType.NULL][ColumnType.NULL];
+    // Not final: LogFactory.enableGuaranteedLogging() swaps in a logger that never drops a line, so a
+    // test can assert a line the async log would drop when its ring is full.
+    private static Log LOG = LogFactory.getLog(SqlCompilerImpl.class);
     private static volatile Runnable insertSelectFactoryGenerationBarrier;
     private static volatile Runnable viewFactoryGenerationBarrier;
     protected final AlterOperationBuilder alterOperationBuilder;
@@ -248,6 +250,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private final int maxRecompileAttempts;
     private final MemoryMARW mem = Vm.getCMARWInstance();
     private final MessageBus messageBus;
+    // the columns the other reads of a view scan, see collectOtherReadDependencies()
+    private final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> otherReadDependencies = new LowerCaseCharSequenceObjHashMap<>();
     private final SqlParser parser;
     private final TimestampValueRecord partitionFunctionRec = new TimestampValueRecord();
     private final QueryBuilder queryBuilder;
@@ -259,6 +263,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private final ObjHashSet<TableToken> tableTokenBucket = new ObjHashSet<>();
     private final ObjList<TableWriterAPI> tableWriters = new ObjList<>();
     private final VacuumColumnVersions vacuumColumnVersions;
+    // What the compile of a view's SELECT that plans it saw, for the compiles of the same SELECT that follow it:
+    // collectOtherReadDependencies() and, for CREATE VIEW, generateViewMetadataFactory(). optimiseViewQuery() fills it,
+    // and its callers clear it once those compiles are done.
+    private final SqlUtil.ViewCompileRecord viewCompileRecord = new SqlUtil.ViewCompileRecord();
+    private final SqlUtil.ViewWildcardSources viewWildcardSources = new SqlUtil.ViewWildcardSources();
     protected CharSequence sqlText;
     private boolean closed = false;
     // Created on first use, see isColumnNamedInExpiryPolicy().
@@ -269,6 +278,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     //true - compiler treats whole input as single query and doesn't stop on ';'. Default mode.
     //false - compiler treats input as list of statements and stops processing statement on ';'. Used in batch processing.
     private boolean isSingleQueryMode = true;
+    // Whether the plan of the SELECT of a view the last optimiseViewQuery() optimised keeps an order a reader of the
+    // view requires that the SELECT as a query of its own does not, see SqlOptimiser.hasTopLevelOrderChangedPlan().
+    private boolean isViewPlanOrderedForReader;
     // the column of the GROUP BY timestamp_floor() of the last materialized view query addExplicitColumnNames()
     // compiled, which CREATE MATERIALIZED VIEW makes the view's designated timestamp, see collectMatViewCreateFacts()
     private String matViewTimestampFloorColumnName;
@@ -669,6 +681,61 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
+    // Compiles the SELECT of a view again, as a sub-query of a read that counts its rows, with every sub-query some
+    // read leaves without columns kept whole, and every ORDER BY dropped or, with isOrderByKept, kept, see
+    // SqlOptimiser.setSubQueryKeptWhole() and SqlOptimiser.setOrderByKept(), and adds the columns its plan scans to
+    // the dependencies of the view, marked.
+    @Override
+    public void collectOtherReadDependencies(
+            CharSequence viewSql,
+            SqlExecutionContext executionContext,
+            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+            SqlUtil.ViewCompileRecord compileRecord,
+            boolean isOrderByKept
+    ) throws SqlException {
+        clear();
+        try {
+            // The SELECT parses as the caller's compile parsed it, top-level DECLARE block and all, and only the
+            // model of the read around it is built here.
+            lexer.of(viewSql);
+            final ExecutionModel model = parser.parse(lexer, executionContext, this);
+            // the caller compiled the same SELECT before, and collected the objects and the wildcards it names
+            assert model.getModelType() == ExecutionModel.QUERY;
+            // The parse expands the views as they are now. A view altered since the caller's compile expanded it
+            // makes this another SELECT, whose PIVOT IN sub-queries the caller did not run, so the statement
+            // compiles again, before the replay of their values.
+            compileRecord.checkViews(((IQueryModel) model).getReferencedViews());
+            SqlUtil.collectTableAndColumnReferences(engine, (IQueryModel) model, otherReadDependencies, viewWildcardSources);
+            final IQueryModel queryModel;
+            optimiser.setSubQueryKeptWhole(true);
+            optimiser.setOrderByKept(isOrderByKept);
+            optimiser.setPivotInValueSource(compileRecord);
+            // the PIVOT IN sub-queries run as the caller's compile ran them, whichever compile of this SELECT ran before
+            compileRecord.restartPivotInReplay();
+            try {
+                // a throw closes the table functions optimise() opened
+                queryModel = optimiser.optimise(countRowsOf((IQueryModel) model), executionContext, this);
+            } finally {
+                optimiser.setSubQueryKeptWhole(false);
+                optimiser.setOrderByKept(false);
+                optimiser.setPivotInValueSource(null);
+            }
+            // Nothing generates the model, so nothing takes over the table functions optimise() opened. The
+            // walk below reads the expressions of the model, not its functions.
+            CairoException.rethrowCleanupFailure(optimiser.freeUnclaimedTableFactories(null));
+            // a table the caller's plan scans has to be the one this compile scans
+            SqlUtil.collectTableColumnReads(engine, queryModel, otherReadDependencies, viewWildcardSources, compileRecord, false);
+            // Nothing opens the plan of this compile, which would check that the principal may read the columns it
+            // scans in the tables the SELECT reads itself, and the view lends them to its readers.
+            viewWildcardSources.authorizeOwnReads(executionContext.getSecurityContext());
+            // the view lends these columns only to a read that sets none of its OVERRIDABLE variables
+            SqlUtil.addOtherReadDependencies(dependencies, otherReadDependencies);
+        } finally {
+            viewWildcardSources.clear();
+            otherReadDependencies.clear();
+        }
+    }
+
     @Override
     @NotNull
     public CompiledQuery compile(@NotNull CharSequence sqlText, @NotNull SqlExecutionContext executionContext) throws SqlException {
@@ -905,7 +972,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     public ExecutionModel generateExecutionModel(CharSequence sqlText, SqlExecutionContext executionContext) throws SqlException {
         clear();
         lexer.of(sqlText);
-        return compileExecutionModel(executionContext, false, null);
+        return compileExecutionModel(executionContext, false, null, null);
     }
 
     @Override
@@ -952,11 +1019,39 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     public ExecutionModel generateViewExecutionModel(
             CharSequence viewSql,
             SqlExecutionContext executionContext,
-            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> outDependencies
+            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
     ) throws SqlException {
         clear();
         lexer.of(viewSql);
-        return compileExecutionModel(executionContext, false, outDependencies);
+        return compileExecutionModel(executionContext, false, viewSql, dependencies);
+    }
+
+    @Override
+    public RecordCursorFactory generateViewMetadataFactory(
+            CharSequence viewSql,
+            SqlExecutionContext executionContext,
+            SqlUtil.ViewCompileRecord compileRecord
+    ) throws SqlException {
+        clear();
+        lexer.of(viewSql);
+        final ExecutionModel model = parser.parse(lexer, executionContext, this);
+        // the caller planned the same SELECT before
+        assert model.getModelType() == ExecutionModel.QUERY;
+        // A view altered since the caller's compile expanded it makes this another SELECT, whose PIVOT IN sub-queries
+        // the caller did not run, so the statement compiles again, before the replay of their values.
+        compileRecord.checkViews(((IQueryModel) model).getReferencedViews());
+        final IQueryModel queryModel;
+        optimiser.setPivotInValueSource(compileRecord);
+        compileRecord.restartPivotInReplay();
+        try {
+            // a throw closes the table functions optimise() opened
+            queryModel = optimiser.optimise((IQueryModel) model, executionContext, this);
+        } finally {
+            optimiser.setPivotInValueSource(null);
+        }
+        // Nothing generates the PIVOT IN sub-queries, whose values the plan takes from compileRecord: the generation
+        // of the plan closes the table functions their compile opened. A table out of date reaches the caller.
+        return generateSelectWithoutRetries(queryModel, executionContext, false);
     }
 
     @Override
@@ -971,6 +1066,17 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     public FunctionFactoryCache getFunctionFactoryCache() {
         return functionParser.getFunctionFactoryCache();
+    }
+
+    /**
+     * Returns how many times the walks that record the columns a view reads have reached a model of the
+     * view's optimised SELECT over the life of this compiler, a model reached twice counting twice. Tests
+     * check with it that the walks reach each model a bounded number of times, see
+     * {@link SqlUtil#collectTableColumnReads(CairoEngine, IQueryModel, LowerCaseCharSequenceObjHashMap, SqlUtil.ViewWildcardSources, SqlUtil.ViewCompileRecord, boolean)}.
+     */
+    @TestOnly
+    public long getViewDependencyVisitCountForTesting() {
+        return viewWildcardSources.getVisitCount();
     }
 
     @TestOnly
@@ -1650,32 +1756,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     /**
-     * Rejects DEDUP ENABLE on a table with a delta-active partition before WAL submission.
-     * {@code TableWriter} refuses it on apply, which would suspend the table.
-     */
-    private static void rejectDedupEnable(
-            SqlExecutionContext executionContext,
-            TableToken tableToken,
-            int position
-    ) throws SqlException {
-        if (isPartitionLayoutCheckSkipped(executionContext, tableToken)) {
-            return;
-        }
-        try (TableReader reader = executionContext.getReader(tableToken)) {
-            final TxReader txFile = reader.getTxFile();
-            for (int i = 0, n = txFile.getPartitionCount(); i < n; i++) {
-                if (txFile.isPartitionDeltaActive(i)) {
-                    throw SqlException.position(position)
-                            .put("cannot enable deduplication, table has delta-active partitions [table=")
-                            .put(tableToken.getTableName())
-                            .put(", partition=").put(formatPartitionName(reader, txFile.getPartitionTimestampByIndex(i)))
-                            .put("]; delta-active partitions are insert-only");
-                }
-            }
-        }
-    }
-
-    /**
      * Rejects UPDATE on a WAL table that has a parquet-format partition, including partitions in cold
      * storage, or a Delta partition. Both are read-only for UPDATE; an UPDATE reaching one fails when applied, which on
      * a WAL table suspends the table because an acknowledged UPDATE can never be skipped. Rejecting
@@ -1759,6 +1839,95 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     .put("UPDATE statements that reference another table are not supported for WAL tables [table=")
                     .put(unquote(foreignSource.token))
                     .put("]; the statement is replicated as SQL and re-executed on every node, and the referenced table is not synchronised with this one, so nodes could write different data");
+        }
+    }
+
+    /**
+     * Returns the largest step back of the clocks, in seconds, among the transitions of the zone in the two years from
+     * {@code nowMicros}: the time by which a period in the zone can last longer in UTC than its {@code LENGTH}. That is
+     * an hour for most zones with daylight saving time, half an hour for Australia/Lord_Howe and two hours for
+     * Antarctica/Troll. A zone without upcoming transitions, such as one that ended daylight saving time decades ago,
+     * a fixed offset or no {@code TIME ZONE} gives 0. A later tzdata release can change the zone's transitions; the
+     * backfill check stays correct for a view whose limit falls short then, as for any view with a shorter limit.
+     */
+    private static long matViewPeriodDstMarginSeconds(@Nullable TimeZoneRules tzRules, long nowMicros) {
+        if (tzRules == null || tzRules.hasFixedOffset()) {
+            return 0;
+        }
+        final long horizonMicros = nowMicros + 2 * Micros.YEAR_MICROS_NONLEAP + Micros.DAY_MICROS;
+        long marginMicros = 0;
+        long transitionMicros = tzRules.getNextDST(nowMicros);
+        // a zone changes its clocks at most a few times a year; the bound guards the loop against odd rules
+        for (int i = 0; i < 16 && transitionMicros < horizonMicros; i++) {
+            final long stepBackMicros = tzRules.getOffset(transitionMicros - 1) - tzRules.getOffset(transitionMicros + 1);
+            marginMicros = Math.max(marginMicros, stepBackMicros);
+            transitionMicros = tzRules.getNextDST(transitionMicros + 1);
+        }
+        return marginMicros / Micros.SECOND_MICROS;
+    }
+
+    /**
+     * Refuses a {@code REFRESH LIMIT} shorter than {@code PERIOD LENGTH} plus {@code DELAY} on a materialized view
+     * whose period timer refreshes it, that is, any refresh type but {@code MANUAL}. A period completes {@code DELAY}
+     * after its end, and the incremental refresh that runs then replaces nothing older than the limit, so a shorter
+     * limit leaves the older buckets of the period to the period timer's refresh, which computes the period whole
+     * from where the last one ended. Until it runs, backfill into those buckets has to wait, since the period refresh
+     * would replace it, and when an incremental refresh wins the race at the period end, it records the period as
+     * refreshed and no refresh ever computes those buckets. A period in a {@code TIME ZONE} lasts longer in UTC when
+     * the clocks go back within it, so the limit also covers the largest such step of the zone's transitions in the
+     * next two years, see {@link #matViewPeriodDstMarginSeconds}: an hour for most zones with daylight saving time,
+     * none for a zone without upcoming transitions. A limit in months always covers a period, which is at most 24
+     * hours long and has a shorter delay.
+     * <p>
+     * The statement checks the definition that the view's WAL applied last: two statements that change the limit
+     * and the period, run before the first applies, can still set a shorter limit. The WAL apply, which compiles the
+     * statement again on every node, does not check: by then the statement is in the view's WAL, and a refusal there
+     * would suspend the view's WAL. The backfill check stays correct for such a view, as for one that an older version
+     * set up: it refuses backfill into a period that no refresh computed.
+     *
+     * @param nowMicros the current time, from which the zone's upcoming transitions count
+     * @param position  the position of the offending clause in the statement
+     */
+    private static void validateMatViewRefreshLimitCoversPeriod(
+            SqlExecutionContext executionContext,
+            long nowMicros,
+            int refreshLimitHoursOrMonths,
+            int refreshType,
+            int periodLength,
+            char periodLengthUnit,
+            int periodDelay,
+            char periodDelayUnit,
+            @Nullable TimeZoneRules periodTzRules,
+            int position
+    ) throws SqlException {
+        if (
+                executionContext.isWalApplication()
+                        || refreshLimitHoursOrMonths <= 0
+                        || periodLength <= 0
+                        || refreshType == MatViewDefinition.REFRESH_TYPE_MANUAL
+        ) {
+            return;
+        }
+        final long dstMarginSeconds = matViewPeriodDstMarginSeconds(periodTzRules, nowMicros);
+        final long minLimitSeconds = (long) CreateMatViewOperation.matViewPeriodLengthSeconds(periodLength, periodLengthUnit, position)
+                + (periodDelay > 0 ? CreateMatViewOperation.matViewPeriodDelaySeconds(periodDelay, periodDelayUnit, position) : 0)
+                + dstMarginSeconds;
+        if ((long) refreshLimitHoursOrMonths * Micros.HOUR_SECONDS < minLimitSeconds) {
+            final SqlException e = SqlException.$(position, "REFRESH LIMIT must cover PERIOD LENGTH plus DELAY");
+            if (dstMarginSeconds > 0) {
+                e.put(" plus ");
+                if (dstMarginSeconds % Micros.HOUR_SECONDS == 0) {
+                    final long hours = dstMarginSeconds / Micros.HOUR_SECONDS;
+                    e.put(hours).put(hours == 1 ? " hour" : " hours");
+                } else {
+                    // the zones that step back by part of an hour do so by 30 minutes
+                    e.put((dstMarginSeconds + Micros.MINUTE_SECONDS - 1) / Micros.MINUTE_SECONDS).put(" minutes");
+                }
+                e.put(" for daylight saving time in the TIME ZONE");
+            }
+            throw e.put(" for a materialized view that refreshes on a period timer [refreshLimitHours=").put(refreshLimitHoursOrMonths)
+                    .put(", minRefreshLimitHours=").put((minLimitSeconds + Micros.HOUR_SECONDS - 1) / Micros.HOUR_SECONDS)
+                    .put(']');
         }
     }
 
@@ -1931,7 +2100,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // column, so its type needs a copier conversion to the new column's, RecordToRowCopierUtils.isCopierConvertible(),
     // as refresh checks it. A SQL that does not compile, say after a base table change, skips that check, so that the
     // view can take the column its fixed SQL will produce. The SQL is the one the statement's WAL entry applies after,
-    // see awaitMatViewDefinition().
+    // see awaitMatViewDefinition(). The operation keeps the mapping of the SQL's columns that the check built, which
+    // the view's WAL writer publishes when the view's sequencer takes the change, see
+    // AlterOperation.publishMatViewColumnMapping().
     private void alterMatViewAddColumn(
             SqlExecutionContext executionContext,
             int matViewNamePosition,
@@ -1952,7 +2123,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     .$(", column=").$safe(columnName)
                     .$(", error=").$safe(matViewSqlValidator.getError())
                     .I$();
-            setMatViewColumnMappingSummary(executionContext, matViewToken, null);
+            compiledQuery.getAlterOperation().withMatViewColumnChange(null, viewDefinition.getSqlDefinitionSeqTxn());
             return;
         }
         final RecordMetadata queryMetadata = matViewSqlValidator.getQueryMetadata();
@@ -1968,10 +2139,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         .put(", to=").put(columnName).put(']');
             }
         }
-        setMatViewColumnMappingSummary(
-                executionContext,
-                matViewToken,
-                MatViewColumnMapping.summarize(queryMetadata, viewMetadata, columnName)
+        compiledQuery.getAlterOperation().withMatViewColumnChange(
+                MatViewColumnMapping.summarize(queryMetadata, viewMetadata, columnName),
+                viewDefinition.getSqlDefinitionSeqTxn()
         );
     }
 
@@ -2093,7 +2263,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 isBaseTableChange,
                 baseTableToken.getTableId(),
                 baseStructureVersion,
-                columnMappingSummary
+                columnMappingSummary,
+                viewMetadata.getMetadataVersion()
         );
         compiledQuery.ofAlterView();
     }
@@ -2137,7 +2308,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // ALTER MATERIALIZED VIEW v DROP COLUMN c: ALTER TABLE's DROP COLUMN, one column per statement and not the
     // designated timestamp, on a view whose SQL names its columns, as the definition the statement's WAL entry applies
     // after has it, see awaitMatViewDefinition(). Refresh then ignores the query column of the name. The statement only
-    // parses the SQL, which reads no table, and takes the column out of the mapping of the SQL's last compile.
+    // parses the SQL, which reads no table. When the view's sequencer takes the change, the view's WAL writer takes the
+    // column out of the mapping of the SQL's last compile, see AlterOperation.publishMatViewColumnMapping().
     private void alterMatViewDropColumn(
             SqlExecutionContext executionContext,
             int matViewNamePosition,
@@ -2147,17 +2319,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         alterTableDropColumn(executionContext, matViewNamePosition, matViewToken, viewMetadata, true);
         final MatViewDefinition viewDefinition = awaitMatViewDefinition(executionContext, matViewToken, matViewNamePosition);
         validateMatViewColumnChange(executionContext, matViewNamePosition, viewDefinition, false);
-        if (executionContext.isValidationOnly()) {
-            return;
-        }
-        final MatViewState viewState = engine.getMatViewStateStore().getViewState(matViewToken);
-        if (viewState != null) {
-            viewState.setColumnMappingSummary(MatViewColumnMapping.summarizeWithoutViewColumn(
-                    viewState.getColumnMappingSummary(),
-                    viewMetadata,
-                    alterOperationBuilder.getExtraStrInfo().getQuick(0)
-            ));
-        }
+        compiledQuery.getAlterOperation().withMatViewColumnChange(null, -1);
     }
 
     // With isMatView set, the statement adds one column, see MAT_VIEW_ONE_COLUMN_PER_STATEMENT.
@@ -2635,7 +2797,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         } else {
             throw SqlException.$(lexer.getPosition(), "deduplicate key column list expected");
         }
-        rejectDedupEnable(executionContext, tableToken, tableNamePosition);
         compiledQuery.ofAlter(setDedup.build());
     }
 
@@ -3228,7 +3389,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final boolean wasViewCompile = executionContext.isViewCompile();
         executionContext.setViewCompile(true);
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            int remainingRetries = maxRecompileAttempts;
+            // a negative limit allows no retry
+            int remainingRetries = Math.max(0, maxRecompileAttempts);
             for (; ; ) {
                 final long expiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
                 ExecutionModel executionModel = null;
@@ -3237,22 +3399,17 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // than replace it. Stays null on the retry path, where nothing is in flight.
                 Throwable failure = null;
                 try {
-                    executionModel = compiler.generateExecutionModel(viewSql, executionContext);
+                    // A retry must replace both the plan and the permissions collected for it.
+                    executionModel = compiler.generateViewExecutionModel(viewSql, executionContext, dependencies);
                     final IQueryModel queryModel = executionModel.getQueryModel();
-                    dependencies.clear();
-                    SqlUtil.collectTableAndColumnReferences(engine, queryModel, dependencies);
                     engine.getViewGraph().validateNoCycle(viewToken, queryModel);
 
                     final Runnable barrier = viewFactoryGenerationBarrier;
                     if (barrier != null) {
                         barrier.run();
                     }
-                    try (RecordCursorFactory factory = compiler.generateSelectWithRetries(
-                            queryModel,
-                            null,
-                            executionContext,
-                            false
-                    )) {
+                    // A table out of date makes the loop compile the SELECT again, the dependencies included.
+                    try (RecordCursorFactory factory = compiler.generateSelectWithoutRetries(queryModel, executionContext, false)) {
                         final RecordMetadata metadata = factory.getMetadata();
                         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
                             final CharSequence columnName = metadata.getColumnName(i);
@@ -3265,20 +3422,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                         .put(']');
                             }
                         }
-                        // test the cursor, if no exception thrown viewSql is working
-                        // Nobody is handed the row this reads, so the open is flagged like the probe in
-                        // executeCreateView: an audited view in the new body must not record a read.
-                        final boolean wasMetadataProbe = executionContext.isMetadataProbe();
-                        executionContext.setMetadataProbe(true);
-                        final RecordCursor cursor;
-                        try {
-                            cursor = factory.getCursor(executionContext);
-                        } finally {
-                            executionContext.setMetadataProbe(wasMetadataProbe);
-                        }
-                        try (cursor) {
-                            cursor.hasNext();
-                        }
+                        verifyViews(queryModel.getReferencedViews());
                     }
 
                     if (expiryPolicyVersion != engine.getMetadataCache().getExpiryPolicyVersion()) {
@@ -3550,6 +3694,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         compiledQuery.clear();
         columnNames.clear();
         matViewSqlValidator.clear();
+        isViewPlanOrderedForReader = false;
     }
 
     // Reads from the optimised query of a materialized view what CREATE MATERIALIZED VIEW without a column list, a
@@ -3852,7 +3997,20 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     if (isLimitKeyword(tok)) {
                         // SET REFRESH LIMIT
                         executionContext.getSecurityContext().authorizeAlterMatViewSetRefreshLimit(matViewToken);
+                        final int limitPosition = lexer.getPosition();
                         final int limitHoursOrMonths = SqlParser.parseTtlHoursOrMonths(lexer);
+                        validateMatViewRefreshLimitCoversPeriod(
+                                executionContext,
+                                configuration.getMicrosecondClock().getTicks(),
+                                limitHoursOrMonths,
+                                viewDefinition.getRefreshType(),
+                                viewDefinition.getPeriodLength(),
+                                viewDefinition.getPeriodLengthUnit(),
+                                viewDefinition.getPeriodDelay(),
+                                viewDefinition.getPeriodDelayUnit(),
+                                viewDefinition.getTimerTzRulesUs(),
+                                limitPosition
+                        );
                         // Warn whenever the new limit moves the managed/frozen split, in
                         // either direction. Each direction has different user-visible
                         // consequences and warrants its own message; without an explicit
@@ -3925,6 +4083,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         }
 
                         if (tok != null && isPeriodKeyword(tok)) {
+                            final int periodPosition = lexer.lastTokenPosition();
                             if (viewDefinition.isPassthrough()) {
                                 // Mirrors the CREATE-time rejection. A passthrough view has no SAMPLE BY
                                 // bucket to align a period to: its sampling interval only sets the
@@ -4015,6 +4174,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             if (!Chars.equals(tok, ')')) {
                                 throw SqlException.position(lexer.lastTokenPosition()).put("')' expected");
                             }
+                            validateMatViewRefreshLimitCoversPeriod(
+                                    executionContext,
+                                    nowMicros,
+                                    viewDefinition.getRefreshLimitHoursOrMonths(),
+                                    refreshType,
+                                    length,
+                                    lengthUnit,
+                                    delay,
+                                    delayUnit,
+                                    tzRulesMicros,
+                                    periodPosition
+                            );
                             tok = SqlUtil.fetchNext(lexer);
                         } else if (refreshType == MatViewDefinition.REFRESH_TYPE_TIMER) {
                             if (tok != null && isStartKeyword(tok)) {
@@ -4854,14 +5025,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     private ExecutionModel compileExecutionModel(SqlExecutionContext executionContext) throws SqlException {
-        return compileExecutionModel(executionContext, true, null);
+        return compileExecutionModel(executionContext, true, null, null);
     }
 
-    // viewDependencies, when not null, receives the tables and columns a SELECT reads, as
-    // optimiseViewQuery() collects them for a view definition.
+    // viewSql and viewDependencies, when not null, are the SELECT of a view and the map that receives the
+    // tables and columns it reads, as optimiseViewQuery() collects them for a view definition.
     private ExecutionModel compileExecutionModel(
             SqlExecutionContext executionContext,
             boolean generateCompileViewEvents,
+            @Nullable CharSequence viewSql,
             @Nullable LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> viewDependencies
     ) throws SqlException {
         // Re-parse and re-optimise here when a racing EXPIRE ROWS change invalidates the parser's policy
@@ -4878,8 +5050,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     // The optimiser expands wildcards in place, so only the parsed model still shows them.
                     executionContext.setTopLevelProjectionWildcard(SqlUtil.hasTopLevelWildcard((IQueryModel) model));
                 }
-                if (viewDependencies != null && model.getModelType() == ExecutionModel.QUERY) {
-                    return optimiseViewQuery((IQueryModel) model, executionContext, viewDependencies);
+                if (viewDependencies != null) {
+                    if (model.getModelType() != ExecutionModel.QUERY) {
+                        throw SqlException.$(0, "SELECT query expected");
+                    }
+                    try {
+                        return optimiseViewQuery(viewSql, (IQueryModel) model, executionContext, viewDependencies);
+                    } finally {
+                        // no compile of the SELECT follows this one
+                        viewCompileRecord.clear();
+                    }
                 }
                 if (model.getModelType() != ExecutionModel.EXPLAIN) {
                     return compileExecutionModel0(executionContext, model);
@@ -5773,6 +5953,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
         try (IndexBuilder indexBuilder = new IndexBuilder(configuration)) {
             indexBuilder.of(path.of(configuration.getDbRoot()).concat(tableToken.getDirName()));
+            indexBuilder.setCommitMode(engine.getResolvedCommitMode());
 
             tok = SqlUtil.fetchNext(lexer);
             CharSequence columnName = null;
@@ -5819,7 +6000,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
             executionContext.getSecurityContext().authorizeTableReindex(tableToken, columnNames);
             if (!executionContext.isValidationOnly()) {
-                indexBuilder.reindex(partition, columnName);
+                try {
+                    indexBuilder.reindex(partition, columnName);
+                } finally {
+                    // REINDEX rewrites index files in place without a _txn commit, a change that
+                    // none of the checks of the disk size cache sees
+                    engine.getTableDiskSizeCache().evict(tableToken);
+                }
             }
         }
         compiledQuery.ofRepair();
@@ -6368,6 +6555,27 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         compiledQuery.ofCompileView();
     }
 
+    // Compiles the SELECT of a view, viewSql, as a query of its own, which requires no order of its result, and
+    // returns its plan, whose metadata ViewCompilerJob records for the view. The plan compileViewQuery() generates
+    // keeps the order a reader of the view requires, see optimiseViewQuery(), and can lose the designated timestamp
+    // that the plan of the SELECT as a query of its own keeps, such as when it keeps the ORDER BY of a sub-query of
+    // a window function. CREATE VIEW records the metadata of this plan, so that the catalog does not change when
+    // ViewCompilerJob compiles the view next. The compile takes the values of the PIVOT IN sub-queries from the one
+    // compileViewQuery() ran, see SqlCompiler.generateViewMetadataFactory(), so it runs none of them again.
+    private RecordCursorFactory compileViewMetadataFactory(
+            CharSequence viewSql,
+            int viewSqlPosition,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            return compiler.generateViewMetadataFactory(viewSql, executionContext, viewCompileRecord);
+        } catch (SqlException e) {
+            // position is reported from the view SQL, we have to adjust it
+            e.setPosition(e.getPosition() + viewSqlPosition);
+            throw e;
+        }
+    }
+
     private long compileViewQuery(
             @Transient @NotNull SqlExecutionContext executionContext,
             @NotNull CreateViewOperation createViewOp
@@ -6395,7 +6603,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final int selectTextPosition = createTableOp.getSelectTextPosition();
         final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
         try {
-            int remainingRetries = maxRecompileAttempts;
+            // a negative limit allows no retry
+            int remainingRetries = Math.max(0, maxRecompileAttempts);
             for (; ; ) {
                 final long expiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
                 IQueryModel queryModel = null;
@@ -6409,7 +6618,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     if (executionModel.getModelType() != ExecutionModel.QUERY) {
                         throw SqlException.$(startPos, "SELECT query expected");
                     }
-                    queryModel = optimiseViewQuery((IQueryModel) executionModel, executionContext, dependencies);
+                    queryModel = optimiseViewQuery(createTableOp.getSelectText(), (IQueryModel) executionModel, executionContext, dependencies);
                     createViewOp.validateAndUpdateMetadataFromModel(executionContext, optimiser.getFunctionFactoryCache(), queryModel);
 
                     final Runnable barrier = viewFactoryGenerationBarrier;
@@ -6426,28 +6635,19 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         return expiryPolicyVersion;
                     }
                     isRetry = true;
-                } catch (TableReferenceOutOfDateException e) {
-                    isRetry = true;
-                    if (remainingRetries == 0) {
-                        final SqlException sqlException = SqlException.$(selectTextPosition, e.getFlyweightMessage());
-                        failure = sqlException;
-                        throw sqlException;
-                    }
                 } catch (SqlException e) {
                     e.setPosition(e.getPosition() + selectTextPosition);
                     failure = e;
                     throw e;
                 } catch (Throwable th) {
+                    // A table out of date reaches executeCreateView(), which compiles the SELECT again, its
+                    // dependency map included.
                     failure = th;
                     throw th;
                 } finally {
                     if (isRetry) {
-                        if (failure != null) {
-                            Misc.free(factory, failure);
-                        } else {
-                            Misc.free(factory);
-                        }
-                        freeTableNameFunctions(queryModel, failure);
+                        Misc.free(factory);
+                        freeTableNameFunctions(queryModel);
                     }
                     if (failure != null) {
                         // A throw after optimise() returned and before generation took the table
@@ -6460,11 +6660,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 if (--remainingRetries < 0) {
                     throw SqlException.position(selectTextPosition).put("too many row-expiry policy changes during view compilation");
                 }
-                LOG.info().$("retrying view after metadata or row-expiry policy change [view=")
+                LOG.info().$("retrying view after row-expiry policy change [view=")
                         .$(createViewOp.getTableName()).$(", fd=").$(executionContext.getRequestFd()).I$();
                 clearExceptSqlText();
                 lexer.restart();
             }
+        } catch (TableReferenceOutOfDateException e) {
+            // Not a query error: executeCreateView() compiles the SELECT again, and logs the statement's
+            // failure once if it runs out of attempts.
+            throw e;
         } catch (Throwable th) {
             QueryProgress.logError(th, -1, sqlText, executionContext, beginNanos);
             throw th;
@@ -6582,6 +6786,22 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 engine.unlock(context.getSecurityContext(), tableToken, writer, false);
             }
         }
+    }
+
+    // The model of SELECT count() FROM (<query>), around a parsed query, as the parser builds it from that text: a
+    // read that names none of the columns of the query, and needs neither its timestamp nor the order of its rows.
+    private IQueryModel countRowsOf(IQueryModel queryModel) throws SqlException {
+        final QueryModel fromModel = queryModelPool.next();
+        fromModel.setNestedModel(queryModel);
+        fromModel.setNestedModelIsSubQuery(true);
+        final QueryModel countModel = queryModelPool.next();
+        countModel.addBottomUpColumn(queryColumnPool.next().of("count", sqlNodePool.next().of(ExpressionNode.FUNCTION, "count", 0, 0)));
+        countModel.setSelectModelType(IQueryModel.SELECT_MODEL_CHOOSE);
+        countModel.setNestedModel(fromModel);
+        // the parser hands the views a statement reads to its top model
+        countModel.recordViews(queryModel.getReferencedViews());
+        countModel.recordViewAudits(queryModel.getViewAudits());
+        return countModel;
     }
 
     private void enqueueCompileViews(ExecutionModel model) {
@@ -6715,8 +6935,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             compileMatViewQuery(executionContext, createMatViewOp);
                             newFactory = compiledQuery.getRecordCursorFactory();
                             // Opened to validate the metadata, and closed with no row read. Flagged
-                            // like the probe in executeCreateView, so that an audited view in the
-                            // SELECT does not record a read that never happened.
+                            // as a metadata probe, so that an audited view in the SELECT does not
+                            // record a read that never happened.
                             final boolean wasMetadataProbe = executionContext.isMetadataProbe();
                             executionContext.setMetadataProbe(true);
                             try {
@@ -7042,30 +7262,28 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 final CreateTableOperation createTableOp = createViewOp.getCreateTableOperation();
                 if (createTableOp.getSelectText() != null) {
                     RecordCursorFactory newFactory = null;
-                    RecordCursor newCursor;
+                    // the plan of the SELECT as a query of its own, whose metadata the view records when newFactory
+                    // keeps an order a reader requires, see compileViewMetadataFactory()
+                    RecordCursorFactory metadataFactory = null;
                     long expiryPolicyVersion;
                     for (int retryCount = 0; ; retryCount++) {
                         try {
+                            // the plan of the attempt that retries, if any
+                            metadataFactory = Misc.free(metadataFactory);
                             expiryPolicyVersion = compileViewQuery(executionContext, createViewOp);
                             Misc.free(newFactory);
                             newFactory = compiledQuery.getRecordCursorFactory();
-                            // This cursor exists to report column types, not to hand anyone rows.
-                            // Flag it so that an audited view in the SELECT does not record a read.
-                            // The flag covers the cursor open only: the compile above runs with it
-                            // clear, so whatever consumes it has to emit at open, not at generate.
-                            // Restored rather than cleared - any execution context may set this, so
-                            // an outer probe has to survive an inner one.
-                            final boolean wasMetadataProbe = executionContext.isMetadataProbe();
-                            executionContext.setMetadataProbe(true);
-                            try {
-                                newCursor = newFactory.getCursor(executionContext);
-                            } finally {
-                                executionContext.setMetadataProbe(wasMetadataProbe);
+                            if (isViewPlanOrderedForReader) {
+                                metadataFactory = compileViewMetadataFactory(
+                                        createTableOp.getSelectText(),
+                                        createTableOp.getSelectTextPosition(),
+                                        executionContext
+                                );
                             }
+                            verifyViews(viewCompileRecord.getViews());
                             if (expiryPolicyVersion != engine.getMetadataCache().getExpiryPolicyVersion()) {
-                                Misc.free(newCursor);
                                 newFactory = Misc.free(newFactory);
-                                if (retryCount == maxRecompileAttempts) {
+                                if (retryCount >= maxRecompileAttempts) {
                                     throw SqlException.position(0).put("too many row-expiry policy changes during view compilation");
                                 }
                                 LOG.info().$("retrying view after row-expiry policy change [view=")
@@ -7074,20 +7292,27 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             }
                             break;
                         } catch (TableReferenceOutOfDateException e) {
-                            if (retryCount == maxRecompileAttempts) {
+                            if (retryCount >= maxRecompileAttempts) {
                                 Misc.free(newFactory);
+                                Misc.free(metadataFactory);
                                 throw SqlException.$(0, e.getFlyweightMessage());
                             }
                             LOG.info().$("retrying plan [q=`").$(createTableOp.getSelectText()).$("`]").$();
                         } catch (Throwable th) {
                             Misc.free(newFactory);
+                            Misc.free(metadataFactory);
                             throw th;
+                        } finally {
+                            // what the first compile of the attempt recorded, which its other compiles have taken
+                            viewCompileRecord.clear();
                         }
                     }
 
                     try {
-                        final RecordMetadata metadata = newFactory.getMetadata();
-                        createViewOp.validateAndUpdateMetadataFromSelect(metadata, newFactory.getScanDirection());
+                        // ViewCompilerJob records the metadata of the plan of the SELECT as a query of its own
+                        final RecordCursorFactory viewMetadataFactory = metadataFactory != null ? metadataFactory : newFactory;
+                        final RecordMetadata metadata = viewMetadataFactory.getMetadata();
+                        createViewOp.validateAndUpdateMetadataFromSelect(metadata, viewMetadataFactory.getScanDirection());
 
                         viewDefinition = engine.createView(
                                 executionContext.getSecurityContext(),
@@ -7108,8 +7333,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             );
                         }
                     } finally {
-                        Misc.free(newCursor);
                         Misc.free(newFactory);
+                        Misc.free(metadataFactory);
                     }
 
                     createViewOp.updateOperationFutureTableToken(viewToken);
@@ -7178,7 +7403,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     hasDroppedAny = true;
                     op.onTableOrViewOrMatViewDropped(engine.getDdlListener(tableName), tableToken);
                 } catch (Exception e) {
-                    LOG.error().$("Error while dropping table, view or materialized view [").$(tableName).$(", error=").$(e).I$();
+                    LOG.error().$("Error while dropping table, view or materialized view [").$safe(tableName).$(", error=").$(e).I$();
                     dropAllTablesFailures.put(tableName, e.getMessage());
                 }
             }
@@ -7782,31 +8007,74 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
-    // TODO: We may need a better approach to let users specify which columns should have bloom filters
-    //  when converting partitions to Parquet. The current WITH clause approach only works for explicit
-    //  ALTER TABLE ... CONVERT PARTITION ... TO PARQUET statements. When automatic partition conversion
-    //  to Parquet is supported in the future, we will need a different mechanism (e.g., table-level
-    //  configuration or metadata) to specify bloom filter columns and FPP.
-    // Optimises the parsed SELECT of a view and collects the tables and columns it reads into
-    // dependencies, the set a view definition records. The parsed model keeps a "SELECT *" over a base
-    // table as a "*" wildcard, which optimise() expands into the columns the table has now; the wildcard
-    // is what lets the view keep covering columns added to the base table later, the view-as-security-
-    // boundary contract in Enterprise. The optimised model adds the columns the query reads that the
-    // parsed model does not name, such as those of a row-expiry read filter, which the parsed model hides
-    // behind its synthetic sub-query. optimise() changes the model in place, so the parsed references
-    // are collected before it runs.
+    // Optimises the parsed SELECT of a view, viewSql, and collects into dependencies, replacing what the map
+    // held, the set a view definition records. The parsed model names the objects and the wildcards of the
+    // view, see SqlUtil.collectTableAndColumnReferences(). The optimised one resolves the columns the view
+    // reads, those of a row-expiry read filter included, which the parsed model hides behind its synthetic
+    // sub-query, and which wildcards it keeps whole, see SqlUtil.collectTableColumnReads(). The columns of
+    // the reads of the view the plan of the SELECT does not read come from other compiles of viewSql, see
+    // collectOtherReadDependencies(): one for the reads that may leave a sub-query without columns or drop the
+    // ORDER BY that gives a temporal join or a SAMPLE BY its timestamp, and one for the reads that keep an ORDER
+    // BY the plan of the SELECT drops, as a read that joins the view to something before it does. A read that
+    // filters on outputs of the view scans no more than the reads that name them, see
+    // SqlOptimiser.propagateTopDownColumns0(). optimise() changes the model in place, so the parsed references are
+    // collected before it runs. The plan of the SELECT keeps the order a reader requires, which can differ from the
+    // plan of the SELECT as a query of its own, see isViewPlanOrderedForReader. The compile of the latter that
+    // CREATE VIEW runs takes what this compile recorded in viewCompileRecord, which this leaves for the caller to
+    // clear.
     private IQueryModel optimiseViewQuery(
+            CharSequence viewSql,
             IQueryModel parsedModel,
             SqlExecutionContext executionContext,
             LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
     ) throws SqlException {
         dependencies.clear();
-        SqlUtil.collectTableAndColumnReferences(engine, parsedModel, dependencies);
-        final IQueryModel queryModel = optimiser.optimise(parsedModel, executionContext, this);
-        SqlUtil.collectTableAndColumnReferences(engine, queryModel, dependencies);
-        return queryModel;
+        viewCompileRecord.clear();
+        try {
+            SqlUtil.collectTableAndColumnReferences(engine, parsedModel, dependencies, viewWildcardSources);
+            // the compile that collects the reads planned otherwise has to expand the same views
+            viewCompileRecord.recordViews(parsedModel.getReferencedViews());
+            final IQueryModel queryModel;
+            optimiser.setPivotInValueRecorder(viewCompileRecord);
+            optimiser.setOrderByKept(false);
+            try {
+                // A reader's SELECT inherits the view's order, including a sub-query's ORDER BY under an
+                // aggregate or window. Keep it here too, so the dependencies cover that reader's scan columns.
+                queryModel = optimiser.optimise(parsedModel, executionContext, this, OrderByMnemonic.ORDER_BY_REQUIRED);
+            } finally {
+                optimiser.setPivotInValueRecorder(null);
+            }
+            isViewPlanOrderedForReader = optimiser.hasTopLevelOrderChangedPlan();
+            final boolean isOrderByCleared = optimiser.isOrderByCleared();
+            SqlUtil.collectTableColumnReads(engine, queryModel, dependencies, viewWildcardSources, viewCompileRecord, true);
+            // The view lends its readers the columns its plan reads that no view it reads lends. The view statements
+            // open no cursor of the plan, see verifyViews(), so this checks the principal's permission on what the plan
+            // scans, also when the plan folds to an empty table, as by a filter an OVERRIDABLE variable makes false
+            // by default, which a read that overrides the variable does not.
+            viewWildcardSources.authorizeOwnReads(executionContext.getSecurityContext());
+            final boolean isReadPlannedOtherwise = viewWildcardSources.hasReadPlannedOtherwise();
+            if (isReadPlannedOtherwise || isOrderByCleared) {
+                // before generation, which then finds a table that changed meanwhile out of date
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    if (isReadPlannedOtherwise) {
+                        compiler.collectOtherReadDependencies(viewSql, executionContext, dependencies, viewCompileRecord, false);
+                    }
+                    if (isOrderByCleared) {
+                        compiler.collectOtherReadDependencies(viewSql, executionContext, dependencies, viewCompileRecord, true);
+                    }
+                }
+            }
+            return queryModel;
+        } finally {
+            viewWildcardSources.clear();
+        }
     }
 
+    // TODO: We may need a better approach to let users specify which columns should have bloom filters
+    //  when converting partitions to Parquet. The current WITH clause approach only works for explicit
+    //  ALTER TABLE ... CONVERT PARTITION ... TO PARQUET statements. When automatic partition conversion
+    //  to Parquet is supported in the future, we will need a different mechanism (e.g., table-level
+    //  configuration or metadata) to specify bloom filter columns and FPP.
     private void parseConvertToParquetWithClause(
             AlterOperationBuilder alterOperationBuilder,
             TableRecordMetadata tableMetadata
@@ -8034,7 +8302,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     ) throws SqlException {
         final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            int remainingRetries = maxRecompileAttempts;
+            // a negative limit allows no retry
+            int remainingRetries = Math.max(0, maxRecompileAttempts);
             for (; ; ) {
                 final long expiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
                 ExecutionModel executionModel = null;
@@ -8047,25 +8316,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     executionModel = compiler.generateViewExecutionModel(viewSql, executionContext, dependencies);
                     final IQueryModel queryModel = executionModel.getQueryModel();
                     engine.getViewGraph().validateNoCycle(viewToken, queryModel);
-                    try (RecordCursorFactory factory = compiler.generateSelectWithRetries(
-                            queryModel,
-                            null,
-                            executionContext,
-                            false
-                    )) {
-                        // Nobody is handed the row this reads, so the open is flagged like the probe in
-                        // executeCreateView: an audited view in the body must not record a read.
-                        final boolean wasMetadataProbe = executionContext.isMetadataProbe();
-                        executionContext.setMetadataProbe(true);
-                        final RecordCursor cursor;
-                        try {
-                            cursor = factory.getCursor(executionContext);
-                        } finally {
-                            executionContext.setMetadataProbe(wasMetadataProbe);
-                        }
-                        try (cursor) {
-                            cursor.hasNext();
-                        }
+                    // A table out of date makes the loop compile the SELECT again, the dependencies included.
+                    try (RecordCursorFactory ignored = compiler.generateSelectWithoutRetries(queryModel, executionContext, false)) {
+                        verifyViews(queryModel.getReferencedViews());
                     }
                     if (expiryPolicyVersion == engine.getMetadataCache().getExpiryPolicyVersion()) {
                         engine.replaceViewDefinition(viewToken, viewSql, dependencies, blockFileWriter, path);
@@ -8087,9 +8340,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     // Free the re-parsed model's table-name functions on every exit except a clean
                     // success: on retry (the policy version moved) or on any thrown error the model still
                     // owns them, and this nested pooled compiler has no outer catch to release them. On
-                    // success the probe cursor's try-with-resources has already closed the factory, which
-                    // took ownership of the functions and freed them. freeTableNameFunctions() nulls each
-                    // field, so it is a no-op wherever codegen already consumed them.
+                    // success the try-with-resources around the generated plan has already closed the
+                    // factory, which took ownership of the functions and freed them.
+                    // freeTableNameFunctions() nulls each field, so it is a no-op wherever codegen already
+                    // consumed them.
                     if (!isSuccess) {
                         freeTableNameFunctions(executionModel, failure);
                     }
@@ -8164,23 +8418,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
-    // Keeps the column mapping that a view's ADD COLUMN check built, or null for a check whose compile failed, in the
-    // view's state, for materialized_views(). A statement that is only validated changes nothing, and a view that a
-    // concurrent DROP removed has no state.
-    private void setMatViewColumnMappingSummary(
-            SqlExecutionContext executionContext,
-            TableToken matViewToken,
-            @Nullable MatViewColumnMapping.Summary summary
-    ) {
-        if (executionContext.isValidationOnly()) {
-            return;
-        }
-        final MatViewState viewState = engine.getMatViewStateStore().getViewState(matViewToken);
-        if (viewState != null) {
-            viewState.setColumnMappingSummary(summary);
-        }
-    }
-
     // A table the principal may not see fails exactly like a missing one, before the statement reads
     // any of its metadata, e.g. validates the column names of an INSERT against it. ALTER TABLE uses
     // tableExistsOrFailForWal(), which also lets WAL recovery name such a table.
@@ -8239,6 +8476,20 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             throw SqlException.$(model.getTableNameExpr().position, "column count mismatch");
         }
         model.setQueryModel(queryModel);
+    }
+
+    // Finds out of date a view the SELECT of a view statement expanded that has changed since, as the plan of the
+    // SELECT finds it as it opens, see StaleViewCheckFactory, so the statement compiles the SELECT again, the
+    // dependencies of the view included. The view statements open no cursor of the plan, whose open would do work in
+    // proportion to the data, such as running the sub-query of an IN filter or ranking the values of a symbol it sorts
+    // by. The compile of the SELECT has checked the principal's reads of what the plan scans by name, see
+    // SqlUtil.ViewWildcardSources.authorizeOwnReads(). A source that checks the reader as its cursor opens, such as an
+    // admin-only function, checks every reader of the view.
+    private void verifyViews(ObjList<ViewDefinition> views) {
+        for (int i = 0, n = views.size(); i < n; i++) {
+            final ViewDefinition view = views.getQuick(i);
+            engine.verifyViewToken(view.getViewToken(), view.getSeqTxn());
+        }
     }
 
     // A view the principal may not see fails exactly like a missing one, see tableExistsOrFail().
@@ -8817,8 +9068,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Opening the cursor resolves column references and types that compilation leaves until a
                 // reader is held. Nothing advances it: a latest-by cursor computes its result in the first
                 // hasNext(), and asking for one row of a policy probe is a full backward scan of the view.
-                // Nobody is handed a row, so the open is flagged like the probe in executeCreateView: an
-                // audited view the probe reads must not record a read.
+                // Nobody is handed a row, so the open is flagged as a metadata probe: an audited view the
+                // probe reads must not record a read.
                 final boolean wasMetadataProbe = executionContext.isMetadataProbe();
                 executionContext.setMetadataProbe(true);
                 final RecordCursor cursor;

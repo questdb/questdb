@@ -65,12 +65,17 @@ public final class QwpEgressMsgKind {
      */
     public static final int CAP_QUERY_FLAGS = 0x00000002;
     /**
-     * {@code SERVER_INFO.capabilities} bit reserved for per-query timeouts, which
-     * this server does not support and never advertises. Released clients
-     * (c-questdb-client 7.2.0 and later, and the Python client built on it) read
-     * the bit as "the server honours {@link #QUERY_FLAG_TIMEOUT}" and send that
-     * flag with a timeout to a server that sets it, so no other capability may
-     * take this bit.
+     * {@code SERVER_INFO.capabilities} bit: the server honours a per-query
+     * timeout. A client sets {@link #QUERY_FLAG_TIMEOUT} and appends
+     * {@code timeout_ms:varint} after the {@code query_flags} varint; the server
+     * runs the query under that timeout instead of {@code query.timeout} and ends
+     * an over-budget query with a {@code QUERY_ERROR} carrying
+     * {@link io.questdb.cutlass.qwp.protocol.QwpConstants#STATUS_QUERY_TIMEOUT},
+     * leaving the connection open. {@code QwpEgressUpgradeProcessor} implements
+     * the field, so it advertises this bit itself, whatever the
+     * {@link QwpServerInfoProvider} reports. Released clients (c-questdb-client
+     * 7.2.0 and later, and the Python client built on it) read the bit the same
+     * way, so no other capability may take it.
      */
     public static final int CAP_QUERY_TIMEOUT = 0x00000008;
     /**
@@ -147,8 +152,9 @@ public final class QwpEgressMsgKind {
      * {@code QUERY_REQUEST.query_flags} bit: leave out the first
      * {@code skip_rows} rows of the result set. The request carries
      * {@code skip_rows:varint} after {@code query_flags}, behind the fields of
-     * the lower flag bits, of which this server knows none. Ignored by
-     * statements that do not produce rows.
+     * the lower flag bits: after {@code timeout_ms} when
+     * {@link #QUERY_FLAG_TIMEOUT} is set too. Ignored by statements that do not
+     * produce rows.
      */
     public static final int QUERY_FLAG_SKIP_ROWS = 0x20;
     /**
@@ -165,15 +171,14 @@ public final class QwpEgressMsgKind {
      */
     public static final int QUERY_FLAG_STATS = 0x08;
     /**
-     * {@code QUERY_REQUEST.query_flags} bit reserved for per-query timeouts, which
-     * this server does not support. Released clients (c-questdb-client 7.2.0 and
-     * later, and the Python client built on it) send it, followed by a
-     * {@code timeout_ms:varint}, to a server that advertises
-     * {@link #CAP_QUERY_TIMEOUT}, so no other flag may take this bit. A flag that
-     * carries a field appends it after {@code query_flags} in ascending order of
-     * the flag bits, so {@code timeout_ms} goes ahead of {@code skip_rows} and
-     * {@code max_rows} on a server that supports both. This server ignores the
-     * bit, as it ignores every flag it does not know.
+     * {@code QUERY_REQUEST.query_flags} bit: a {@code timeout_ms:varint} field
+     * follows the {@code query_flags} varint. A flag that carries a field appends
+     * it after {@code query_flags} in ascending order of the flag bits, so
+     * {@code timeout_ms} goes ahead of {@code skip_rows} and {@code max_rows}.
+     * The timeout must be positive; it replaces {@code query.timeout} for this
+     * query, and may exceed it, like the {@code Statement-Timeout} header of
+     * {@code /exec}. Clients send it only when the server advertised
+     * {@link #CAP_QUERY_TIMEOUT}.
      */
     public static final int QUERY_FLAG_TIMEOUT = 0x02;
     public static final byte QUERY_REQUEST = 0x10;

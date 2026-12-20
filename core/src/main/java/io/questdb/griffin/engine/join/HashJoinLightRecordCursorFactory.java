@@ -103,8 +103,8 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             masterCursor = masterFactory.getCursor(executionContext);
             boolean swapped = false;
             if (masterFactory.recordCursorSupportsRandomAccess() && !masterDetermined) {
-                long masterSize = masterCursor.size();
-                long slaveSize = slaveCursor.size();
+                long masterSize = masterCursor.sizeEstimate();
+                long slaveSize = slaveCursor.sizeEstimate();
 
                 if (masterSize > 0 && slaveSize > 0 && masterSize < slaveSize) {
                     RecordCursor temp = masterCursor;

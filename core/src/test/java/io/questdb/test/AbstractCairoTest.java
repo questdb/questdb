@@ -56,9 +56,11 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
@@ -88,10 +90,13 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.IOURingFacade;
 import io.questdb.std.IOURingFacadeImpl;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.RostiAllocFacade;
 import io.questdb.std.Unsafe;
@@ -530,6 +535,14 @@ public abstract class AbstractCairoTest extends AbstractTest {
         return engineFactory != null ? engineFactory : CairoEngine::new;
     }
 
+    // the modification time of a file created now
+    private static long stampFileTime(FilesFacade ff, Path path) {
+        Assert.assertTrue(ff.touch(path.$()));
+        final long time = ff.getLastModified(path.$());
+        Assert.assertTrue(ff.removeQuiet(path.$()));
+        return time;
+    }
+
     private static String txnToString(
             TxReader txReader,
             boolean compareTxns,
@@ -821,6 +834,24 @@ public abstract class AbstractCairoTest extends AbstractTest {
         TestUtils.assertContains(message, ", max=" + max + ']');
     }
 
+    /**
+     * Waits until a file written now gets a later modification time than every file written before the call. File
+     * times move in ticks of the kernel clock, 4 ms on many Linux kernels, so two writes a moment apart can get the
+     * same time. A test that moves the clock past a wait that the code under test measures against file times calls
+     * this as well: the real time that the move stands for would have moved the file times on.
+     */
+    protected static void awaitFileTimeTick() {
+        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+        try (Path path = new Path()) {
+            path.of(temp.getRoot().getAbsolutePath()).concat("file-time-probe").$();
+            final long start = stampFileTime(ff, path);
+            // a files facade that reports no times gives the code under test none to compare
+            while (start > 0 && stampFileTime(ff, path) <= start) {
+                Os.sleep(1);
+            }
+        }
+    }
+
     protected static void configOverrideRostiAllocFacade(RostiAllocFacade rostiAllocFacade) {
         node1.getConfigurationOverrides().setRostiAllocFacade(rostiAllocFacade);
     }
@@ -1107,6 +1138,32 @@ public abstract class AbstractCairoTest extends AbstractTest {
         if (isCompositePartitionRandomisationEnabled) {
             CompositePartitionRandomiser.sweepAfter(engine, executionContext, sqlText);
         }
+    }
+
+    // Gives the view the definition an earlier release recorded: its SQL with the dependencies, each "table" or
+    // "table:column,...", in the format version of such a definition, which has no version block, see
+    // ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL. An upgrade keeps the definition as it is. The WAL event
+    // of the definition carries the version, and its apply records the definition as a replica does, see
+    // ApplyWal2TableJob.
+    protected static void recordEarlierReleaseViewDefinition(String viewName, String... dependencies) {
+        final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencyMap = new LowerCaseCharSequenceObjHashMap<>();
+        for (String dependency : dependencies) {
+            final int colon = dependency.indexOf(':');
+            final LowerCaseCharSequenceHashSet columns = new LowerCaseCharSequenceHashSet();
+            if (colon > -1) {
+                for (String column : dependency.substring(colon + 1).split(",")) {
+                    columns.add(column);
+                }
+            }
+            dependencyMap.put(colon > -1 ? dependency.substring(0, colon) : dependency, columns);
+        }
+        final TableToken viewToken = engine.verifyTableName(viewName);
+        final ViewDefinition current = engine.getViewGraph().getViewDefinition(viewToken);
+        Assert.assertNotNull(viewName, current);
+        try (ViewWalWriter walWriter = engine.getViewWalWriter(viewToken)) {
+            walWriter.replaceViewDefinition(current.getViewSql(), dependencyMap, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL);
+        }
+        drainWalAndViewQueues();
     }
 
     protected static void releaseInactive(CairoEngine engine) {

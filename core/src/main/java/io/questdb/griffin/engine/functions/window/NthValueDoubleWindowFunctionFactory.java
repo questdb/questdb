@@ -94,6 +94,19 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
+        final Function result = newWindowFunction(position, args, argPositions, configuration, sqlExecutionContext);
+        // the function keeps the value of n
+        Misc.free(args.getQuick(1));
+        return result;
+    }
+
+    private Function newWindowFunction(
+            int position,
+            ObjList<Function> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
         WindowContext windowContext = sqlExecutionContext.getWindowContext();
         windowContext.validate(position, supportNullsDesc());
 

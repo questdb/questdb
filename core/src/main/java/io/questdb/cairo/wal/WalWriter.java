@@ -364,7 +364,21 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         if (alterOp.isStructural()) {
             return applyStructural(alterOp);
         }
-        return applyNonStructural(alterOp, false);
+        final MatViewState refreshLimitViewState = alterOp.getRefreshLimitViewState();
+        if (refreshLimitViewState == null) {
+            return applyNonStructural(alterOp, false);
+        }
+        // The limit takes effect only when the view's WAL applies the ALTER, and until then a refusal of backfill for
+        // want of a limit can pass a later write. The view's state counts the statement before the ALTER can be
+        // sequenced and records its seqTxn before the statement returns, see MatViewState.isBackfillOpening().
+        refreshLimitViewState.beginRefreshLimitSequencing();
+        long seqTxn = -1;
+        try {
+            seqTxn = applyNonStructural(alterOp, false);
+            return seqTxn;
+        } finally {
+            refreshLimitViewState.endRefreshLimitSequencing(seqTxn);
+        }
     }
 
     // Returns table transaction number
@@ -459,6 +473,9 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      * {@code lvConsumedSeqTxn} only when the block has been applied to the live view's
      * own table, satisfying the "applied to the LV's own on-disk tier" rule for
      * base-WAL retention.
+     * <p>
+     * For a view whose table carries dedup keys the caller commits
+     * {@link #commitLiveViewWithoutDedup(long)} instead.
      */
     public void commitLiveView(long maxBaseSeqTxnInBlock) {
         throwIfCommitPrepared("commit a live view");
@@ -470,6 +487,49 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 0,
                 0,
                 WAL_DEDUP_MODE_DEFAULT
+        );
+    }
+
+    /**
+     * {@link #commitLiveView(long)} for a view whose own table carries dedup keys. It stamps
+     * {@code WAL_DEDUP_MODE_NO_DEDUP} so the apply keeps rows sharing a {@code (timestamp, key)}
+     * pair, which a view may legitimately emit. The caller knows which tables carry the keys: they
+     * live in the table's {@code _meta}, which the sequencer metadata this writer reads does not
+     * carry.
+     */
+    public void commitLiveViewWithoutDedup(long maxBaseSeqTxnInBlock) {
+        commit0(
+                WalTxnType.LIVE_VIEW_DATA,
+                maxBaseSeqTxnInBlock,
+                WAL_DEFAULT_LAST_REFRESH_TIMESTAMP,
+                WAL_DEFAULT_LAST_PERIOD_HI,
+                0,
+                0,
+                WAL_DEDUP_MODE_NO_DEDUP
+        );
+    }
+
+    /**
+     * Commits a live view's WAL block that upserts its rows onto the view's applied output on
+     * the view table's dedup keys - the designated timestamp and the projected partition key.
+     * It is a repair's sparse alternative to
+     * {@link #commitLiveViewWithReplaceRange(long, long, long)} and cannot remove a stored row.
+     * The caller must ensure that the view's output is insert-only over the range, that no two
+     * rows of the block share a dedup-key pair ({@code LiveViewCheckpointOutputUniqueness}), and
+     * that the view's table carries the dedup keys, which this writer cannot check.
+     *
+     * @param maxBaseSeqTxnInBlock highest base sequencer txn whose rows this block
+     *                             reflects; same rule as {@link #commitLiveView(long)}
+     */
+    public void commitLiveViewWithUpsert(long maxBaseSeqTxnInBlock) {
+        commit0(
+                WalTxnType.LIVE_VIEW_DATA,
+                maxBaseSeqTxnInBlock,
+                WAL_DEFAULT_LAST_REFRESH_TIMESTAMP,
+                WAL_DEFAULT_LAST_PERIOD_HI,
+                0,
+                0,
+                WAL_DEDUP_MODE_UPSERT_NEW
         );
     }
 
@@ -1023,16 +1083,17 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     /**
-     * Runs the pre-commit validator on user rows with the given designated timestamp bounds, as a commit of
-     * them would, without committing. An ingestion protocol calls it to refuse rows before any table of their
-     * request commits. The rows stay where they are: a refusal, a {@link CairoException}, changes nothing on
-     * the writer, and any other Throwable is a validator fault, which distresses the writer as it does at
-     * commit. Does nothing on a writer without a validator, which is every writer but a materialized view's.
+     * Runs the pre-commit validator's pre-check ({@link WalPreCommitValidator#precheck}) on user rows with the
+     * given designated timestamp bounds, which checks them as a commit of them would, without committing or
+     * recording them. An ingestion protocol calls it to refuse rows before any table of their request commits.
+     * The rows stay where they are: a refusal, a {@link CairoException}, changes nothing on the writer, and any
+     * other Throwable is a validator fault, which distresses the writer as it does at commit. Does nothing on a
+     * writer without a validator, which is every writer but a materialized view's.
      */
     public void validateUserRows(long minTimestamp, long maxTimestamp) {
         if (preCommitValidator != null) {
             try {
-                preCommitValidator.validate(WalTxnType.DATA, WAL_DEDUP_MODE_DEFAULT, minTimestamp, maxTimestamp);
+                preCommitValidator.precheck(WalTxnType.DATA, WAL_DEDUP_MODE_DEFAULT, minTimestamp, maxTimestamp);
             } catch (Throwable th) {
                 if (!(th instanceof CairoException)) {
                     distressed = true;
@@ -1531,6 +1592,9 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
         // Apply to itself.
         try {
+            // The sequencer has taken the change, which applies to the table even when this writer fails to apply it to
+            // itself below, and the writer's metadata is still the one the change applies to.
+            alterOp.publishMatViewColumnMapping(metadata);
             alterOp.apply(metaWriterSvc, true);
             LOG.info().$("committed structural metadata change [wal=").$(path).$(Files.SEPARATOR).$(segmentId)
                     .$(", segmentTxn=").$(lastSegmentTxn)
@@ -2187,7 +2251,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             }
 
             if (minSegmentLocked > -1) {
-                notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
+                try {
+                    notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
+                } catch (Throwable th) {
+                    closeError = closeError != null ? closeError : th;
+                }
                 minSegmentLocked = -1;
             }
 
@@ -2198,7 +2266,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 LOG.info().$("closed [table=").$(tableToken).I$();
             }
             // must happen after the WAL lock is released
-            notifyWalClosure();
+            try {
+                notifyWalClosure();
+            } catch (Throwable th) {
+                closeError = closeError != null ? closeError : th;
+            }
             columnVersionReader = Misc.free(columnVersionReader);
             txReader = Misc.free(txReader);
 
@@ -3236,8 +3308,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     // leaving the writer healthy and reusable. Any other Throwable is treated as an internal validator fault -- the writer is marked
     // distressed first, so the pool expels this tenant and the next acquisition starts clean; rollback0() then
     // short-circuits (it no-ops once distressed) since a distressed writer's segment is truncated on close anyway.
-    // Either way, if rollback itself throws, the original cause is preserved via addSuppressed so the validator's
-    // rejection is not lost in diagnostics.
+    // When the rollback itself throws, the writer logs the fault at CRITICAL with its stack trace, because some callers
+    // log only the refusal's message, and keeps the fault as suppressed on the refusal it rethrows.
     private void validatePreCommit(byte txnType, byte dedupMode) {
         if (preCommitValidator != null) {
             try {
@@ -3258,6 +3330,10 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 try {
                     rollback0();
                 } catch (Throwable rollbackEx) {
+                    LOG.critical().$("could not roll back the refused transaction, WAL writer will be closed [table=").$(tableToken)
+                            .$(", walId=").$(walId)
+                            .$(", ex=").$(rollbackEx)
+                            .I$();
                     ex.addSuppressed(rollbackEx);
                 }
                 throw ex;

@@ -63,7 +63,7 @@ public class PostingIndexWriterCloseContractTest extends AbstractCairoTest {
                 final int plen = path.size();
                 final PostingIndexWriter writer = new PostingIndexWriter(configuration);
                 try {
-                    writer.setO3PathContext(path.trimTo(plen), name, COLUMN_NAME_TXN_NONE, 42L);
+                    writer.setO3PathContext(path.trimTo(plen), name, COLUMN_NAME_TXN_NONE, 42L, false);
                     writer.openFromO3Context(/* isInit */ true);
                     for (int i = 0; i < 64; i++) {
                         writer.add(i & 7, i);

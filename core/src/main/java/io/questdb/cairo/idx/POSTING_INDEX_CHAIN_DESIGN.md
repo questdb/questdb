@@ -138,7 +138,7 @@ inactive page is staged with new fields, then seqlock-flipped to active.
 | 24 | 8 | `V2_HEADER_OFFSET_ENTRY_COUNT` | Number of live entries reachable from head. |
 | 32 | 8 | `V2_HEADER_OFFSET_REGION_BASE` | Byte offset of the oldest live entry. Advances forward as the writer GCs older entries. |
 | 40 | 8 | `V2_HEADER_OFFSET_REGION_LIMIT` | High-water byte offset just past the last written entry. |
-| 48 | 8 | `V2_HEADER_OFFSET_GEN_COUNTER` | Monotonic per-`.pk` counter. Each new entry advances it by 1; new value becomes the entry's `sealTxn`. |
+| 48 | 8 | `V2_HEADER_OFFSET_GEN_COUNTER` | Monotonic per-`.pk` counter: the highest `sealTxn` the chain used or reserved. A new entry takes a larger `sealTxn` and raises it to that value; a seal that fails after staging its files reserves their `sealTxn` (`reserveSealTxn`) so that no later entry takes it. |
 | 56 | 4032 | reserved | For future header growth. |
 | 4088 | 8 | `V2_HEADER_OFFSET_SEQUENCE_END` | Seqlock close. Reader requires `start == end && (start & 1) == 0` and start non-zero. |
 

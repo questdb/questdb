@@ -406,6 +406,9 @@ public class HorizonJoinRecordCursorFactory extends AbstractRecordCursorFactory 
                     isSlaveFilterInitialized = false;
                     cleanupFailure = HorizonJoinSlaveState.cursorClosed(cleanupFailure, slaveFilter);
                 }
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, keyFunctions);
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, recordFunctions);
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, groupByFunctions);
                 CairoException.rethrowCleanupFailure(cleanupFailure);
             }
         }

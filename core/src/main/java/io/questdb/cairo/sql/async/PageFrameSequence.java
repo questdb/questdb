@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -51,6 +52,7 @@ import io.questdb.mp.SCSequence;
 import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.SuspensionScope;
+import io.questdb.network.NetworkError;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -83,12 +85,17 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     // Runs on a worker path right after the worker takes a lane task, with the task's index, see onLaneTaskClaimed().
     private static volatile IntConsumer laneClaimHookForTesting;
     private static volatile long laneRowBudgetForTesting = -1;
+    private static volatile IntConsumer perFrameErrorHookForTesting;
     private static volatile IntConsumer reducedCheckHookForTesting;
     private static volatile Consumer<PageFrameSequence<?>> reducerErrorHookForTesting;
     private static volatile Runnable stagedTasksSkippedHookForTesting;
     private final MillisecondClock clock;
-    // The first reducer error of a completion-tracked sequence, whose owner never reads the failed task.
+    // The first sequence-wide reducer error of a completion-tracked sequence, whose owner never reads the failed task.
     private final AsyncQueryErrorState errorState;
+    // Smallest task index that failed with a per-frame data error on a completion-tracked sequence, or
+    // Integer.MAX_VALUE if none. Tasks at or after this index are neither dispatched nor reduced, while earlier tasks
+    // keep reducing so a LIMIT satisfied by earlier frames does not fail depending on worker scheduling.
+    private final AtomicInteger firstFailedTaskIndex = new AtomicInteger(Integer.MAX_VALUE);
     private final LongList frameRowCounts = new LongList();
     // The rows a worker reduces along a lane before it leaves the next task to the owner, see PageFrameReduceJob.
     private final long laneRowBudget;
@@ -224,14 +231,21 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         laneRowBudgetForTesting = budget;
     }
 
+    // Runs on the thread that ends a completion-tracked task whose result slot carries an error, after the task is
+    // marked reduced, with the task's index, see onTaskReduced().
+    @TestOnly
+    public static void setPerFrameErrorHookForTesting(@Nullable IntConsumer hook) {
+        perFrameErrorHookForTesting = hook;
+    }
+
     // Runs on the owner between its two checks of the task it waits for, with the task's index, see nextReduced().
     @TestOnly
     public static void setReducedCheckHookForTesting(@Nullable IntConsumer hook) {
         reducedCheckHookForTesting = hook;
     }
 
-    // Runs on the thread that records the first reducer error of a completion-tracked sequence, before it stops the
-    // sequence, see onReducerError().
+    // Runs on the thread that records the first sequence-wide reducer error of a completion-tracked sequence, before
+    // it stops the sequence, see onReducerError().
     @TestOnly
     public static void setReducerErrorHookForTesting(@Nullable Consumer<PageFrameSequence<?>> hook) {
         reducerErrorHookForTesting = hook;
@@ -409,8 +423,21 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         return frameCount;
     }
 
+    /**
+     * Declared row span of the frame: an upper bound on the rows it yields once decoded,
+     * and the exact count when {@link #isFrameRowCountExact(int)}. Scheduling and buffer
+     * sizing may use it as is; loops over decoded columns must use
+     * {@link PageFrameMemory#getRowCount()}.
+     */
     public long getFrameRowCount(int frameIndex) {
         return frameRowCounts.getQuick(frameIndex);
+    }
+
+    /**
+     * Lower bound on the rows the frame yields once decoded; see {@link PageFrame#getRowCountLo()}.
+     */
+    public long getFrameRowCountLo(int frameIndex) {
+        return frameAddressCache.getFrameRowCountLo(frameIndex);
     }
 
     public long getId() {
@@ -490,6 +517,18 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
 
     public byte getTaskType() {
         return taskType;
+    }
+
+    public boolean hasCustomFrames() {
+        return frameCursor != null && frameCursor.hasCustomFrames();
+    }
+
+    /**
+     * Whether {@link #getFrameRowCount(int)} is the frame's exact decoded row count; see
+     * {@link PageFrame#isExactRowCount()}.
+     */
+    public boolean isFrameRowCountExact(int frameIndex) {
+        return frameAddressCache.isFrameRowCountExact(frameIndex);
     }
 
     @Override
@@ -631,6 +670,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             this.collectSubSeq = collectSubSeq;
             isCompletionTracked = collectSubSeq == null;
             errorState.clear();
+            firstFailedTaskIndex.set(Integer.MAX_VALUE);
             id = ID_SEQ.incrementAndGet();
             done = false;
             resetCancellation();
@@ -785,6 +825,14 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         this.isPublicationRefusedForTesting = isRefused;
     }
 
+    public long sizeEstimate() {
+        return frameCursor != null ? frameCursor.sizeEstimate() : -1;
+    }
+
+    public long sizeUpperBound() {
+        return frameCursor != null ? frameCursor.sizeUpperBound() : -1;
+    }
+
     /**
      * Prepares page frame sequence for retrieving the same data set again. The method
      * is not thread-safe.
@@ -802,6 +850,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             if (isCompletionTracked) {
                 clearReducedTasks();
                 errorState.clear();
+                firstFailedTaskIndex.set(Integer.MAX_VALUE);
             } else {
                 messageBus.getPageFrameCollectFanOut(shard).resume(collectSubSeq);
             }
@@ -826,11 +875,16 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     }
 
     // A thread that fails to reduce a task reports it here, on every path that reduces one: PageFrameReduceJob,
-    // PageFrameFiberTask, PageFrameReduceDispatcher and reduceLocally(). The sequence also keeps the first error of a
-    // completion-tracked task, which the cancellation makes its owner throw before it reaches the task. Every failing
-    // thread stops the sequence before it marks its task, since the thread with the first error may not have yet.
+    // PageFrameFiberTask, PageFrameReduceDispatcher and reduceLocally(). Per-frame data errors on a
+    // completion-tracked sequence stay on the task's result slot and only cap further dispatch/reduction at that task
+    // index, so earlier frames can still satisfy a LIMIT deterministically; sequence-wide errors (interruption, OOM,
+    // critical CairoException, Error, TableReferenceOutOfDateException, NetworkError) cancel immediately.
     void onReducerError(PageFrameReduceTask task, Throwable th) {
         getReduceTarget(task).setErrorMsg(th);
+        if (isCompletionTracked && !isSequenceWideError(th)) {
+            recordPerFrameError(task.getTaskIndex());
+            return;
+        }
         if (isCompletionTracked && errorState.setError(th)) {
             final Consumer<PageFrameSequence<?>> hook = reducerErrorHookForTesting;
             if (hook != null) {
@@ -838,6 +892,10 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             }
         }
         cancelOnReducerError(th);
+    }
+
+    boolean isTaskActive(int taskIndex) {
+        return isActive() && taskIndex < firstFailedTaskIndex.get();
     }
 
     // Every path that ends a task calls this before the task's queue slot goes back to the publishers, whether it
@@ -851,6 +909,10 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 task.detach();
             }
             Unsafe.arrayPutOrdered(reducedTasks, taskIndex, 1);
+            final IntConsumer hook = perFrameErrorHookForTesting;
+            if (hook != null && getResultTask(taskIndex).hasError()) {
+                hook.accept(taskIndex);
+            }
         }
     }
 
@@ -872,6 +934,9 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     PageFrameReduceTask claimLaneSuccessor(int taskIndex) {
         assert laneCount > 0;
         final int successor = taskIndex + laneCount;
+        if (successor >= firstFailedTaskIndex.get()) {
+            return null;
+        }
         return Unsafe.cas(stagedTasks, taskIndex % laneCount, successor, STAGED_NONE) ? getResultTask(successor) : null;
     }
 
@@ -892,6 +957,15 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         if (hook != null) {
             hook.accept(laneTask.getTaskIndex());
         }
+    }
+
+    private static boolean isSequenceWideError(Throwable th) {
+        if (th instanceof CairoException ce) {
+            return ce.isCritical() || ce.isInterruption() || ce.isCancellation() || ce.isOutOfMemory();
+        }
+        return th instanceof Error
+                || th instanceof TableReferenceOutOfDateException
+                || th instanceof NetworkError;
     }
 
     // Waits until no thread but the owner holds a dispatched task. The owner does not wait for the staged tasks it holds,
@@ -1202,15 +1276,19 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             final MPSequence reducePubSeq = messageBus.getPageFrameReducePubSeq(shard);
             final int collectedTaskCount = collectedTaskIndex + 1;
             final int limit = Math.min(dispatchLimit, resultTasks.size());
+            final int failedIndex = firstFailedTaskIndex.get();
             int lane = 0;
             while (true) {
                 int taskIndex = STAGED_NONE;
                 // The staged tasks that the owner publishes go first: they are older than the tasks it dispatches.
                 while (taskIndex < 0 && lane < laneCount) {
-                    taskIndex = ownedStagedTask(lane++);
+                    final int staged = ownedStagedTask(lane++);
+                    if (staged >= 0 && staged < failedIndex) {
+                        taskIndex = staged;
+                    }
                 }
                 if (taskIndex < 0) {
-                    taskIndex = nextTaskToDispatch(collectedTaskCount, limit, countOnly);
+                    taskIndex = nextTaskToDispatch(collectedTaskCount, limit, countOnly, failedIndex);
                     if (taskIndex < 0) {
                         return;
                     }
@@ -1328,7 +1406,13 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 }
             }
             if (isReduced) {
-                beginCollectTask(taskIndex, getResultTask(taskIndex));
+                final PageFrameReduceTask resultTask = getResultTask(taskIndex);
+                if (resultTask.hasError()) {
+                    final RuntimeException error = resultTask.buildError();
+                    cancelOnReducerError(error);
+                    throw error;
+                }
+                beginCollectTask(taskIndex, resultTask);
                 return taskIndex;
             }
             if (laneCount > 0 && ownedStagedTask(taskIndex % laneCount) == taskIndex) {
@@ -1380,8 +1464,9 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
 
     // The next task to dispatch while its lane is free, or STAGED_NONE. Stages the tasks it passes whose lane's
     // previous task is in flight, as long as their lanes hold no staged task.
-    private int nextTaskToDispatch(int collectedTaskCount, int limit, boolean countOnly) {
-        while (dispatchStartTaskIndex < taskCount && dispatchStartTaskIndex - collectedTaskCount < limit) {
+    private int nextTaskToDispatch(int collectedTaskCount, int limit, boolean countOnly, int failedIndex) {
+        final int dispatchEnd = Math.min(taskCount, failedIndex);
+        while (dispatchStartTaskIndex < dispatchEnd && dispatchStartTaskIndex - collectedTaskCount < limit) {
             if (isLaneFree(dispatchStartTaskIndex)) {
                 return dispatchStartTaskIndex;
             }
@@ -1390,6 +1475,15 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             }
         }
         return STAGED_NONE;
+    }
+
+    private void recordPerFrameError(int taskIndex) {
+        while (true) {
+            final int current = firstFailedTaskIndex.get();
+            if (taskIndex >= current || firstFailedTaskIndex.compareAndSet(current, taskIndex)) {
+                return;
+            }
+        }
     }
 
     // The staged task of the lane when it is the owner's, or STAGED_NONE: the lane is free, so the thread that ended its
@@ -1481,7 +1575,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                     .$(", taskCount=").$(taskCount)
                     .$(", active=").$(isActive())
                     .I$();
-            if (isActive()) {
+            if (isTaskActive(task.getTaskIndex())) {
                 workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
                 PageFrameReduceJob.reduce(localRecord, workStealCircuitBreaker, task, this, this);
             }

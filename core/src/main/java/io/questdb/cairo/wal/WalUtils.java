@@ -34,6 +34,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriterMetadata;
 import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.file.BlockFileReader;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -611,7 +612,7 @@ public class WalUtils {
             // retry budget, and buildViewGraphs surfaces a droppable state_unreadable stub.
             // Exception, not Throwable: an OOM or a linkage failure here is not an
             // unreadable log, and folding it into a safe-abort return would hide it.
-            LOG.error().$("could not read live view max base seqTxn, reporting no floor [path=")
+            LiveViewEvent.MAX_BASE_SEQTXN_UNREADABLE.error(LOG).$("could not read live view max base seqTxn, reporting no floor [path=")
                     .$(tablePath)
                     .$(", error=").$(e).I$();
             return -1;

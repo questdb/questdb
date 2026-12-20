@@ -149,14 +149,20 @@ public class ModeLongGroupByFunction extends LongFunction implements UnaryFuncti
 
     @Override
     public void merge(MapValue destValue, MapValue srcValue) {
-        final long destPtr = destValue.getLong(valueIndex);
-        mapA.of(destPtr);
-
         final long srcPtr = srcValue.getLong(valueIndex);
+        if (srcPtr <= 0) {
+            // src saw only NULLs and adds nothing
+            return;
+        }
+        final long destPtr = destValue.getLong(valueIndex);
+        if (destPtr <= 0) {
+            // dest saw only NULLs and takes over src's map; the caller discards src after the merge
+            destValue.putLong(valueIndex, srcPtr);
+            return;
+        }
+        mapA.of(destPtr);
         mapB.of(srcPtr);
-
         final long outPtr = mapA.size() > mapB.size() ? mapA.mergeAdd(mapB) : mapB.mergeAdd(mapA);
-
         destValue.putLong(valueIndex, outPtr);
     }
 

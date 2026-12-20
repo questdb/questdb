@@ -46,6 +46,7 @@ import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Enforces the bucket-whole rule on direct user writes into a materialized view.
@@ -54,13 +55,34 @@ import org.jetbrains.annotations.Nullable;
  * ends at-or-before the effective frozen-zone boundary's bucket floor. The
  * effective floor is the minimum of: (1) what this commit's own snapshot of
  * {@code min(max(base_ts), wallClock) - LIMIT}, snapped through the sampler,
- * produces, and (2) the snapped REPLACE_RANGE.lo the most recent refresh tick
- * published via {@link MatViewState#setLastRefreshFrozenBoundaryFloor(long, int)}.
- * Taking the minimum keeps the accepted ceiling strictly below the lo of any
- * in-flight refresh's REPLACE_RANGE coverage even when ALTER SET REFRESH LIMIT
- * changes LIMIT between refresh publish and the user commit, because the
- * published value is the floor refresh actually wipes -- not the anchor it
- * derived it from.
+ * produces, (2) the snapped REPLACE_RANGE.lo the most recent refresh tick
+ * published via {@link MatViewState#setLastRefreshFrozenBoundaryFloor(long, int)},
+ * which holds even when ALTER SET REFRESH LIMIT changes LIMIT between that refresh
+ * and the user commit, because it is the floor refresh actually wipes -- not the
+ * anchor it derived it from, (3) the floor of the refresh that holds the view's
+ * latch, which it publishes via
+ * {@link MatViewState#setRunningRefreshFrozenBoundaryFloor(long)} before it reads the
+ * accepted backfills; a refresh that read a definition without REFRESH LIMIT, which an
+ * ALTER can add while it runs, publishes one at or below every row it may still delete
+ * and then reads the definition again, and (4) for a view with a {@code PERIOD}, the
+ * bucket floor of the earlier of {@link MatViewState#getLastPeriodHi()} and the start of
+ * the period that is not complete yet: the period timer's refresh computes each period
+ * whole from lastPeriodHi, whatever the limit, and a manual refresh computes a period
+ * only once it completes, so the frozen zone ends below every period that no refresh
+ * computed.
+ * <p>
+ * {@link #validate} records an accepted backfill in the view's accepted-backfill
+ * frontier ({@link MatViewState#advanceAcceptedBackfillFrontier(long)}) before the
+ * commit is sequenced, and refreshes fold that frontier into their boundary. A
+ * refresh publishes its floor before it reads the frontier, and the check reads the
+ * floor again after it records the frontier: either the refresh folds the backfill
+ * and keeps its bucket frozen, or the check sees the refresh's floor and refuses a row
+ * above it. Neither side depends on where the anchor moves, so neither a base
+ * partition drop, a TRUNCATE, a clock step back or a base reader failure before the
+ * backfill applies, nor base rows that arrive while a refresh runs, lets a refresh
+ * replace an accepted backfill. The boot load and a promote seed the frontier from the
+ * view's unapplied WAL; once the backfill applies, the persisted backfill frontier covers
+ * it, on a replica too, which keeps it in the view's state file.
  * <p>
  * Refresh-job writes carry {@link WalTxnType#MAT_VIEW_DATA} or
  * {@link WalTxnType#DATA} with {@link WalUtils#WAL_DEDUP_MODE_REPLACE_RANGE} and
@@ -80,9 +102,23 @@ import org.jetbrains.annotations.Nullable;
  * a read-only partition of the view, which the WAL apply would skip, see
  * {@code checkReadOnlyPartitions()}.
  * <p>
- * All refusals repeat when the client sends the same rows again, so they carry
- * the {@link CairoException#schemaMismatch()} marker, which tells the ingestion
- * protocols to answer them as client errors that the client must not retry.
+ * The refusal of a view without a frozen zone repeats until a DDL or a config
+ * change gives the view one, so it carries the {@link CairoException#schemaMismatch()}
+ * marker, which tells the ingestion protocols to answer it as a client error that
+ * the client must not retry. While an ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT
+ * to a non-zero limit waits in the view's WAL, see
+ * {@link CairoEngine#isMatViewBackfillOpening(TableToken)}, the WAL apply gives the
+ * view a frozen zone without user action, so the refusal is
+ * {@link #refreshLimitPendingRefusal(TableToken)} instead, which a later write of the
+ * same rows can pass. The refusal of rows past the boundary can pass a later
+ * write of the same rows, since refreshes, base rows, the clock and the unlock of a
+ * running refresh move the boundary without user action, so it carries the
+ * {@link CairoException#managedZoneRefusal()} marker, which the protocols answer as
+ * an error the client retries. Rows without a designated timestamp take the server's
+ * time, past the boundary at every write; they never reach this check over QWP or
+ * ILP, whose appenders refuse them first. The refusal of rows in a read-only
+ * partition repeats until a DDL makes the partition writable, so it carries the
+ * {@link CairoException#schemaMismatch()} marker as well.
  */
 public final class MatViewBackfillValidator implements WalPreCommitValidator {
     private static final Log LOG = LogFactory.getLog(MatViewBackfillValidator.class);
@@ -94,12 +130,19 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
     private TableToken cachedBaseToken;
     private long cachedBaseTxn = -1;
     private long cachedMaxBaseTs = Long.MIN_VALUE;
+    // Period grid sampler of a view with a PERIOD, rebuilt when an ALTER changes the LENGTH. The view definition's
+    // own period sampler belongs to the holder of the view latch, which moves its start, so the check keeps its own.
+    private int cachedPeriodLength;
+    private char cachedPeriodLengthUnit;
+    private TimestampSampler cachedPeriodSampler;
     // Sampler is lazily allocated on first validated commit and reused across
     // subsequent commits on this writer. Sample interval and unit are fixed at
     // mat-view creation (changing either requires DROP + recreate), so the
     // cached sampler stays valid for the writer's lifetime.
     private TimestampSampler cachedSampler;
     private boolean isBaseCacheValid;
+    @TestOnly
+    private volatile Runnable onBackfillCheckedForTesting;
 
     public MatViewBackfillValidator(CairoEngine engine, TableToken matViewToken) {
         assert matViewToken.isMatView();
@@ -117,9 +160,12 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
      * reconstructed.
      * <p>
      * When a cutoff is returned, it matches the validator's commit-time check:
-     * {@code min(own anchor, published anchor) - LIMIT}, snapped to the
-     * sampler's bucket floor. {@code state} carries the published anchor when
-     * the engine has the view in memory; when {@code state} is null (transient
+     * the smallest of {@code min(max(base_ts), now) - LIMIT} snapped to the
+     * sampler's bucket floor, the floor the last refresh committed, the floor
+     * of the refresh that holds the latch and, for a view with a PERIOD, the bucket
+     * floor of the earlier of lastPeriodHi and the start of the incomplete period.
+     * {@code state} carries the refresh floors and lastPeriodHi
+     * when the engine has the view in memory; when {@code state} is null (transient
      * race with create/drop) the helper falls back to its own snapshot.
      * <p>
      * Allocates a sampler per call and opens the base reader once per call.
@@ -187,8 +233,55 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
             // Surface no cutoff so the gate and the metadata stay consistent.
             return Numbers.LONG_NULL;
         }
+        return computeFrozenBoundaryBucketFloor(engine, def, state, sampler, createPeriodSampler(def), ownMaxBaseTs);
+    }
+
+    /**
+     * Overload that also reuses a caller-managed period sampler, built with
+     * {@link #createPeriodSampler(MatViewDefinition)} for the view's PERIOD LENGTH, or null for a view
+     * without a PERIOD. The {@code materialized_views()} cursor caches one per LENGTH.
+     */
+    public static long computeFrozenBoundaryBucketFloor(
+            CairoEngine engine,
+            MatViewDefinition def,
+            @Nullable MatViewState state,
+            TimestampSampler sampler,
+            @Nullable TimestampSampler periodSampler,
+            long ownMaxBaseTs
+    ) {
+        if (def.getRefreshLimitHoursOrMonths() == 0) {
+            return Numbers.LONG_NULL;
+        }
+        if (engine.getConfiguration().isMatViewRefreshLimitWallClockEnabled()) {
+            // Escape-hatch on: entire frozen-zone feature is meant to be off.
+            // Surface no cutoff so the gate and the metadata stay consistent.
+            return Numbers.LONG_NULL;
+        }
         // sampler is pre-configured by createBucketSampler (offset/zone baked in); no setOffset here.
-        return computeBoundaryBucketFloor(engine, def, sampler, state, ownMaxBaseTs);
+        return computeBoundaryBucketFloor(engine, def, sampler, periodSampler, state, ownMaxBaseTs);
+    }
+
+    /**
+     * Builds a sampler of the period grid of {@code def} for the frozen-zone cutoff of a view with a
+     * {@code PERIOD}, or returns null for a view without one. The sampler is the caller's own: the view
+     * definition's period sampler belongs to the holder of the view latch.
+     */
+    public static @Nullable TimestampSampler createPeriodSampler(MatViewDefinition def) {
+        if (def.getPeriodLength() <= 0) {
+            return null;
+        }
+        try {
+            return MatViewRefreshJob.createPeriodSampler(def);
+        } catch (SqlException e) {
+            // Every statement that sets a PERIOD builds this sampler first, so only a damaged definition gets here.
+            // Refusing is the safe side: without the period the check could accept rows that the period refresh
+            // replaces.
+            throw CairoException.critical(0).put("invalid materialized view period length and/or unit [view=")
+                    .put(def.getMatViewToken().getTableName())
+                    .put(", length=").put(def.getPeriodLength())
+                    .put(", unit=").put(def.getPeriodLengthUnit())
+                    .put(']');
+        }
     }
 
     /**
@@ -365,14 +458,279 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
      * silently.
      */
     public static long boundaryFromAnchor(TimestampDriver driver, long anchor, int limitHoursOrMonths) {
-        final long boundary = limitHoursOrMonths > 0
-                ? anchor - driver.fromHours(limitHoursOrMonths)
-                : driver.addMonths(anchor, limitHoursOrMonths);
-        return boundary > anchor ? Long.MIN_VALUE : boundary;
+        if (anchor == Long.MIN_VALUE) {
+            return Long.MIN_VALUE;
+        }
+        if (limitHoursOrMonths > 0) {
+            final long oneHour = driver.fromHours(1);
+            if (limitHoursOrMonths > Long.MAX_VALUE / oneHour) {
+                return Long.MIN_VALUE;
+            }
+            final long boundary = anchor - driver.fromHours(limitHoursOrMonths);
+            return boundary > anchor ? Long.MIN_VALUE : boundary;
+        }
+        if (limitHoursOrMonths == 0) {
+            return anchor;
+        }
+        final long absMonths = -(long) limitHoursOrMonths;
+        final long oneDay = driver.fromHours(24);
+        final long maxTotalMonths = (Long.MAX_VALUE / (28L * oneDay)) * 2L;
+        if (absMonths > maxTotalMonths) {
+            return Long.MIN_VALUE;
+        }
+        final int maxStepMonths = (int) (Long.MAX_VALUE / (31L * oneDay));
+        long boundary = anchor;
+        long remaining = absMonths;
+        while (remaining > 0) {
+            final int step = (int) Math.min(remaining, maxStepMonths);
+            final long minDelta = step * 28L * oneDay;
+            if (boundary < Long.MIN_VALUE + minDelta) {
+                return Long.MIN_VALUE;
+            }
+            final long expectedYear = Math.floorDiv(
+                    driver.getYear(boundary) * 12L + (driver.getMonthOfYear(boundary) - 1) - step,
+                    12L
+            );
+            final long next = driver.addMonths(boundary, -step);
+            // yearNanos()/yearMicros() clamp underflowing years to Long.MIN_VALUE and addMonths() then
+            // adds month/day/time offsets on top, which moves the year away from expectedYear and/or
+            // shifts the sub-day remainder (Long.MIN_VALUE is not day-aligned).
+            if (driver.getYear(next) != expectedYear
+                    || Math.floorMod(next, oneDay) != Math.floorMod(boundary, oneDay)) {
+                return Long.MIN_VALUE;
+            }
+            boundary = next;
+            remaining -= step;
+        }
+        return boundary;
+    }
+
+    /**
+     * Rounds {@code rawBoundary} down to a bucket start on {@code sampler}'s grid without overflowing
+     * 64-bit signed arithmetic or returning {@link Numbers#LONG_NULL} ({@link Long#MIN_VALUE}). When
+     * {@code rawBoundary} is saturated at {@link Long#MIN_VALUE} (or rounding a negative boundary
+     * underflows past {@link Long#MIN_VALUE} and wraps positive), returns {@code Long.MIN_VALUE + 1},
+     * the smallest non-NULL timestamp, so callers treat every timestamp {@code >= 0} as managed rather
+     * than skipping validation or wrapping into the far future.
+     */
+    public static long safeRoundBoundary(TimestampSampler sampler, long rawBoundary) {
+        if (rawBoundary <= Long.MIN_VALUE + 1) {
+            return Long.MIN_VALUE + 1;
+        }
+        final long rounded = sampler.round(rawBoundary);
+        if (rounded == Long.MIN_VALUE || (rawBoundary < 0 && rounded > rawBoundary)) {
+            return Long.MIN_VALUE + 1;
+        }
+        return rounded;
+    }
+
+    /**
+     * Minimal backfill-frontier anchor that keeps a backfill whose sample-by bucket ends at
+     * {@code bucketEnd} frozen: the smallest {@code A} for which
+     * {@code boundaryFromAnchor(driver, A, limit) >= bucketEnd}. The refresh job folds the frontiers
+     * into its boundary anchor, so recording this guarantees the refresh boundary floor stays
+     * at-or-above {@code bucketEnd} and the bucket is never recomputed. Saturates to
+     * {@link Long#MAX_VALUE} on overflow (an absurd multi-century limit), which the refresh job's own
+     * {@code boundaryFromAnchor} then treats as the whole view frozen -- the conservative direction.
+     * <p>
+     * For an hours limit the inverse is exact ({@code fromHours} is linear). For a MONTHS limit it is
+     * not: {@code addMonths} clamps day-of-month, so {@code addMonths(addMonths(bucketEnd,+L),-L)} can
+     * land strictly below {@code bucketEnd} at a month-end bucket (e.g. Jul-31 +2 -> Sep-30, then -2
+     * -> Jul-30). A naive anchor would let the refresh boundary retreat below the frozen bucket and a
+     * REPLACE_RANGE would wipe the backfill. We therefore advance the months anchor by whole days
+     * until its inverse no longer underflows; the clamp deficit is under one month so it converges in
+     * a few steps, and the small overshoot only freezes a little extra (the conservative direction).
+     */
+    public static long safeBackfillAnchor(TimestampDriver driver, long bucketEnd, int limitHoursOrMonths) {
+        if (bucketEnd == Long.MAX_VALUE) {
+            return Long.MAX_VALUE;
+        }
+        if (limitHoursOrMonths > 0) {
+            final long oneHour = driver.fromHours(1);
+            if (limitHoursOrMonths > Long.MAX_VALUE / oneHour) {
+                return Long.MAX_VALUE;
+            }
+            final long anchor = bucketEnd + driver.fromHours(limitHoursOrMonths);
+            // anchor must be >= bucketEnd (we add a positive limit); a smaller value means the
+            // arithmetic overflowed -- saturate so we never record a wrapped (too-low) frontier.
+            return anchor < bucketEnd ? Long.MAX_VALUE : anchor;
+        }
+        if (limitHoursOrMonths == 0) {
+            return bucketEnd;
+        }
+        final long absMonths = -(long) limitHoursOrMonths;
+        final long oneDay = driver.fromHours(24);
+        final long maxTotalMonths = (Long.MAX_VALUE / (28L * oneDay)) * 2L;
+        if (absMonths > maxTotalMonths) {
+            return Long.MAX_VALUE;
+        }
+        final int maxStepMonths = (int) (Long.MAX_VALUE / (31L * oneDay));
+        long anchor = bucketEnd;
+        long remaining = absMonths;
+        while (remaining > 0) {
+            final int step = (int) Math.min(remaining, maxStepMonths);
+            final long minDelta = step * 28L * oneDay;
+            if (anchor > Long.MAX_VALUE - minDelta) {
+                return Long.MAX_VALUE;
+            }
+            final long next = driver.addMonths(anchor, step);
+            if (next < anchor || next - anchor < minDelta) {
+                return Long.MAX_VALUE; // overflow (absurd multi-century limit) -> whole view frozen
+            }
+            anchor = next;
+            remaining -= step;
+        }
+        // 62 days bounds any single-month day-of-month clamp deficit with margin. Fail safe: never
+        // return an anchor whose boundary still underflows bucketEnd (that would under-protect the
+        // accepted bucket) and never overflow the day-bump -- saturate to Long.MAX_VALUE (whole view
+        // frozen, conservative) instead. In practice the deficit is resolved in a single step and the
+        // anchor is far from overflow; this is defence-in-depth against a future change to the loop.
+        // Neither fail-safe below runs: a clamp puts the anchor on its month's last day, one day on is the next month's
+        // first day, whose inverse lies past bucketEnd, so the loop returns by its second pass; and no month's last day
+        // lies within a day of Long.MAX_VALUE, where addMonths() would overflow first. The asserts guard that proof.
+        for (int i = 0; i < 62; i++) {
+            if (boundaryFromAnchor(driver, anchor, limitHoursOrMonths) >= bucketEnd) {
+                return anchor;
+            }
+            if (Long.MAX_VALUE - anchor < oneDay) {
+                assert false : "months anchor saturated [bucketEnd=" + bucketEnd + ", limit=" + limitHoursOrMonths + ']';
+                return Long.MAX_VALUE;
+            }
+            anchor += oneDay;
+        }
+        assert false : "months anchor did not converge [bucketEnd=" + bucketEnd + ", limit=" + limitHoursOrMonths + ']';
+        return boundaryFromAnchor(driver, anchor, limitHoursOrMonths) >= bucketEnd ? anchor : Long.MAX_VALUE;
+    }
+
+    /**
+     * The refusal of a write into a materialized view without REFRESH LIMIT while an ALTER MATERIALIZED VIEW ... SET
+     * REFRESH LIMIT to a non-zero limit waits in the view's WAL, see
+     * {@link CairoEngine#isMatViewBackfillOpening(TableToken)}: the WAL apply gives the view its limit without user
+     * action, so a later write of the same rows can pass, and the refusal carries the
+     * {@link CairoException#managedZoneRefusal()} marker, which the ingestion protocols answer as one the client
+     * retries.
+     */
+    public static CairoException refreshLimitPendingRefusal(TableToken matViewToken) {
+        return CairoException.managedZoneRefusal()
+                .put("cannot modify materialized view until its REFRESH LIMIT applies [view=")
+                .put(matViewToken.getTableName())
+                .put(']');
+    }
+
+    /**
+     * Snap the effective boundary floor -- the smallest of the validator's own
+     * snapshot floor, the floor the last refresh tick committed, the floor of
+     * the refresh that holds the latch and, for a view with a PERIOD, the floor of
+     * the bucket that holds the next period refresh's lower bound -- through the
+     * sampler. A refresh replaces nothing below its floor, and the floor does not
+     * move with ALTER SET REFRESH LIMIT, so accepted buckets at or below the refresh
+     * floors are never overlapped by those refreshes, no matter what LIMIT the
+     * validator sees.
+     */
+    private static long computeBoundaryBucketFloor(
+            CairoEngine engine,
+            MatViewDefinition def,
+            TimestampSampler sampler,
+            @Nullable TimestampSampler periodSampler,
+            @Nullable MatViewState state,
+            long ownMaxBaseTs
+    ) {
+        final int limitHoursOrMonths = def.getRefreshLimitHoursOrMonths();
+        if (limitHoursOrMonths == 0) {
+            return Numbers.LONG_NULL;
+        }
+        if (engine.getConfiguration().isMatViewRefreshLimitWallClockEnabled()) {
+            return Numbers.LONG_NULL;
+        }
+        final TimestampDriver driver = def.getBaseTableTimestampDriver();
+        final long now = driver.getTicks();
+        final long ownAnchor = ownMaxBaseTs == Long.MIN_VALUE ? now : Math.min(ownMaxBaseTs, now);
+        final long ownRawBoundary = boundaryFromAnchor(driver, ownAnchor, limitHoursOrMonths);
+        long floor = safeRoundBoundary(sampler, ownRawBoundary);
+        if (state != null) {
+            final long publishedFloor = state.getLastRefreshFrozenBoundaryFloor();
+            if (publishedFloor != Numbers.LONG_NULL) {
+                floor = Math.min(floor, publishedFloor);
+            }
+            final long runningRefreshFloor = state.getRunningRefreshFrozenBoundaryFloor();
+            if (runningRefreshFloor != Numbers.LONG_NULL) {
+                floor = Math.min(floor, runningRefreshFloor);
+            }
+        }
+        if (periodSampler != null) {
+            // The period timer's refresh computes each complete period whole, from lastPeriodHi, or from the base
+            // table's first row when unset, whatever the limit; a manual refresh of a period view computes a period
+            // only once it completes. Rows above the earlier of lastPeriodHi and the start of the incomplete period
+            // would lie in a period that no refresh computed yet, which the period refresh then replaces, or which
+            // a refresh after it would leave out around the row. lastPeriodHi covers a period refresh that lags
+            // behind the clock; the incomplete period's start covers a view that is not built, a FULL refresh in
+            // flight and an ALTER that moved the period end earlier. The cap rounds down to the bucket that holds
+            // the bound, which the refresh replaces whole.
+            long periodRefreshLo = MatViewRefreshJob.getCompletePeriodHi(def, periodSampler, now) + 1;
+            if (state != null) {
+                final long lastPeriodHi = state.getLastPeriodHi();
+                if (lastPeriodHi != Numbers.LONG_NULL) {
+                    periodRefreshLo = Math.min(periodRefreshLo, lastPeriodHi);
+                }
+            }
+            floor = Math.min(floor, safeRoundBoundary(sampler, periodRefreshLo));
+        }
+        return floor;
+    }
+
+    private static void logBaseReaderFallback(TableToken viewToken, TableToken baseToken, Throwable cause) {
+        LOG.advisory().$("mat view backfill boundary falling back to wall clock; base reader unavailable [view=")
+                .$(viewToken)
+                .$(", base=").$(baseToken)
+                .$(", reason=").$safe(cause.getMessage())
+                .I$();
+    }
+
+    /**
+     * Open the base reader and read max(base_ts). Returns {@link Long#MIN_VALUE}
+     * when the base table is gone or the reader cannot be acquired; the caller
+     * then falls back to wall clock. Reader pool failures are logged at advisory
+     * level so operators can spot persistent fallbacks.
+     */
+    private static long readBaseMaxTimestamp(CairoEngine engine, MatViewDefinition def) {
+        final TableToken baseTableToken = engine.getTableTokenIfExists(def.getBaseTableName());
+        if (baseTableToken == null) {
+            return Long.MIN_VALUE;
+        }
+        try (TableReader reader = engine.getReader(baseTableToken)) {
+            return reader.getMaxTimestamp();
+        } catch (CairoException | TableReferenceOutOfDateException e) {
+            logBaseReaderFallback(def.getMatViewToken(), baseTableToken, e);
+            return Long.MIN_VALUE;
+        }
+    }
+
+    /**
+     * Checks user rows as {@link #validate} does, against the own, the committed and the running
+     * refresh floors, and records nothing: an ingestion protocol checks a request's rows before any
+     * table of the request commits, and the rows that commit then pass {@link #validate}, which
+     * records them. A request refused after this check leaves no accepted-backfill frontier behind.
+     */
+    @Override
+    public void precheck(byte txnType, byte dedupMode, long txnMinTs, long txnMaxTs) {
+        checkBackfill(txnType, dedupMode, txnMinTs, txnMaxTs, false);
+    }
+
+    /**
+     * Test seam: runs once in {@link #validate}, after the backfill passed the check against the
+     * floors and before the check records it. One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnBackfillCheckedForTesting(Runnable onBackfillCheckedForTesting) {
+        this.onBackfillCheckedForTesting = onBackfillCheckedForTesting;
     }
 
     @Override
     public void validate(byte txnType, byte dedupMode, long txnMinTs, long txnMaxTs) {
+        checkBackfill(txnType, dedupMode, txnMinTs, txnMaxTs, true);
+    }
+
+    private void checkBackfill(byte txnType, byte dedupMode, long txnMinTs, long txnMaxTs, boolean isRecordingAcceptance) {
         // Refresh-job writes carry MAT_VIEW_DATA OR DATA+REPLACE_RANGE and are
         // exempt from the bucket-whole rule by definition (the refresh job owns
         // the managed zone). Only the user-INSERT flavour -- DATA + default dedup
@@ -392,15 +750,19 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
             // through and rely on the gate to have caught real backfills.
             return;
         }
-        final MatViewDefinition def = state.getViewDefinition();
+        final MatViewDefinition def = engine.syncMatViewDefinition(matViewToken, state);
         if (def == null) {
             return;
         }
         // Without REFRESH LIMIT, or with the wall-clock escape hatch on, the view has no frozen
         // zone and accepts no backfill. A write handle passed the entry-point gate when it was
         // created and can outlive ALTER ... SET REFRESH LIMIT 0, so this check, which reads the
-        // definition the commit lands under, refuses its rows with the gate's message.
+        // definition the commit lands under, refuses its rows with the gate's message, or, while a
+        // new limit waits in the view's WAL, with the refusal a later write of the rows can pass.
         if (def.getRefreshLimitHoursOrMonths() == 0 || engine.getConfiguration().isMatViewRefreshLimitWallClockEnabled()) {
+            if (engine.isMatViewBackfillOpening(matViewToken)) {
+                throw refreshLimitPendingRefusal(matViewToken);
+            }
             throw CairoException.schemaMismatch()
                     .put("cannot modify ").put(matViewToken.getType().keyword())
                     .put(" [view=").put(matViewToken.getTableName()).put(']');
@@ -420,7 +782,7 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         }
 
         final long ownMaxBaseTs = readBaseMaxTimestampCached(def);
-        final long boundaryBucketFloor = computeBoundaryBucketFloor(engine, def, cachedSampler, state, ownMaxBaseTs);
+        final long boundaryBucketFloor = computeBoundaryBucketFloor(engine, def, cachedSampler, periodSampler(def), state, ownMaxBaseTs);
         if (boundaryBucketFloor == Numbers.LONG_NULL) {
             return;
         }
@@ -430,82 +792,37 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         final long maxRowBucketEnd = cachedSampler.nextTimestamp(maxRowBucketFloor);
 
         if (maxRowBucketEnd > boundaryBucketFloor) {
-            throw CairoException.schemaMismatch()
-                    .put("backfill row falls in or past the managed zone of materialized view [view=")
-                    .put(matViewToken.getTableName())
-                    .put(", maxRowTs=").ts(driver, txnMaxTs)
-                    .put(", rowBucket=[").ts(driver, maxRowBucketFloor)
-                    .put(", ").ts(driver, maxRowBucketEnd)
-                    .put("), boundaryBucketFloor=").ts(driver, boundaryBucketFloor)
-                    .put("]; backfill bucket end must be at-or-before the boundary bucket floor");
+            throw managedZoneRefusal(driver, txnMaxTs, maxRowBucketFloor, maxRowBucketEnd, boundaryBucketFloor);
         }
-
         checkReadOnlyPartitions(txnMinTs, txnMaxTs);
+        if (!isRecordingAcceptance) {
+            return;
+        }
 
-        // Accepted: this backfill sits in the frozen zone. The backfill-frontier high-water
-        // mark that pins the refresh boundary at-or-above this row is NOT advanced here:
-        // this is a pre-commit hook (see WalPreCommitValidator), so the txn is not yet
-        // durably sealed. Advancing a monotonic, no-rollback CAS-max before the seal would
-        // leave the frontier (and the refresh boundary it pins) permanently over-advanced if
-        // the commit later fails or is never applied. The frontier is instead advanced on the
-        // WAL apply path (ApplyWal2TableJob.reconstructBackfillFrontier), after the data is
-        // committed -- the single, durability-ordered advance point that also covers crash
-        // replay and replicas (the validator does not run on either).
-    }
+        final Runnable onBackfillChecked = onBackfillCheckedForTesting;
+        if (onBackfillChecked != null) {
+            onBackfillCheckedForTesting = null;
+            onBackfillChecked.run();
+        }
 
-    /**
-     * Snap the effective boundary floor -- the smaller of the validator's own
-     * snapshot floor and the floor the last refresh tick published -- through
-     * the sampler. Coordinating with refresh's published floor is what makes
-     * the validator safe under an in-flight refresh and under ALTER SET REFRESH
-     * LIMIT: refresh's REPLACE_RANGE.lo is the published floor itself, so
-     * accepted buckets sitting strictly below it are never overlapped, no
-     * matter what LIMIT the validator subsequently sees.
-     */
-    private static long computeBoundaryBucketFloor(
-            CairoEngine engine,
-            MatViewDefinition def,
-            TimestampSampler sampler,
-            @Nullable MatViewState state,
-            long ownMaxBaseTs
-    ) {
-        final int limitHoursOrMonths = def.getRefreshLimitHoursOrMonths();
-        if (limitHoursOrMonths == 0) {
-            return Numbers.LONG_NULL;
-        }
-        if (engine.getConfiguration().isMatViewRefreshLimitWallClockEnabled()) {
-            return Numbers.LONG_NULL;
-        }
-        final TimestampDriver driver = def.getBaseTableTimestampDriver();
-        final long now = driver.getTicks();
-        final long ownAnchor = ownMaxBaseTs == Long.MIN_VALUE ? now : Math.min(ownMaxBaseTs, now);
-        final long ownRawBoundary = boundaryFromAnchor(driver, ownAnchor, limitHoursOrMonths);
-        final long ownFloor = sampler.round(ownRawBoundary);
-        if (state != null) {
-            final long publishedFloor = state.getLastRefreshFrozenBoundaryFloor();
-            if (publishedFloor != Numbers.LONG_NULL) {
-                return Math.min(ownFloor, publishedFloor);
-            }
-        }
-        return ownFloor;
-    }
-
-    /**
-     * Open the base reader and read max(base_ts). Returns {@link Long#MIN_VALUE}
-     * when the base table is gone or the reader cannot be acquired; the caller
-     * then falls back to wall clock. Reader pool failures are logged at advisory
-     * level so operators can spot persistent fallbacks.
-     */
-    private static long readBaseMaxTimestamp(CairoEngine engine, MatViewDefinition def) {
-        final TableToken baseTableToken = engine.getTableTokenIfExists(def.getBaseTableName());
-        if (baseTableToken == null) {
-            return Long.MIN_VALUE;
-        }
-        try (TableReader reader = engine.getReader(baseTableToken)) {
-            return reader.getMaxTimestamp();
-        } catch (CairoException | TableReferenceOutOfDateException e) {
-            logBaseReaderFallback(def.getMatViewToken(), baseTableToken, e);
-            return Long.MIN_VALUE;
+        // Accepted: this backfill sits in the frozen zone. Record it in the accepted-backfill frontier before the
+        // commit is sequenced, then read the running refresh floor again. A refresh under REFRESH LIMIT publishes its
+        // floor before it reads this frontier (MatViewRefreshJob.findRefreshIntervals), so either the refresh reads the
+        // record and keeps this row's bucket frozen, or this read sees its floor and refuses a row above it. A refresh
+        // that read no limit publishes its floor before it reads the definition again, so either it finds the limit
+        // that this check read and plans again under it, which folds the record, or this read sees its floor. A read
+        // before the record would let a refresh publish and read the frontier in between, and replace the row. The
+        // frontier is in memory only and never lowered: a commit that fails after this keeps the view frozen up to this
+        // row's bucket end until a restart. The persisted backfill frontier still advances only on the WAL apply path
+        // (ApplyWal2TableJob.reconstructBackfillFrontier), after the data is committed, so a failed commit never pins
+        // it, and that path also covers crash replay and replicas (the validator does not run on either).
+        state.advanceAcceptedBackfillFrontier(safeBackfillAnchor(driver, maxRowBucketEnd, def.getRefreshLimitHoursOrMonths()));
+        // The period timer's refresh folds the bucket end itself: it starts at lastPeriodHi, a position, which the
+        // anchor above converts back to only under the LIMIT it was recorded with.
+        state.advanceAcceptedBackfillBucketEnd(maxRowBucketEnd);
+        final long runningRefreshFloor = state.getRunningRefreshFrozenBoundaryFloor();
+        if (runningRefreshFloor != Numbers.LONG_NULL && maxRowBucketEnd > runningRefreshFloor) {
+            throw managedZoneRefusal(driver, txnMaxTs, maxRowBucketFloor, maxRowBucketEnd, runningRefreshFloor);
         }
     }
 
@@ -589,11 +906,36 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         isBaseCacheValid = false;
     }
 
-    private static void logBaseReaderFallback(TableToken viewToken, TableToken baseToken, Throwable cause) {
-        LOG.advisory().$("mat view backfill boundary falling back to wall clock; base reader unavailable [view=")
-                .$(viewToken)
-                .$(", base=").$(baseToken)
-                .$(", reason=").$safe(cause.getMessage())
-                .I$();
+    private CairoException managedZoneRefusal(
+            TimestampDriver driver,
+            long maxRowTs,
+            long maxRowBucketFloor,
+            long maxRowBucketEnd,
+            long boundaryBucketFloor
+    ) {
+        return CairoException.managedZoneRefusal()
+                .put("backfill row falls in or past the managed zone of materialized view [view=")
+                .put(matViewToken.getTableName())
+                .put(", maxRowTs=").ts(driver, maxRowTs)
+                .put(", rowBucket=[").ts(driver, maxRowBucketFloor)
+                .put(", ").ts(driver, maxRowBucketEnd)
+                .put("), boundaryBucketFloor=").ts(driver, boundaryBucketFloor)
+                .put("]; backfill bucket end must be at-or-before the boundary bucket floor");
+    }
+
+    // Returns the period grid sampler for the check of a view with a PERIOD, or null for a view without one. Rebuilt
+    // when an ALTER changed the LENGTH; the check sets the sampler's start from the definition each time.
+    private @Nullable TimestampSampler periodSampler(MatViewDefinition def) {
+        final int periodLength = def.getPeriodLength();
+        if (periodLength <= 0) {
+            return null;
+        }
+        final char periodLengthUnit = def.getPeriodLengthUnit();
+        if (cachedPeriodSampler == null || cachedPeriodLength != periodLength || cachedPeriodLengthUnit != periodLengthUnit) {
+            cachedPeriodSampler = createPeriodSampler(def);
+            cachedPeriodLength = periodLength;
+            cachedPeriodLengthUnit = periodLengthUnit;
+        }
+        return cachedPeriodSampler;
     }
 }

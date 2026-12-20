@@ -133,9 +133,10 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
         } catch (Throwable th) {
             failure = th;
         }
-        failure = Misc.freeBestEffort(failure, filter);
         failure = Misc.freeBestEffort(failure, rowCursorFactory);
+        // the cursor releases the filter's cursor state on close, so it closes before the filter
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, filter);
         failure = Misc.freeBestEffort(failure, recordCursorFactory);
         factoriesA.clear();
         factoriesB.clear();
@@ -246,8 +247,23 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return delegate == null || delegate.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return delegate.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return delegate != null ? delegate.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return delegate != null ? delegate.sizeUpperBound() : -1;
         }
 
         @Override

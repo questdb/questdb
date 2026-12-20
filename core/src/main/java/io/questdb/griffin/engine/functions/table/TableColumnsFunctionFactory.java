@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.table.ShowColumnsRecordCursorFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class TableColumnsFunctionFactory implements FunctionFactory {
@@ -64,6 +65,8 @@ public class TableColumnsFunctionFactory implements FunctionFactory {
         if (token == null || !sqlExecutionContext.isTableFunctionVisibleAtCompile(token, view)) {
             throw SqlException.$(argPositions.getQuick(0), "table does not exist [table=").put(tableName).put(']');
         }
-        return new CursorFunction(new ShowColumnsRecordCursorFactory(token, argPositions.get(0), view));
+        final Function result = new CursorFunction(new ShowColumnsRecordCursorFactory(token, argPositions.get(0), view));
+        Misc.free(args.getQuick(0));
+        return result;
     }
 }

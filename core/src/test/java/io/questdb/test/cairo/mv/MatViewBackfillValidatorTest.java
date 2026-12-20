@@ -27,6 +27,7 @@ package io.questdb.test.cairo.mv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
@@ -34,6 +35,7 @@ import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.sql.InsertOperation;
+import io.questdb.cairo.wal.WalPreCommitValidator;
 import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
@@ -41,11 +43,20 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
+import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 import static io.questdb.test.tools.TestUtils.assertContains;
 
@@ -61,6 +72,11 @@ import static io.questdb.test.tools.TestUtils.assertContains;
 public class MatViewBackfillValidatorTest extends AbstractCairoTest {
     // the backfill gate's refusal, which the commit-time check repeats for a view without a frozen zone
     private static final String GATE_MESSAGE = "cannot modify materialized view [view=price_1h]";
+    // the failed remap of a WAL page of Files.PAGE_SIZE that RollbackFaultFacade injects, as the WAL writer reports it
+    private static final String MMAP_FAULT_REGEX = "io\\.questdb\\.cairo\\.CairoException: \\[-?\\d+] could not mmap column \\[fd=\\d+, size="
+            + Files.PAGE_SIZE + ']';
+    // the refusal of a view without a frozen zone that gains one once its WAL applies a SET REFRESH LIMIT
+    private static final String PENDING_LIMIT_MESSAGE = "cannot modify materialized view until its REFRESH LIMIT applies [view=price_1h]";
 
     @Test
     public void testValidateAcceptsBucketBelowBoundary() throws Exception {
@@ -103,37 +119,184 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRefusalsCarrySchemaMismatchMarker() throws Exception {
-        // Both refusals repeat under byte-identical replay: the row's bucket does not leave the managed zone, and a
-        // view without REFRESH LIMIT gains no frozen zone, in the seconds a client retries. The protocols tell such a
-        // refusal from a transient one by the schema-mismatch marker, so both carry it, and neither is critical.
+    public void testPrecheckRecordsNothingAndAppliesRunningFloor() throws Exception {
+        // An ingestion protocol's pre-check runs the commit's check without recording: a request refused after it
+        // leaves no accepted-backfill frontier behind. The commit records. Both cap at the running refresh floor, and a
+        // refusal at it records nothing either.
+        assertMemoryLeak(() -> {
+            createRefreshedView();
+            // own floor: min(12:00, 12:30) - 1h = 11:00
+            setRefreshLimit("1 HOUR");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h"));
+            try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("price_1h"))) {
+                appendViewRow(walWriter, 2.0, "2024-09-10T09:00");
+                walWriter.validateUncommittedUserRows();
+                Assert.assertEquals(Long.MIN_VALUE, state.getAcceptedBackfillFrontier());
+                walWriter.commit();
+                // bucket end 10:00 + 1h
+                Assert.assertEquals(parseFloorPartialTimestamp("2024-09-10T11:00"), state.getAcceptedBackfillFrontier());
+
+                Assert.assertTrue(state.tryLock());
+                try {
+                    state.setRunningRefreshFrozenBoundaryFloor(parseFloorPartialTimestamp("2024-09-10T09:00"));
+                    // bucket [09:00, 10:00) ends past the running floor
+                    appendViewRow(walWriter, 3.0, "2024-09-10T09:30");
+                    final String runningFloorRefusal = managedZoneMessage("2024-09-10T09:30:00", "2024-09-10T09:00:00", "2024-09-10T10:00:00", "2024-09-10T09:00:00");
+                    try {
+                        walWriter.validateUncommittedUserRows();
+                        Assert.fail("expected the pre-check to refuse the row past the running floor");
+                    } catch (CairoException e) {
+                        TestUtils.assertEquals(runningFloorRefusal, e.getFlyweightMessage());
+                        // the running floor goes with the refresh's unlock: a later write of the row can pass
+                        Assert.assertTrue(e.isManagedZoneRefusal());
+                        Assert.assertFalse(e.isSchemaMismatch());
+                    }
+                    Assert.assertFalse(walWriter.isDistressed());
+                    Assert.assertEquals(1, walWriter.getUncommittedRowCount());
+                    try {
+                        walWriter.commit();
+                        Assert.fail("expected the commit to refuse the row past the running floor");
+                    } catch (CairoException e) {
+                        TestUtils.assertEquals(runningFloorRefusal, e.getFlyweightMessage());
+                    }
+                    Assert.assertEquals(0, walWriter.getUncommittedRowCount());
+                    Assert.assertEquals(parseFloorPartialTimestamp("2024-09-10T11:00"), state.getAcceptedBackfillFrontier());
+                    // bucket [08:00, 09:00) ends at the running floor
+                    appendViewRow(walWriter, 4.0, "2024-09-10T08:30");
+                    walWriter.validateUncommittedUserRows();
+                    walWriter.commit();
+                    Assert.assertEquals(parseFloorPartialTimestamp("2024-09-10T11:00"), state.getAcceptedBackfillFrontier());
+                } finally {
+                    state.unlock();
+                }
+            }
+            drainWalAndMatViewQueues();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t4.0\t2024-09-10T08:30:00.000000Z
+                    a\t2.0\t2024-09-10T09:00:00.000000Z
+                    a\t8.0\t2024-09-10T10:00:00.000000Z
+                    a\t9.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testManagedZoneRefusalIsTransientAndNoFrozenZoneRefusalIsPermanent() throws Exception {
+        // A row past the frozen zone is refused only until the boundary moves past its bucket. Base rows, the clock and
+        // refreshes move it without any user action, so the same rows can pass a later write: the refusal carries the
+        // managed-zone marker, which the protocols answer as one the client retries. A view without REFRESH LIMIT, or
+        // with the wall-clock escape hatch on, gains no frozen zone without a DDL or a config change: that refusal
+        // repeats at every write and carries the schema-mismatch marker. Neither is critical.
         assertMemoryLeak(() -> {
             createRefreshedView();
             setRefreshLimit("1 HOUR");
             final MatViewBackfillValidator validator = newValidator();
+            // the anchor min(12:00, 12:30) less 1 hour puts the boundary floor at 11:00
+            assertRejectedInManagedZone(validator, "2024-09-10T11:30:00", "2024-09-10T11:00:00", "2024-09-10T12:00:00", "2024-09-10T11:00:00");
+
+            // a base row at 13:10 and the clock at 13:30 move the anchor to 13:10 and the boundary floor to 12:00, the
+            // end of the row's bucket, and the refresh commits that floor
+            execute("INSERT INTO base_price VALUES ('a', 10.0, '2024-09-10T13:10')");
+            drainWalQueue();
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T13:30");
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainWalAndMatViewQueues();
             final long managedTs = parseFloorPartialTimestamp("2024-09-10T11:30");
-            try {
-                validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, managedTs, managedTs);
-                Assert.fail("expected the bucket-whole rejection");
-            } catch (CairoException e) {
-                TestUtils.assertEquals(
-                        managedZoneMessage("2024-09-10T11:30:00", "2024-09-10T11:00:00", "2024-09-10T12:00:00", "2024-09-10T11:00:00"),
-                        e.getFlyweightMessage()
-                );
-                Assert.assertTrue(e.isSchemaMismatch());
-                Assert.assertFalse(e.isCritical());
-            }
+            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, managedTs, managedTs);
 
             setRefreshLimit("0 HOUR");
-            final long frozenTs = parseFloorPartialTimestamp("2024-09-10T09:00");
-            try {
-                validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, frozenTs, frozenTs);
-                Assert.fail("expected the commit to be refused without a frozen zone");
-            } catch (CairoException e) {
-                TestUtils.assertEquals(GATE_MESSAGE, e.getFlyweightMessage());
-                Assert.assertTrue(e.isSchemaMismatch());
-                Assert.assertFalse(e.isCritical());
+            assertRejectedByGate(validator, managedTs, managedTs);
+            setRefreshLimit("1 HOUR");
+            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, managedTs, managedTs);
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
+            assertRejectedByGate(validator, managedTs, managedTs);
+        });
+    }
+
+    @Test
+    public void testNoFrozenZoneRefusalIsTransientWhileRefreshLimitPending() throws Exception {
+        // A write handle that outlives SET REFRESH LIMIT 0, or one past the gate before the view's first refresh, meets
+        // the commit-time check, which refuses its rows for want of a frozen zone. While a SET REFRESH LIMIT to a
+        // non-zero limit waits in the view's WAL, the WAL apply gives the view one without user action, so the refusal
+        // says so and carries the managed-zone marker, at the check and at the pre-check alike; without one on its way it
+        // carries the schema-mismatch marker. A limit in months counts as one in hours, and the wall-clock escape hatch
+        // keeps the view without a frozen zone whatever its WAL holds.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T12:30");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final MatViewBackfillValidator validator = newValidator();
+            final long frozenTs = parseFloorPartialTimestamp("2024-09-10T08:00");
+            assertRejectedByGate(validator, frozenTs, frozenTs);
+
+            // the view has not refreshed yet
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            assertRejectedWhileLimitPending(validator, frozenTs);
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken));
+            validator.precheck(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, frozenTs, frozenTs);
+            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, frozenTs, frozenTs);
+
+            setRefreshLimit("0 HOUR");
+            assertRejectedByGate(validator, frozenTs, frozenTs);
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 MONTHS");
+            assertRejectedWhileLimitPending(validator, frozenTs);
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
+            assertRejectedByGate(validator, frozenTs, frozenTs);
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "false");
+            assertRejectedWhileLimitPending(validator, frozenTs);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(-2, engine.getMatViewStateStore().getViewState(viewToken).getViewDefinition().getRefreshLimitHoursOrMonths());
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken));
+        });
+    }
+
+    @Test
+    public void testStaleInsertRetriableWhileRefreshLimitPending() throws Exception {
+        // A compiled INSERT, as pg-wire keeps one prepared, passed the backfill gate when it compiled. Executed while a
+        // SET REFRESH LIMIT waits in the view's WAL after the limit was removed, its commit is refused with the
+        // refusal a later execution can pass, each time, and lands no row; once the limit applies, the same INSERT
+        // lands. A fresh compile meets the SQL gate, which reads the applied definition, at the view's name.
+        assertMemoryLeak(() -> {
+            createRefreshedView();
+            setRefreshLimit("1 HOUR");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                try (InsertOperation insert = compileInsert(compiler)) {
+                    executeInsert(insert, 1.0, "2024-09-10T09:00");
+                    drainWalAndMatViewQueues();
+                    setRefreshLimit("0 HOUR");
+                    execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                    assertExceptionNoLeakCheck(
+                            "INSERT INTO price_1h VALUES ('a', 2.0, '2024-09-10T08:00')",
+                            12,
+                            GATE_MESSAGE,
+                            sqlExecutionContext
+                    );
+                    final long viewSeqTxn = viewSeqTxn();
+                    for (int i = 0; i < 2; i++) {
+                        try {
+                            executeInsert(insert, 2.0, "2024-09-10T08:00");
+                            Assert.fail("expected the commit to be refused while the limit waits in the view's WAL");
+                        } catch (CairoException e) {
+                            TestUtils.assertEquals(PENDING_LIMIT_MESSAGE, e.getFlyweightMessage());
+                            Assert.assertTrue(e.isManagedZoneRefusal());
+                            Assert.assertFalse(e.isSchemaMismatch());
+                        }
+                    }
+                    Assert.assertEquals(viewSeqTxn, viewSeqTxn());
+                    drainWalAndMatViewQueues();
+                    executeInsert(insert, 2.0, "2024-09-10T08:00");
+                }
             }
+            drainWalAndMatViewQueues();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t2.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t8.0\t2024-09-10T10:00:00.000000Z
+                    a\t9.0\t2024-09-10T12:00:00.000000Z
+                    """);
         });
     }
 
@@ -295,6 +458,173 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSafeBackfillAnchor() {
+        // The smallest anchor whose boundary under the limit reaches the bucket end, so the refresh keeps the bucket.
+        final TimestampDriver driver = MicrosTimestampDriver.INSTANCE;
+        final long bucketEnd = driver.parseFloorLiteral("2024-07-31T00:00:00.000000Z");
+        Assert.assertEquals(
+                driver.parseFloorLiteral("2024-07-31T05:00:00.000000Z"),
+                MatViewBackfillValidator.safeBackfillAnchor(driver, bucketEnd, 5)
+        );
+        // addMonths(07-31, 2) clamps to 09-30, whose inverse 07-30 falls short of 07-31: one day on, 10-01 maps to 08-01
+        Assert.assertEquals(
+                driver.parseFloorLiteral("2024-10-01T00:00:00.000000Z"),
+                MatViewBackfillValidator.safeBackfillAnchor(driver, bucketEnd, -2)
+        );
+        // no clamp, no day bump
+        Assert.assertEquals(
+                driver.parseFloorLiteral("2024-09-15T00:00:00.000000Z"),
+                MatViewBackfillValidator.safeBackfillAnchor(driver, driver.parseFloorLiteral("2024-07-15T00:00:00.000000Z"), -2)
+        );
+        // the anchor overflows: the whole view stays frozen
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(driver, Long.MAX_VALUE - driver.fromHours(1), 2));
+        // a year on from 294247-01-05 lies past the largest timestamp, in months as well
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(driver, Long.MAX_VALUE - driver.fromHours(5 * 24), -12));
+    }
+
+    @Test
+    public void testLargeRefreshLimitDoesNotOverflowOrWrapBoundary() throws Exception {
+        final TimestampDriver nanos = NanosTimestampDriver.INSTANCE;
+        final TimestampDriver micros = MicrosTimestampDriver.INSTANCE;
+        final long nanosAnchor = nanos.parseFloorLiteral("2024-09-10T12:00:00.000000000Z");
+        final long microsAnchor = micros.parseFloorLiteral("2024-09-10T12:00:00.000000Z");
+
+        // Hours overflow & 2^64 positive wrap on TIMESTAMP_NS (5_124_096 hours = 213_504 days wraps mod 2^64 to +25m26s)
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, 4_000_000));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, 5_124_096));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, Integer.MAX_VALUE));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, 4_000_000));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, 5_124_096));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, Integer.MAX_VALUE));
+
+        // Months underflow & 2^64 positive wrap (400 years and 600 years on nanos; 300k and 600k years on micros)
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, -400 * 12));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, -600 * 12));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, Integer.MIN_VALUE));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, -400 * 12));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, -600 * 12));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, Integer.MIN_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(micros, microsAnchor, -300_000 * 12));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(micros, microsAnchor, -600_000 * 12));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(micros, microsAnchor, -300_000 * 12));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(micros, microsAnchor, -600_000 * 12));
+
+        // Year clamping band right at the minimum representable year:
+        // Nanos.yearNanos(<=1677) and Micros.yearMicros(<=-290308) clamp to Long.MIN_VALUE before addMonths()
+        // adds month/day offsets. Every year in the clamping band must saturate monotonically to Long.MIN_VALUE.
+        final long nanosMid2026 = nanos.parseFloorLiteral("2026-06-15T00:00:00.000000000Z");
+        final long nanosFeb2026 = nanos.parseFloorLiteral("2026-02-01T00:00:00.000000000Z");
+        final long nanosJan2026 = nanos.parseFloorLiteral("2026-01-01T00:00:00.000000000Z");
+        Assert.assertEquals(
+                nanos.parseFloorLiteral("1678-06-15T00:00:00.000000000Z"),
+                MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosMid2026, -348 * 12)
+        );
+        Assert.assertEquals(
+                nanos.parseFloorLiteral("1678-02-01T00:00:00.000000000Z"),
+                MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosFeb2026, -348 * 12)
+        );
+        for (int years = 349; years <= 355; years++) {
+            Assert.assertEquals("nanos mid-2026 years=" + years, Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosMid2026, -years * 12));
+            Assert.assertEquals("nanos feb-2026 years=" + years, Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosFeb2026, -years * 12));
+            Assert.assertEquals("nanos jan-2026 years=" + years, Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosJan2026, -years * 12));
+        }
+        final long microsMid2026 = micros.parseFloorLiteral("2026-06-15T00:00:00.000000Z");
+        Assert.assertTrue(MatViewBackfillValidator.boundaryFromAnchor(micros, microsMid2026, -292_276 * 12) > Long.MIN_VALUE);
+        for (int years = 292_334; years <= 292_500; years += 10) {
+            Assert.assertEquals("micros years=" + years, Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(micros, microsMid2026, -years * 12));
+        }
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(micros, microsMid2026, -292_500 * 12));
+
+        // Saturation / edge anchors
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, Long.MIN_VALUE, 1));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, Long.MIN_VALUE + nanos.fromHours(1), 2));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanos.parseFloorLiteral("1678-06-01T00:00:00.000000000Z"), -12));
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanos.parseFloorLiteral("1678-09-01T00:00:00.000000000Z"), -12));
+        Assert.assertEquals(nanosAnchor, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosAnchor, 0));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, Long.MAX_VALUE, 1));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanos.parseFloorLiteral("2262-01-01T00:00:00.000000000Z"), -12));
+        Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanos.parseFloorLiteral("2261-05-01T00:00:00.000000000Z"), -12));
+        Assert.assertEquals(nanosAnchor, MatViewBackfillValidator.safeBackfillAnchor(nanos, nanosAnchor, 0));
+
+        // safeRoundBoundary never wraps Long.MIN_VALUE or Long.MIN_VALUE + 1 to year 2262/294247 and never returns LONG_NULL
+        final TimestampSampler nanosHour = TimestampSamplerFactory.getInstance(nanos, 1, 'h', 0);
+        final TimestampSampler microsHour = TimestampSamplerFactory.getInstance(micros, 1, 'h', 0);
+        Assert.assertEquals(Long.MIN_VALUE + 1, MatViewBackfillValidator.safeRoundBoundary(nanosHour, Long.MIN_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE + 1, MatViewBackfillValidator.safeRoundBoundary(nanosHour, Long.MIN_VALUE + 1));
+        Assert.assertEquals(Long.MIN_VALUE + 1, MatViewBackfillValidator.safeRoundBoundary(nanosHour, Long.MIN_VALUE + 1000));
+        Assert.assertEquals(Long.MIN_VALUE + 1, MatViewBackfillValidator.safeRoundBoundary(microsHour, Long.MIN_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE + 1, MatViewBackfillValidator.safeRoundBoundary(microsHour, Long.MIN_VALUE + 1));
+        Assert.assertEquals(Long.MIN_VALUE + 1, MatViewBackfillValidator.safeRoundBoundary(microsHour, Long.MIN_VALUE + 1000));
+
+        // End-to-end SQL: TIMESTAMP_NS with 4_000_000 HOURS, 5_124_096 HOURS, and 400 YEARS on Jan 1,
+        // and TIMESTAMP with 300_000 YEARS on Jan 1. None may accept managed-zone backfill or freeze live refreshes.
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-01T12:30:00.000000Z");
+            execute("CREATE TABLE base_ns (sym SYMBOL, price DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_ns VALUES ('a', 1.0, '2024-01-01T12:00:00.000000000Z')");
+            execute("CREATE MATERIALIZED VIEW mv_ns REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_ns SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            for (String limit : new String[]{"4000000 HOURS", "5124096 HOURS", "400 YEARS"}) {
+                execute("ALTER MATERIALIZED VIEW mv_ns SET REFRESH LIMIT " + limit);
+                drainWalAndMatViewQueues();
+
+                // Backfill 1 hour old must be refused (never wrapped to year 2262 or now - 30m)
+                try {
+                    execute("INSERT INTO mv_ns VALUES ('b', 99.0, '2024-01-01T10:00:00.000000000Z')");
+                    Assert.fail("expected managedZoneRefusal for limit " + limit);
+                } catch (CairoException e) {
+                    Assert.assertTrue("limit=" + limit + ": " + e.getFlyweightMessage(), e.isManagedZoneRefusal());
+                }
+
+                // 1st refresh and subsequent live base insert + incremental refresh must both materialize
+                execute("REFRESH MATERIALIZED VIEW mv_ns INCREMENTAL");
+                drainWalAndMatViewQueues();
+                final MatViewState nsState = engine.getMatViewStateStore().getViewState(engine.verifyTableName("mv_ns"));
+                Assert.assertEquals("limit=" + limit, Long.MIN_VALUE + 1, nsState.getLastRefreshFrozenBoundaryFloor());
+            }
+
+            execute("INSERT INTO base_ns VALUES ('a', 2.0, '2024-01-01T13:00:00.000000000Z')");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW mv_ns INCREMENTAL");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT sym, price, ts FROM mv_ns ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-01-01T12:00:00.000000000Z
+                    a\t2.0\t2024-01-01T13:00:00.000000000Z
+                    """);
+
+            // TIMESTAMP (micros) with 300_000 YEARS on Jan 1
+            execute("CREATE TABLE base_us (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_us VALUES ('a', 1.0, '2024-01-01T12:00:00.000000Z')");
+            execute("CREATE MATERIALIZED VIEW mv_us REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_us SAMPLE BY 1h) PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW mv_us SET REFRESH LIMIT 300000 YEARS");
+            drainWalAndMatViewQueues();
+            try {
+                execute("INSERT INTO mv_us VALUES ('b', 99.0, '2024-01-01T10:00:00.000000Z')");
+                Assert.fail("expected managedZoneRefusal for 300000 YEARS");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isManagedZoneRefusal());
+            }
+            execute("REFRESH MATERIALIZED VIEW mv_us INCREMENTAL");
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(
+                    Long.MIN_VALUE + 1,
+                    engine.getMatViewStateStore().getViewState(engine.verifyTableName("mv_us")).getLastRefreshFrozenBoundaryFloor()
+            );
+            execute("INSERT INTO base_us VALUES ('a', 3.0, '2024-01-01T13:00:00.000000Z')");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW mv_us INCREMENTAL");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT sym, price, ts FROM mv_us ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-01-01T12:00:00.000000Z
+                    a\t3.0\t2024-01-01T13:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testValidateAcceptsFrozenRowWithRefreshLimitInMonths() throws Exception {
         // A REFRESH LIMIT in months is stored as a negative count. The view still has a frozen zone, so a user commit
         // takes the bucket-whole check rather than the refusal of a view without REFRESH LIMIT.
@@ -309,6 +639,61 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
             final long frozenTs = parseFloorPartialTimestamp("2024-08-01T00:00");
             validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, frozenTs, frozenTs);
             assertRejectedInManagedZone(validator, "2024-09-01T00:00:00", "2024-09-01T00:00:00", "2024-09-01T01:00:00", "2024-08-10T12:00:00");
+        });
+    }
+
+    @Test
+    public void testValidateRecordsAcceptedFrontier() throws Exception {
+        // An accepted backfill raises the accepted-backfill frontier to its bucket end plus the limit, before the
+        // commit; a refused row, a lower row, a pre-check and a refresh commit leave it as it is.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            execute("INSERT INTO base_price VALUES('a', 9.0, '2024-09-10T14:00')");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            // own floor: min(14:00, 14:30) - 1h = 13:00
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T14:30:00.000000Z");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h"));
+            final MatViewBackfillValidator validator = newValidator();
+            final long rowTs = parseFloorPartialTimestamp("2024-09-10T11:20");
+            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, rowTs, rowTs);
+            final long frontier = parseFloorPartialTimestamp("2024-09-10T13:00");
+            Assert.assertEquals(frontier, state.getAcceptedBackfillFrontier());
+
+            assertRejectedInManagedZone(validator, "2024-09-10T13:20:00", "2024-09-10T13:00:00", "2024-09-10T14:00:00", "2024-09-10T13:00:00");
+            Assert.assertEquals(frontier, state.getAcceptedBackfillFrontier());
+            final long lowerTs = parseFloorPartialTimestamp("2024-09-10T09:20");
+            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, lowerTs, lowerTs);
+            Assert.assertEquals(frontier, state.getAcceptedBackfillFrontier());
+            // bucket end 13:00 would record 14:00
+            final long floorBucketTs = parseFloorPartialTimestamp("2024-09-10T12:20");
+            validator.precheck(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, floorBucketTs, floorBucketTs);
+            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE, floorBucketTs, floorBucketTs);
+            validator.validate(WalTxnType.MAT_VIEW_DATA, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE, floorBucketTs, floorBucketTs);
+            Assert.assertEquals(frontier, state.getAcceptedBackfillFrontier());
+            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, floorBucketTs, floorBucketTs);
+            Assert.assertEquals(parseFloorPartialTimestamp("2024-09-10T14:00"), state.getAcceptedBackfillFrontier());
+        });
+    }
+
+    @Test
+    public void testValidateRecordsAcceptedFrontierUnderMonthsLimit() throws Exception {
+        // Under REFRESH LIMIT 2 MONTHS a backfill in the bucket that ends on 07-31 records 10-01: addMonths(07-31, 2)
+        // clamps to 09-30, whose inverse 07-30 falls short of the bucket end.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_price VALUES('a', 9.0, '2024-10-05T10:00')");
+            execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1d) PARTITION BY MONTH");
+            execute("ALTER MATERIALIZED VIEW price_1d SET REFRESH LIMIT 2 MONTHS");
+            drainWalAndMatViewQueues();
+            // own floor: addMonths(10-05T10:00, -2) = 08-05T10:00 -> 08-05
+            currentMicros = parseFloorPartialTimestamp("2024-10-05T12:00:00.000000Z");
+            final TableToken viewToken = engine.verifyTableName("price_1d");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
+            final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken);
+            final long rowTs = parseFloorPartialTimestamp("2024-07-30T05:00");
+            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, rowTs, rowTs);
+            Assert.assertEquals(parseFloorPartialTimestamp("2024-10-01"), state.getAcceptedBackfillFrontier());
         });
     }
 
@@ -438,6 +823,172 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWalWriterLogsNoRollbackFaultLineForCleanRefusal() throws Exception {
+        // A refusal whose rollback succeeds is the sender's bad data: the writer rolls back a refused transaction that
+        // spans two WAL append pages, which remaps the first, stays healthy and logs no critical line, through commit()
+        // and prepareCommit(). A validator fault other than a CairoException distresses the writer before the rollback,
+        // which the writer then skips, so it logs no critical line either.
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        assertMemoryLeak(() -> {
+            createRefreshedView();
+            setRefreshLimit("1 HOUR");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final String refusal = managedZoneMessage("2024-09-10T11:30:00", "2024-09-10T11:00:00", "2024-09-10T12:00:00", "2024-09-10T11:00:00");
+            final LogCapture capture = new LogCapture();
+            try {
+                for (boolean isPrepared : new boolean[]{false, true}) {
+                    capture.start();
+                    final long viewSeqTxn = viewSeqTxn();
+                    try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                        appendTwoPageTransaction(walWriter);
+                        try {
+                            commitOrPrepare(walWriter, isPrepared);
+                            Assert.fail("expected the managed-zone row to be refused [isPrepared=" + isPrepared + ']');
+                        } catch (CairoException e) {
+                            TestUtils.assertEquals(refusal, e.getFlyweightMessage());
+                            Assert.assertEquals(0, e.getSuppressed().length);
+                        }
+                        Assert.assertFalse(walWriter.isDistressed());
+                        Assert.assertFalse(walWriter.isCommitPrepared());
+                        Assert.assertEquals(0, walWriter.getUncommittedRowCount());
+                        appendViewRow(walWriter, isPrepared ? 6.0 : 5.0, "2024-09-10T10:00");
+                        walWriter.commit();
+                    }
+                    Assert.assertEquals(viewSeqTxn + 1, viewSeqTxn());
+                    capture.drain();
+                    assertDiscardedTwoPageTransaction(capture, refusal);
+                    assertLogCount(capture, "Z C i\\.q\\.c\\.w\\.WalWriter ", 0);
+                }
+
+                for (boolean isPrepared : new boolean[]{false, true}) {
+                    capture.start();
+                    final long viewSeqTxn = viewSeqTxn();
+                    try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                        walWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                            throw new RuntimeException("simulated validator fault");
+                        });
+                        appendTwoPageTransaction(walWriter);
+                        try {
+                            commitOrPrepare(walWriter, isPrepared);
+                            Assert.fail("expected the validator's runtime exception to propagate [isPrepared=" + isPrepared + ']');
+                        } catch (RuntimeException e) {
+                            Assert.assertEquals("simulated validator fault", e.getMessage());
+                            Assert.assertEquals(0, e.getSuppressed().length);
+                        }
+                        Assert.assertTrue(walWriter.isDistressed());
+                        Assert.assertFalse(walWriter.isCommitPrepared());
+                    }
+                    Assert.assertEquals(viewSeqTxn, viewSeqTxn());
+                    capture.drain();
+                    assertLogCount(capture, "pre-commit check refused the transaction", 0);
+                    assertLogCount(capture, "Z C i\\.q\\.c\\.w\\.WalWriter ", 0);
+                }
+            } finally {
+                capture.stop();
+            }
+            drainWalAndMatViewQueues();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t5.0\t2024-09-10T10:00:00.000000Z
+                    a\t6.0\t2024-09-10T10:00:00.000000Z
+                    a\t8.0\t2024-09-10T10:00:00.000000Z
+                    a\t9.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testWalWriterLogsRefusedTransactionRollbackFaultAsCritical() throws Exception {
+        // The writer refuses a transaction for its pre-commit validator and rolls it back, and the rollback fails: the
+        // files facade fails the mmap that remaps the transaction's first WAL page, as its 16-byte WAL timestamps span
+        // two pages. The writer is distressed, a server fault that a caller which logs only the refusal's message would
+        // leave out of the log: the writer logs the fault as one critical line with its stack trace, keeps it as
+        // suppressed on the refusal and rethrows the refusal. Through commit() and prepareCommit(), for a row past the
+        // frozen zone, and for a write handle that outlives SET REFRESH LIMIT 0. The pool expels the distressed writer,
+        // and a new one commits a frozen-zone row.
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        final RollbackFaultFacade ff = new RollbackFaultFacade();
+        assertMemoryLeak(ff, () -> {
+            createRefreshedView();
+            setRefreshLimit("1 HOUR");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final String managedZoneRefusal = managedZoneMessage("2024-09-10T11:30:00", "2024-09-10T11:00:00", "2024-09-10T12:00:00", "2024-09-10T11:00:00");
+            final RollbackFaultCase[] cases = {
+                    new RollbackFaultCase(false, false, managedZoneRefusal),
+                    new RollbackFaultCase(true, false, managedZoneRefusal),
+                    new RollbackFaultCase(false, true, GATE_MESSAGE)
+            };
+            final LogCapture capture = new LogCapture();
+            try {
+                for (int i = 0; i < cases.length; i++) {
+                    final RollbackFaultCase rollbackFaultCase = cases[i];
+                    capture.start();
+                    final int walId;
+                    final long viewSeqTxn;
+                    try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                        walId = walWriter.getWalId();
+                        walWriter.setPreCommitValidator(newRollbackFaultValidator(viewToken, ff));
+                        appendTwoPageTransaction(walWriter);
+                        if (rollbackFaultCase.isRefreshLimitRemoved()) {
+                            setRefreshLimit("0 HOUR");
+                        }
+                        viewSeqTxn = viewSeqTxn();
+                        try {
+                            commitOrPrepare(walWriter, rollbackFaultCase.isPrepared());
+                            Assert.fail("expected the refusal " + rollbackFaultCase);
+                        } catch (CairoException e) {
+                            TestUtils.assertEquals(rollbackFaultCase.refusal(), e.getFlyweightMessage());
+                            Assert.assertFalse(e.isCritical());
+                            Assert.assertEquals(rollbackFaultCase.isRefreshLimitRemoved(), e.isSchemaMismatch());
+                            Assert.assertEquals(!rollbackFaultCase.isRefreshLimitRemoved(), e.isManagedZoneRefusal());
+                            final Throwable[] suppressed = e.getSuppressed();
+                            Assert.assertEquals(1, suppressed.length);
+                            Assert.assertTrue(suppressed[0] instanceof CairoException);
+                            final CairoException fault = (CairoException) suppressed[0];
+                            Assert.assertTrue(fault.isCritical());
+                            Assert.assertTrue(
+                                    fault.getMessage(),
+                                    Pattern.matches("could not mmap column \\[fd=\\d+, size=" + Files.PAGE_SIZE + ']', fault.getFlyweightMessage())
+                            );
+                        }
+                        Assert.assertEquals(i + 1, ff.faultCount.get());
+                        Assert.assertTrue(walWriter.isDistressed());
+                        Assert.assertFalse(walWriter.isCommitPrepared());
+                    }
+                    Assert.assertEquals(viewSeqTxn, viewSeqTxn());
+                    capture.drain();
+                    assertDiscardedTwoPageTransaction(capture, rollbackFaultCase.refusal());
+                    assertRollbackFaultCriticalLine(capture, "price_1h", walId, MMAP_FAULT_REGEX);
+
+                    // the pool expelled the distressed writer, and a new one takes the next frozen-zone row
+                    if (rollbackFaultCase.isRefreshLimitRemoved()) {
+                        setRefreshLimit("1 HOUR");
+                    }
+                    final long followUpSeqTxn = viewSeqTxn();
+                    try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                        Assert.assertNotEquals(walId, walWriter.getWalId());
+                        appendViewRow(walWriter, 5.0 + i, "2024-09-10T10:00");
+                        walWriter.commit();
+                    }
+                    Assert.assertEquals(followUpSeqTxn + 1, viewSeqTxn());
+                }
+            } finally {
+                capture.stop();
+            }
+            drainWalAndMatViewQueues();
+            // none of the refused rows landed
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t5.0\t2024-09-10T10:00:00.000000Z
+                    a\t6.0\t2024-09-10T10:00:00.000000Z
+                    a\t7.0\t2024-09-10T10:00:00.000000Z
+                    a\t8.0\t2024-09-10T10:00:00.000000Z
+                    a\t9.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testWalWriterMarksDistressedOnNonCairoExceptionFromValidator() throws Exception {
         // WalWriter.commit0 contract: a validator that throws anything other
         // than CairoException is treated as an internal validator fault. The
@@ -525,6 +1076,37 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWalWriterValidateUserRowsRunsDefaultPrecheck() throws Exception {
+        // A validator that records nothing keeps WalPreCommitValidator's default pre-check, which runs its validate()
+        // with the user rows' bounds, so the pre-check refuses what the commit would. The commit runs validate() again.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            final LongList calls = new LongList();
+            try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("base_price"))) {
+                walWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                    calls.add(txnType);
+                    calls.add(dedupMode);
+                    calls.add(txnMinTs);
+                    calls.add(txnMaxTs);
+                });
+                appendViewRow(walWriter, 1.0, "2024-09-10T12:00");
+                appendViewRow(walWriter, 2.0, "2024-09-10T10:00");
+                walWriter.validateUncommittedUserRows();
+                walWriter.commit();
+            }
+            final LongList expected = new LongList();
+            for (int i = 0; i < 2; i++) {
+                expected.add(WalTxnType.DATA);
+                expected.add(WalUtils.WAL_DEDUP_MODE_DEFAULT);
+                expected.add(parseFloorPartialTimestamp("2024-09-10T10:00"));
+                expected.add(parseFloorPartialTimestamp("2024-09-10T12:00"));
+            }
+            Assert.assertEquals(expected, calls);
+        });
+    }
+
+    @Test
     public void testWalWriterValidateUserRowsRefusesWithoutRollingBack() throws Exception {
         // The view's writer checks rows against the frozen zone before any table of a request commits. The check
         // runs the validator the commit runs, on the given bounds or on the transaction's own, and refuses as the
@@ -545,7 +1127,8 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
                     Assert.fail("expected the managed-zone row to be refused");
                 } catch (CairoException e) {
                     TestUtils.assertEquals(managedZoneMessage, e.getFlyweightMessage());
-                    Assert.assertTrue(e.isSchemaMismatch());
+                    Assert.assertTrue(e.isManagedZoneRefusal());
+                    Assert.assertFalse(e.isSchemaMismatch());
                 }
                 // the bounds of one block, not of the transaction
                 final long frozenTs = parseFloorPartialTimestamp("2024-09-10T09:00");
@@ -856,6 +1439,185 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testComputeFrozenBoundaryBucketFloorCapsAtRunningFloor() throws Exception {
+        // materialized_views().backfill_max_ts and the commit-time check take the smallest of the own floor, the floor
+        // the last refresh committed and the floor of the refresh that holds the latch, in every overload; the release
+        // of the latch clears the running floor.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            execute("INSERT INTO base_price VALUES('a', 9.0, '2024-09-10T12:00')");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            // own floor: min(12:00, 12:30) - 1h = 11:00
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T12:30:00.000000Z");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h"));
+            Assert.assertTrue(state.tryLock());
+            try {
+                state.setRunningRefreshFrozenBoundaryFloor(parseFloorPartialTimestamp("2024-09-10T10:00"));
+                assertFrozenBoundaryBucketFloor(state, "2024-09-10T10:00");
+                state.setLastRefreshFrozenBoundaryFloor(parseFloorPartialTimestamp("2024-09-10T09:00"), 1);
+                assertFrozenBoundaryBucketFloor(state, "2024-09-10T09:00");
+                state.setLastRefreshFrozenBoundaryFloor(parseFloorPartialTimestamp("2024-09-10T10:00"), 1);
+                state.setRunningRefreshFrozenBoundaryFloor(parseFloorPartialTimestamp("2024-09-10T08:00"));
+                assertFrozenBoundaryBucketFloor(state, "2024-09-10T08:00");
+                // a running floor above the own floor changes nothing
+                state.setLastRefreshFrozenBoundaryFloor(Numbers.LONG_NULL, 0);
+                state.setRunningRefreshFrozenBoundaryFloor(parseFloorPartialTimestamp("2024-09-10T12:00"));
+                assertFrozenBoundaryBucketFloor(state, "2024-09-10T11:00");
+                state.setRunningRefreshFrozenBoundaryFloor(parseFloorPartialTimestamp("2024-09-10T07:00"));
+            } finally {
+                state.unlock();
+            }
+            assertFrozenBoundaryBucketFloor(state, "2024-09-10T11:00");
+        });
+    }
+
+    @Test
+    public void testComputeFrozenBoundaryBucketFloorCapsPeriodView() throws Exception {
+        // A view with a PERIOD caps the floor at the bucket floor of the earlier of lastPeriodHi and the start of the
+        // period that holds now - DELAY, in every overload. MANUAL PERIOD (LENGTH 6h DELAY 1h), created at 08:00, so
+        // its periods start at 00:00, 06:00, 12:00, 18:00. At 12:30 the own floor is min(12:00, 12:30) - 1h = 11:00
+        // and the incomplete period's start is that of 11:30, 06:00.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T08:00:00.000000Z");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED PERIOD (LENGTH 6h DELAY 1h) AS " +
+                    "(SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h) PARTITION BY DAY");
+            execute("INSERT INTO base_price VALUES('a', 9.0, '2024-09-10T12:00')");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T12:30:00.000000Z");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h"));
+            final MatViewDefinition def = state.getViewDefinition();
+            Assert.assertEquals(Numbers.LONG_NULL, state.getLastPeriodHi());
+            assertFrozenBoundaryBucketFloor(state, "2024-09-10T06:00");
+            // without the state, the incomplete period's start alone
+            Assert.assertEquals(
+                    parseFloorPartialTimestamp("2024-09-10T06:00"),
+                    MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def, null)
+            );
+            Assert.assertTrue(state.tryLock());
+            try {
+                // a lagging lastPeriodHi, mid-bucket, rounds down to its bucket
+                state.setLastPeriodHi(parseFloorPartialTimestamp("2024-09-10T00:30"));
+                assertFrozenBoundaryBucketFloor(state, "2024-09-10T00:00");
+                // a lastPeriodHi past the incomplete period's start, as an ALTER of the period leaves it
+                state.setLastPeriodHi(parseFloorPartialTimestamp("2024-09-10T12:00"));
+                assertFrozenBoundaryBucketFloor(state, "2024-09-10T06:00");
+            } finally {
+                state.unlock();
+            }
+            // the overload with a caller's period sampler, which the catalogue caches per LENGTH: none means no cap
+            final TimestampSampler sampler = MatViewBackfillValidator.createBucketSampler(def);
+            final TimestampSampler periodSampler = MatViewBackfillValidator.createPeriodSampler(def);
+            Assert.assertNotNull(periodSampler);
+            final long maxBaseTs = parseFloorPartialTimestamp("2024-09-10T12:00");
+            Assert.assertEquals(
+                    parseFloorPartialTimestamp("2024-09-10T06:00"),
+                    MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def, state, sampler, periodSampler, maxBaseTs)
+            );
+            Assert.assertEquals(
+                    parseFloorPartialTimestamp("2024-09-10T11:00"),
+                    MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def, state, sampler, null, maxBaseTs)
+            );
+            Assert.assertEquals(
+                    Numbers.LONG_NULL,
+                    MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def.updateRefreshLimit(0), state, sampler, periodSampler, maxBaseTs)
+            );
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
+            Assert.assertEquals(
+                    Numbers.LONG_NULL,
+                    MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def, state, sampler, periodSampler, maxBaseTs)
+            );
+        });
+    }
+
+    @Test
+    public void testCreatePeriodSampler() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            drainWalQueue();
+            final MatViewDefinition def = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h")).getViewDefinition();
+            // no period, no sampler
+            Assert.assertNull(MatViewBackfillValidator.createPeriodSampler(def));
+            // a fresh sampler per call: the definition's own belongs to the holder of the view latch
+            final MatViewDefinition periodDef = def.updateRefreshParams(MatViewDefinition.REFRESH_TYPE_MANUAL, 0, (char) 0, 0, null, 6, 'h', 0, (char) 0);
+            final TimestampSampler periodSampler = MatViewBackfillValidator.createPeriodSampler(periodDef);
+            Assert.assertNotNull(periodSampler);
+            Assert.assertNotSame(periodSampler, MatViewBackfillValidator.createPeriodSampler(periodDef));
+            Assert.assertEquals(6 * 3_600_000_000L, periodSampler.getApproxBucketSize());
+            // a definition whose period no statement could set refuses rather than skips the cap
+            final MatViewDefinition damagedDef = def.updateRefreshParams(MatViewDefinition.REFRESH_TYPE_MANUAL, 0, (char) 0, 0, null, 6, 'x', 0, (char) 0);
+            try {
+                MatViewBackfillValidator.createPeriodSampler(damagedDef);
+                Assert.fail("expected a refusal");
+            } catch (CairoException e) {
+                TestUtils.assertEquals("invalid materialized view period length and/or unit [view=price_1h, length=6, unit=x]", e.getFlyweightMessage());
+                Assert.assertTrue(e.isCritical());
+            }
+        });
+    }
+
+    @Test
+    public void testIsMatViewBackfillOpening() throws Exception {
+        // CairoEngine.isMatViewBackfillOpening: a plain table never; a mat view while it has a REFRESH LIMIT or one
+        // waits in its WAL, unless the wall-clock escape hatch is on; a dropped view never.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            drainWalAndMatViewQueues();
+            final TableToken baseToken = engine.verifyTableName("base_price");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            Assert.assertFalse(engine.isMatViewBackfillOpening(baseToken));
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+            Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken));
+            Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "false");
+
+            setRefreshLimit("0 HOUR");
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 HOURS");
+            Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
+            execute("DROP MATERIALIZED VIEW price_1h");
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            drainWalAndMatViewQueues();
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+        });
+    }
+
+    @Test
+    public void testIsMatViewBackfillOpeningReadsDefinition() throws Exception {
+        // A caller asks whether the view gains a limit after its own read found none. The WAL apply can install the
+        // limit in between, before any record says so: the answer reads the view's definition again.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            drainWalAndMatViewQueues();
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
+            final MatViewDefinition definition = state.getViewDefinition();
+            Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            final MatViewDefinition updated = definition.updateRefreshLimit(1);
+            engine.getDependentViewGraph().updateViewDefinition(viewToken, updated);
+            state.setViewDefinition(updated);
+            try {
+                Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
+                Assert.assertEquals(-1, state.getPendingRefreshLimitSeqTxnForTesting());
+            } finally {
+                engine.getDependentViewGraph().updateViewDefinition(viewToken, definition);
+                state.setViewDefinition(definition);
+            }
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+        });
+    }
+
+    @Test
     public void testIsBackfillableMatViewGate() throws Exception {
         // Entry-point gate contract (CairoEngine.isBackfillableMatView): a plain table is never
         // backfillable-as-a-mat-view; a mat view is backfillable only with a non-zero REFRESH
@@ -883,6 +1645,23 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         });
     }
 
+    // The three overloads of computeFrozenBoundaryBucketFloor, with the base's newest row at 12:00.
+    private static void assertFrozenBoundaryBucketFloor(MatViewState state, String expectedFloor) {
+        final MatViewDefinition def = state.getViewDefinition();
+        final long expected = parseFloorPartialTimestamp(expectedFloor);
+        Assert.assertEquals(expected, MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def, state));
+        final TimestampSampler sampler = MatViewBackfillValidator.createBucketSampler(def);
+        Assert.assertNotNull(sampler);
+        Assert.assertEquals(expected, MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def, state, sampler));
+        Assert.assertEquals(expected, MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(
+                engine,
+                def,
+                state,
+                sampler,
+                parseFloorPartialTimestamp("2024-09-10T12:00")
+        ));
+    }
+
     private void assertViewRows(String expected) throws Exception {
         assertQuery("price_1h ORDER BY ts, price").timestamp("ts").noLeakCheck().expectSize().returns(expected);
     }
@@ -903,11 +1682,37 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         currentMicros = parseFloorPartialTimestamp("2024-09-10T12:30");
     }
 
+    // Appends a transaction that spans two WAL append pages of Files.PAGE_SIZE, as a WAL timestamp takes 16 bytes:
+    // Files.PAGE_SIZE / 16 + 1 frozen-zone rows a microsecond apart from 09:00, then a row at 11:30, past the frozen zone.
+    private static void appendTwoPageTransaction(WalWriter walWriter) {
+        final long frozenLo = parseFloorPartialTimestamp("2024-09-10T09:00");
+        for (int i = 0, n = (int) (Files.PAGE_SIZE / 16 + 1); i < n; i++) {
+            final TableWriter.Row row = walWriter.newRow(frozenLo + i);
+            row.putSym(0, "a");
+            row.putDouble(1, i);
+            row.append();
+        }
+        appendViewRow(walWriter, 95.0, "2024-09-10T11:30");
+    }
+
     private static void appendViewRow(WalWriter walWriter, double price, String ts) {
         final TableWriter.Row row = walWriter.newRow(parseFloorPartialTimestamp(ts));
         row.putSym(0, "a");
         row.putDouble(1, price);
         row.append();
+    }
+
+    // The view's writer refused the transaction that appendTwoPageTransaction() appended for the reason, and logged the
+    // rows that it discarded once.
+    private static void assertDiscardedTwoPageTransaction(LogCapture capture, String reason) {
+        assertLogCount(capture, "pre-commit check refused the transaction", 1);
+        assertLogCount(
+                capture,
+                "Z E i\\.q\\.c\\.w\\.WalWriter pre-commit check refused the transaction, discarding its rows \\[table=price_1h~\\d+, "
+                        + Pattern.quote("rows=" + (Files.PAGE_SIZE / 16 + 2) + ", minTs=2024-09-10T09:00:00.000000Z, maxTs=2024-09-10T11:30:00.000000Z, reason="
+                        + reason + ']'),
+                1
+        );
     }
 
     private static void assertInsertRejectedByGate(InsertOperation insert, double price, String ts) throws SqlException {
@@ -919,6 +1724,11 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         }
     }
 
+    private static void assertLogCount(LogCapture capture, String regex, int expectedCount) {
+        Assert.assertEquals(regex, expectedCount, capture.countLoggedRE(regex));
+    }
+
+    // The refusal of a view without a frozen zone repeats at every write: it carries the schema-mismatch marker.
     private static void assertRejectedByGate(MatViewBackfillValidator validator, long txnMinTs, long txnMaxTs) {
         try {
             validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, txnMinTs, txnMaxTs);
@@ -926,10 +1736,34 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         } catch (CairoException e) {
             TestUtils.assertEquals(GATE_MESSAGE, e.getFlyweightMessage());
             Assert.assertFalse(e.isCritical());
+            Assert.assertTrue(e.isSchemaMismatch());
+            Assert.assertFalse(e.isManagedZoneRefusal());
         }
     }
 
-    // Timestamps without the fraction and zone suffix, which the message prints as .000000Z.
+    // The refusal of a view without a frozen zone while a SET REFRESH LIMIT waits in its WAL, at the commit-time check and
+    // at the pre-check: the WAL apply gives the view a frozen zone without user action, so the refusal carries the
+    // managed-zone marker.
+    private static void assertRejectedWhileLimitPending(MatViewBackfillValidator validator, long ts) {
+        for (int i = 0; i < 2; i++) {
+            try {
+                if (i == 0) {
+                    validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, ts, ts);
+                } else {
+                    validator.precheck(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, ts, ts);
+                }
+                Assert.fail("expected the commit to be refused while the limit waits in the view's WAL");
+            } catch (CairoException e) {
+                TestUtils.assertEquals(PENDING_LIMIT_MESSAGE, e.getFlyweightMessage());
+                Assert.assertFalse(e.isCritical());
+                Assert.assertTrue(e.isManagedZoneRefusal());
+                Assert.assertFalse(e.isSchemaMismatch());
+            }
+        }
+    }
+
+    // Timestamps without the fraction and zone suffix, which the message prints as .000000Z. The boundary can move past
+    // the row without user action: the refusal carries the managed-zone marker.
     private static void assertRejectedInManagedZone(
             MatViewBackfillValidator validator,
             String maxRowTs,
@@ -944,6 +1778,29 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         } catch (CairoException e) {
             TestUtils.assertEquals(managedZoneMessage(maxRowTs, rowBucketLo, rowBucketHi, boundaryBucketFloor), e.getFlyweightMessage());
             Assert.assertFalse(e.isCritical());
+            Assert.assertTrue(e.isManagedZoneRefusal());
+            Assert.assertFalse(e.isSchemaMismatch());
+        }
+    }
+
+    // The view's WAL writer logged the failed rollback of a refused transaction once, as the only critical line it
+    // logged: the view, the writer's WAL id and the fault that faultRegex matches, with the fault's stack trace.
+    private static void assertRollbackFaultCriticalLine(LogCapture capture, String viewName, int walId, String faultRegex) {
+        assertLogCount(capture, "Z C i\\.q\\.c\\.w\\.WalWriter ", 1);
+        assertLogCount(
+                capture,
+                "Z C i\\.q\\.c\\.w\\.WalWriter could not roll back the refused transaction, WAL writer will be closed \\[table="
+                        + Pattern.quote(viewName) + "~\\d+, walId=" + walId + ", ex=" + faultRegex + "\\r?\\n(\\tat [^\\n]*\\n)+]\\r?\\n",
+                1
+        );
+    }
+
+    // Commits the writer's transaction, or prepares its commit, as a QWP commit batch does under SYNC and ADAPTIVE.
+    private static void commitOrPrepare(WalWriter walWriter, boolean isPrepared) {
+        if (isPrepared) {
+            walWriter.prepareCommit();
+        } else {
+            walWriter.commit();
         }
     }
 
@@ -982,6 +1839,20 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
                 + boundaryBucketFloor + ".000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
     }
 
+    // The view's own validator, which arms the files facade to fail the thread's next mmap when it refuses: the remap
+    // of the refused transaction's first WAL page as the writer rolls the transaction back.
+    private static WalPreCommitValidator newRollbackFaultValidator(TableToken viewToken, RollbackFaultFacade ff) {
+        final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken);
+        return (txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+            try {
+                validator.validate(txnType, dedupMode, txnMinTs, txnMaxTs);
+            } catch (CairoException e) {
+                ff.faultThread = Thread.currentThread();
+                throw e;
+            }
+        };
+    }
+
     private static MatViewBackfillValidator newValidator() {
         final TableToken viewToken = engine.verifyTableName("price_1h");
         return new MatViewBackfillValidator(engine, viewToken);
@@ -994,5 +1865,26 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
 
     private static long viewSeqTxn() {
         return engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("price_1h"));
+    }
+
+    // A refused transaction whose rollback fails: committed or prepared, and refused for a row past the frozen zone or,
+    // once SET REFRESH LIMIT 0 has applied, for want of a frozen zone, with the refusal's message.
+    private record RollbackFaultCase(boolean isPrepared, boolean isRefreshLimitRemoved, String refusal) {
+    }
+
+    // Fails the next mmap of the thread that a test arms it for, once, and counts the failures.
+    private static class RollbackFaultFacade extends TestFilesFacadeImpl {
+        private final AtomicInteger faultCount = new AtomicInteger();
+        private volatile Thread faultThread;
+
+        @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            if (faultThread == Thread.currentThread()) {
+                faultThread = null;
+                faultCount.incrementAndGet();
+                return FilesFacade.MAP_FAILED;
+            }
+            return super.mmap(fd, len, offset, flags, memoryTag);
+        }
     }
 }

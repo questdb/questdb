@@ -109,13 +109,7 @@ public class MatViewRefreshCopierTypesTest extends AbstractCairoTest {
         // name-mapped copier, and after the view adds i back as LONG, with the INT to LONG cast. The base holds the
         // values the view must hold, so the base is the oracle.
         assertMemoryLeak(() -> {
-            execute("""
-                    CREATE TABLE base (
-                        ts TIMESTAMP, ip IPV4, l256 LONG256, g1 GEOHASH(1c), g2 GEOHASH(2c), g4 GEOHASH(4c), g8 GEOHASH(8c),
-                        d2 DECIMAL(2,1), d4 DECIMAL(4,1), d9 DECIMAL(9,2), d18 DECIMAL(18,3), d38 DECIMAL(38,2), d76 DECIMAL(76,10),
-                        arr DOUBLE[], arr2 DOUBLE[][], by BYTE, sh SHORT, ch CHAR, dt DATE, tsn TIMESTAMP_NS, u UUID,
-                        bo BOOLEAN, sym SYMBOL, vc VARCHAR, s STRING, i INT, lg LONG, f FLOAT, dbl DOUBLE, bin BINARY
-                    ) TIMESTAMP(ts) PARTITION BY DAY WAL""");
+            createAllTypesBase();
             insertAllTypesRows("2024-01-01");
             drainWalQueue();
             execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) PARTITION BY DAY");
@@ -152,6 +146,34 @@ public class MatViewRefreshCopierTypesTest extends AbstractCairoTest {
                     """);
             // The rows written before the view dropped i keep NULL in the new column.
             assertQuery("SELECT count() FROM mv WHERE i IS NULL").noLeakCheck().noRandomAccess().expectSize().returns("count\n9\n");
+        });
+    }
+
+    @Test
+    public void testAllColumnTypesThroughPositionalCopierPastDroppedColumn() throws Exception {
+        // A passthrough view drops the column after its designated timestamp, and ALTER ... AS gives it a SQL that copies
+        // by position: a subquery references a 65-character column without an alias, and its column never reaches the
+        // output. Every column type goes through the positional copy past the dropped slot, with the values the base
+        // holds, NULL and the extremes included, so the base is the oracle.
+        assertMemoryLeak(() -> {
+            createAllTypesBase();
+            insertAllTypesRows("2024-01-01");
+            drainWalQueue();
+            final String columns = "ts, ip, l256, g1, g2, g4, g8, d2, d4, d9, d18, d38, d76, arr, arr2, by, sh, ch, dt, tsn, u, bo, sym, vc, s, i, lg, f, dbl, bin";
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, lg AS gone, " + columns.substring("ts, ".length()) + " FROM base) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv DROP COLUMN gone");
+            drainWalAndMatViewQueues();
+            final String longName = "long_col_" + "y".repeat(56);
+            execute("ALTER MATERIALIZED VIEW mv AS (SELECT " + columns + " FROM (SELECT " + columns + ", " + longName
+                    + " FROM (SELECT *, lg AS " + longName + " FROM base)))");
+            drainWalQueue();
+            insertAllTypesRows("2024-01-02");
+            drainWalAndMatViewQueues();
+            assertViewValid("mv");
+            Assert.assertTrue(getViewState("mv").isRecordCopyPositional());
+            Assert.assertNotNull(getViewState("mv").getRecordProjectionForTesting());
+            assertSqlCursors("SELECT " + columns + " FROM base ORDER BY ts", "SELECT " + columns + " FROM mv ORDER BY ts");
         });
     }
 
@@ -430,6 +452,17 @@ public class MatViewRefreshCopierTypesTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .returns("view_status\tinvalidation_reason\nvalid\t\n");
+    }
+
+    // The base of the column type tests, with a column of every type, which insertAllTypesRows() fills.
+    private static void createAllTypesBase() throws SqlException {
+        execute("""
+                CREATE TABLE base (
+                    ts TIMESTAMP, ip IPV4, l256 LONG256, g1 GEOHASH(1c), g2 GEOHASH(2c), g4 GEOHASH(4c), g8 GEOHASH(8c),
+                    d2 DECIMAL(2,1), d4 DECIMAL(4,1), d9 DECIMAL(9,2), d18 DECIMAL(18,3), d38 DECIMAL(38,2), d76 DECIMAL(76,10),
+                    arr DOUBLE[], arr2 DOUBLE[][], by BYTE, sh SHORT, ch CHAR, dt DATE, tsn TIMESTAMP_NS, u UUID,
+                    bo BOOLEAN, sym SYMBOL, vc VARCHAR, s STRING, i INT, lg LONG, f FLOAT, dbl DOUBLE, bin BINARY
+                ) TIMESTAMP(ts) PARTITION BY DAY WAL""");
     }
 
     private static MatViewState getViewState(String viewName) {

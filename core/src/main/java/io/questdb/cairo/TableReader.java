@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrameSource;
 import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.MemoryCMRDetachedImpl;
@@ -91,6 +92,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     private final CairoConfiguration configuration;
     private final int dbRootSize;
     private final FilesFacade ff;
+    private final ObjList<HistoricalColumn> historicalColumns = new ObjList<>();
     private final int id;
     private final int maxOpenPartitions;
     private final MessageBus messageBus;
@@ -112,6 +114,8 @@ public class TableReader implements Closeable, SymbolTableSource {
     private boolean hasActiveColumns;
     private boolean hasParquetPartitions;
     private ObjList<IndexReader> indexes;
+    // Lets a resolved count open a partition without opening its projected columns.
+    private boolean isSkippingPartitionColumns;
     private @Nullable MemoryTracker memoryTracker;
     private int openPartitionCount;
     private LongList openPartitionInfo;
@@ -430,6 +434,49 @@ public class TableReader implements Closeable, SymbolTableSource {
         return txFile.getDataVersion();
     }
 
+    /**
+     * Borrowed until the partition closes; never exposes tombstones as query columns.
+     */
+    public HistoricalColumn getHistoricalColumn(int partitionIndex, int columnId, int type) {
+        for (int i = historicalColumns.size() - 1; i >= 0; i--) {
+            final HistoricalColumn column = historicalColumns.getQuick(i);
+            if (column.partitionIndex() == partitionIndex && column.columnId() == columnId) {
+                return column;
+            }
+        }
+        final int writerIndex = metadata.getHistoricalWriterIndex(columnId, type);
+        final long rows = openPartition(partitionIndex);
+        final long partitionTimestamp = getPartitionTimestampByIndex(partitionIndex);
+        final long rawTop = columnVersionReader.getColumnTop(partitionTimestamp, writerIndex);
+        final long top = rawTop < 0 ? rows : Math.min(rawTop, rows);
+        MemoryCMR data = null;
+        MemoryCMR aux = null;
+        try {
+            if (top < rows) {
+                final String name = metadata.getWriterColumnName(writerIndex).toString();
+                final long nameTxn = columnVersionReader.getColumnNameTxn(partitionTimestamp, writerIndex);
+                final long partitionNameTxn = openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE + PARTITIONS_SLOT_OFFSET_NAME_TXN);
+                pathGenNativePartition(partitionIndex, partitionNameTxn);
+                final int partitionLen = path.size();
+                TableUtils.dFile(path, name, nameTxn);
+                data = openHistoricalColumnMemory();
+                if (ColumnType.isVarSize(type)) {
+                    TableUtils.iFile(path.trimTo(partitionLen), name, nameTxn);
+                    aux = openHistoricalColumnMemory();
+                }
+            }
+            final HistoricalColumn column = new HistoricalColumn(partitionIndex, columnId, data, aux, top);
+            historicalColumns.add(column);
+            return column;
+        } catch (Throwable th) {
+            Misc.free(data);
+            Misc.free(aux);
+            throw th;
+        } finally {
+            path.trimTo(rootLen);
+        }
+    }
+
     public IndexReader getIndexReader(int partitionIndex, int columnIndex, int direction) {
         if (txFile.getPartitionHasDelta(partitionIndex)) {
             openPartition(partitionIndex);
@@ -467,24 +514,12 @@ public class TableReader implements Closeable, SymbolTableSource {
         final long partitionTimestamp = txFile.getPartitionTimestampByIndex(partitionIndex);
         final long columnNameTxn = columnVersionReader.getColumnNameTxn(partitionTimestamp, metadata.getWriterIndex(columnIndex));
         final long partitionTxn = txFile.getPartitionNameTxn(partitionIndex);
-        IndexReader indexReader = getIndexReaderIfExists(partitionIndex, columnIndex, direction);
-        if (indexReader != null && isStandInNullReader(indexReader) != (columns.getQuick(index) instanceof NullMemoryCMR)) {
-            // The partition gained the column since this reader was cached (an O3 insert
-            // rewrites a partition that predated it), or lost it again. The two reader
-            // kinds are not interchangeable and of() cannot turn one into the other: a
-            // stand-in null reader would keep answering the NULL key with EVERY row of a
-            // partition that now holds real values, and a real reader would open an index
-            // file the writer never created. Drop it and build the right one.
-            // Only the gaining direction has a known producer -- an in-place O3 grow keeps
-            // the partition open across the reload. Every operation that takes the column
-            // away from a partition (DETACH plus ATTACH of a directory without it, a
-            // partition rewrite) changes the partition name txn, and the reload closes the
-            // partition, which drops this cache with it. The losing half is kept for
-            // symmetry: it costs one comparison and the wrong reader here is silent.
-            final int indexSlot = direction == IndexReader.DIR_BACKWARD ? index : index + 1;
-            Misc.free(indexes.getAndSetQuick(indexSlot, null));
-            indexReader = null;
-        }
+        final IndexReader indexReader = getReusableIndexReader(
+                indexes,
+                direction == IndexReader.DIR_BACKWARD ? index : index + 1,
+                columnIndex,
+                columns.getQuick(index) instanceof NullMemoryCMR
+        );
         if (indexReader != null) {
             // Single choke point for refreshing the scoreboard pin on cached
             // readers. TableReader.txn advances through several paths
@@ -517,13 +552,6 @@ public class TableReader implements Closeable, SymbolTableSource {
             return indexReader;
         }
         return createIndexReaderAt(index, columnBase, columnIndex, columnNameTxn, direction, partitionTxn);
-    }
-
-    public IndexReader getIndexReaderIfExists(int partitionIndex, int columnIndex, int direction) {
-        final int columnBase = getColumnBase(partitionIndex);
-        final int index = getPrimaryColumnIndex(columnBase, columnIndex);
-        final int indexIndex = direction == IndexReader.DIR_BACKWARD ? index : index + 1;
-        return indexes.getQuick(indexIndex);
     }
 
     public long getLogicalPartitionRowCount(int partitionIndex, long baseRows) {
@@ -723,6 +751,40 @@ public class TableReader implements Closeable, SymbolTableSource {
         return metadata.getPartitionBy();
     }
 
+    /**
+     * Returns the rows a full scan of the partition yields. Partitions with exact
+     * row counts use snapshot metadata and are not opened. Inexact partitions open
+     * only the timestamp and dedup-key columns needed to resolve inexact windows.
+     */
+    public long getResolvedPartitionRowCount(int partitionIndex) {
+        return getResolvedPartitionRowCount(partitionIndex, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+    }
+
+    public long getResolvedPartitionRowCount(int partitionIndex, SqlExecutionCircuitBreaker circuitBreaker) {
+        final long state = getOrOpenPartitionState(partitionIndex);
+        if (state == 0) {
+            return txFile.getPartitionSize(partitionIndex);
+        }
+        if (!partitionFrameStateFactory.hasInexactRowCount(state)) {
+            return partitionFrameStateFactory.getLogicalRowCount(state);
+        }
+        openPartitionWithoutColumns(partitionIndex);
+        return partitionFrameStateFactory.getResolvedRowCount(
+                this,
+                state,
+                partitionIndex,
+                circuitBreaker != null ? circuitBreaker : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+        );
+    }
+
+    /**
+     * The rows a full scan of inexact {@code window} of the bound partition state yields, when a
+     * reader resolved them before; {@code -1} otherwise.
+     */
+    public long getResolvedWindowRowCount(long state, int window) {
+        return partitionFrameStateFactory == null ? -1 : partitionFrameStateFactory.getResolvedWindowRowCount(state, window);
+    }
+
     @TestOnly
     public ReaderScanProfile getScanProfile() {
         return scanProfile;
@@ -845,6 +907,9 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     public void goPassive() {
+        if (partitionFrameStateFactory != null) {
+            partitionFrameStateFactory.releaseQueryMemory();
+        }
         memoryTracker = null;
         if (!isActive()) {
             return;
@@ -875,6 +940,43 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     /**
+     * Returns whether reading this snapshot may yield fewer rows than its partitions
+     * declare: a dedup table with delta partitions whose windows the binding could not
+     * prove duplicate-free (see {@link PartitionFrameState#isExactRowCount(long, int)}).
+     * Row-count shortcuts over declared spans (cursor sizes, skips, LIMIT clamps) must
+     * not be taken while this is true; every such frame must be decoded to be counted.
+     * Binds the delta partition states, exactly as counting their logical rows does.
+     */
+    public boolean hasInexactRowCount() {
+        return hasInexactRowCount(0, partitionCount);
+    }
+
+    /**
+     * {@link #hasInexactRowCount()} over partitions {@code [partitionLo, partitionHi)} only. Binds only the delta
+     * partition states of that range, so a cursor confined to some partitions pays no catalog open for the others.
+     */
+    public boolean hasInexactRowCount(int partitionLo, int partitionHi) {
+        if (!hasAnyDelta()) {
+            return false;
+        }
+        // Recent cold partitions hold uncompacted Runs while older ones are typically compacted;
+        // scan newest-to-oldest so an inexact tail short-circuits before opening older partitions.
+        int deltaCount = partitionLo == 0 && partitionHi == partitionCount
+                ? txFile.getPartitionDeltaCount()
+                : Integer.MAX_VALUE;
+        for (int i = partitionHi - 1; i >= partitionLo && deltaCount > 0; i--) {
+            if (txFile.getPartitionHasDelta(i)) {
+                deltaCount--;
+                final long state = getOrOpenPartitionState(i);
+                if (state != 0 && partitionFrameStateFactory.hasInexactRowCount(state)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * Returns whether any partition may be Parquet. A Delta partition counts as possibly
      * Parquet, because resolving its base format needs catalog I/O that a compile must not pay.
      */
@@ -902,6 +1004,11 @@ public class TableReader implements Closeable, SymbolTableSource {
     @TestOnly
     public boolean isParquetMetaReaderOpen() {
         return parquetMetaReader.isOpen();
+    }
+
+    @TestOnly
+    public boolean isPartitionFrameStateOpen(int partitionIndex) {
+        return getOpenPartitionState(partitionIndex) != 0;
     }
 
     @Override
@@ -1035,6 +1142,9 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     public void setMemoryTracker(@Nullable MemoryTracker memoryTracker) {
+        if (this.memoryTracker != memoryTracker && partitionFrameStateFactory != null) {
+            partitionFrameStateFactory.releaseQueryMemory();
+        }
         this.memoryTracker = memoryTracker;
     }
 
@@ -1266,6 +1376,15 @@ public class TableReader implements Closeable, SymbolTableSource {
         partitionCount--;
     }
 
+    private void closeHistoricalColumns(int partitionIndex) {
+        for (int i = historicalColumns.size() - 1; i >= 0; i--) {
+            if (historicalColumns.getQuick(i).partitionIndex() == partitionIndex) {
+                Misc.free(historicalColumns.getQuick(i));
+                historicalColumns.remove(i);
+            }
+        }
+    }
+
     private void closeIndexReader(int base, int columnIndex) {
         int index = getPrimaryColumnIndex(base, columnIndex);
         Misc.free(indexes.getQuick(index));
@@ -1320,6 +1439,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     private void closePartitionResources(int partitionIndex, int offset) {
+        closeHistoricalColumns(partitionIndex);
         // we will call this method even if partition has been closed already, or it doesn't exist,
         // hence we ignore the "unknown" format
         final byte format = getPartitionFormat(partitionIndex);
@@ -1356,9 +1476,18 @@ public class TableReader implements Closeable, SymbolTableSource {
         final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
         long partitionTs = openPartitionInfo.getQuick(offset);
         long existingPartitionNameTxn = openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_NAME_TXN);
+        // Resolve by TIMESTAMP: a metadata transition runs before reconcileOpenPartitions, so the reader's
+        // partition index need not yet line up with the transaction's.
+        final int txPartitionIndex = txFile.getPartitionIndex(partitionTs);
         long newNameTxn = txFile.getPartitionNameTxnByPartitionTimestamp(partitionTs);
         long newSize = txFile.getPartitionRowCountByTimestamp(partitionTs);
-        if (existingPartitionNameTxn != newNameTxn || newSize < 0) {
+        // A partition mapped before its Delta catalog existed must reopen through the catalog's base, as
+        // reconcileOpenPartitions0 closes it later. The name txn and the _txn row count do not show a base
+        // compaction, and the retired native base's column files are gone by the time a column is remapped.
+        final boolean isCatalogNew = txPartitionIndex > -1
+                && txFile.getPartitionHasDelta(txPartitionIndex)
+                && getPartitionBaseId(partitionIndex) == 0;
+        if (existingPartitionNameTxn != newNameTxn || newSize < 0 || isCatalogNew) {
             LOG.debug().$("close outdated partition files [table=").$(tableToken).$(", ts=")
                     .$ts(ColumnType.getTimestampDriver(timestampType), partitionTs).$(", nameTxn=").$(newNameTxn).$();
             // Close all columns, partition is overwritten. Partition reconciliation process will re-open correct files
@@ -1374,13 +1503,9 @@ public class TableReader implements Closeable, SymbolTableSource {
             openPartitionCount--;
             return -1;
         }
-        long nameTxn = openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE + PARTITIONS_SLOT_OFFSET_NAME_TXN);
         //noinspection resource
-        pathGenNativePartition(partitionIndex, nameTxn);
-        // Resolve the geometry by TIMESTAMP: a metadata transition runs before reconcileOpenPartitions, so the
-        // reader's partition index need not yet line up with the transaction's, which is why every lookup above
-        // goes by timestamp too.
-        return mappedRowCount(txFile.getPartitionIndex(partitionTs), newSize);
+        pathGenNativePartition(partitionIndex, existingPartitionNameTxn);
+        return mappedRowCount(txPartitionIndex, newSize);
     }
 
     private void copyColumns(
@@ -1515,6 +1640,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                 closePartitionColumns(fromBase);
                 openPartitionInfo.setQuick(partitionIndex * PARTITIONS_SLOT_SIZE + PARTITIONS_SLOT_OFFSET_SIZE, -1);
                 Misc.freeObjListIfCloseable(toColumns);
+                // copyColumns() moved these readers out of the indexes list, so nothing else frees them
+                Misc.freeObjList(toIndexReaders, th);
                 throw th;
             } finally {
                 path.trimTo(rootLen);
@@ -1527,6 +1654,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     private void destroyPartitionFrameState(int partitionIndex) {
+        closeHistoricalColumns(partitionIndex);
         if (partitionFrameStates == null) {
             return;
         }
@@ -1595,21 +1723,12 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     private void freeColumns() {
+        Misc.freeObjListAndClear(historicalColumns);
         Misc.freeObjList(columns);
     }
 
     private void freeIndexCache() {
         Misc.freeObjList(indexes);
-    }
-
-    /**
-     * Frees the index readers of a column and empties their slots, so that the next index lookup creates them
-     * afresh for the column's current index type.
-     */
-    private void freeIndexReaders(int base, int columnIndex) {
-        final int index = getPrimaryColumnIndex(base, columnIndex);
-        Misc.free(indexes.getAndSetQuick(index, null));
-        Misc.free(indexes.getAndSetQuick(index + 1, null));
     }
 
     private void freeParquetPartitions() {
@@ -1723,6 +1842,27 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     private long getPartitionTimestamp(int partitionIndex) {
         return openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE);
+    }
+
+    /**
+     * Returns the index reader cached in {@code slot} if the column that holds the slot now can reuse it. Otherwise
+     * frees the reader, empties the slot and returns null, and the caller builds the right reader.
+     * <p>
+     * A cached reader can outlive its column: {@link #closeIndexReader} closes the readers of a closed partition or
+     * column and keeps the objects, and a metadata reload moves the slots of open partitions only. A column dropped,
+     * or an index type or column type changed, while a partition is closed leaves the slot with a reader built for
+     * another column or index type. of() rebinds a closed reader to any column, but cannot change its kind: BITMAP
+     * and POSTING readers open different files, and a stand-in null reader would answer the NULL key with every row
+     * of a partition that now holds real values. So the reader must be the kind {@link #createIndexReaderAt} would
+     * build now. A slot serves one direction for good, so only the kind can be wrong.
+     */
+    private IndexReader getReusableIndexReader(ObjList<IndexReader> indexReaders, int slot, int columnIndex, boolean isColumnAbsent) {
+        final IndexReader reader = indexReaders.getQuick(slot);
+        if (reader == null || (isColumnAbsent ? isStandInNullReader(reader) : IndexFactory.isReaderOf(metadata.getColumnIndexType(columnIndex), reader))) {
+            return reader;
+        }
+        Misc.free(indexReaders.getAndSetQuick(slot, null));
+        return null;
     }
 
     /**
@@ -1880,6 +2020,14 @@ public class TableReader implements Closeable, SymbolTableSource {
                 symbolMapCachePool,
                 txFile.getTruncateVersion()
         );
+    }
+
+    private MemoryCMR openHistoricalColumnMemory() {
+        final long size = ff.length(path.$());
+        if (size < 0) {
+            throw CairoException.critical(ff.errno()).put("cannot open historical column [path=").put(path).put(']');
+        }
+        return size == 0 ? null : new MemoryCMRDetachedImpl(ff, path.$(), size, MemoryTag.MMAP_TABLE_READER, false);
     }
 
     private TableReaderMetadata openMetaFile() {
@@ -2157,7 +2305,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     private void openPartitionColumns(int partitionIndex, Path path, int columnBase, long partitionRowCount) {
         try {
             for (int i = 0; i < columnCount; i++) {
-                if (hasActiveColumns && !activeColumns.get(i)) {
+                if (isSkippingPartitionColumns || (hasActiveColumns && !activeColumns.get(i))) {
                     continue;
                 }
                 reloadColumnAt(
@@ -2175,6 +2323,23 @@ public class TableReader implements Closeable, SymbolTableSource {
             closePartitionColumns(columnBase);
             openPartitionInfo.setQuick(partitionIndex * PARTITIONS_SLOT_SIZE + PARTITIONS_SLOT_OFFSET_SIZE, -1);
             throw th;
+        }
+    }
+
+    // Leaves the active-columns flag clear, so a later scan opens its projection.
+    private void openPartitionWithoutColumns(int partitionIndex) {
+        if (getPartitionRowCount(partitionIndex) != -1) {
+            return;
+        }
+        isSkippingPartitionColumns = true;
+        try {
+            openPartition0(partitionIndex);
+        } finally {
+            isSkippingPartitionColumns = false;
+        }
+        final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
+        if (openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE) > -1) {
+            openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 0);
         }
     }
 
@@ -2519,7 +2684,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                         // to find out what memory to map of the data file.
                         auxMem = openOrCreateColumnMemory(path, columns, secondaryIndex, auxMem, auxSize);
                         long dataSize = columnTypeDriver.getDataVectorSizeAt(auxMem.addressOf(0), columnRowCount - 1);
-                        if (dataSize < columnTypeDriver.getDataVectorMinEntrySize() || dataSize >= (1L << 40)) {
+                        if (dataSize < columnTypeDriver.getDataVectorMinEntrySize() || dataSize >= TableUtils.MAX_VAR_COLUMN_DATA_SIZE) {
                             LOG.critical().$("Invalid var len column size [column=").$safe(name)
                                     .$(", size=").$(dataSize)
                                     .$(", path=").$(path)
@@ -2554,8 +2719,9 @@ public class TableReader implements Closeable, SymbolTableSource {
                 // which the catalog removes once their base retires. A metadata reload runs before the partitions
                 // are reconciled, so find the partition by its timestamp.
                 if (metadata.isColumnIndexed(columnIndex) && !hasDelta(partitionTimestamp)) {
-                    IndexReader indexReader = indexReaders.getQuick(primaryIndex);
-                    if (indexReader != null) {
+                    final IndexReader indexReader = getReusableIndexReader(indexReaders, primaryIndex, columnIndex, false);
+                    // A closed reader is only kept for reuse: getIndexReader() opens it when a query needs the index.
+                    if (indexReader != null && indexReader.isOpen()) {
                         indexReader.of(configuration, path.trimTo(plen), name, columnTxn, partitionTxn, columnTop, metadata, columnVersionReader, partitionTimestamp);
                     }
                 } else {
@@ -2818,10 +2984,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                             } else if (copyFrom > -1) {
                                 copyColumns(base, copyFrom, columns, columnTops, indexes, base, i);
                             } else if (copyFrom != Integer.MIN_VALUE) {
-                                // New instance. The slot's index readers belong to the column that held it before,
-                                // which may have had another index type: reloadColumnAt() would reopen them for this
-                                // column with the wrong kind of reader.
-                                freeIndexReaders(base, i);
+                                // new instance
                                 reloadColumnAt(
                                         partitionIndex,
                                         path,
@@ -2875,6 +3038,15 @@ public class TableReader implements Closeable, SymbolTableSource {
     private void setPartitionBaseId(int partitionIndex, long baseId) {
         if (partitionFrameStates != null) {
             partitionFrameStates.setQuick(partitionIndex * PARTITION_STATES_SLOT_SIZE + PARTITION_STATES_SLOT_OFFSET_BASE_ID, baseId);
+        }
+    }
+
+    public record HistoricalColumn(int partitionIndex, int columnId, MemoryCMR data, MemoryCMR aux,
+                                   long top) implements Closeable {
+        @Override
+        public void close() {
+            Misc.free(data);
+            Misc.free(aux);
         }
     }
 }

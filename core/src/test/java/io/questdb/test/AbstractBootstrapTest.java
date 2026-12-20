@@ -58,6 +58,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import static io.questdb.PropertyKey.*;
 
@@ -100,14 +101,31 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
      * As {@link #startWithEnvVariables(String...)}, on the given files facade.
      */
     public static TestServerMain startWithEnvVariables(FilesFacade ff, String... envs) {
-        return startWithEnvVariables(root, ff, envs);
+        return startWithEnvVariables(root, ff, TestServerMain::new, envs);
     }
 
     public static TestServerMain startWithEnvVariables(CharSequence root, String... envs) {
-        return startWithEnvVariables(root, null, envs);
+        return startWithEnvVariables(root, null, TestServerMain::new, envs);
     }
 
-    private static TestServerMain startWithEnvVariables(CharSequence root, @Nullable FilesFacade ff, String... envs) {
+    /**
+     * As {@link #startWithEnvVariables(CharSequence, String...)}, with {@code factory} building the
+     * server from its bootstrap, so a test can start a {@link TestServerMain} subclass.
+     */
+    public static TestServerMain startWithEnvVariables(
+            CharSequence root,
+            Function<Bootstrap, TestServerMain> factory,
+            String... envs
+    ) {
+        return startWithEnvVariables(root, null, factory, envs);
+    }
+
+    private static TestServerMain startWithEnvVariables(
+            CharSequence root,
+            @Nullable FilesFacade ff,
+            Function<Bootstrap, TestServerMain> factory,
+            String... envs
+    ) {
         assert envs.length % 2 == 0;
 
         Map<String, String> envMap = new HashMap<>();
@@ -118,7 +136,7 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
                     : "QuestDB property path passed as env var; use PropertyKey.getEnvVarName(): " + envs[i];
             envMap.put(envs[i], envs[i + 1]);
         }
-        TestServerMain serverMain = new TestServerMain(newBootstrapWithEnvVariables(root, envMap, ff));
+        TestServerMain serverMain = factory.apply(newBootstrapWithEnvVariables(root, envMap, ff));
         try {
             serverMain.start();
             return serverMain;

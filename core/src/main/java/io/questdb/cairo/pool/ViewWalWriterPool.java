@@ -69,6 +69,11 @@ public class ViewWalWriterPool extends AbstractMultiTenantPool<ViewWalWriterPool
         );
     }
 
+    @Override
+    protected boolean shouldReturnToPool(ViewWalWriterTenant tenant) {
+        return engine.shouldPoolWalWriter(tenant.getTableToken());
+    }
+
     public static class ViewWalWriterTenant extends ViewWalWriter implements PoolTenant<ViewWalWriterTenant> {
         private final int index;
         private final Entry<ViewWalWriterTenant> rootEntry;

@@ -26,11 +26,15 @@ package io.questdb.test.cairo.mv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.DdlListener;
+import io.questdb.cairo.DefaultDdlListener;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -42,6 +46,7 @@ import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateStore;
 import io.questdb.cairo.mv.MatViewTimerJob;
+import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -53,6 +58,7 @@ import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalTxnTypeHandler;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -149,6 +155,33 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     // The days of testViewAndBaseOperations: 2024-01-01 and the five after it.
     private static final int OPS_DAY_COUNT = 6;
     private static final long OPS_DAY_LO = 1_704_067_200_000_000L;
+    // The error of the DDL listener of testViewAndBaseOperations(), see OPS_DDL_LISTENER.
+    private static final String OPS_DDL_LISTENER_FAILURE = "fuzz DDL listener failure";
+    // The thread that armed the DDL listener of testViewAndBaseOperations() to fail, null while it is not armed.
+    private static final AtomicReference<Thread> opsDdlListenerFailureThread = new AtomicReference<>();
+    // The partition directory name (e.g. "2024-01-06") on which openRW fails for base's price.d.* during
+    // BASE_RANGE_OP_BATCH_FAILURE, null while not armed.
+    private static final AtomicReference<String> opsFailBaseOpenRwPartition = new AtomicReference<>();
+    // The DDL listener of testViewAndBaseOperations(): a WAL writer calls it when it applies a view ADD or DROP COLUMN
+    // to itself, after the view's sequencer took the change, and it fails there once, on the thread that armed it, see
+    // MatViewFuzzOpGenerator.COLUMN_CHANGE_WRITER_APPLY_FAILING.
+    private static final DdlListener OPS_DDL_LISTENER = new DefaultDdlListener() {
+        @Override
+        public void onColumnAdded(SecurityContext securityContext, TableToken tableToken, CharSequence columnName) {
+            failIfArmed();
+        }
+
+        @Override
+        public void onColumnDropped(TableToken tableToken, CharSequence columnName) {
+            failIfArmed();
+        }
+
+        private void failIfArmed() {
+            if (opsDdlListenerFailureThread.compareAndSet(Thread.currentThread(), null)) {
+                throw CairoException.nonCritical().put(OPS_DDL_LISTENER_FAILURE);
+            }
+        }
+    };
     // The share of the generic fuzzers' data commits that replace a range of the base, see setFuzzParams().
     private static final double REPLACE_INSERT_PROB = 0.1;
     // A WAL event type of a downstream distribution, see WalTxnType. The engine's handler makes the view partition at
@@ -466,6 +499,19 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 }
                 TestUtils.assertEquals(expected, removedByBase);
                 replay.assertBaseRows();
+
+                // Without stream group-by, the base's SELECT DISTINCT ts sorts a hash group-by, and the sort's cursor
+                // supports random access: the builder fails though the base holds the replay's rows, and the replay
+                // passes the builder's error on.
+                sqlExecutionContext.setStreamGroupByEnabled(false);
+                try {
+                    replay.assertBaseRows();
+                    Assert.fail("the replay passes a check the builder fails");
+                } catch (AssertionError e) {
+                    TestUtils.assertEquals("supports random access (remove .noRandomAccess()) expected:<false> but was:<true>", e.getMessage());
+                } finally {
+                    sqlExecutionContext.setStreamGroupByEnabled(configuration.isSqlStreamGroupByEnabled());
+                }
 
                 // A replay that misses the last transaction and takes on one the base did not ends with other rows than
                 // the base.
@@ -1379,8 +1425,11 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     @Test
     public void testViewAndBaseOperations() throws Exception {
         // Ingestion mixed with base partition operations (DROP, DETACH and ATTACH PARTITION), TRUNCATE, UPDATE, TTL,
-        // base replacements, view ADD and DROP COLUMN, view DROP PARTITION, ALTER MATERIALIZED VIEW ... AS, with SQL
-        // that maps by name or copies by position, SET and
+        // base replacements, view ADD and DROP COLUMN, in half of the rounds also compiled without executing and failed
+        // by the WAL writer after the view's sequencer took them, see MatViewFuzzOpGenerator.withColumnChangeForms(),
+        // view DROP PARTITION, ALTER MATERIALIZED VIEW ... AS, with SQL
+        // that maps by name or copies by position, in half of the rounds also on a view that dropped a column, see
+        // MatViewFuzzOpGenerator.forPositionalAfterDropRound(), SET and
         // DROP EXPIRE of policies that hide no row, RANGE, FULL and RESUME, invalidations, some of which publish their
         // marker before the range tasks queued ahead of them run, as an apply-time invalidation does, see
         // invalidateOperationsFuzzView(), backlog updates, WAL
@@ -1400,15 +1449,31 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         // refreshed at each check, which the view must match outside the base days the fuzzer removed, the view
         // days it dropped and the sealed view days, which must keep the rows of their seal, see MatViewFuzzOracle; at
         // each check, the view that SHOW CREATE's output creates, which must have the view's columns, see
-        // checkOperationsFuzzShowCreate(); and at each restart, the view state that the writers committed to the
-        // view's WAL, see restartOperationsFuzzViewStates().
+        // checkOperationsFuzzShowCreate(), and the column mapping materialized_views() reports, which must be the
+        // generator's, see assertOperationsFuzzMapping(); and at each restart, the view state that the writers
+        // committed to the view's WAL, see restartOperationsFuzzViewStates().
         // The budget: questdb.fuzz.matview.rounds independent rounds of questdb.fuzz.matview.steps operations.
         final int rounds = Integer.getInteger("questdb.fuzz.matview.rounds", 1);
         final int steps = Integer.getInteger("questdb.fuzz.matview.steps", -1);
         // short WAL segments, so that the WAL purges between the operations find closed segments to purge
         setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 4);
-        assertMemoryLeak(() -> {
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final String partition = opsFailBaseOpenRwPartition.get();
+                if (partition != null
+                        && Utf8s.containsAscii(name, "base~")
+                        && Utf8s.containsAscii(name, partition)
+                        && Utf8s.containsAscii(name, "price.d.")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
             final Rnd rnd = generateRandom(LOG);
+            // every WAL writer of the rounds' tables takes the listener when it is built
+            engine.setDdlListener(OPS_DDL_LISTENER);
             try {
                 for (int round = 0; round < rounds; round++) {
                     LOG.info().$("fuzz: round ").$(round).$();
@@ -1416,6 +1481,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 }
             } finally {
                 sealListener.set(null);
+                engine.setDdlListener(DefaultDdlListener.INSTANCE);
             }
         });
     }
@@ -1527,45 +1593,37 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         }
         drainOperationsFuzzQueues();
         final MatViewState state = opsViewState("mv2");
-        final int[] readings = new int[2];
         if (op.racedViewOutcome == MatViewFuzzOpGenerator.RACED_VIEW_BUILT_BEFORE_CHANGE) {
             Assert.assertTrue("the view built while the change applied is valid", state.isInvalid());
             Assert.assertEquals(MatViewBareNameGuard.invalidationReason("count"), state.getInvalidationReasonForReport());
-            countBareNameReadings("mv2", "[racedView=built before the change]", readings);
-            Assert.assertEquals("buckets of the view built before the change that call count()", 0, readings[0]);
-            Assert.assertTrue("buckets of the view built before the change", readings[1] > 0);
+            assertBareNameReadings("mv2", "[racedView=built before the change]", "reading\ncolumn\n");
         } else {
             execute("REFRESH MATERIALIZED VIEW mv2 INCREMENTAL");
             drainOperationsFuzzQueues();
             Assert.assertFalse("the view built after the change is invalid: " + state.getInvalidationReasonForReport(), state.isInvalid());
-            countBareNameReadings("mv2", "[racedView=built after the change]", readings);
-            Assert.assertTrue("buckets of the view built after the change", readings[0] > 0);
-            Assert.assertEquals("buckets of the view built after the change that read the column", 0, readings[1]);
+            assertBareNameReadings("mv2", "[racedView=built after the change]", "reading\ncall\n");
         }
         execute("DROP MATERIALIZED VIEW mv2");
         drainWalAndMatViewQueues();
     }
 
-    // Counts the buckets of the view that call count(), which hold a positive count, in readings[0], and those that
-    // read the column count, which holds NULL since no row of a bare-name round writes it, in readings[1].
-    private static void countBareNameReadings(String viewName, String context, int[] readings) throws SqlException {
-        readings[0] = 0;
-        readings[1] = 0;
-        try (
-                SqlCompiler compiler = engine.getSqlCompiler();
-                RecordCursorFactory factory = compiler.compile("SELECT count FROM " + viewName, sqlExecutionContext).getRecordCursorFactory();
-                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-        ) {
-            final Record record = cursor.getRecord();
-            while (cursor.hasNext()) {
-                final long count = record.getLong(0);
-                if (count == Numbers.LONG_NULL) {
-                    readings[1]++;
-                } else {
-                    Assert.assertTrue("a bucket counts its rows " + context, count > 0);
-                    readings[0]++;
-                }
-            }
+    // Asserts the readings of the bare name count that the buckets of the view hold, apart from the open readings, which
+    // the check leaves out: call for a bucket that called count(), which holds its positive row count; column for one that
+    // read the column, which holds NULL, since no row of a bare-name round writes it; call without rows for a count()
+    // below 1, which no bucket may hold. expected lists the readings after the header, in their order.
+    private static void assertBareNameReadings(String viewName, String context, String expected, String... openReadings) throws Exception {
+        final StringSink sql = new StringSink();
+        sql.put("SELECT DISTINCT reading FROM (SELECT CASE WHEN \"count\" IS NULL THEN 'column' WHEN \"count\" > 0 THEN 'call'")
+                .put(" ELSE 'call without rows' END AS reading FROM ").put(viewName).put(')');
+        for (int i = 0; i < openReadings.length; i++) {
+            sql.put(i == 0 ? " WHERE" : " AND").put(" reading != '").put(openReadings[i]).put('\'');
+        }
+        sql.put(" ORDER BY reading");
+        try {
+            // a static context: the builder of AbstractCairoTest.assertQuery() without its no-op prepare hook
+            new QueryAssertion(engine, sqlExecutionContext, null, sql).noLeakCheck().expectSize().returns(expected);
+        } catch (AssertionError e) {
+            throw new AssertionError("readings of the buckets of " + viewName + ' ' + context, e);
         }
     }
 
@@ -1585,19 +1643,15 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         drainOperationsFuzzQueues();
         Assert.assertFalse("view is invalid: " + state.getInvalidationReasonForReport() + ' ' + context, state.isInvalid());
 
-        final int[] readings = new int[2];
-        countBareNameReadings("mv", context, readings);
-        final int callRowCount = readings[0];
-        final int columnRowCount = readings[1];
-        LOG.info().$("fuzz: view rows [callRows=").$(callRowCount).$(", columnRows=").$(columnRowCount)
-                .$(", mixedByAlter=").$(generator.isReadingMixedByAlter())
+        LOG.info().$("fuzz: view rows [mixedByAlter=").$(generator.isReadingMixedByAlter())
+                .$(", rowsReadingColumn=").$(generator.isRowsReadingColumn())
                 .I$();
-        if (!generator.isReadingMixedByAlter()) {
-            if (generator.isRowsReadingColumn()) {
-                Assert.assertEquals("buckets that call count() in a view whose rows read the column " + context, 0, callRowCount);
-            } else {
-                Assert.assertEquals("buckets that read the column in a view whose rows call count() " + context, 0, columnRowCount);
-            }
+        if (generator.isReadingMixedByAlter()) {
+            assertBareNameReadings("mv", context, "reading\n", "call", "column");
+        } else if (generator.isRowsReadingColumn()) {
+            assertBareNameReadings("mv", context, "reading\n", "column");
+        } else {
+            assertBareNameReadings("mv", context, "reading\n", "call");
         }
     }
 
@@ -1952,6 +2006,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             }
         }
         Assert.assertEquals(context.toString(), MatViewFuzzOpGenerator.viewSql(generator.getSqlColumns(), generator.isSqlPositional()), state.getViewDefinition().getMatViewSql());
+        assertOperationsFuzzMapping(generator, oracle, context);
         // the view's EXPIRE ROWS policy is the fuzzer's, and every read of the view below goes through it
         generator.onViewWalApplied();
         try {
@@ -2017,12 +2072,49 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         oracle.onChecked(viewRows, baseDays);
     }
 
+    // Asserts the column mapping that materialized_views() reports for the view, once a compile of the view's SQL in
+    // this process built one: the view columns the SQL does not produce, in the view's order, and the SQL's columns the
+    // view lacks, in the SQL's order, nothing for a SQL that copies by position.
+    private static void assertOperationsFuzzMapping(MatViewFuzzOpGenerator generator, MatViewFuzzOracle oracle, CharSequence context) throws Exception {
+        if (opsViewState("mv").getColumnMappingSummary() == null) {
+            return;
+        }
+        final StringSink unmappedViewColumns = new StringSink();
+        final StringSink ignoredQueryColumns = new StringSink();
+        if (!generator.isSqlPositional()) {
+            listOperationsFuzzColumnsMissing(generator.getViewColumns(), generator.getSqlColumns(), unmappedViewColumns);
+            listOperationsFuzzColumnsMissing(generator.getSqlColumns(), generator.getViewColumns(), ignoredQueryColumns);
+        }
+        try {
+            // a static context: the builder of AbstractCairoTest.assertQuery() without its no-op prepare hook
+            new QueryAssertion(engine, sqlExecutionContext, null, "SELECT unmapped_view_columns, ignored_query_columns FROM materialized_views() WHERE view_name = 'mv'")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("unmapped_view_columns\tignored_query_columns\n" + unmappedViewColumns + '\t' + ignoredQueryColumns + '\n');
+        } catch (AssertionError e) {
+            throw new AssertionError("column mapping " + context, e);
+        }
+    }
+
+    // Lists the columns that the other columns lack, comma-separated, in their order.
+    private static void listOperationsFuzzColumnsMissing(ObjList<String> columns, ObjList<String> otherColumns, StringSink sink) {
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final String column = columns.getQuick(i);
+            if (otherColumns.indexOf(column) < 0) {
+                if (sink.length() > 0) {
+                    sink.put(',');
+                }
+                sink.put(column);
+            }
+        }
+    }
+
     // Replays SHOW CREATE MATERIALIZED VIEW mv as the view mv_replay, which has to have the columns, the row-expiry
     // policy and the DDL of mv. Like the twin, it lives for the check only.
     private static void checkOperationsFuzzShowCreate(MatViewFuzzOracle oracle, CharSequence context) throws Exception {
         final String ddl = showCreateOperationsFuzzView("mv");
+        // a DDL that does not name the view as 'mv' replays as mv itself, which the replay refuses as existing
         final String replayDdl = ddl.replace("CREATE MATERIALIZED VIEW 'mv'", "CREATE MATERIALIZED VIEW 'mv_replay'");
-        Assert.assertNotEquals(ddl, replayDdl);
         try {
             execute(replayDdl);
         } catch (SqlException e) {
@@ -2038,13 +2130,22 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 "SELECT expire_clause FROM materialized_views() WHERE view_name = '%s'"
         };
         final StringSink expected = new StringSink();
-        final StringSink actual = new StringSink();
-        for (String query : queries) {
-            printSql(query.formatted("mv"), expected);
-            printSql(query.formatted("mv_replay"), actual);
-            TestUtils.assertEquals(ddl + ' ' + context, expected, actual);
+        try {
+            // a static context: the builder of AbstractCairoTest.assertQuery() without its no-op prepare hook
+            for (String query : queries) {
+                printSql(query.formatted("mv"), expected);
+                new QueryAssertion(engine, sqlExecutionContext, null, query.formatted("mv_replay"))
+                        .noRandomAccess()
+                        .noLeakCheck()
+                        .returns(expected);
+            }
+            new QueryAssertion(engine, sqlExecutionContext, null, "SHOW CREATE MATERIALIZED VIEW mv_replay")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("ddl\n" + replayDdl + '\n');
+        } catch (AssertionError e) {
+            throw new AssertionError(ddl + ' ' + context, e);
         }
-        TestUtils.assertEquals(ddl + ' ' + context, ddl, showCreateOperationsFuzzView("mv_replay").replace("'mv_replay'", "'mv'"));
         execute("DROP MATERIALIZED VIEW mv_replay");
     }
 
@@ -2140,7 +2241,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             String viewSql,
             String viewName,
             BaseRowsReplay baseRowsReplay
-    ) throws SqlException {
+    ) throws Exception {
         assertViewMatchesBase(compiler, viewSql, viewName, baseRowsReplay, null);
     }
 
@@ -2151,7 +2252,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             String viewName,
             BaseRowsReplay baseRowsReplay,
             @Nullable SealedViewPartitions sealed
-    ) throws SqlException {
+    ) throws Exception {
         baseRowsReplay.assertBaseRows();
         assertViewMatchesBase(compiler, viewSql, viewName, baseRowsReplay.removedRanges, baseRowsReplay.emptiedPartitions, sealed);
     }
@@ -2394,6 +2495,20 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         }
     }
 
+    // Compiles a view ADD COLUMN or DROP COLUMN of the view mv, which waits as executeViewAlter() does.
+    private static CompiledQuery compileViewAlter(SqlCompiler compiler, String sql, AtomicBoolean isWaitSeen) throws SqlException {
+        final MatViewState state = opsViewState("mv");
+        state.setOnDefinitionWaitForTesting(() -> {
+            isWaitSeen.set(true);
+            drainWalQueue();
+        });
+        try {
+            return compiler.compile(sql, sqlExecutionContext);
+        } finally {
+            state.setOnDefinitionWaitForTesting(null);
+        }
+    }
+
     // Runs a view ADD COLUMN, DROP COLUMN or ALTER ... AS of the view mv. One issued while an earlier ALTER ... AS waits in
     // the view's WAL waits until the WAL applies that statement's definition event, which no job applies meanwhile, so
     // the wait applies the WAL of every table and sets the flag.
@@ -2407,6 +2522,44 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             execute(sql);
         } finally {
             state.setOnDefinitionWaitForTesting(null);
+        }
+    }
+
+    // Runs a view ADD or DROP COLUMN of testViewAndBaseOperations() in the form the generator drew, see
+    // MatViewFuzzOpGenerator.COLUMN_CHANGE_*: executed, see executeOpsViewAlter(); compiled and closed without
+    // executing, as pg-wire Parse and Describe compile a statement; or executed while the DDL listener fails the WAL
+    // writer's apply of the change to itself, after the view's sequencer took the change, which fails the statement.
+    // Each form waits for a definition event that waits in the view's WAL, as executeViewAlter() does, and throws the
+    // compile's refusal.
+    private static void runOpsViewColumnChange(MatViewFuzzOpGenerator generator, MatViewFuzzOpGenerator.Op op, String sql) throws SqlException {
+        if (op.columnChangeForm == MatViewFuzzOpGenerator.COLUMN_CHANGE_EXECUTED) {
+            executeOpsViewAlter(generator, sql);
+            return;
+        }
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final AtomicBoolean isWaitSeen = new AtomicBoolean();
+            final CompiledQuery compiledQuery;
+            try {
+                compiledQuery = compileViewAlter(compiler, sql, isWaitSeen);
+            } finally {
+                if (isWaitSeen.get()) {
+                    generator.onViewWalApplied();
+                }
+            }
+            if (op.columnChangeForm == MatViewFuzzOpGenerator.COLUMN_CHANGE_COMPILED_ONLY) {
+                LOG.info().$("fuzz: compiled without executing [sql=").$(sql).I$();
+                return;
+            }
+            LOG.info().$("fuzz: failing the WAL writer's apply of a sequenced view column change [sql=").$(sql).I$();
+            opsDdlListenerFailureThread.set(Thread.currentThread());
+            try (OperationFuture future = compiledQuery.execute(null)) {
+                future.await();
+                Assert.fail("the DDL listener must fail the statement: " + sql);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(OPS_DDL_LISTENER_FAILURE, e.getFlyweightMessage());
+            } finally {
+                opsDdlListenerFailureThread.set(null);
+            }
         }
     }
 
@@ -2687,6 +2840,73 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         }
     }
 
+    // Runs a committed base UPDATE or ATTACH PARTITION on op.day followed by a failing UPDATE on op.dayHi in the same
+    // WAL apply batch, then recovers via plain RESUME WAL (transient openRW fault cleared) or RESUME WAL FROM TXN
+    // (parquet UPDATE skipped + CONVERT TO NATIVE). Applies only the base table's WAL so pending view definitions and
+    // suspended view WAL states remain untouched.
+    private static void runOperationsFuzzBatchFailure(MatViewFuzzOpGenerator.Op op, MatViewFuzzOracle oracle) throws Exception {
+        final TableToken baseToken = engine.verifyTableName("base");
+        // Materialize pending base rows so op.day and op.dayHi exist on disk before queueing the failing batch.
+        try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+            walApplyJob.applyWalDirect(baseToken, Job.RUNNING_STATUS);
+        }
+        LOG.info().$("fuzz: base range op batch failure [day=").$(op.day)
+                .$(", failDay=").$(op.dayHi)
+                .$(", attach=").$(op.isBatchFailureAttach)
+                .$(", parquet=").$(op.isBatchFailureParquet)
+                .I$();
+        if (op.isBatchFailureAttach) {
+            attachOperationsFuzzDay(op.day, oracle);
+        } else {
+            updateOperationsFuzzDay(op.day, oracle);
+        }
+        final StringSink sql = new StringSink();
+        if (op.isBatchFailureParquet) {
+            sql.put("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST ");
+            appendDay(sql, op.dayHi);
+            execute(sql);
+
+            // Queue failing UPDATE on the parquet partition; we skip it via RESUME WAL FROM TXN so the oracle is not updated for dayHi.
+            sql.clear();
+            sql.put("UPDATE base SET price = price + 1.5, qty = qty + 1 WHERE ts >= ");
+            appendDay(sql, op.dayHi);
+            sql.put(" AND ts < ");
+            appendDay(sql, op.dayHi + 1);
+            execute(sql);
+
+            try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                walApplyJob.applyWalDirect(baseToken, Job.RUNNING_STATUS);
+            }
+            if (engine.getTableSequencerAPI().isSuspended(baseToken)) {
+                final long failedSeqTxn = engine.getTableSequencerAPI().getTxnTracker(baseToken).getSeqTxn();
+                execute("ALTER TABLE base RESUME WAL FROM TXN " + (failedSeqTxn + 1));
+            }
+            sql.clear();
+            sql.put("ALTER TABLE base CONVERT PARTITION TO NATIVE LIST ");
+            appendDay(sql, op.dayHi);
+            execute(sql);
+            try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                walApplyJob.applyWalDirect(baseToken, Job.RUNNING_STATUS);
+            }
+        } else {
+            updateOperationsFuzzDay(op.dayHi, oracle);
+            final StringSink dirName = new StringSink();
+            MicrosFormatUtils.appendDateTimeUSec(dirName, OPS_DAY_LO + op.dayHi * Micros.DAY_MICROS);
+            opsFailBaseOpenRwPartition.set(dirName.subSequence(0, 10).toString());
+            try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                walApplyJob.applyWalDirect(baseToken, Job.RUNNING_STATUS);
+            } finally {
+                opsFailBaseOpenRwPartition.set(null);
+            }
+            if (engine.getTableSequencerAPI().isSuspended(baseToken)) {
+                execute("ALTER TABLE base RESUME WAL");
+                try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                    walApplyJob.applyWalDirect(baseToken, Job.RUNNING_STATUS);
+                }
+            }
+        }
+    }
+
     // An UPDATE that changes every row of the day.
     private static void updateOperationsFuzzDay(int day, MatViewFuzzOracle oracle) throws SqlException {
         final StringSink sql = new StringSink();
@@ -2723,7 +2943,8 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             // the operations that touch the view's buckets other than through a refresh, see
             // MatViewFuzzOracle.onPostAlterRowsUnchecked()
             case BASE_DROP_PARTITION_LIST, BASE_DROP_PARTITION_WHERE, BASE_DETACH_PARTITION, BASE_ATTACH_PARTITION,
-                 BASE_TRUNCATE, BASE_TRUNCATE_ATTACH_UPDATE, BASE_UPDATE, BASE_SET_TTL, BASE_REPLACE,
+                 BASE_TRUNCATE, BASE_TRUNCATE_ATTACH_UPDATE, BASE_RANGE_OP_BATCH_FAILURE, BASE_UPDATE, BASE_SET_TTL,
+                 BASE_REPLACE,
                  BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART, VIEW_ADD_COLUMN, VIEW_DROP_PARTITION_LIST,
                  VIEW_DROP_PARTITION_WHERE, VIEW_INVALIDATE, VIEW_RESUME, BACKLOG_UPDATE, RESTART, BOOT_LOAD ->
                     oracle.onPostAlterRowsUnchecked();
@@ -2775,6 +2996,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 updateOperationsFuzzDay(op.day, oracle);
                 applyOperationsFuzzWalWithEarlyRangeTask(op.day, oracle);
             }
+            case BASE_RANGE_OP_BATCH_FAILURE -> runOperationsFuzzBatchFailure(op, oracle);
             case BASE_UPDATE -> {
                 updateOperationsFuzzDay(op.day, oracle);
                 if (op.invalidationShape != MatViewFuzzOpGenerator.INVALIDATE_NONE) {
@@ -2825,10 +3047,14 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             case VIEW_ADD_COLUMN -> {
                 final long viewSeqTxn = opsViewSeqTxn();
                 try {
-                    executeOpsViewAlter(generator, "ALTER MATERIALIZED VIEW mv ADD COLUMN " + op.column + ' ' + op.columnType);
+                    runOpsViewColumnChange(generator, op, "ALTER MATERIALIZED VIEW mv ADD COLUMN " + op.column + ' ' + op.columnType);
                     Assert.assertFalse("ADD COLUMN must refuse a view whose SQL copies by position [column=" + op.column + ']', op.isRefused);
-                    generator.onColumnChangeIssued();
-                    oracle.onViewColumnAdded(op.column, generator.getSqlColumns());
+                    if (op.isColumnChanged()) {
+                        generator.onColumnChangeIssued();
+                        oracle.onViewColumnAdded(op.column, generator.getSqlColumns());
+                    } else {
+                        Assert.assertEquals("an ADD COLUMN that only compiled wrote to the view's WAL", viewSeqTxn, opsViewSeqTxn());
+                    }
                 } catch (SqlException e) {
                     if (!op.isRefused) {
                         throw e;
@@ -2846,11 +3072,15 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 }
                 final long viewSeqTxn = opsViewSeqTxn();
                 try {
-                    executeOpsViewAlter(generator, "ALTER MATERIALIZED VIEW mv DROP COLUMN " + op.column);
+                    runOpsViewColumnChange(generator, op, "ALTER MATERIALIZED VIEW mv DROP COLUMN " + op.column);
                     Assert.assertFalse("DROP COLUMN must refuse a column the EXPIRE ROWS policy reads [column=" + op.column
                             + ", policy=" + generator.getExpireClause() + ']', op.isRefused);
-                    generator.onColumnChangeIssued();
-                    oracle.onViewColumnDropped(op.column);
+                    if (op.isColumnChanged()) {
+                        generator.onColumnChangeIssued();
+                        oracle.onViewColumnDropped(op.column);
+                    } else {
+                        Assert.assertEquals("a DROP COLUMN that only compiled wrote to the view's WAL", viewSeqTxn, opsViewSeqTxn());
+                    }
                 } catch (SqlException e) {
                     if (!op.isRefused) {
                         throw e;
@@ -3251,13 +3481,33 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final boolean isPeriodView = viewRefresh != null;
         final boolean isTimerView = "EVERY 1h".equals(viewRefresh);
         currentMicros = isPeriodView ? OPS_DAY_LO : -1;
-        // Two rounds in three seal view partitions. A sealed day keeps its rows, which the other operations then cannot
-        // change there, so the rest of the rounds leave every day to them.
-        final boolean isSealing = rnd.nextInt(3) > 0;
+        // Half of the rounds also draw an ALTER ... AS whose SQL copies by position on a view that dropped a column, see
+        // MatViewFuzzOpGenerator.forPositionalAfterDropRound(); the others draw as
+        // MatViewFuzzOpGeneratorCoverageTest#testEveryOperationAndShape pins them. The flag draws from a copy of the
+        // round's Rnd, as pickSeqPartTxnCount() does, so the round's own draws, and the seeds that reproduce a round,
+        // stay as they were.
+        final Rnd roundShapeRnd = new Rnd(rnd.getSeed1(), rnd.getSeed0());
+        final boolean isPositionalAfterDropRound = roundShapeRnd.nextBoolean();
+        LOG.info().$("fuzz: positional SQL after a view DROP COLUMN ").$(isPositionalAfterDropRound).$();
+        // Half of the rounds also draw a view ADD or DROP COLUMN that only compiles, and one whose WAL writer fails to
+        // apply the change to itself, see MatViewFuzzOpGenerator.withColumnChangeForms(); the next draw of the same copy.
+        final boolean isColumnChangeFormRound = roundShapeRnd.nextBoolean();
+        LOG.info().$("fuzz: view column change forms ").$(isColumnChangeFormRound).$();
+        // Two rounds in three seal view partitions, see MatViewFuzzOpGenerator.forSealingRound(); the next draw of the
+        // same copy. A sealed day keeps its rows, which the other operations then cannot change there, so the rest of
+        // the rounds leave every day to them.
+        final boolean isSealing = roundShapeRnd.nextInt(3) > 0;
         LOG.info().$("fuzz: sealing round ").$(isSealing).$();
-        final MatViewFuzzOpGenerator generator = isSealing
-                ? MatViewFuzzOpGenerator.forSealingRound(OPS_DAY_COUNT, isPeriodView)
-                : new MatViewFuzzOpGenerator(OPS_DAY_COUNT, isPeriodView);
+        final MatViewFuzzOpGenerator generator = MatViewFuzzOpGenerator.forRound(
+                OPS_DAY_COUNT,
+                isPeriodView,
+                isPositionalAfterDropRound,
+                isSealing
+        );
+        if (isColumnChangeFormRound) {
+            generator.withColumnChangeForms();
+        }
+        generator.withBaseRangeOpBatchFailures();
         final MatViewFuzzOpGenerator.Op op = new MatViewFuzzOpGenerator.Op();
         createOperationsFuzzBase(timestampType);
         // a third of the views take their columns from a column list that differs from the SQL's
@@ -3323,7 +3573,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             } else {
                 runOperationsFuzzOp(generator, op, sqlColumnsBefore, oracle, timestampType, isTimerView);
             }
-            isViewColumnAdded |= op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN && !op.isRefused;
+            isViewColumnAdded |= op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN && op.isColumnChanged();
             if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ALTER_AS && !op.isRefused && rnd.nextInt(4) > 0) {
                 // Most accepted ALTER ... AS statements meet a refresh with base rows to compute while their definition
                 // event waits: rows after the statement, the base's WAL applied alone, and the refresh job, which waits
@@ -3368,7 +3618,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             TreeSet<String> hours,
             TreeSet<String> aggregates,
             String context
-    ) throws SqlException {
+    ) throws Exception {
         final String[] viewRows = printAlterAsFuzzHours(actualSql, hours, false).split("\n");
         final ObjList<String[]> aggregateRows = new ObjList<>();
         for (String aggregate : aggregates) {
@@ -3379,11 +3629,20 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     false
             ).split("\n"));
         }
-        TestUtils.assertEquals(
-                "buckets outside the hours with base rows after ALTER ... AS " + context,
-                printAlterAsFuzzKeys(aggregateRows.getQuick(0)),
-                printAlterAsFuzzKeys(viewRows)
-        );
+        // The view's keys outside the hours are the first aggregate's, in its order, so the value check below compares
+        // viewRows with the aggregates' rows by index. A filter leaves the cursor's size unknown.
+        final String keysSql = "SELECT ts, sym FROM mv" + (hours.isEmpty() ? "" : " WHERE NOT (" + alterAsFuzzHourFilter(hours) + ")")
+                + " ORDER BY ts, sym";
+        try {
+            new QueryAssertion(engine, sqlExecutionContext, null, keysSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize(hours.isEmpty())
+                    .withPlanContaining("Frame forward scan on: mv")
+                    .returns("ts\tsym\n" + printAlterAsFuzzKeys(aggregateRows.getQuick(0)));
+        } catch (AssertionError e) {
+            throw new AssertionError("buckets outside the hours with base rows after ALTER ... AS " + context, e);
+        }
         // the rows after the header
         for (int i = 1; i < viewRows.length; i++) {
             boolean isAggregateFound = false;
@@ -3432,8 +3691,27 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         LOG.info().$("fuzz: checking the hours with base rows after the last ALTER ... AS [count=").$(hours.size())
                 .$(", aggregates=").$(aggregates.toString())
                 .I$();
-        TestUtils.assertEquals(context, printAlterAsFuzzHours(expectedSql, hours, true), printAlterAsFuzzHours(actualSql, hours, true));
+        // no hour, no row to compare
+        if (!hours.isEmpty()) {
+            final String hoursSql = "SELECT ts, sym, price, qty FROM mv WHERE " + alterAsFuzzHourFilter(hours) + " ORDER BY ts, sym, price, qty";
+            try {
+                new QueryAssertion(engine, sqlExecutionContext, null, hoursSql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: mv")
+                        .returns(printAlterAsFuzzHours(expectedSql, hours, true));
+            } catch (AssertionError e) {
+                throw new AssertionError(context, e);
+            }
+        }
         assertAlterAsFuzzOtherHours(actualSql, hours, aggregates, context);
+    }
+
+    // Selects the rows whose printed timestamp starts with one of the hours, see printAlterAsFuzzHours(). to_str() keeps
+    // the view's full scan that printing its rows takes: the where-clause analysis turns timestamp_floor('1h', ts) IN
+    // of a single hour into an interval scan.
+    private static String alterAsFuzzHourFilter(TreeSet<String> hours) {
+        return "to_str(ts, 'yyyy-MM-ddTHH') IN ('" + String.join("', '", hours) + "')";
     }
 
     // The rows of the query in the hours, or outside them when isInHours is false, after the header. The hour is the
@@ -4802,6 +5080,10 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         private final TimestampDriver.TimestampFloorMethod partitionFloor;
         // the floors of the partitions that hold the rows a replace commit replaces
         private final LongList replacedPartitions = new LongList();
+        // the base's designated timestamp column
+        private final String timestampColumnName;
+        // the driver of the base's timestamp type, which prints its timestamps as the query result does
+        private final TimestampDriver timestampDriver;
         // the distinct timestamps of the base rows
         private final TreeSet<Long> timestamps = new TreeSet<>();
         // false once a transaction removed rows that the replay does not model: DROP PARTITION, TTL or a dropped and
@@ -4815,9 +5097,11 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             final int timestampType;
             try (TableReader reader = engine.getReader(baseTableName)) {
                 timestampType = reader.getMetadata().getTimestampType();
+                timestampColumnName = reader.getMetadata().getColumnName(reader.getMetadata().getTimestampIndex());
                 partitionFloor = PartitionBy.getPartitionFloorMethod(timestampType, reader.getPartitionedBy());
                 partitionCeil = PartitionBy.getPartitionCeilMethod(timestampType, reader.getPartitionedBy());
             }
+            timestampDriver = ColumnType.getTimestampDriver(timestampType);
             final LongList initialTimestamps = new LongList();
             fuzzer.collectInitialRowTimestamps(timestampType, initialTimestamps);
             for (int i = 0, n = initialTimestamps.size(); i < n; i++) {
@@ -4825,19 +5109,39 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             }
         }
 
-        // Asserts that the replay ends with the rows the base holds, so that it saw the partitions the base emptied.
-        void assertBaseRows() throws SqlException {
+        // Asserts that the replay ends with the rows the base holds, so that it saw the partitions the base emptied: the
+        // distinct designated timestamps of the base are the replay's.
+        void assertBaseRows() throws Exception {
             if (!isExact) {
                 return;
             }
-            final TreeSet<Long> baseTimestamps = new TreeSet<>();
-            readBaseTimestamps(baseTimestamps);
-            if (!baseTimestamps.equals(timestamps)) {
+            final StringSink expected = new StringSink();
+            expected.put(timestampColumnName).put('\n');
+            for (long ts : timestamps) {
+                timestampDriver.append(expected, ts);
+                expected.put('\n');
+            }
+            try {
+                // a static context: the builder of AbstractCairoTest.assertQuery() without its no-op prepare hook
+                new QueryAssertion(engine, sqlExecutionContext, null,
+                        "SELECT DISTINCT " + timestampColumnName + " FROM " + baseTableName + " ORDER BY " + timestampColumnName)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp(timestampColumnName)
+                        .returns(expected);
+            } catch (AssertionError e) {
+                // The builder's error holds both lists whole. The failure names the first timestamp that only one side
+                // holds, unless the two agree and the builder failed on another check.
+                final TreeSet<Long> baseTimestamps = new TreeSet<>();
+                readBaseTimestamps(baseTimestamps);
+                if (baseTimestamps.equals(timestamps)) {
+                    throw e;
+                }
                 final TreeSet<Long> baseOnly = new TreeSet<>(baseTimestamps);
                 baseOnly.removeAll(timestamps);
                 final TreeSet<Long> replayOnly = new TreeSet<>(timestamps);
                 replayOnly.removeAll(baseTimestamps);
-                Assert.fail("the replay of the transactions of " + baseTableName + " ends with other rows than the base [baseOnly="
+                throw new AssertionError("the replay of the transactions of " + baseTableName + " ends with other rows than the base [baseOnly="
                         + (baseOnly.isEmpty() ? "none" : baseOnly.size() + " from " + baseOnly.first())
                         + ", replayOnly=" + (replayOnly.isEmpty() ? "none" : replayOnly.size() + " from " + replayOnly.first()) + ']');
             }

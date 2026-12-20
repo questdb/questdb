@@ -32,7 +32,6 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.ObjList;
-import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -683,10 +682,33 @@ public class ShowCreateMatViewColumnListTest extends AbstractCairoTest {
             execute("CREATE VIEW reader AS (SELECT ts, sym, extra FROM parent)");
             drainWalAndMatViewQueues();
             drainWalAndViewQueues();
+            // the base table, then each view after the objects it reads
+            final String expectedDump = """
+                    ddl
+                    CREATE TABLE 'base' (\s
+                    	sym SYMBOL,
+                    	price DOUBLE,
+                    	amount DOUBLE,
+                    	ts TIMESTAMP
+                    ) timestamp(ts) PARTITION BY DAY;
+                    CREATE MATERIALIZED VIEW 'parent' (
+                    	ts TIMESTAMP,
+                    	sym SYMBOL NOCACHE,
+                    	price DOUBLE,
+                    	amount DOUBLE,
+                    	extra INT
+                    ) WITH BASE 'base' REFRESH IMMEDIATE AS (
+                    SELECT ts, sym, last(price) AS price, last(amount) AS amount FROM base SAMPLE BY 1h
+                    ) TIMESTAMP(ts) PARTITION BY DAY;
+                    CREATE MATERIALIZED VIEW 'child' WITH BASE 'parent' REFRESH IMMEDIATE AS (
+                    SELECT ts, sym, max(extra) AS max_extra FROM parent SAMPLE BY 1d
+                    ) PARTITION BY MONTH;
+                    CREATE VIEW 'reader' AS (\s
+                    SELECT ts, sym, extra FROM parent
+                    );
+                    """;
+            assertQuery("SHOW CREATE DATABASE").noLeakCheck().noRandomAccess().returns(expectedDump);
             final ObjList<String> dump = dumpDatabase();
-            Assert.assertEquals(4, dump.size());
-            final String parentDdl = listDdl("parent", VIEW_COLUMNS + ",\n\textra INT", VIEW_SQL);
-            Assert.assertTrue(dump.toString(), dump.contains(parentDdl));
             execute("DROP VIEW reader");
             execute("DROP MATERIALIZED VIEW child");
             execute("DROP MATERIALIZED VIEW parent");
@@ -697,11 +719,7 @@ public class ShowCreateMatViewColumnListTest extends AbstractCairoTest {
             }
             drainWalAndMatViewQueues();
             drainWalAndViewQueues();
-            final ObjList<String> redump = dumpDatabase();
-            Assert.assertEquals(dump.size(), redump.size());
-            for (int i = 0, n = dump.size(); i < n; i++) {
-                Assert.assertEquals(dump.getQuick(i), redump.getQuick(i));
-            }
+            assertQuery("SHOW CREATE DATABASE").noLeakCheck().noRandomAccess().returns(expectedDump);
             assertQuery("SELECT \"column\" FROM table_columns('reader')").noLeakCheck().noRandomAccess().returns("column\nts\nsym\nextra\n");
         });
     }
@@ -793,16 +811,8 @@ public class ShowCreateMatViewColumnListTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertDdl(RecordCursorFactory factory, String expected) throws SqlException {
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            final Record record = cursor.getRecord();
-            for (int pass = 0; pass < 2; pass++) {
-                Assert.assertTrue(cursor.hasNext());
-                TestUtils.assertEquals(expected, record.getVarcharA(0).toString());
-                Assert.assertFalse(cursor.hasNext());
-                cursor.toTop();
-            }
-        }
+    private void assertDdl(RecordCursorFactory factory, String expected) throws Exception {
+        assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("ddl\n" + expected + "\n");
     }
 
     private void assertShowCreateReplays(String viewName, String expectedDdl) throws Exception {
@@ -815,7 +825,12 @@ public class ShowCreateMatViewColumnListTest extends AbstractCairoTest {
         execute("REFRESH MATERIALIZED VIEW " + viewName + " FULL");
         drainWalAndMatViewQueues();
         assertQuery("SHOW CREATE MATERIALIZED VIEW " + viewName).noLeakCheck().noRandomAccess().returns("ddl\n" + expectedDdl + "\n");
-        final String before = snapshot(viewName, orderBy);
+        final String[] queries = snapshotQueries(viewName, orderBy);
+        final String[] before = new String[queries.length];
+        for (int i = 0; i < queries.length; i++) {
+            printSql(queries[i], sink);
+            before[i] = sink.toString();
+        }
 
         execute("DROP MATERIALIZED VIEW " + viewName);
         drainWalAndMatViewQueues();
@@ -823,7 +838,12 @@ public class ShowCreateMatViewColumnListTest extends AbstractCairoTest {
         drainWalAndMatViewQueues();
         execute("REFRESH MATERIALIZED VIEW " + viewName + " FULL");
         drainWalAndMatViewQueues();
-        TestUtils.assertEquals(expectedDdl, before, snapshot(viewName, orderBy));
+        final int rowsQuery = queries.length - 1;
+        for (int i = 0; i < rowsQuery; i++) {
+            assertQuery(queries[i]).noLeakCheck().noRandomAccess().returns(before[i]);
+        }
+        // the callers' views differ in designated timestamp, random access and size
+        assertQuery(queries[rowsQuery]).noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().returns(before[rowsQuery]);
         assertQuery("SHOW CREATE MATERIALIZED VIEW " + viewName).noLeakCheck().noRandomAccess().returns("ddl\n" + expectedDdl + "\n");
     }
 
@@ -868,10 +888,9 @@ public class ShowCreateMatViewColumnListTest extends AbstractCairoTest {
         return "CREATE MATERIALIZED VIEW '" + viewName + "' WITH BASE 'base' REFRESH IMMEDIATE AS (\n" + sql + "\n) PARTITION BY DAY;";
     }
 
-    // The columns, storage, definition, column mapping, status and rows of a view.
-    private static String snapshot(String viewName, String orderBy) throws SqlException {
-        final StringBuilder snapshot = new StringBuilder();
-        final String[] queries = {
+    // The queries that read a view's columns, storage, definition, column mapping and status, and last its rows.
+    private static String[] snapshotQueries(String viewName, String orderBy) {
+        return new String[]{
                 "SELECT \"column\", type, indexed, indexType, indexInclude, symbolCached, designated,"
                         + " CASE WHEN indexType = 'BITMAP' THEN indexBlockCapacity END bitmapCapacity"
                         + " FROM table_columns('" + viewName + "')",
@@ -882,11 +901,5 @@ public class ShowCreateMatViewColumnListTest extends AbstractCairoTest {
                         + " FROM materialized_views() WHERE view_name = '" + viewName + "'",
                 "SELECT * FROM " + viewName + " ORDER BY " + orderBy
         };
-        final StringSink result = new StringSink();
-        for (String query : queries) {
-            printSql(query, result);
-            snapshot.append(result);
-        }
-        return snapshot.toString();
     }
 }

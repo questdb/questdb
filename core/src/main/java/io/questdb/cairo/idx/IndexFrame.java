@@ -25,6 +25,10 @@
 package io.questdb.cairo.idx;
 
 public class IndexFrame {
+    // Sentinel for an unfiltered scan of the entire page frame (e.g. WHERE sym = NULL on a
+    // partition where the column is absent or wholly below columnTop). Long.MAX_VALUE keeps
+    // SampleByFirstLast's output-buffer and period-refill loops active until the frame ends.
+    public static final IndexFrame ALL_MATCH = new IndexFrame().of(0, Long.MAX_VALUE);
     public static final IndexFrame NULL_INSTANCE = new IndexFrame();
     private long address;
     private long size;

@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.std.str.StringSink;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -90,6 +91,8 @@ import java.util.TreeSet;
 public class AdaptiveMatViewBaseChangeCrashSweepTest extends AbstractAdaptiveCrashSweepTest {
     private static final String ALTER_SQL = "ALTER MATERIALIZED VIEW mv WITH BASE base2 AS (SELECT ts, count() cnt FROM base2 SAMPLE BY 1h)";
     private static final String BASE_AGG_SQL = "SELECT ts::LONG t, count() cnt FROM %s SAMPLE BY 1h ORDER BY 1";
+    // base1's buckets, as readRows() reads them: its rows at 01:00 and 02:00 on 2024-10-01, one in each hour
+    private static final List<String> BASE1_BUCKETS = List.of("1727744400000000|1", "1727748000000000|1");
     // the hour of the base2 row the commit phase writes after RESUME, and of every later base2 row
     private static final int BASE2_AFTER_RESUME_HOUR = 10;
     private static final int LINUX_COMMIT_DURABILITY_OPS = 45;
@@ -166,6 +169,21 @@ public class AdaptiveMatViewBaseChangeCrashSweepTest extends AbstractAdaptiveCra
         return rows;
     }
 
+    // Asserts the rows of the query, "t|cnt" each as readRows() reads them, through the assertQuery() battery; the
+    // failure names the crash point and the check.
+    private void assertRows(String message, String sql, boolean isSizeKnown, List<String> rows) throws Exception {
+        final StringSink expected = new StringSink();
+        expected.put("t\tcnt\n");
+        for (String row : rows) {
+            expected.put(row.replace('|', '\t')).put('\n');
+        }
+        try {
+            assertQuery(sql).noLeakCheck().expectSize(isSizeKnown).returns(expected);
+        } catch (AssertionError e) {
+            throw new AssertionError(message + ": " + e.getMessage(), e);
+        }
+    }
+
     private void assertSweepPart(int part, int partCount) throws Exception {
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
         setProperty(PropertyKey.CAIRO_ADAPTIVE_COMMIT_GROUP_WINDOW, "0");
@@ -234,14 +252,12 @@ public class AdaptiveMatViewBaseChangeCrashSweepTest extends AbstractAdaptiveCra
                         engine.getTableSequencerAPI().isSuspended(tt));
             }
 
-            final List<String> base1Buckets = readRows(String.format(BASE_AGG_SQL, "base1"));
-            Assert.assertEquals(at + "base1 is not part of the commit phase", 2, base1Buckets.size());
+            assertRows(at + "base1 is not part of the commit phase", String.format(BASE_AGG_SQL, "base1"), false, BASE1_BUCKETS);
             final List<String> base2Buckets = readRows(String.format(BASE_AGG_SQL, "base2"));
             // base2's rows written after RESUME, which only the resumed view refreshes
-            final List<String> base2BucketsAfterResume = readRows(
-                    "SELECT ts::LONG t, count() cnt FROM base2 WHERE ts >= '" + hourTimestamp(BASE2_AFTER_RESUME_HOUR)
-                            + "' SAMPLE BY 1h ORDER BY 1"
-            );
+            final String base2AfterResumeSql = "SELECT ts::LONG t, count() cnt FROM base2 WHERE ts >= '"
+                    + hourTimestamp(BASE2_AFTER_RESUME_HOUR) + "' SAMPLE BY 1h ORDER BY 1";
+            final List<String> base2BucketsAfterResume = readRows(base2AfterResumeSql);
 
             final MatViewDefinition definition = engine.getDependentViewGraph().getViewDefinition(mvTt);
             final MatViewState state = engine.getMatViewStateStore().getViewState(mvTt);
@@ -264,8 +280,7 @@ public class AdaptiveMatViewBaseChangeCrashSweepTest extends AbstractAdaptiveCra
                 } else {
                     Assert.assertEquals(at + "a valid view on the old base must carry the old base's id",
                             base1Tt.getTableId(), state.getBaseTableId());
-                    Assert.assertEquals(at + "a view untouched by the base change must hold base1's buckets",
-                            base1Buckets, readRows(MV_ROWS_SQL));
+                    assertRows(at + "a view untouched by the base change must hold base1's buckets", MV_ROWS_SQL, true, BASE1_BUCKETS);
                     stage = STAGE_NOTHING_DURABLE;
                 }
             } else {
@@ -273,9 +288,8 @@ public class AdaptiveMatViewBaseChangeCrashSweepTest extends AbstractAdaptiveCra
                         MatViewBacklog.LOST_BASE_TABLE_CHANGED, state.getInvalidationReasonForReport());
                 Assert.assertEquals(at + "the base change loses the backlog of a refreshed view",
                         MatViewBacklog.LOST_BASE_TABLE_CHANGED, state.getBacklogLostReason());
-                Assert.assertEquals(at + "an invalid view keeps its rows", base1Buckets, readRows(MV_ROWS_SQL));
-                Assert.assertTrue(at + "the base2 row written after RESUME cannot outlive RESUME",
-                        base2BucketsAfterResume.isEmpty());
+                assertRows(at + "an invalid view keeps its rows", MV_ROWS_SQL, true, BASE1_BUCKETS);
+                assertRows(at + "the base2 row written after RESUME cannot outlive RESUME", base2AfterResumeSql, false, List.of());
                 stage = isOnBase2 ? STAGE_DEFINITION_DURABLE : STAGE_INVALIDATION_DURABLE;
             }
 
@@ -290,8 +304,8 @@ public class AdaptiveMatViewBaseChangeCrashSweepTest extends AbstractAdaptiveCra
             Assert.assertEquals(at + "the post-boot refresh must not change the view's validity: " + state.getInvalidationReasonForReport(),
                     isInvalid, state.isInvalid());
             if (!isInvalid) {
-                Assert.assertEquals(at + "a valid view holds the buckets of its refreshes", expectedRows(base1Buckets,
-                        stage >= STAGE_RESUME_DURABLE ? base2BucketsAfterResume : List.of()), readRows(MV_ROWS_SQL));
+                assertRows(at + "a valid view holds the buckets of its refreshes", MV_ROWS_SQL, true,
+                        expectedRows(BASE1_BUCKETS, stage >= STAGE_RESUME_DURABLE ? base2BucketsAfterResume : List.of()));
             }
 
             // Reconcile: finish the base change and the RESUME where the crash lost them.
@@ -309,18 +323,17 @@ public class AdaptiveMatViewBaseChangeCrashSweepTest extends AbstractAdaptiveCra
             Assert.assertFalse(at + "the reconciled view must be valid: " + reconciledState.getInvalidationReasonForReport(),
                     reconciledState.isInvalid());
             Assert.assertEquals(at + "the reconciled view must carry base2's id", base2Tt.getTableId(), reconciledState.getBaseTableId());
-            Assert.assertEquals(at + "the reconciled view keeps its rows and refreshes base2 after RESUME",
-                    expectedRows(base1Buckets, base2BucketsAfterResume), readRows(MV_ROWS_SQL));
+            assertRows(at + "the reconciled view keeps its rows and refreshes base2 after RESUME", MV_ROWS_SQL, true,
+                    expectedRows(BASE1_BUCKETS, base2BucketsAfterResume));
 
             execute("REFRESH MATERIALIZED VIEW mv FULL");
             drainWalAndMatViewQueues();
-            Assert.assertEquals(at + "FULL must rebuild the view from base2", base2Buckets, readRows(MV_ROWS_SQL));
+            assertRows(at + "FULL must rebuild the view from base2", MV_ROWS_SQL, true, base2Buckets);
 
             execute(insertSql("base2", BASE2_AFTER_RESUME_HOUR + 2));
             drainWalAndMatViewQueues();
             Assert.assertFalse(at + "the view must stay valid after a follow-up base2 row", reconciledState.isInvalid());
-            Assert.assertEquals(at + "a follow-up base2 row must reach the view",
-                    readRows(String.format(BASE_AGG_SQL, "base2")), readRows(MV_ROWS_SQL));
+            assertRows(at + "a follow-up base2 row must reach the view", MV_ROWS_SQL, true, readRows(String.format(BASE_AGG_SQL, "base2")));
             return stage;
         }
 
@@ -345,7 +358,7 @@ public class AdaptiveMatViewBaseChangeCrashSweepTest extends AbstractAdaptiveCra
             final MatViewState state = engine.getMatViewStateStore().getViewState(mvTt);
             Assert.assertFalse("the view must be valid before the commit phase", state.isInvalid());
             Assert.assertEquals(base1Tt.getTableId(), state.getBaseTableId());
-            Assert.assertEquals(readRows(String.format(BASE_AGG_SQL, "base1")), readRows(MV_ROWS_SQL));
+            assertRows("the view holds base1's buckets after setup", MV_ROWS_SQL, true, BASE1_BUCKETS);
             setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_INTERVAL, -1);
             return new TableToken[]{base1Tt, base2Tt, mvTt};
         }

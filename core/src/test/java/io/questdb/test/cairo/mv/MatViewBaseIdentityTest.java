@@ -48,6 +48,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -57,6 +58,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -182,22 +184,17 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBaseIdSurvivesRefreshCommitsAndRestart() throws Exception {
+        // The apply of a refresh commit keeps the id in _mv.s, and a restart reads it back.
+        assertMemoryLeak(this::refreshViewAndRestart);
+    }
+
+    @Test
     public void testBaseIdSurvivesRefreshCommitsRestartAndCheckpoint() throws Exception {
-        // The apply of a refresh commit keeps the id in _mv.s, and the checkpoint's copy of the state keeps it too.
+        // The checkpoint's copy of the state keeps the id that the refresh commits and the restart kept.
+        Assume.assumeFalse("checkpoint is not supported on Windows", Os.isWindows());
         assertMemoryLeak(() -> {
-            createBase();
-            insertBaseRow("a", 1.0, "2024-01-01T00:10:00.000000Z");
-            createView("IMMEDIATE");
-            drainWalAndMatViewQueues();
-            for (int i = 0; i < 3; i++) {
-                insertBaseRow("a", 2.0 + i, "2024-01-01T0" + (i + 1) + ":10:00.000000Z");
-                drainWalAndMatViewQueues();
-            }
-            final int baseTableId = baseTableId();
-            Assert.assertEquals(baseTableId, viewState().getBaseTableId());
-            assertPersistedBaseTableId(baseTableId);
-            restart();
-            Assert.assertEquals(baseTableId, viewState().getBaseTableId());
+            final int baseTableId = refreshViewAndRestart();
 
             execute("CHECKPOINT CREATE");
             try {
@@ -399,7 +396,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             partsDir.put(viewToken().getDirName()).put(Files.SEPARATOR).put(WalUtils.SEQ_DIR).put(Files.SEPARATOR)
                     .put(WalUtils.TXNLOG_PARTS_DIR).put(Files.SEPARATOR);
-            final String unreadLog = "could not read materialized view WAL transaction, it counts as no pending definition \\[view=price_1h~";
+            final String unreadLog = "could not read materialized view WAL transaction, it counts as no pending definition, and at boot as a pending REFRESH LIMIT \\[view=price_1h~";
 
             // the newest unapplied record is a definition event whose part cannot be opened
             execute("ALTER MATERIALIZED VIEW price_1h AS (" + X_SQL + ")");
@@ -543,9 +540,10 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
 
     @Test
     public void testBootLoadRecordsNothingOnUnexpectedReadFailure() throws Exception {
-        // A failure other than a read error while the boot load walks the view's WAL, here at the second open of an
-        // event, which the state scan opened first: the load closes what it opened, logs the newest record it could not
-        // read and the failure, and records no pending definition, not even the one below; the view loads as before.
+        // A failure other than a read error while the boot load walks the view's WAL, here at the first open of an
+        // event, which the state scan opens again after the walk: the load closes what it opened, logs the newest record
+        // it could not read and the failure, and records no pending definition, not even the one below; the view loads
+        // as before.
         final AtomicBoolean isArmed = new AtomicBoolean();
         final AtomicInteger stateEventOpens = new AtomicInteger();
         final StringSink stateEventFile = new StringSink();
@@ -553,7 +551,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             @Override
             public long openRO(LPSZ name) {
                 if (isArmed.get() && stateEventFile.length() > 0 && Utf8s.endsWithAscii(name, stateEventFile)
-                        && stateEventOpens.incrementAndGet() == 2) {
+                        && stateEventOpens.incrementAndGet() == 1) {
                     throw new UnsupportedOperationException("test failure");
                 }
                 return super.openRO(name);
@@ -597,7 +595,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
                 bootLoadArmed(isArmed);
                 logCapture.drain();
                 Assert.assertEquals(1, logCapture.countLoggedRE(
-                        "could not read materialized view WAL transaction, it counts as no pending definition \\[view=price_1h~\\d+, seqTxn=" + unreadableSeqTxn + "\\]"
+                        "could not read materialized view WAL transaction, it counts as no pending definition, and at boot as a pending REFRESH LIMIT \\[view=price_1h~\\d+, seqTxn=" + unreadableSeqTxn + "\\]"
                 ));
                 Assert.assertEquals(1, logCapture.countLoggedRE(
                         "could not read pending definition of materialized view, recording none \\[view=price_1h~\\d+, ex=.*test failure"
@@ -619,8 +617,11 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
     @Test
     public void testBootLoadReadsUnappliedEventsDownToNewestDefinition() throws Exception {
         // Above 10,000 applied refresh commits, the boot load reads the events of the unapplied transactions newest first,
-        // down to the newest definition event, and no applied transaction's event. The state scan reads the newest
-        // unapplied view state event, as a reload of the view states shows, and the rest are the boot load's.
+        // down to the newest definition event, and no applied transaction's event. A promote reload scans all five
+        // unapplied transactions in loadMatViewUnappliedWal (walking past MAT_VIEW_DEFINITION so unapplied REFRESH LIMIT
+        // changes and backfills stay visible, while opening zero applied transactions) and opens the newest unapplied
+        // view state event once in WalUtils.readMatViewState (6 opens total); bootLoad() stops at the newest definition
+        // event (1 + expectedEventOpens[round]).
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         final AtomicBoolean isCounting = new AtomicBoolean();
         final AtomicInteger eventOpens = new AtomicInteger();
@@ -651,7 +652,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
 
                 eventOpens.set(0);
                 restartCountingViewEventOpens(isCounting);
-                Assert.assertEquals(1, eventOpens.get());
+                Assert.assertEquals(6, eventOpens.get());
                 Assert.assertEquals(-1, viewState().getPendingDefinitionSeqTxn());
 
                 eventOpens.set(0);
@@ -1382,8 +1383,9 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
     @Test
     public void testLoadOpensUnappliedTxnsDownToStateEvent() throws Exception {
         // Above 10,000 applied refresh commits, an unapplied view state event and three unapplied commits without view
-        // state above it: the load opens the three commits' events and the state event's, takes the state and the id
-        // from the state event, and opens no applied transaction's event.
+        // state above it: a promote reload opens the four unapplied transactions once in loadMatViewUnappliedWal and
+        // again in WalUtils.readMatViewState (8 opens total), takes the state and id from the state event, and opens no
+        // applied transaction's event.
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         final AtomicBoolean isCounting = new AtomicBoolean();
         final AtomicInteger eventOpens = new AtomicInteger();
@@ -1397,7 +1399,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             Assert.assertEquals(10_006, viewSeqTxn());
 
             restartCountingViewEventOpens(isCounting);
-            Assert.assertEquals(4, eventOpens.get());
+            Assert.assertEquals(8, eventOpens.get());
             Assert.assertTrue(viewState().isInvalid());
             Assert.assertEquals("test reason", viewState().getInvalidationReasonForReport());
             Assert.assertEquals(1, viewState().getLastRefreshBaseTxn());
@@ -1408,8 +1410,10 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
 
     @Test
     public void testLoadStopsAtNewestAppliedTxnBelowUnappliedTxnsWithoutState() throws Exception {
-        // Above 10,000 applied refresh commits, three unapplied commits without view state: the load opens their three
-        // events and the newest applied refresh commit's, which gives the state, and no other applied transaction's.
+        // Above 10,000 applied refresh commits, three unapplied commits without view state: a promote reload opens the
+        // three unapplied transactions once in loadMatViewUnappliedWal and opens those three plus the newest applied
+        // refresh commit in WalUtils.readMatViewState (7 opens total), taking the state from the newest applied commit
+        // and opening no other applied transaction's event.
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         final AtomicBoolean isCounting = new AtomicBoolean();
         final AtomicInteger eventOpens = new AtomicInteger();
@@ -1419,7 +1423,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             Assert.assertEquals(10_005, viewSeqTxn());
 
             restartCountingViewEventOpens(isCounting);
-            Assert.assertEquals(4, eventOpens.get());
+            Assert.assertEquals(7, eventOpens.get());
             Assert.assertFalse(viewState().isInvalid());
             Assert.assertEquals(1, viewState().getLastRefreshBaseTxn());
             Assert.assertEquals(9_999, viewState().getLastRefreshFinishTimestampUs());
@@ -2380,6 +2384,25 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             reader.of(path.$());
             Assert.assertEquals(expected, new MatViewStateReader().of(reader, viewToken()).getLastRefreshBaseTxn());
         }
+    }
+
+    // An IMMEDIATE view refreshed from four base rows, one refresh commit per row, and then a restart. Asserts that the
+    // view state keeps the base table id before and after the restart, and returns the id.
+    private int refreshViewAndRestart() throws SqlException {
+        createBase();
+        insertBaseRow("a", 1.0, "2024-01-01T00:10:00.000000Z");
+        createView("IMMEDIATE");
+        drainWalAndMatViewQueues();
+        for (int i = 0; i < 3; i++) {
+            insertBaseRow("a", 2.0 + i, "2024-01-01T0" + (i + 1) + ":10:00.000000Z");
+            drainWalAndMatViewQueues();
+        }
+        final int baseTableId = baseTableId();
+        Assert.assertEquals(baseTableId, viewState().getBaseTableId());
+        assertPersistedBaseTableId(baseTableId);
+        restart();
+        Assert.assertEquals(baseTableId, viewState().getBaseTableId());
+        return baseTableId;
     }
 
     private void restart() {

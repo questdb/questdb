@@ -227,6 +227,16 @@ public class ForwardingMatViewStateStore implements MatViewStateStore {
     }
 
     @Override
+    public void syncViewDefinition(
+            @NotNull TableToken matViewToken,
+            @NotNull MatViewState state,
+            @NotNull MatViewDefinition expected,
+            @NotNull MatViewDefinition updated
+    ) {
+        delegate.syncViewDefinition(matViewToken, state, expected, updated);
+    }
+
+    @Override
     public boolean tryDequeueRefreshTask(MatViewRefreshTask task) {
         return delegate.tryDequeueRefreshTask(task);
     }

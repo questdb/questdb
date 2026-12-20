@@ -66,12 +66,26 @@ public class WalEventReaderSegmentWalkTest extends AbstractCairoTest {
     private final AtomicInteger eventOpens = new AtomicInteger();
     private final FilesFacade ff = new TestFilesFacadeImpl() {
         @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            // Off Linux, Files.POSIX_MADV_RANDOM is -1, so the reader maps the event index through the mapping cache.
+            // A map past the file's end succeeds there on macOS, and the reader's read past the end crashes on SIGBUS.
+            if (isFailedIndexMap(len, memoryTag)) {
+                return FilesFacade.MAP_FAILED;
+            }
+            return super.mmap(fd, len, offset, flags, memoryTag);
+        }
+
+        @Override
         public long mmapNoCache(long fd, long len, long offset, int flags, int memoryTag) {
-            // the reader maps the event index with an madvise option, which bypasses the mapping cache
-            if (len == failedIndexMapSize.get() && memoryTag == MemoryTag.MMAP_TABLE_WAL_READER) {
+            // On Linux, the reader maps the event index with an madvise option, which bypasses the mapping cache.
+            if (isFailedIndexMap(len, memoryTag)) {
                 return FilesFacade.MAP_FAILED;
             }
             return super.mmapNoCache(fd, len, offset, flags, memoryTag);
+        }
+
+        private boolean isFailedIndexMap(long len, int memoryTag) {
+            return len == failedIndexMapSize.get() && memoryTag == MemoryTag.MMAP_TABLE_WAL_READER;
         }
 
         @Override

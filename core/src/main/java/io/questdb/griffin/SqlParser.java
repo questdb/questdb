@@ -76,6 +76,7 @@ import io.questdb.griffin.model.ViewAuditModel;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.model.WindowJoinContext;
 import io.questdb.griffin.model.WithClauseModel;
+import io.questdb.std.BoolList;
 import io.questdb.std.BufferWindowCharSequence;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.Chars;
@@ -266,6 +267,18 @@ public class SqlParser {
     private final ObjList<IQueryModel> viewAuditWithModels = new ObjList<>();
     private final IntList viewAuditWithReads = new IntList();
     private final ObjectPool<GenericLexer> viewLexers;
+    // Per view the parser is expanding, outermost first: the declarations in effect where the statement, or the body
+    // of a view that reads it, reads the view. Their values reach the body of the view: one replaces the value of a
+    // variable the view declares OVERRIDABLE, and one the body reads under a name the view does not declare is the
+    // value it reads, see QueryModel.copyDeclsFrom().
+    private final ObjList<LowerCaseCharSequenceObjHashMap<ExpressionNode>> viewReadDecls = new ObjList<>();
+    // At the same index as viewReadDecls: whether a value has reached a variable of the view, or of a view it reads,
+    // from those declarations or from the declarations in effect where a view it reads is read, see flagViewReads()
+    // and SqlExecutionContext.TableFunctionView.isReadOverridden().
+    private final BoolList viewReadOverrides = new BoolList();
+    // The declarations whose values set a variable of a view they read, which flag the reads of the views around the
+    // declaration only when a read takes the value, see parseDeclare() and flagDeclaredValueRead().
+    private final ObjList<ExpressionNode> viewReadOverridingDecls = new ObjList<>();
     private final SqlParserCallback viewSqlParserCallback = new SqlParserCallback() {
     };
     // The views whose bodies the parser is expanding at the current parse position, outermost
@@ -303,6 +316,10 @@ public class SqlParser {
     // What the statement's copies of declared values cost, as countDeclaredValueNodes() counts
     // it, see MAX_DECLARED_VARIABLE_NODES.
     private int declaredVariableNodeCount;
+    // The first view frame expanded inside the CTE definition or the declared value being parsed, or zero outside one.
+    // The parse flags the reads of the views around the definition or the value only when a read takes it, see
+    // flagViewReads().
+    private int deferredViewReadFrameLo;
     private int digit;
     // Track tables currently being wrapped by the row-expiry filter, so the synthetic inner
     // "SELECT * FROM t WHERE ..." resolves "t" as a plain table instead of recursing forever.
@@ -327,6 +344,11 @@ public class SqlParser {
     // Designated timestamp column of the table whose EXPIRE ROWS predicate was last looked up (set by
     // lookupExpiryPredicate), so the keep-filter rewrite can null-safely flip only timestamp comparisons.
     private CharSequence expiryTimestampColumnName;
+    // Whether the CTE definition or the declared value being parsed sets a variable of a view it reads, which flags
+    // the reads of the views around it once a read takes it, see deferredViewReadFrameLo.
+    private boolean isDeferredViewReadOverridden;
+    // Whether parse() is parsing the SELECT that CREATE LIVE VIEW stores, see checkLiveViewSelectBindVariable().
+    private boolean isLiveViewSelectParse;
     private boolean isParsingExpiryPredicate;
     // For each table (by id) whose EXPIRE ROWS policy this parse read straight from the table metadata while a
     // SET/DROP EXPIRE was still in flight: the metadata version that read saw. The optimiser compares it
@@ -348,6 +370,9 @@ public class SqlParser {
     private boolean subQueryMode = false;
     // Number of view bodies compileViewQuery() is expanding at the current parse position.
     private int viewExpansionDepth;
+    // The first index of viewReadDecls a value the parser reads can reach. parseDeclaredQuery() parses a copy of a
+    // sub-query the statement declared as text of the statement, which reaches none of the views it sits in.
+    private int viewReadFrameLo;
     // Where the statement's text reads the outermost view compileViewQuery() is expanding.
     private int viewReferencePosition;
     // The body parseViewSql() last parsed, for a caller that inspects it before the statement runs.
@@ -1659,8 +1684,14 @@ public class SqlParser {
         expiringTablesBeingExpanded.clear();
         auditedViewDepth = 0;
         viewExpansionDepth = 0;
+        viewReadDecls.clear();
+        viewReadFrameLo = 0;
+        viewReadOverrides.clear();
+        viewReadOverridingDecls.clear();
         viewReferencePosition = 0;
         viewTextLength = 0;
+        deferredViewReadFrameLo = 0;
+        isDeferredViewReadOverridden = false;
     }
 
     /**
@@ -1757,6 +1788,9 @@ public class SqlParser {
 
         // Track that we're compiling this view
         viewsBeingCompiled.add(viewName);
+        // The values of the declarations in effect where the view is read reach its body, see compileViewQuery() below.
+        viewReadDecls.add(model.getDecls());
+        viewReadOverrides.add(false);
         if (viewExpansionDepth++ == 0) {
             viewReferencePosition = viewPosition;
         }
@@ -1774,6 +1808,8 @@ public class SqlParser {
             // the body's parse moved the digit from 1 to where it is now
             digit = readDigit + digit - 1;
             viewExpansionDepth--;
+            viewReadDecls.popLast();
+            viewReadOverrides.setPos(viewReadOverrides.size() - 1);
             viewsBeingCompiled.popLast();
         }
     }
@@ -1790,10 +1826,23 @@ public class SqlParser {
         } finally {
             idleViewLexers.add(viewLexer);
         }
+        // The views the body reads were expanded with it, and the body has read the values it takes from the
+        // declarations in effect where each view the parser is expanding is read, see flagDeclaredValueRead(). Every
+        // branch of a set operation takes the value of a variable its own DECLARE block marks OVERRIDABLE, see
+        // parseDml(), so the variables of every branch count, not only those of the first.
+        for (IQueryModel branch = viewModel; branch != null; branch = branch.getUnionModel()) {
+            flagOverridableVariablesSet(branch.getOverridableDecls());
+        }
+        // The scans of a view the body reads in its FROM clause read through the outermost such view, see
+        // setViewNameExpr(), whose flag counts the values that reach any of them, see flagViewReads(). So do those of a
+        // view a sub-query of an expression of the body reads, other than the sub-query of a PIVOT IN list, see
+        // SqlOptimiser.optimiseExpressionModels(). A view a sub-query of an expression of the statement, or of such a
+        // PIVOT IN list, reads keeps its own name and flag, which count the values that reach it or a view it reads.
+        final boolean isReadOverridden = viewReadOverrides.getLast();
         final ExpressionNode viewExpr = literal(viewDefinition.getViewToken().getTableName(), viewPosition);
         // the definition the model is expanded from, whose dependencies the view's authority covers,
         // see TableUtils.getTableFunctionView()
-        viewExpr.tableFunctionView = new SqlExecutionContext.TableFunctionView(viewDefinition);
+        viewExpr.tableFunctionView = new SqlExecutionContext.TableFunctionView(viewDefinition, isReadOverridden);
         viewModel.setOriginatingViewNameExpr(viewExpr);
         viewModel.setViewNameExpr(viewExpr);
         return viewModel;
@@ -2957,6 +3006,70 @@ public class SqlParser {
         }
     }
 
+    // Flags the reads of the views the parser is expanding, see flagViewReads(), when the declarations in effect where
+    // one of them is read give a value to one of the variables, which the innermost of them declares OVERRIDABLE. A
+    // view declares few variables, while the declarations in effect where it is read hold those of the statement and of
+    // every view around the read, so this looks each variable up in the declarations, rather than each declaration up
+    // in the variables.
+    private void flagOverridableVariablesSet(LowerCaseCharSequenceHashSet variableNames) {
+        if (variableNames.size() == 0) {
+            return;
+        }
+        for (int i = 0, n = variableNames.getKeyCount(); i < n; i++) {
+            final CharSequence variableName = variableNames.getKey(i);
+            if (variableName != null && isDeclaredWhereViewIsRead(variableName)) {
+                flagViewReads();
+                return;
+            }
+        }
+    }
+
+    // Flags the reads of the views the parser is expanding, see flagViewReads(), when a read takes, under the name, the
+    // value decl: a value whose parse set a variable of a view the value reads, see parseDeclare(), or one that the
+    // declarations in effect where one of the views is read hold, which the body of the innermost of them reads under
+    // a variable the view declares OVERRIDABLE, or under a name the view does not declare, which its body takes from
+    // where it is read unchecked, see QueryModel.copyDeclsFrom(). The read takes the value in an expression, see
+    // RewriteDeclaredVariablesInExpressionVisitor, or in place of a table, such as one named like the variable, see
+    // parseFromClause() and parseSelectFrom().
+    private void flagDeclaredValueRead(CharSequence name, @Nullable ExpressionNode decl) {
+        if (decl == null) {
+            return;
+        }
+        if (viewReadOverridingDecls.contains(decl)) {
+            flagViewReads();
+            return;
+        }
+        for (int i = viewReadFrameLo, n = viewReadDecls.size(); i < n; i++) {
+            if (viewReadDecls.getQuick(i).get(name) == decl) {
+                flagViewReads();
+                return;
+            }
+        }
+    }
+
+    // Flags the read of every view the parser is expanding, from viewReadFrameLo on, as one that sets a variable of
+    // the view or of a view it reads: a value has reached the body of the innermost of them, which each of them reads.
+    // An outer view counts it also when the body of a view it reads, rather than the statement, supplies the value.
+    // The scans of the views its FROM clause reads, and those of the sub-queries of its expressions other than PIVOT IN
+    // lists, read through the outer view, see setViewNameExpr() and SqlOptimiser.optimiseExpressionModels(), and a scan
+    // outside the innermost view counts the value too: the value can change which columns of another source the outer
+    // view returns, as a set operation matches its branches by position, so the columns the innermost view returns
+    // decide which columns of the other branches fill the outputs of the outer view. The dependencies of the outer view
+    // may also predate the variable: when a view it reads declares the variable OVERRIDABLE only after they were
+    // recorded, they lend, marked, columns that a read setting the variable has to read with the permission of the
+    // reader, see ViewDefinition.OTHER_READ_COLUMN_PREFIX.
+    private void flagViewReads() {
+        if (viewReadFrameLo < deferredViewReadFrameLo) {
+            isDeferredViewReadOverridden = true;
+        }
+        // Views expanded inside a CTE definition or a declared value need their flags now; the enclosing views need
+        // them only if a read takes the definition or the value. Keep looking up declarations in all reachable frames
+        // while deferring those flags.
+        for (int i = Math.max(viewReadFrameLo, deferredViewReadFrameLo), n = viewReadOverrides.size(); i < n; i++) {
+            viewReadOverrides.setQuick(i, true);
+        }
+    }
+
     private void generateColumnAlias(GenericLexer lexer, QueryColumn qc, boolean hasFrom) throws SqlException {
         CharSequence token = qc.getAst().token;
         if (qc.getAst().isWildcard() && !hasFrom) {
@@ -3038,6 +3151,16 @@ public class SqlParser {
                 return true;
             }
             throw SqlException.$(lexer.lastTokenPosition(), "'row' expected");
+        }
+        return false;
+    }
+
+    // whether the declarations where one of the views the parser is expanding is read give the variable a value
+    private boolean isDeclaredWhereViewIsRead(CharSequence variableName) {
+        for (int i = viewReadFrameLo, n = viewReadDecls.size(); i < n; i++) {
+            if (viewReadDecls.getQuick(i).contains(variableName)) {
+                return true;
+            }
         }
         return false;
     }
@@ -3448,6 +3571,11 @@ public class SqlParser {
         } finally {
             this.subQueryMode = false;
         }
+        // A sub-query parsed while the parser expands a view is text of that view, and a sub-query of an expression
+        // there reads its tables through the view, see IQueryModel.isWrittenInView(). parseDeclaredQuery() parses a
+        // copy of a declared sub-query with the views expanded since the declaration parked, so the copy of one the
+        // statement declared is text of the statement, wherever a view reads it.
+        model.setWrittenInView(viewsBeingCompiled.size() > 0);
         if (declaredValueDepth > 0) {
             // for addDeclaredQueries(), should a declared value hold this sub-query
             declaredValueQueryModels.add(model);
@@ -3989,12 +4117,18 @@ public class SqlParser {
         // The top-level projection is the only one to check: it alone fixes the view's schema,
         // and a subquery in FROM - the one shape that could hide another projection - is
         // already rejected below ("live view requires a single base table in FROM clause").
+        //
+        // The same walk records where each projection item sits in the CREATE statement, one
+        // per output column: CairoEngine.createLiveView compiles the SELECT text on its own, so
+        // its positions are relative to the SELECT, and it reports an output column of a type
+        // no table can store at the position recorded here.
         final ObjList<QueryColumn> projection = queryModel.getColumns();
         for (int i = 0, n = projection.size(); i < n; i++) {
             final ExpressionNode ast = projection.getQuick(i).getAst();
             if (ast.isWildcard()) {
                 throw SqlException.$(ast.position, "wildcard column select is not allowed in live view queries");
             }
+            builder.addSelectColumnPosition(ast.position);
         }
         // Trim whitespace between the query and any wrapping parentheses so the
         // captured SELECT text round-trips cleanly. SHOW CREATE LIVE VIEW re-emits
@@ -4010,7 +4144,7 @@ public class SqlParser {
         while (selectTextEnd > selectTextStart && isLexerWhitespace(content.charAt(selectTextEnd - 1))) {
             selectTextEnd--;
         }
-        builder.setSelectSql(Chars.toString(content, selectTextStart, selectTextEnd));
+        builder.setSelectSql(Chars.toString(content, selectTextStart, selectTextEnd), selectTextStart);
         builder.setSelectModel(queryModel);
 
         // extract base table name from query model
@@ -4088,12 +4222,14 @@ public class SqlParser {
             String windowName = Chars.toString(keyCs);
             byte anchorKind = w.getAnchorKind();
             String anchorExpressionSql = null;
+            int anchorExpressionPosition = w.getAnchorPosition();
             if (anchorKind == WindowExpression.ANCHOR_KIND_EXPRESSION) {
                 ExpressionNode expr = w.getAnchorExpression();
                 if (expr != null) {
                     StringSink anchorSink = Misc.getThreadLocalSink();
                     expr.toSink(anchorSink);
                     anchorExpressionSql = anchorSink.toString();
+                    anchorExpressionPosition = expr.position;
                 }
             } else if (anchorKind == WindowExpression.ANCHOR_KIND_DAILY) {
                 // Desugar ANCHOR DAILY 'HH:MM' [tz] into the equivalent
@@ -4116,6 +4252,7 @@ public class SqlParser {
                     windowName,
                     anchorKind,
                     anchorExpressionSql,
+                    anchorExpressionPosition,
                     w.getAnchorDailyTimeUs(),
                     w.getAnchorDailyTimeZone() == null ? null : Chars.toString(w.getAnchorDailyTimeZone()),
                     w.getAnchorPosition(),
@@ -4136,6 +4273,13 @@ public class SqlParser {
      *     <li>Tz-aware: {@code timestamp_floor_utc('1d', <ts>, '1970-01-01THH:MM:00.000000Z'::timestamp, '+00:00', '<tz>')}
      *     using the UTC-encoded variant so DST fall-back keeps bucket distinctness.</li>
      * </ul>
+     * <p>
+     * A day-or-larger period whose anchor time lands in the hour a DST fall-back repeats
+     * (e.g. {@code ANCHOR DAILY '02:30' 'Europe/Berlin'}) makes the floor non-monotone: an
+     * anchor value can recur after a later one. A live view segment is one maximal run of
+     * adjacent rows sharing an anchor value, so the second run opens its own accumulator
+     * ({@code LiveViewWindow.processRow} resets on inequality). SAMPLE BY over the same floor
+     * differs by design: its hash aggregation rejoins both runs into one bucket.
      */
     private static String desugarDailyAnchor(WindowExpression w) throws SqlException {
         ObjList<ExpressionNode> orderBy = w.getOrderBy();
@@ -6227,6 +6371,13 @@ public class SqlParser {
 
             final ExpressionNode expr;
             final int valueQueriesLo = declaredValueQueryModels.size();
+            // The value sets the variables of the views it reads for itself. It sets them for the views around the
+            // declaration only when a read takes the value, as a CTE definition does, see flagDeclaredValueRead().
+            final int enclosingDeferredViewReadFrameLo = deferredViewReadFrameLo;
+            final boolean isEnclosingDeferredViewReadOverridden = isDeferredViewReadOverridden;
+            final boolean isValueViewReadOverridden;
+            deferredViewReadFrameLo = viewReadOverrides.size();
+            isDeferredViewReadOverridden = false;
             declaredValueDepth++;
             try {
                 if (isValueListRhs) {
@@ -6273,8 +6424,11 @@ public class SqlParser {
                         throw errUnexpected(lexer, tok, "unexpected bind expression");
                     }
                 }
+                isValueViewReadOverridden = isDeferredViewReadOverridden;
             } finally {
                 declaredValueDepth--;
+                deferredViewReadFrameLo = enclosingDeferredViewReadFrameLo;
+                isDeferredViewReadOverridden = isEnclosingDeferredViewReadOverridden;
             }
 
             addDeclaredQueries(expr.rhs, lexer.getContent(), valueQueriesLo);
@@ -6283,6 +6437,9 @@ public class SqlParser {
             declaredValueQueryModels.setPos(valueQueriesLo);
             declaredValueQueryDigits.setPos(valueQueriesLo);
             model.getDecls().put(tok, expr);
+            if (isValueViewReadOverridden) {
+                viewReadOverridingDecls.add(expr);
+            }
             if (isAudited) {
                 model.getAuditedDecls().add(tok);
             }
@@ -6386,9 +6543,20 @@ public class SqlParser {
         // digit the read found comes back however the parse ends.
         final int readDigit = digit;
         digit = declaredQueryDigits.getQuick(index);
+        // A sub-query the statement declared reads views as the statement does, wherever a view reads
+        // the copy: the copy is text of the statement, so the values it reads reach none of the views it
+        // sits in, and a view it reads takes the copy's declarations where it reads the view, see
+        // viewReadDecls. The views the read sits in come back however the parse ends. A sub-query a view
+        // declared is text of that view, whose values reach the view.
+        final boolean isStatementQuery = viewDepth == 0;
+        final int readViewReadFrameLo = viewReadFrameLo;
+        if (isStatementQuery) {
+            viewReadFrameLo = viewReadDecls.size();
+        }
         try {
             return parseAsSubQuery(queryLexer, declaredQueryWithClauses.getQuick(index), false, sqlParserCallback, declaredQueryModels.getQuick(index).getDecls(), false);
         } finally {
+            viewReadFrameLo = readViewReadFrameLo;
             digit = readDigit;
             idleViewLexers.add(queryLexer);
             subQueryMode = isSubQueryMode;
@@ -6914,6 +7082,10 @@ public class SqlParser {
                 tok = setModelAliasAndTimestamp(lexer, model);
                 // expect "(" in case of sub-query
             } else if (Chars.equals(tok, '(') || declaredQuery != null) {
+                if (declaredQuery != null) {
+                    // the sub-query the statement declared takes the place of a table a view reads
+                    flagDeclaredValueRead(tok, model.getDecls().get(tok));
+                }
                 IQueryModel proposedNested = declaredQuery != null
                         ? takeDeclaredQuery(declaredQuery, sqlParserCallback)
                         : parseAsSubQueryAndExpectClosingBrace(lexer, masterModel.getWithClauses(), false, sqlParserCallback, model.getDecls());
@@ -8834,6 +9006,7 @@ public class SqlParser {
 
                 QueryColumn col;
                 final int colPosition = lexer.lastTokenPosition();
+                final int exprEndLimit = tok != null ? colPosition : lexer.getPosition();
 
                 // ExpressionParser now handles window functions (func(...) OVER (...)) as part of
                 // expression parsing. When windowContext is set, the OVER clause has already been
@@ -8890,10 +9063,10 @@ public class SqlParser {
                     col.setAlias(alias, aliasPosition);
                 }
                 if (isRecordingColumnExprEnds) {
-                    // The expression ends before the token that follows it. The select lists of a materialized
-                    // view's SQL, the only ones recorded, are followed by FROM or by the ')' of a sub-query.
+                    // The expression ends before the token that follows it, or at the end of input
+                    // when no token follows (e.g., an unparenthesized set-operation branch without FROM).
                     col.setExprStartPosition(exprLo);
-                    col.setExprEndPosition(findTokensEnd(lexer.getContent(), exprLo, colPosition));
+                    col.setExprEndPosition(findTokensEnd(lexer.getContent(), exprLo, exprEndLimit));
                 }
 
                 accumulatedColumns.add(col);
@@ -8983,7 +9156,9 @@ public class SqlParser {
         if (model.getDecls().contains(expr.token)) {
             if (expr.type == ExpressionNode.LITERAL) {
                 // replace it if so
-                expr = model.getDecls().get(expr.token).rhs;
+                final ExpressionNode decl = model.getDecls().get(expr.token);
+                flagDeclaredValueRead(expr.token, decl);
+                expr = decl.rhs;
             } else {
                 throw SqlException.$(lexer.lastTokenPosition(), "expected literal table name or subquery");
             }
@@ -9568,6 +9743,9 @@ public class SqlParser {
     ) throws SqlException {
         IQueryModel m = wcm.popModel();
         if (m != null) {
+            if (wcm.isViewReadOverridden()) {
+                flagViewReads();
+            }
             // The definition parsed before whatever this reference sits in began, so its reads
             // are counted here, as the reads of the copy a later reference parses are.
             final int index = viewAuditWithModels.indexOf(m);
@@ -9628,7 +9806,19 @@ public class SqlParser {
             WithClauseModel wcm = withClauseModelPool.next();
             final int definitionDigit = digit;
             final int firstViewAuditRead = viewAuditTrace.size();
-            final IQueryModel definitionModel = parseAsSubQueryAndExpectClosingBrace(lexer, model, false, sqlParserCallback, decls);
+            final int enclosingDeferredViewReadFrameLo = deferredViewReadFrameLo;
+            final boolean isEnclosingDeferredViewReadOverridden = isDeferredViewReadOverridden;
+            final IQueryModel definitionModel;
+            final boolean isDefinitionViewReadOverridden;
+            deferredViewReadFrameLo = viewReadOverrides.size();
+            isDeferredViewReadOverridden = false;
+            try {
+                definitionModel = parseAsSubQueryAndExpectClosingBrace(lexer, model, false, sqlParserCallback, decls);
+                isDefinitionViewReadOverridden = isDeferredViewReadOverridden;
+            } finally {
+                deferredViewReadFrameLo = enclosingDeferredViewReadFrameLo;
+                isDeferredViewReadOverridden = isEnclosingDeferredViewReadOverridden;
+            }
             if (viewAuditTrace.size() > firstViewAuditRead) {
                 // for the reference that takes this model, see parseWith()
                 viewAuditWithModels.add(definitionModel);
@@ -9642,7 +9832,7 @@ public class SqlParser {
                 visibleCtes = withClausesCopyPool.next();
                 visibleCtes.putAll(model);
             }
-            wcm.of(lo + 1, visibleCtes, definitionModel);
+            wcm.of(lo + 1, visibleCtes, definitionModel, isDefinitionViewReadOverridden);
             // For every later reference, see parseWith(). The declarations stay as the definition's
             // parse saw them: they belong to the query that holds this WITH, whose DECLARE block
             // comes ahead of the WITH. A statement's top-level WITH has only the variables a client
@@ -10954,6 +11144,22 @@ public class SqlParser {
         }
     }
 
+    /**
+     * Refuses a bind variable written in the SELECT that CREATE LIVE VIEW stores, at its token: the view's
+     * refreshes and restarts compile that text with nothing bound, so the value bound at CREATE could never
+     * be reproduced. The expression parser calls this for every bind variable it parses. The body of a view
+     * the SELECT reads is not the SELECT's text: another statement wrote it, and the compile may drop its
+     * variables (an OVERRIDABLE default the reader overrides, a column the reader does not read), so it is
+     * left to the rules that judge the compiled plan. parseDeclaredQuery() takes the views off
+     * viewsBeingCompiled while it parses a copy of a sub-query the statement declared, so such a copy
+     * counts as the statement's text.
+     */
+    void checkLiveViewSelectBindVariable(ExpressionNode node) throws SqlException {
+        if (isLiveViewSelectParse && viewsBeingCompiled.size() == 0) {
+            throw SqlException.nonDeterministicColumn(node.position, node.token, "live view");
+        }
+    }
+
     void clear() {
         declaredQueries.clear();
         declaredQueryDigits.clear();
@@ -11074,7 +11280,18 @@ public class SqlParser {
 
     ExecutionModel parse(GenericLexer lexer, SqlExecutionContext executionContext, SqlParserCallback sqlParserCallback) throws SqlException {
         recordStatementTextLength(lexer);
-        final ExecutionModel model = parse0(lexer, executionContext, sqlParserCallback);
+        // CairoEngine.createLiveView compiles the SELECT a live view stores in the caller's context, with the
+        // live view compile and the determinism guard armed. The caller's bind values are visible there, but
+        // every refresh and restart compiles the same text with nothing bound.
+        isLiveViewSelectParse = executionContext.isLiveViewCompile()
+                && !executionContext.isLiveViewRefresh()
+                && !executionContext.allowNonDeterministicFunctions();
+        final ExecutionModel model;
+        try {
+            model = parse0(lexer, executionContext, sqlParserCallback);
+        } finally {
+            isLiveViewSelectParse = false;
+        }
         attachViewReads(model);
         if (executionContext.isViewSqlCompile() && model.getModelType() == ExecutionModel.QUERY) {
             // The optimiser renames and wraps models, so only the parser's output shows the names the SQL wrote.
@@ -11349,7 +11566,9 @@ public class SqlParser {
                 // one before twice double the copies with every level, in a pool that keeps them
                 // until clear(). The parser refuses the reference whose copy would take the
                 // statement past its budget, before copying anything.
-                final ExpressionNode value = decls.get(node.token).rhs;
+                final ExpressionNode decl = decls.get(node.token);
+                flagDeclaredValueRead(node.token, decl);
+                final ExpressionNode value = decl.rhs;
                 final int countedLo = declaredVariableNodeCount;
                 countDeclaredValueNodes(value);
                 if (declaredVariableNodeCount > MAX_DECLARED_VARIABLE_NODES) {

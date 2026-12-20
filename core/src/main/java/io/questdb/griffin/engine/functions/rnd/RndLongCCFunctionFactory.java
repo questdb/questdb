@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -61,6 +62,7 @@ public class RndLongCCFunctionFactory implements FunctionFactory {
         }
 
         if (lo < hi) {
+            Misc.freeObjList(args);
             return new Func(lo, hi, nullRate);
         }
 

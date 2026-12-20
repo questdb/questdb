@@ -244,4 +244,14 @@ public abstract class VarcharFunction implements Function {
         }
         return utf8seq.size();
     }
+
+    // The type conversion getters of this class write to per-instance sinks, so several
+    // threads cannot share one instance. A subclass may report true only when it replaces
+    // those getters with stateless ones and its arguments are thread-safe. For an aggregate
+    // function the flag means that workers can aggregate through one instance; see
+    // Function.isThreadSafe().
+    @Override
+    public boolean isThreadSafe() {
+        return false;
+    }
 }

@@ -27,7 +27,9 @@ package io.questdb.test.cairo.fuzz;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.RowExpiryCleanupJob;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -94,7 +96,7 @@ public class MatViewRowExpiryFuzzTest extends AbstractFuzzTest {
     public void testConcurrentCleanup() throws Exception {
         assertMemoryLeak(() -> {
             final Rnd rnd = generateRandom(LOG);
-            runExpiryFuzz(rnd, "expire rows keep latest partition by c2", true, false);
+            runExpiryFuzz(rnd, "expire rows keep latest partition by c2", true, false, null);
         });
     }
 
@@ -102,7 +104,17 @@ public class MatViewRowExpiryFuzzTest extends AbstractFuzzTest {
     public void testConcurrentCleanupScalarWhen() throws Exception {
         assertMemoryLeak(() -> {
             final Rnd rnd = generateRandom(LOG);
-            runExpiryFuzz(rnd, "expire rows when " + SCALAR_PREDICATE, true, true);
+            runExpiryFuzz(rnd, "expire rows when " + SCALAR_PREDICATE, true, true, null);
+        });
+    }
+
+    @Test
+    public void testConcurrentCleanupScalarWhenAfterDropColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            final Rnd rnd = generateRandom(LOG);
+            // sym2 precedes c3 and all trailing columns, so dropping it leaves a sparse WalWriterMetadata
+            // layout for every concurrent and final RowExpiryCleanupJob compaction.
+            runExpiryFuzz(rnd, "expire rows when " + SCALAR_PREDICATE, true, true, "sym2");
         });
     }
 
@@ -110,7 +122,7 @@ public class MatViewRowExpiryFuzzTest extends AbstractFuzzTest {
     public void testConcurrentRefreshAndReads() throws Exception {
         assertMemoryLeak(() -> {
             final Rnd rnd = generateRandom(LOG);
-            runExpiryFuzz(rnd, "expire rows keep latest partition by c2", false, false);
+            runExpiryFuzz(rnd, "expire rows keep latest partition by c2", false, false, null);
         });
     }
 
@@ -227,33 +239,58 @@ public class MatViewRowExpiryFuzzTest extends AbstractFuzzTest {
         }
     }
 
-    private void runExpiryFuzz(Rnd rnd, String expireClause, boolean concurrentCleanup, boolean policyChurn) throws Exception {
+    private void runExpiryFuzz(Rnd rnd, String expireClause, boolean concurrentCleanup, boolean policyChurn, String dropColumn) throws Exception {
         final String base = getTestName() + "_0";
         final String view = base + "_mv";
         final boolean isScalar = expireClause.contains(" when ");
+        final String keepSetOrderBy = isScalar ? "ts, c1" : "c2";
+
+        fuzzer.createInitialTableWal(base, "timestamp");
+        // createInitialTable appends a few "column top" columns via async WAL ALTERs; apply them BEFORE
+        // creating the passthrough view so its "select *" expands to the full base schema (the view keeps
+        // the column set it has at CREATE, and the keep-set comparison reads the view's live columns from the base).
+        drainWalQueue();
+        if (dropColumn != null && isScalar) {
+            // Seed a guaranteed earlier non-active partially expired partition (before 2022-02-24) so
+            // sparse-metadata compaction runs regardless of the random partitionBy or fuzz row count.
+            execute("insert into " + base + " (c1, c2, ts, sym2, c3) values "
+                    + "(1000001L, 'AB', '2022-02-23T01:00:00.000000Z', 'DE', -42), "
+                    + "(1000002L, 'BC', '2022-02-23T02:00:00.000000Z', 'EF', 42)");
+            drainWalQueue();
+        }
+        execute("create materialized view " + view + " as (select * from " + base + ") " + expireClause);
+        drainWalAndMatViewQueues();
+        if (dropColumn != null) {
+            execute("alter materialized view " + view + " drop column " + dropColumn);
+            drainWalAndMatViewQueues();
+        }
+
+        final TableToken viewToken = engine.verifyTableName(view);
+        final String predicate;
+        final String projection;
+        try (TableMetadata m = engine.getTableMetadata(viewToken)) {
+            predicate = m.getExpiryPredicate();
+            if (dropColumn != null) {
+                final StringBuilder cols = new StringBuilder();
+                for (int i = 0, n = m.getColumnCount(); i < n; i++) {
+                    if (i > 0) {
+                        cols.append(", ");
+                    }
+                    cols.append('"').append(m.getColumnName(i)).append('"');
+                }
+                projection = cols.toString();
+            } else {
+                projection = "*";
+            }
+        }
         // The keep-set of the policied passthrough view, expressed independently of the read filter. The
         // scalar oracle uses the same CASE keep-filter shape the read filter compiles to, evaluated over the
         // BASE table, so physical cleanup on the view cannot mask a read-filter defect. Row order: keep-latest
         // is total on the key; the scalar comparison orders by the designated timestamp with c1 as a
         // tiebreak (the generator makes duplicate timestamps rare but does not guarantee uniqueness).
         final String keepSetSql = isScalar
-                ? "(select * from " + base + " where case when (" + SCALAR_PREDICATE + ") then false else true end)"
-                : "(select * from " + base + " latest on ts partition by c2)";
-        final String keepSetOrderBy = isScalar ? "ts, c1" : "c2";
-
-        fuzzer.createInitialTableWal(base, "timestamp");
-        // createInitialTable appends a few "column top" columns via async WAL ALTERs; apply them BEFORE
-        // creating the passthrough view so its "select *" expands to the full base schema (the view keeps
-        // the column set it has at CREATE, and the keep-set comparison reads "select *" from the base).
-        drainWalQueue();
-        execute("create materialized view " + view + " as (select * from " + base + ") " + expireClause);
-        drainWalAndMatViewQueues();
-
-        final TableToken viewToken = engine.verifyTableName(view);
-        final String predicate;
-        try (TableMetadata m = engine.getTableMetadata(viewToken)) {
-            predicate = m.getExpiryPredicate();
-        }
+                ? "(select " + projection + " from " + base + " where case when (" + SCALAR_PREDICATE + ") then false else true end)"
+                : "(select " + projection + " from " + base + " latest on ts partition by c2)";
 
         // Inserts / O3 / cancel / rollback / nulls only -- NO structural ops, truncate or partition drop.
         // Those either invalidate the view or give the base columns the view does not have, which breaks the
@@ -408,6 +445,31 @@ public class MatViewRowExpiryFuzzTest extends AbstractFuzzTest {
                     LOG
             );
             assertQueryPatterns(compiler, keepSetSql, view);
+        }
+        if (dropColumn != null && isScalar) {
+            Assert.assertTrue("expected multiple partitions for sparse-metadata compaction", getPartitionCount(view) > 1);
+            // Verify physical disk compaction directly without the read-time filter: every non-active
+            // partition must have zero expired rows remaining and exact uncorrupted surviving rows.
+            final long activeFloor;
+            try (TableReader reader = engine.getReader(viewToken)) {
+                final TxReader txReader = reader.getTxFile();
+                activeFloor = txReader.getLogicalPartitionTimestamp(
+                        reader.getPartitionTimestampByIndex(reader.getPartitionCount() - 1)
+                );
+            }
+            execute("alter materialized view " + view + " drop expire");
+            drainWalAndMatViewQueues();
+            assertQuery("select count() stale from " + view + " where ts < " + activeFloor + "L and " + SCALAR_PREDICATE)
+                    .noRandomAccess().expectSize().noLeakCheck().returns("stale\n0\n");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                TestUtils.assertSqlCursors(
+                        compiler,
+                        sqlExecutionContext,
+                        "select * from " + keepSetSql + " where ts < " + activeFloor + "L order by " + keepSetOrderBy,
+                        "select * from " + view + " where ts < " + activeFloor + "L order by " + keepSetOrderBy,
+                        LOG
+                );
+            }
         }
     }
 

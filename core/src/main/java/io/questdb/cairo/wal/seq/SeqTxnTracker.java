@@ -28,8 +28,9 @@ import io.questdb.Metrics;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ErrorTag;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TxnScoreboard;
-import io.questdb.cairo.wal.TableWriterPressureControl;
+import io.questdb.cairo.pool.RecentWriteTracker;
 import io.questdb.mp.continuation.FiberWalWaitQueue;
 import io.questdb.mp.continuation.FiberWalWaitRegistration;
 import io.questdb.mp.continuation.SourceRegistrationResult;
@@ -52,8 +53,9 @@ public class SeqTxnTracker {
     // itself) leaves it above the newest save point's pin, which WalPurgeJob reads for the idle save point.
     private volatile long committedTxn = -1;
     // The table txn of the latest Delta catalog init that moved no seqTxn, -1 before one. A reader below it may read
-    // the partition's native base with no catalog pin, so Delta retention waits for it. In memory only: no reader
-    // predates a restart.
+    // the partition's native base with no catalog pin, so Delta retention waits for it. A save point below it reads
+    // that base too once a restart rewinds there, so base installs wait for save points past it. In memory only: no
+    // reader predates a restart, and the first writer after one covers every save point.
     private volatile long deltaCatalogInitTxn = -1;
     // The seqTxn of the table's newest durable save point. 0 means none yet, which keeps all WAL of a fresh
     // adaptive table; it advances as save points publish. WalPurgeJob reads it as the purge floor under
@@ -170,6 +172,16 @@ public class SeqTxnTracker {
     // cairo.wal.apply.suspended.tables config list is an additional source checked by the engine.
     private volatile boolean hardSuspended;
     private volatile ErrorTag errorTag = ErrorTag.NONE;
+    // Read and written only in initWalRowCountFloor(), under this tracker's monitor.
+    private boolean isWalRowCountFloorInitialized;
+    // Live-view attach signal: the highest truncate version the table's _txn reached through an
+    // ATTACH PARTITION in this process, or LONG_NULL. An attach is the one partition-level change
+    // that adds rows no WAL commit carried, so a live view never consumes them, and the truncate
+    // version alone cannot tell it apart from a DROP, DETACH or TTL eviction. The table writer is
+    // the single writer, and it raises this before the _txn commit that makes the partition
+    // visible, so a reader that sees the attached rows sees the raised value too. In memory only:
+    // a live view that trusts it holds a match it recorded in this process.
+    private volatile long partitionAttachTruncateVersion = Numbers.LONG_NULL;
     @SuppressWarnings("FieldMayBeFinal")
     private volatile long seqTxn = UNINITIALIZED_TXN;
     // Published by TableSequencerImpl under its lock, after the txn log entry and
@@ -235,8 +247,16 @@ public class SeqTxnTracker {
         return Math.max(0, this.dirtyWriterTxn - this.writerTxn);
     }
 
-    public TableWriterPressureControl getMemPressureControl() {
+    public TableWriterPressureControlImpl getMemPressureControl() {
         return pressureControl;
+    }
+
+    /**
+     * @return the highest truncate version an ATTACH PARTITION of this table reached in this
+     * process, or {@link Numbers#LONG_NULL} when none attached one
+     */
+    public long getPartitionAttachTruncateVersion() {
+        return partitionAttachTruncateVersion;
     }
 
     public long getDurableEpochSeqTxn() {
@@ -507,6 +527,16 @@ public class SeqTxnTracker {
         if (coveredSeqTxn > dedupSignalCoveredSeqTxn) {
             dedupSignalCoveredSeqTxn = coveredSeqTxn;
         }
+    }
+
+    /**
+     * Records that an ATTACH PARTITION is about to publish the table's {@code _txn} at
+     * {@code truncateVersion}. Table writer only, ahead of that commit.
+     */
+    public void recordPartitionAttach(long truncateVersion) {
+        // The table writer is the only caller and a table's truncate version only grows, so each
+        // call raises the value or, retrying an attach whose commit failed, repeats it.
+        partitionAttachTruncateVersion = truncateVersion;
     }
 
     public SourceRegistrationResult registerWaiter(FiberWalWaitRegistration waiter) {
@@ -944,11 +974,15 @@ public class SeqTxnTracker {
             if (gaugeDelta != 0) {
                 metrics.walMetrics().addWriterTxn(gaugeDelta);
             }
-            // Progress made means table is not suspended
+            // Progress made means table is not suspended, unless an operator suspended it. SUSPEND WAL can
+            // land while an apply that already passed the hard-suspension check runs, and only RESUME WAL
+            // lifts it: TableSequencerAPI.resumeTable clears the hard flag before setUnsuspended().
             if (writerTxn > prevWriterTxn) {
-                setSuspendedState(1);
+                if (!hardSuspended) {
+                    setSuspendedState(1);
+                }
                 progressMade = true;
-            } else if (dirtyWriterTxn > prevDirtyWriterTxn) {
+            } else if (dirtyWriterTxn > prevDirtyWriterTxn && !hardSuspended) {
                 setSuspendedState(1);
             }
         }
@@ -956,6 +990,17 @@ public class SeqTxnTracker {
             fireWaiters();
         }
         return writerTxn < seqTxn;
+    }
+
+    // The first local WAL writer and the startup scan can race. Publish the floor before either
+    // can queue a WAL apply. A later rescan must not move it past rows counted by this process.
+    synchronized void initWalRowCountFloor(RecentWriteTracker recentWrites, TableToken token, long appliedTxn, long logTxn) {
+        if (!isWalRowCountFloorInitialized) {
+            if (logTxn > 0 && appliedTxn < logTxn) {
+                recentWrites.setFloorSeqTxn(token, logTxn);
+            }
+            isWalRowCountFloorInitialized = true;
+        }
     }
 
     private void fireWaiters() {

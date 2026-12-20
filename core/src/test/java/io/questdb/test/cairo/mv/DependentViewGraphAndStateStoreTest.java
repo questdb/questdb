@@ -40,6 +40,9 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicReference;
+
 public class DependentViewGraphAndStateStoreTest extends AbstractCairoTest {
     private final DependentViewGraph graph = new DependentViewGraph();
     private final ObjList<TableToken> ordered = new ObjList<>();
@@ -241,6 +244,15 @@ public class DependentViewGraphAndStateStoreTest extends AbstractCairoTest {
         // Calling remove a second time is a no-op.
         graph.removeLiveView(lv, base.getTableName());
         graph.removeLiveView(lv, "no-such-base");
+
+        // updateLiveViewToken swaps renamed token under synchronized monitor and ignores missing base.
+        graph.addLiveView(lv, base.getTableName());
+        TableToken lvRenamed = new TableToken("lv_renamed", lv.getDirName(), null, lv.getTableId(), TableToken.Type.LIVE_VIEW, true, false, false, true);
+        graph.updateLiveViewToken(lvRenamed, base.getTableName());
+        graph.updateLiveViewToken(lvRenamed, "no-such-base");
+        assertDependents(base, "lv_renamed");
+        graph.removeLiveView(lvRenamed, base.getTableName());
+        assertDependents(base);
     }
 
     @Test
@@ -330,6 +342,57 @@ public class DependentViewGraphAndStateStoreTest extends AbstractCairoTest {
             TestUtils.assertContains(e.getFlyweightMessage(), "previous view definition was not found: missing");
         }
         assertDependents(table1);
+    }
+
+    @Test
+    public void testConcurrentRemoveViewAndUpdateViewDefinitionDoesNotLeakToken() throws Exception {
+        final TableToken base1 = newTableToken("base1");
+        final TableToken base2 = newTableToken("base2");
+        final int rounds = 200;
+        final CyclicBarrier barrier = new CyclicBarrier(2);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+
+        for (int i = 0; i < rounds; i++) {
+            final TableToken view = new TableToken("v_" + i, "v_" + i, null, i + 1, TableToken.Type.MAT_VIEW, true, false, false, true);
+            final TableToken viewRenamed = new TableToken("vr_" + i, "v_" + i, null, i + 1, TableToken.Type.MAT_VIEW, true, false, false, true);
+            Assert.assertTrue(graph.addView(createDefinition(view, base1)));
+
+            final Thread remover = new Thread(() -> {
+                try {
+                    barrier.await();
+                    graph.removeView(view);
+                } catch (Throwable th) {
+                    failure.compareAndSet(null, th);
+                }
+            });
+            final Thread updater = new Thread(() -> {
+                try {
+                    barrier.await();
+                    try {
+                        graph.updateViewDefinition(view, createDefinition(view, base2));
+                    } catch (CairoException expectedWhenRemovedFirst) {
+                        TestUtils.assertContains(expectedWhenRemovedFirst.getFlyweightMessage(), "previous view definition was not found");
+                    }
+                    graph.updateToken(viewRenamed);
+                } catch (Throwable th) {
+                    failure.compareAndSet(null, th);
+                }
+            });
+            remover.start();
+            updater.start();
+            remover.join();
+            updater.join();
+            if (failure.get() != null) {
+                throw new AssertionError("round " + i + " failed", failure.get());
+            }
+
+            // If removeView ran after updateViewDefinition, view must be absent from both base1 and base2.
+            // If updateViewDefinition ran after removeView, it threw and must not have added view to base2.
+            Assert.assertNull("round " + i + ": definition leaked", graph.getViewDefinition(view));
+            assertDependents(base1);
+            assertDependents(base2);
+            Assert.assertFalse("round " + i + ": ghost edge causes false loop", graph.isOnDependencyLoop(view.getTableName(), base2));
+        }
     }
 
     private void assertDependents(TableToken baseTableToken, String... expected) {

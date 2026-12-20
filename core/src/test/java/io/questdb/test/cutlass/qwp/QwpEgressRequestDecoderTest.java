@@ -598,8 +598,9 @@ public class QwpEgressRequestDecoderTest {
     }
 
     /**
-     * Every bit set, the sign bit included: the row-window bits make the decoder
-     * read {@code skip_rows} and then {@code max_rows} after the flags.
+     * Every bit set, the sign bit included: the timeout and row-window bits make
+     * the decoder read {@code timeout_ms}, {@code skip_rows} and then
+     * {@code max_rows} after the flags.
      */
     @Test
     public void testDecodeQueryFlagsAllBitsWithRowWindowFields() throws Exception {
@@ -607,10 +608,12 @@ public class QwpEgressRequestDecoderTest {
             int len = writeBindScaffold(buf, 0);
             long p = buf + len;
             p = QwpVarint.encode(p, -1L);
+            p = QwpVarint.encode(p, 2L);
             p = QwpVarint.encode(p, 3L);
             p = QwpVarint.encode(p, 4L);
             decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
             Assert.assertEquals(-1L, decoder.queryFlags);
+            Assert.assertEquals(2L, decoder.timeoutMs);
             Assert.assertEquals(3L, decoder.skipRows);
             Assert.assertEquals(4L, decoder.maxRows);
         });
@@ -636,12 +639,15 @@ public class QwpEgressRequestDecoderTest {
             final long flags = ~(long) (QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS);
             p = QwpVarint.encode(p, flags);
             Assert.assertEquals("the flags must take all 10 varint bytes", buf + len + 10, p);
+            // Every bit includes QUERY_FLAG_TIMEOUT, whose timeout_ms field follows.
+            p = QwpVarint.encode(p, 1_000L);
             decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
             Assert.assertEquals(flags, decoder.queryFlags);
             Assert.assertTrue("sign-bit-set query_flags must decode, not be rejected",
                     decoder.queryFlags < 0);
             Assert.assertTrue("RESET_DICT bit must survive in a sign-bit-set value",
                     (decoder.queryFlags & QwpEgressMsgKind.QUERY_FLAG_RESET_DICT) != 0);
+            Assert.assertEquals(1_000L, decoder.timeoutMs);
             Assert.assertEquals(0L, decoder.skipRows);
             Assert.assertEquals(Long.MAX_VALUE, decoder.maxRows);
         });
@@ -668,18 +674,18 @@ public class QwpEgressRequestDecoderTest {
     /**
      * A multi-byte varint trailer (value &gt; 127) must be consumed in full so
      * the decoded flags carry every bit. Guards against reading only the first
-     * continuation byte. The value leaves the row-window bits clear, so no
-     * field follows the flags.
+     * continuation byte. The value leaves the timeout and row-window bits
+     * clear, so no field follows the flags.
      */
     @Test
     public void testDecodeQueryFlagsMultiByteVarint() throws Exception {
         runWithBuf(64, (buf, bindVars, decoder) -> {
             int len = writeBindScaffold(buf, 0);
             long p = buf + len;
-            p = QwpVarint.encode(p, 0x18FL); // > 127 => 2-byte varint
+            p = QwpVarint.encode(p, 0x18DL); // > 127 => 2-byte varint
             Assert.assertEquals(buf + len + 2, p);
             decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
-            Assert.assertEquals(0x18FL, decoder.queryFlags);
+            Assert.assertEquals(0x18DL, decoder.queryFlags);
         });
     }
 
@@ -701,40 +707,18 @@ public class QwpEgressRequestDecoderTest {
     }
 
     /**
-     * A released client with a per-query timeout sends the reserved
-     * {@code QUERY_FLAG_TIMEOUT} bit and {@code timeout_ms} only to a server
-     * that advertises {@code CAP_QUERY_TIMEOUT}, which this one does not. Should
-     * one arrive anyway, the decoder ignores the bit like any flag it does not
-     * know: the {@code timeout_ms} bytes are left unread, not taken for a row
-     * window.
-     */
-    @Test
-    public void testDecodeQueryFlagsReservedTimeoutBitIgnored() throws Exception {
-        runWithBuf(64, (buf, bindVars, decoder) -> {
-            int len = writeBindScaffold(buf, 0);
-            long p = buf + len;
-            p = QwpVarint.encode(p, QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT);
-            p = QwpVarint.encode(p, 5_000L); // timeout_ms
-            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
-            Assert.assertEquals(0x03L, decoder.queryFlags);
-            Assert.assertEquals(0L, decoder.skipRows);
-            Assert.assertEquals(Long.MAX_VALUE, decoder.maxRows);
-        });
-    }
-
-    /**
-     * A trailer that sets only other (reserved) bits must leave the RESET_DICT
-     * bit clear -- the server tests that exact bit, so an adjacent bit must not
-     * accidentally trigger a reset.
+     * A trailer that sets only other bits must leave the RESET_DICT bit clear --
+     * the server tests that exact bit, so an adjacent bit must not accidentally
+     * trigger a reset.
      */
     @Test
     public void testDecodeQueryFlagsResetDictBitClearWhenOtherBitsSet() throws Exception {
         runWithBuf(64, (buf, bindVars, decoder) -> {
             int len = writeBindScaffold(buf, 0);
             long p = buf + len;
-            p = QwpVarint.encode(p, QwpEgressMsgKind.QUERY_FLAG_TIMEOUT); // a reserved bit, NOT RESET_DICT
+            p = QwpVarint.encode(p, QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION); // a bit without a field, NOT RESET_DICT
             decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
-            Assert.assertEquals(0x02L, decoder.queryFlags);
+            Assert.assertEquals(0x04L, decoder.queryFlags);
             Assert.assertEquals("RESET_DICT must read clear when only other bits are set",
                     0, decoder.queryFlags & QwpEgressMsgKind.QUERY_FLAG_RESET_DICT);
         });
@@ -790,6 +774,51 @@ public class QwpEgressRequestDecoderTest {
     }
 
     /**
+     * {@link QwpEgressMsgKind#QUERY_FLAG_TIMEOUT} announces a {@code timeout_ms}
+     * varint right after {@code query_flags}; the decoder exposes it on
+     * {@link QwpEgressRequestDecoder#timeoutMs}. A request without the flag
+     * carries no timeout.
+     */
+    @Test
+    public void testDecodeQueryTimeout() throws Exception {
+        runWithBuf(64, (buf, bindVars, decoder) -> {
+            int len = writeBindScaffold(buf, 0);
+            long p = buf + len;
+            p = QwpVarint.encode(p, QwpEgressMsgKind.QUERY_FLAG_TIMEOUT);
+            p = QwpVarint.encode(p, 30_000L);
+            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+            Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_TIMEOUT, decoder.queryFlags);
+            Assert.assertEquals(30_000L, decoder.timeoutMs);
+
+            int baselineLen = writeBindScaffold(buf, 0);
+            decoder.decodeQueryRequest(buf, baselineLen, bindVars);
+            Assert.assertEquals("no trailer => no timeout", 0L, decoder.timeoutMs);
+        });
+    }
+
+    /**
+     * The timeout composes with the other query flags, after binds: flag-gated
+     * fields follow the flags whatever else the flags carry.
+     */
+    @Test
+    public void testDecodeQueryTimeoutWithResetDictFlagAfterBinds() throws Exception {
+        runWithBuf(128, (buf, bindVars, decoder) -> {
+            int len = writeBindScaffold(buf, 1);
+            long p = buf + len;
+            p = writeNonNullBind(p, QwpConstants.TYPE_INT);
+            Unsafe.putInt(p, 99);
+            p += 4;
+            p = QwpVarint.encode(p, QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT);
+            p = QwpVarint.encode(p, 1L);
+            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+            Assert.assertEquals(99, bindVars.getFunction(0).getInt(null));
+            Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT,
+                    decoder.queryFlags);
+            Assert.assertEquals(1L, decoder.timeoutMs);
+        });
+    }
+
+    /**
      * The decoder is pooled and reused across queries on a connection. A query
      * that sets {@code query_flags} must not bleed the flag into a subsequent
      * baseline query that carries no trailer -- {@code queryFlags} is reset at
@@ -809,6 +838,31 @@ public class QwpEgressRequestDecoderTest {
             int len2 = writeBindScaffold(buf, 0);
             decoder.decodeQueryRequest(buf, len2, bindVars);
             Assert.assertEquals("flags must not bleed across pooled decodes", 0L, decoder.queryFlags);
+        });
+    }
+
+    /**
+     * A timeout must not bleed into the next request on the pooled decoder, not
+     * even when that request fails to decode.
+     */
+    @Test
+    public void testQueryTimeoutResetBetweenDecodes() throws Exception {
+        runWithBuf(64, (buf, bindVars, decoder) -> {
+            int len = writeBindScaffold(buf, 0);
+            long p = buf + len;
+            p = QwpVarint.encode(p, QwpEgressMsgKind.QUERY_FLAG_TIMEOUT);
+            p = QwpVarint.encode(p, 5_000L);
+            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+            Assert.assertEquals(5_000L, decoder.timeoutMs);
+
+            // A request whose sql_len overruns the frame.
+            int len2 = writeQueryRequest(buf, 2L, "SELECT 1".getBytes(StandardCharsets.UTF_8), 0L, 0);
+            try {
+                decoder.decodeQueryRequest(buf, len2 - 3, bindVars);
+                Assert.fail("a truncated request must not decode");
+            } catch (QwpParseException expected) {
+            }
+            Assert.assertEquals("timeout must not bleed across pooled decodes", 0L, decoder.timeoutMs);
         });
     }
 
@@ -833,6 +887,63 @@ public class QwpEgressRequestDecoderTest {
             Assert.assertEquals(0L, decoder.skipRows);
             Assert.assertEquals(Long.MAX_VALUE, decoder.maxRows);
         });
+    }
+
+    @Test
+    public void testResetClearsQueryTimeout() throws Exception {
+        runWithBuf(64, (buf, bindVars, decoder) -> {
+            int len = writeBindScaffold(buf, 0);
+            long p = buf + len;
+            p = QwpVarint.encode(p, QwpEgressMsgKind.QUERY_FLAG_TIMEOUT);
+            p = QwpVarint.encode(p, 250L);
+            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+            Assert.assertEquals(250L, decoder.timeoutMs);
+            decoder.reset();
+            Assert.assertEquals(0L, decoder.timeoutMs);
+        });
+    }
+
+    /**
+     * The timeout flag without its field is a malformed request.
+     */
+    @Test
+    public void testRejectsMissingQueryTimeout() throws Exception {
+        assertRejectsQueryTimeout("timeout_ms missing", p -> p);
+    }
+
+    /**
+     * A timeout varint with the sign bit set decodes negative; no client means
+     * that, so the decoder rejects it like a negative initial_credit.
+     */
+    @Test
+    public void testRejectsNegativeQueryTimeout() throws Exception {
+        assertRejectsQueryTimeout("timeout_ms must be positive", p -> {
+            for (int i = 0; i < 9; i++) {
+                Unsafe.putByte(p++, (byte) 0xFF);
+            }
+            Unsafe.putByte(p++, (byte) 0x01);
+            return p;
+        });
+    }
+
+    /**
+     * A lone continuation byte where the timeout varint should be must surface as
+     * a clean {@link QwpParseException}, not read past the frame.
+     */
+    @Test
+    public void testRejectsTruncatedQueryTimeout() throws Exception {
+        assertRejectsQueryTimeout(null, p -> {
+            Unsafe.putByte(p++, (byte) 0x80);
+            return p;
+        });
+    }
+
+    /**
+     * A zero timeout would fail the query before it starts; the decoder rejects it.
+     */
+    @Test
+    public void testRejectsZeroQueryTimeout() throws Exception {
+        assertRejectsQueryTimeout("timeout_ms must be positive", p -> QwpVarint.encode(p, 0L));
     }
 
     @Test
@@ -1254,9 +1365,33 @@ public class QwpEgressRequestDecoderTest {
     }
 
     /**
-     * Allocates a native buffer, pre-writes a QUERY_REQUEST scaffold for N binds with
-     * a fixed 8-byte SQL and bind_count = N, runs the callback, and frees the buffer.
-     * All wrapped in assertMemoryLeak.
+     * Decodes a request whose query_flags carry {@link QwpEgressMsgKind#QUERY_FLAG_TIMEOUT}
+     * followed by whatever {@code timeoutField} writes, and asserts the decoder
+     * rejects it -- with {@code expectedMessage} in the error when not null --
+     * leaving no timeout behind.
+     */
+    private static void assertRejectsQueryTimeout(String expectedMessage, TimeoutFieldWriter timeoutField) throws Exception {
+        runWithBuf(64, (buf, bindVars, decoder) -> {
+            int len = writeBindScaffold(buf, 0);
+            long p = buf + len;
+            p = QwpVarint.encode(p, QwpEgressMsgKind.QUERY_FLAG_TIMEOUT);
+            p = timeoutField.write(p);
+            try {
+                decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+                Assert.fail("a malformed timeout_ms must not decode");
+            } catch (QwpParseException e) {
+                if (expectedMessage != null) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), expectedMessage);
+                }
+            }
+            Assert.assertEquals(0L, decoder.timeoutMs);
+        });
+    }
+
+    /**
+     * Allocates a native buffer of {@code bufSize} bytes, runs the callback with it, a
+     * fresh bind-variable service and decoder, and frees the buffer. All wrapped in
+     * assertMemoryLeak.
      */
     private static void runWithBuf(int bufSize, DecoderBody body) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
@@ -1308,5 +1443,10 @@ public class QwpEgressRequestDecoderTest {
     @FunctionalInterface
     private interface DecoderBody {
         void run(long buf, BindVariableServiceImpl bindVars, QwpEgressRequestDecoder decoder) throws Exception;
+    }
+
+    @FunctionalInterface
+    private interface TimeoutFieldWriter {
+        long write(long p);
     }
 }

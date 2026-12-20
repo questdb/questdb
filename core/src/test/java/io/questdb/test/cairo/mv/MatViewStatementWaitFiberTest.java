@@ -623,10 +623,15 @@ public class MatViewStatementWaitFiberTest extends AbstractBootstrapTest {
         Assert.assertNull("the statement must still wait", waiter.outcome.get());
     }
 
+    // A restarted server initializes the view's txn tracker from disk on a background job; until then the tracker
+    // reports UNINITIALIZED_TXN for both the writer and the sequencer txns, which would look like an applied WAL.
     private static void awaitViewWalApplied(CairoEngine engine) throws Exception {
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(viewToken(engine));
         TestUtils.assertEventually(
-                () -> Assert.assertTrue(tracker.getWriterTxn() >= tracker.getSeqTxn()),
+                () -> {
+                    Assert.assertTrue(tracker.isInitialised());
+                    Assert.assertTrue(tracker.getWriterTxn() >= tracker.getSeqTxn());
+                },
                 (int) TimeUnit.MILLISECONDS.toSeconds(GUARD_MILLIS)
         );
     }

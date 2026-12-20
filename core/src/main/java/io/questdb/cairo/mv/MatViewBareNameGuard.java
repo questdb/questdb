@@ -144,7 +144,7 @@ public class MatViewBareNameGuard implements QuietCloseable {
                     // the view is being dropped, or the node refreshes no views
                     continue;
                 }
-                final MatViewDefinition viewDefinition = viewState.getViewDefinition();
+                final MatViewDefinition viewDefinition = engine.syncMatViewDefinition(viewToken, viewState);
                 final String checkedViewSql = checkedViewSqls.get(viewToken.getTableId());
                 if (checkedViewSql != null && checkedViewSql.equals(viewDefinition.getMatViewSql())) {
                     // beforeColumnChange() checked this SQL of the view
@@ -238,7 +238,7 @@ public class MatViewBareNameGuard implements QuietCloseable {
             if (matchedNames.size() == 0) {
                 return;
             }
-            final CharSequence firstBareName = recordBareNameSwitches(viewState, viewState.getViewDefinition(), baseTableToken, appliedSeqTxn);
+            final CharSequence firstBareName = recordBareNameSwitches(viewState, engine.syncMatViewDefinition(viewToken, viewState), baseTableToken, appliedSeqTxn);
             if (firstBareName != null) {
                 publishInvalidation(stateStore, viewToken, viewState, invalidationReason(firstBareName), baseTableToken, appliedSeqTxn);
             }
@@ -300,7 +300,7 @@ public class MatViewBareNameGuard implements QuietCloseable {
                     // the view is being dropped, or the node refreshes no views
                     continue;
                 }
-                final MatViewDefinition viewDefinition = viewState.getViewDefinition();
+                final MatViewDefinition viewDefinition = engine.syncMatViewDefinition(viewToken, viewState);
                 final String viewSql = viewDefinition.getMatViewSql();
                 final CharSequence firstBareName = recordBareNameSwitches(viewState, viewDefinition, baseTableToken, seqTxn);
                 if (firstBareName != null) {

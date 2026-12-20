@@ -85,6 +85,9 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 case ColumnType.UNDEFINED:
                     break;
                 case ColumnType.INTERVAL:
+                    for (int j = 2; j < n; j++) {
+                        Misc.free(args.getQuick(j));
+                    }
                     return new InTimestampIntervalFunctionFactory.Func(args.getQuick(0), args.getQuick(1));
                 default:
                     throw SqlException.position(argPositions.getQuick(i))
@@ -112,6 +115,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                     TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
                     CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
                             driver, configuration, right, 0, right.length(), argPositions.getQuick(1));
+                    Misc.free(rightFn);
                     return new EqTimestampCompiledTickExprFunction(args.getQuick(0), compiled);
                 }
                 final EqTimestampStrConstantFunction func = new EqTimestampStrConstantFunction(
@@ -121,6 +125,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                         argPositions.getQuick(1),
                         configuration
                 );
+                Misc.free(rightFn);
                 if (func.intervals.size() == 0) {
                     // The expression holds no instant, e.g. '2024-01-06#workday', where the day
                     // filter drops the only day, a Saturday. No row matches, NULL included. A
@@ -131,7 +136,11 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 }
                 return func;
             }
-            return new InTimestampConstFunction(args.getQuick(0), parseDiscreteTimestampValues(timestampType, args, argPositions));
+            final LongList values = parseDiscreteTimestampValues(timestampType, args, argPositions);
+            for (int i = 1, n = args.size(); i < n; i++) {
+                Misc.free(args.getQuick(i));
+            }
+            return new InTimestampConstFunction(args.getQuick(0), values);
         }
 
         if (allRuntimeConst) {

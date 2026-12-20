@@ -1017,6 +1017,20 @@ public class ServerMain implements Closeable {
     }
 
     /**
+     * Factory hook for the live view refresh job of worker {@code workerId}, one per worker of
+     * the live view pool. {@link #setupLiveViewJobs} assigns what it returns to that worker and
+     * frees it on exit. A test server overrides it to install test hooks on each job.
+     */
+    protected LiveViewRefreshJob newLiveViewRefreshJob(
+            int workerId,
+            int workerCount,
+            CairoEngine engine,
+            int sharedQueryWorkerCount
+    ) {
+        return new LiveViewRefreshJob(workerId, workerCount, engine, sharedQueryWorkerCount);
+    }
+
+    /**
      * Factory hook for the lifecycle orchestrator. Enterprise subclasses override to construct
      * an enterprise overlay (e.g. {@code EntLifecycleOrchestrator}) that carries the role-aware
      * surface absent from this OSS base.
@@ -1129,7 +1143,7 @@ public class ServerMain implements Closeable {
         for (int i = 0, workerCount = lvWorkerPool.getWorkerCount(); i < workerCount; i++) {
             // create job per worker; workerCount lets each job shard the idle registry
             // scan by live-view table id so the pool does O(views), not O(workers x views).
-            final LiveViewRefreshJob liveViewRefreshJob = new LiveViewRefreshJob(i, workerCount, engine, sharedQueryWorkerCount);
+            final LiveViewRefreshJob liveViewRefreshJob = newLiveViewRefreshJob(i, workerCount, engine, sharedQueryWorkerCount);
             lvWorkerPool.assign(i, liveViewRefreshJob);
             lvWorkerPool.freeOnExit(liveViewRefreshJob);
         }

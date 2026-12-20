@@ -41,6 +41,7 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileWriter;
+import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.mv.MatViewRefreshTask;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewBareNameGuard;
@@ -54,6 +55,7 @@ import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableMetadataChange;
 import io.questdb.cairo.wal.seq.TableMetadataChangeLog;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
+import io.questdb.cairo.wal.seq.TableWriterPressureControlImpl;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
@@ -137,6 +139,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     private long changedRangeHi = Numbers.LONG_NULL;
     private long changedRangeLo = Numbers.LONG_NULL;
     private long changedRangeSeqTxn = Numbers.LONG_NULL;
+    // The highest bucket end and frontier anchor of the user backfills that the last reconstructBackfillFrontier() call
+    // read on a view without live state, a replica's or a demoted primary's, or Long.MIN_VALUE when it read none. Such
+    // a node keeps the backfill records in the view's _mv.s state file alone.
+    private long statelessBackfillBucketEnd = Long.MIN_VALUE;
+    private long statelessBackfillFrontier = Long.MIN_VALUE;
 
     public ApplyWal2TableJob(CairoEngine engine, int sharedQueryWorkerCount) {
         super(engine.getMessageBus().getWalTxnNotificationQueue(), engine.getMessageBus().getWalTxnNotificationSubSequence());
@@ -354,6 +361,27 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         }
     }
 
+    // A distressed writer wraps the failure that distressed it in a CairoError; returns that failure
+    @Nullable
+    private static CairoException findCairoException(Throwable throwable) {
+        for (Throwable t = throwable; t != null; t = t.getCause()) {
+            if (t instanceof CairoException e) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    // The boundary floor that a rewrite of the view's _mv.s carries: the live state's, or none on a view without live
+    // state, see persistMatViewBackfillFrontier().
+    private static long frozenBoundaryFloor(@Nullable MatViewState state) {
+        return state != null ? state.getLastRefreshFrozenBoundaryFloor() : Numbers.LONG_NULL;
+    }
+
+    private static int frozenBoundaryLimitHoursOrMonths(@Nullable MatViewState state) {
+        return state != null ? state.getLastRefreshFrozenBoundaryLimitHoursOrMonths() : 0;
+    }
+
     private static boolean matchesWalLock(Utf8Sequence name) {
         if (Utf8s.endsWithAscii(name, ".lock")) {
             for (int i = name.size() - ".lock".length() - 1; i > 0; i--) {
@@ -377,7 +405,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
      * Attempts to remove writer from the pool and delete the files. In that order,
      * specifically for windows. Sometimes there is writer in the context of this call.
      * In any case, this method will try to lock the writer and hold the lock until
-     * table's files are removed.
+     * table's files are removed. It takes only a writer the pool already holds; with none
+     * there, it locks the pool entry rather than open a writer, because an earlier attempt
+     * may have deleted some of the files and a writer cannot open over what is left.
      *
      * @param tableToken table token of the table to be purged
      * @param writer     writer instance if we have one
@@ -392,16 +422,27 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     ) {
         if (engine.lockReadersAndMetadata(tableToken)) {
             TableWriter writerToClose = null;
+            boolean isWriterLocked = false;
             try {
                 final CairoConfiguration configuration = engine.getConfiguration();
                 if (writer == null && TableUtils.exists(configuration.getFilesFacade(), tempPath, configuration.getDbRoot(), tableToken.getDirName()) == TABLE_EXISTS) {
-                    try {
-                        writer = writerToClose = engine.getWriterUnsafe(tableToken, WAL_2_TABLE_WRITE_REASON);
-                    } catch (EntryUnavailableException ex) {
-                        // Table is being written to, we cannot destroy it at the moment
+                    if (engine.getWriterId(tableToken) != -1) {
+                        // The pool holds a writer, take it to release its files below.
+                        try {
+                            writer = writerToClose = engine.getWriterUnsafe(tableToken, WAL_2_TABLE_WRITE_REASON);
+                        } catch (EntryUnavailableException ex) {
+                            // Table is being written to, we cannot destroy it at the moment
+                            return;
+                        } catch (CairoException ex) {
+                            // The pool closed, or the reaper evicted the writer and a new one failed to open:
+                            // remove the files without a writer.
+                        }
+                    } else if (engine.lockTableWriter(tableToken, WAL_2_TABLE_WRITE_REASON) == null) {
+                        isWriterLocked = true;
+                    } else {
+                        // Another thread owns the writer pool entry, or another process holds the table lock:
+                        // a later purge removes the files.
                         return;
-                    } catch (CairoException ex) {
-                        // Ignore it, table can be half deleted.
                     }
                 }
                 // we want to release files, so that we can remove them, but we do not want
@@ -418,11 +459,26 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 }
             } finally {
                 Misc.free(writerToClose);
+                if (isWriterLocked) {
+                    engine.unlockTableWriter(tableToken);
+                }
                 engine.unlockReadersAndMetadata(tableToken);
             }
         } else {
             LOG.info().$("table is dropped, waiting to acquire Table Readers lock to delete the table files [table=")
                     .$(tableToken).I$();
+        }
+    }
+
+    // Records in the view's live state, if any, that its _mv.s state file holds the given backfill records, which can
+    // be higher than the state's own: the WAL apply wrote the records of the backfills that applied while a promote
+    // loaded the state.
+    private static void recordBackfillRecordsPersisted(@Nullable MatViewState state, long frontier, long bucketEnd) {
+        if (state != null) {
+            state.advanceBackfillFrontier(frontier);
+            state.advanceBackfillBucketEnd(bucketEnd);
+            state.setPersistedBackfillFrontier(frontier);
+            state.setPersistedBackfillBucketEnd(bucketEnd);
         }
     }
 
@@ -453,7 +509,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             OperationExecutor operationExecutor,
             Path tempPath,
             WorkerContext runStatus,
-            TableWriterPressureControl pressureControl
+            TableWriterPressureControlImpl pressureControl
     ) {
         final TableSequencerAPI tableSequencerAPI = engine.getTableSequencerAPI();
         // Long-lived, never-evicted per-table home for the live-view dedup-base signal.
@@ -511,6 +567,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         final long seqTxn = transactionLogCursor.getTxn();
 
                         lastAttemptSeqTxn = seqTxn;
+                        pressureControl.onApplyStart();
                         if (seqTxn != writer.getAppliedSeqTxn() + 1) {
                             throw CairoException.critical(0)
                                     .put("unexpected sequencer transaction, expected ").put(writer.getAppliedSeqTxn() + 1)
@@ -750,7 +807,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // We could have been applying multiple txns, and we failed somewhere in the middle. The writer will
                 // be returned to the pool and dirty writes will be rolled back. We have to update the sequencer
                 // on the state of the writer and revert any dirty txns that might have advanced.
-                engine.getTableSequencerAPI().updateWriterTxns(tableToken, writer.getSeqTxn(), writer.getSeqTxn());
+                try {
+                    engine.getTableSequencerAPI().updateWriterTxns(tableToken, writer.getSeqTxn(), writer.getSeqTxn());
+                } finally {
+                    publishChangedRange(writer.getTableToken());
+                }
                 throw th;
             } finally {
                 operationExecutor.releaseMemoryTracker(memoryTracker);
@@ -840,12 +901,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     }
 
     // Adds the partitions that the SQL transaction just applied attached or rewrote to the batch's changed range.
-    private void collectChangedRange(TableWriter writer, OperationExecutor operationExecutor, long seqTxn) {
-        final long partitionTimestampLo = operationExecutor.getChangedPartitionTimestampLo();
+    private void collectChangedRange(TableWriter writer, long seqTxn) {
+        final long partitionTimestampLo = writer.getCommittedChangedPartitionTimestampLo();
         if (partitionTimestampLo == Numbers.LONG_NULL) {
             return;
         }
-        final long partitionTimestampHi = operationExecutor.getChangedPartitionTimestampHi();
+        final long partitionTimestampHi = writer.getCommittedChangedPartitionTimestampHi();
+        writer.clearCommittedChangedPartitionTimestamps();
         final TimestampDriver.TimestampCeilMethod partitionCeilMethod = ColumnType.getTimestampDriver(writer.getTimestampType())
                 .getPartitionCeilMethod(writer.getPartitionBy());
         // A WAL table is always partitioned by time.
@@ -870,7 +932,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         TelemetryWalTask.store(walTelemetry, event, tableToken.getTableId(), walId, seqTxn, rowCount, physicalRowCount, latencyUs, minTimestamp, maxTimestamp);
     }
 
-    private void handleWalApplyFailure(TableToken tableToken, Throwable throwable, SeqTxnTracker txnTracker) {
+    /**
+     * @param isOomCounted true when the apply passed its out-of-memory error to the pressure control while it
+     *                     held the table writer
+     */
+    private void handleWalApplyFailure(TableToken tableToken, Throwable throwable, SeqTxnTracker txnTracker, boolean isOomCounted) {
         // Every apply path ends here: a failed data sync that no handler below has seen stops the engine instead
         // of suspending the table, so a resumed apply cannot build on pages the kernel dropped
         engine.handleDataSyncFailure(throwable);
@@ -887,10 +953,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             return;
         }
 
-        if (throwable instanceof CairoException cairoException) {
+        final CairoException cairoException = findCairoException(throwable);
+        if (cairoException != null) {
             if (cairoException.isOutOfMemory()) {
                 if (txnTracker != null) {
-                    txnTracker.getMemPressureControl().onOutOfMemory();
+                    if (!isOomCounted) {
+                        txnTracker.getMemPressureControl().onOutOfMemoryWithoutWriter();
+                    }
                     if (txnTracker.getMemPressureControl().isReadyToProcess()) {
                         engine.notifyWalTxnRepublisher(tableToken);
                         return;
@@ -918,6 +987,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             // These errors are important, so we want to always log the stacktrace (if we have it).
             logRecord.$(", error=").$(throwable).I$();
             engine.getTableSequencerAPI().suspendTable(tableToken, errorTag, errorMessage);
+            engine.getWalListener().tableSuspendedOnApplyFailure(tableToken, errorTag, errorMessage);
         } catch (CairoException e) {
             LOG.critical().$("could not suspend table [table=").$(tableToken)
                     .$(", error=").$safe(e.getFlyweightMessage())
@@ -955,20 +1025,34 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             case LIVE_VIEW_DATA:
                 TableToken tableToken = writer.getTableToken();
                 walTelemetryFacade.store(WAL_TXN_APPLY_START, tableToken, walId, seqTxn, -1L, -1L, start - commitTimestamp, txnDetails.getMinTimestamp(seqTxn), txnDetails.getMaxTimestamp(seqTxn));
-                if (walTxnType == DATA && tableToken.isMatView()) {
+                if (walTxnType == DATA && tableToken.isMatView() && txnDetails.getDedupMode(seqTxn) == WAL_DEDUP_MODE_DEFAULT) {
                     // Durability ordering for the backfill frontier (frozen zone): derive it from the
-                    // pending user-backfill txns and persist it to _mv.s BEFORE the data is committed,
-                    // so the frontier is durable no later than the data it protects. A post-commit-only
-                    // persist leaves a window where a crash after the data commit but before the state
-                    // write loses the frontier -- the txn is already applied, so a restart never re-runs
-                    // reconstruct for it, and a later max(base_ts) retreat could then wipe a (pre-first-
-                    // refresh) backfill. Persisting first degrades that window to harmless over-protection
-                    // (frontier durable ahead of the data it guards). Reconstructing over the loaded range,
-                    // a superset of what this commit seals, is safe: the extra txns are durable in the WAL
-                    // and will apply, and advanceBackfillFrontier is a monotonic CAS-max. No-op for
-                    // non-backfill DATA (refresh REPLACE_RANGE is filtered out) and when nothing advanced
-                    // the frontier, so refresh-only and ordinary workloads pay nothing.
-                    reconstructBackfillFrontier(tableToken, txnDetails, seqTxn, txnDetails.getLastSeqTxn());
+                    // contiguous run of pending user-backfill txns and persist it to _mv.s BEFORE the data
+                    // commit seals them, so the frontier lands on disk no later than the data it protects.
+                    // A post-commit-only persist leaves a window where a crash after the data commit but
+                    // before the state write loses the frontier -- the txn is already applied, so a restart
+                    // never re-runs reconstruct for it, and a later max(base_ts) retreat could then wipe a
+                    // (pre-first-refresh) backfill. Persisting first degrades that window to harmless
+                    // over-protection (frontier durable ahead of the data it guards).
+                    //
+                    // Stop at the first txn that is not DATA with WAL_DEDUP_MODE_DEFAULT:
+                    // commitWalInsertTransactions never crosses a non-data txn (SQL, MAT_VIEW_DEFINITION,
+                    // TRUNCATE, structural NONE) or a non-default dedup txn (MAT_VIEW_DATA, DATA +
+                    // REPLACE_RANGE), and scanning past an unapplied SQL SET REFRESH LIMIT shrink would
+                    // compute a post-shrink backfill's anchor under the stale pre-ALTER limit and lock that
+                    // inflated frontier into _mv.s via monotonic max. Within the contiguous DATA + default
+                    // run, every txn shares the active MatViewDefinition and is durable in the WAL, and
+                    // advanceBackfillFrontier is a monotonic CAS-max.
+                    long toSeqTxn = seqTxn;
+                    final long lastSeqTxn = txnDetails.getLastSeqTxn();
+                    while (toSeqTxn < lastSeqTxn) {
+                        final long next = toSeqTxn + 1;
+                        if (txnDetails.getWalTxnType(next) != DATA || txnDetails.getDedupMode(next) != WAL_DEDUP_MODE_DEFAULT) {
+                            break;
+                        }
+                        toSeqTxn = next;
+                    }
+                    reconstructBackfillFrontier(tableToken, txnDetails, seqTxn, toSeqTxn);
                     persistMatViewBackfillFrontier(tableToken);
                 }
                 long skipTxnCount = 0;
@@ -1040,10 +1124,12 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                             try {
                                 final Path path = Path.PATH2.get();
                                 path.of(engine.getConfiguration().getDbRoot()).concat(token);
-                                final long backfillFrontier = matViewBackfillFrontier(token);
-                                // A data commit carries no base table id, so the rewrite keeps the one the state
-                                // file holds: the id of the newest applied view state event.
-                                final int baseTableId = readMatViewBaseTableId(path, token);
+                                final MatViewState state = engine.getMatViewStateStore().getViewState(token);
+                                // A data commit carries no base table id and no backfill records, so the rewrite
+                                // keeps the ones the state file holds, see readMatViewStateFile().
+                                readMatViewStateFile(path, token);
+                                final long backfillFrontier = carriedBackfillFrontier(state, statelessBackfillFrontier);
+                                final long backfillBucketEnd = carriedBackfillBucketEnd(state, statelessBackfillBucketEnd);
                                 updateMatViewRefreshState(
                                         path,
                                         txnDetails.getMatViewRefreshTxn(s),
@@ -1055,17 +1141,15 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                         null,
                                         -1,
                                         backfillFrontier,
-                                        matViewFrozenBoundaryFloor(token),
-                                        matViewFrozenBoundaryLimitHoursOrMonths(token),
-                                        baseTableId,
+                                        frozenBoundaryFloor(state),
+                                        frozenBoundaryLimitHoursOrMonths(state),
+                                        backfillBucketEnd,
+                                        matViewStateReader.getBaseTableId(),
                                         // A data commit makes the view valid, which drops the backlog-lost marker
                                         // along with the cached intervals.
                                         null
                                 );
-                                final MatViewState state = engine.getMatViewStateStore().getViewState(token);
-                                if (state != null) {
-                                    state.setPersistedBackfillFrontier(backfillFrontier);
-                                }
+                                recordBackfillRecordsPersisted(state, backfillFrontier, backfillBucketEnd);
                                 refreshStateWritten = true;
                             } catch (CairoException e) {
                                 engine.handleDataSyncFailure(e);
@@ -1090,6 +1174,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                     .I$();
                         }
                     }
+                    // Pass writer.getSeqTxn() (never writer.getAppliedSeqTxn()) so walAppliedSeqTxn never
+                    // advances past uncommitted WAL LAG that a later failure in this batch can discard.
+                    if (recordMatViewWalApplied(token, writer.getSeqTxn())) {
+                        redeliverParkedMatViewWork(token);
+                    }
                 }
                 // The lvConsumedSeqTxn advance for LV tokens lives in LiveViewRefreshJob, which
                 // runs the inline apply immediately after applyWalDirect returns and amortises a
@@ -1104,10 +1193,22 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     final WalEventCursor walEventCursor = eventReader.of(walPath, segmentTxn);
                     final WalEventCursor.SqlInfo sqlInfo = walEventCursor.getSqlInfo();
                     walTelemetryFacade.store(WAL_TXN_APPLY_START, writer.getTableToken(), walId, seqTxn, -1L, -1L, start - commitTimestamp, Numbers.LONG_NULL, Numbers.LONG_NULL);
-                    processWalSql(writer, sqlInfo, operationExecutor, seqTxn);
-                    // An ATTACH PARTITION or an UPDATE that changed rows reports the partitions it changed,
-                    // including an ATTACH whose WAL-tolerable failure skipped the rest of its list.
-                    collectChangedRange(writer, operationExecutor, seqTxn);
+                    writer.clearCommittedChangedPartitionTimestamps();
+                    try {
+                        processWalSql(writer, sqlInfo, operationExecutor, seqTxn);
+                    } finally {
+                        // An ATTACH PARTITION or an UPDATE that published a _txn commit records the partitions it
+                        // changed, including a partial ATTACH or a post-commit failure inside TableWriter.
+                        collectChangedRange(writer, seqTxn);
+                    }
+                    if (writer.getTableToken().isMatView()) {
+                        // The ALTER applied, was tolerated or was skipped for good, and a SET REFRESH LIMIT replaced
+                        // the view's definition already. Record it and wake any refresh waiting on the WAL barrier
+                        // before the next transaction, which can change the limit again or fail.
+                        if (recordMatViewWalApplied(writer.getTableToken(), seqTxn)) {
+                            redeliverParkedMatViewWork(writer.getTableToken());
+                        }
+                    }
                     walTelemetryFacade.store(WAL_TXN_SQL_APPLIED, writer.getTableToken(), walId, seqTxn, -1L, -1L, microClock.getTicks() - start, Numbers.LONG_NULL, Numbers.LONG_NULL);
                     lastCommittedRows = 0;
                     return 1;
@@ -1130,7 +1231,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 if (writer.getTableToken().isMatView()) {
                     engine.invalidateLiveViewsForBaseTable(
                             writer.getTableToken(),
-                            "base materialized view was rebuilt"
+                            LiveViewRefreshJob.BASE_MAT_VIEW_REBUILT_REASON
                     );
                 }
                 // A TRUNCATE invalidates no dependent mat view: the views keep their rows, and their refreshes
@@ -1159,6 +1260,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     // force mark the transaction as applied
                     writer.markSeqTxnCommitted(seqTxn);
                 }
+                if (writer.getTableToken().isMatView() && recordMatViewWalApplied(writer.getTableToken(), seqTxn)) {
+                    redeliverParkedMatViewWork(writer.getTableToken());
+                }
                 lastCommittedRows = 0;
                 return 1;
             case MAT_VIEW_INVALIDATE:
@@ -1170,8 +1274,14 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     path.slash().putAscii(WAL_NAME_BASE).put(walId).slash().put(segmentId);
                     final WalEventCursor walEventCursor = eventReader.of(path, segmentTxn);
                     final WalEventCursor.MatViewInvalidationInfo info = walEventCursor.getMatViewInvalidationInfo();
+                    final MatViewState state = engine.getMatViewStateStore().getViewState(token);
+                    // An invalidation carries no backfill records, so the rewrite keeps the ones the state file holds,
+                    // see readMatViewStateFile().
+                    readMatViewStateFile(path.trimTo(tablePathLen), token);
+                    final long backfillFrontier = carriedBackfillFrontier(state, Long.MIN_VALUE);
+                    final long backfillBucketEnd = carriedBackfillBucketEnd(state, Long.MIN_VALUE);
                     updateMatViewRefreshState(
-                            path.trimTo(tablePathLen),
+                            path,
                             info.getLastRefreshBaseTableTxn(),
                             info.getLastRefreshTimestampUs(),
                             info.isInvalid(),
@@ -1179,12 +1289,14 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                             info.getLastPeriodHi(),
                             info.getRefreshIntervals(),
                             info.getRefreshIntervalsBaseTxn(),
-                            matViewBackfillFrontier(token),
-                            matViewFrozenBoundaryFloor(token),
-                            matViewFrozenBoundaryLimitHoursOrMonths(token),
+                            backfillFrontier,
+                            frozenBoundaryFloor(state),
+                            frozenBoundaryLimitHoursOrMonths(state),
+                            backfillBucketEnd,
                             info.getBaseTableId(),
                             info.getBacklogLostReason()
                     );
+                    recordBackfillRecordsPersisted(state, backfillFrontier, backfillBucketEnd);
                 } catch (CairoException e) {
                     engine.handleDataSyncFailure(e);
                     LOG.error().$("could not update state for materialized view [view=").$(writer.getTableToken())
@@ -1195,6 +1307,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // WAL-E files can be deleted by the purge job after a commit.
                 // Update the materialized view state before committing the transaction.
                 writer.markSeqTxnCommitted(seqTxn);
+                if (recordMatViewWalApplied(writer.getTableToken(), seqTxn)) {
+                    redeliverParkedMatViewWork(writer.getTableToken());
+                }
                 lastCommittedRows = 0;
                 return 1;
             case MAT_VIEW_DEFINITION:
@@ -1215,7 +1330,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     // Only a replica replaying a VIEW_DEFINITION event reaches this write; a primary writes
                     // _view through SqlCompilerImpl. As for _mv, the local durability policy resolves the mode.
                     blockFileWriter.setCommitMode(engine.getResolvedCommitMode());
-                    engine.updateViewDefinition(viewToken, info.getViewSql(), info.getViewDependencies(), seqTxn, blockFileWriter, path);
+                    engine.updateViewDefinition(viewToken, info.getViewSql(), info.getViewDependencies(), info.getFormatVersion(), seqTxn, blockFileWriter, path);
                 } catch (CairoException e) {
                     LOG.error().$("could not update view definition [view=").$(viewToken)
                             .$(", msg=").$safe(e.getFlyweightMessage())
@@ -1266,14 +1381,21 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             if (currentDefinition == null) {
                 throw CairoException.nonCritical().put("could not find definition [view=").put(viewToken.getTableName()).put(']');
             }
+            final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
             if (!info.isBaseTableChange() && !Chars.equalsIgnoreCase(info.getBaseTableName(), currentDefinition.getBaseTableName())) {
+                if (state != null) {
+                    state.recordSkippedColumnMappingDefinition(seqTxn);
+                }
                 LOG.info().$("skipping stale materialized view definition, its base table is no longer the view's [view=").$(viewToken)
                         .$(", seqTxn=").$(seqTxn)
                         .$(", eventBaseTable=").$safe(info.getBaseTableName())
                         .$(", baseTable=").$safe(currentDefinition.getBaseTableName())
                         .I$();
             } else {
-                writer.setMatViewSql(currentDefinition, Chars.toString(info.getBaseTableName()), Chars.toString(info.getMatViewSql()));
+                writer.setMatViewSql(currentDefinition, Chars.toString(info.getBaseTableName()), Chars.toString(info.getMatViewSql()), seqTxn);
+                if (state != null) {
+                    state.recordAppliedColumnMappingDefinition(seqTxn);
+                }
                 LOG.info().$("applied materialized view definition [view=").$(viewToken)
                         .$(", seqTxn=").$(seqTxn)
                         .$(", baseTable=").$safe(info.getBaseTableName())
@@ -1291,9 +1413,10 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             }
             // The refreshes that deferred on the event, and a FULL that parked on it, can run now. They are woken here,
             // before the rest of the batch, which can fail, or end without the batch end's redelivery.
-            final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
             if (state != null) {
                 state.recordAppliedDefinitionSeqTxn(seqTxn);
+                // ends a boot claim on the event, see CairoEngine.loadMatViewUnappliedWal()
+                state.recordWalAppliedSeqTxn(seqTxn);
                 redeliverParkedMatViewWork(viewToken);
             }
         } catch (CairoException e) {
@@ -1312,30 +1435,39 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         if (changedRangeSeqTxn == Numbers.LONG_NULL) {
             return;
         }
-        dependentViewSink.clear();
-        engine.getDependentViewGraph().getDependentViews(baseTableToken, dependentViewSink);
-        for (int i = 0, n = dependentViewSink.size(); i < n; i++) {
-            final TableToken viewToken = dependentViewSink.getQuick(i);
-            if (!viewToken.isMatView()) {
-                continue;
+        try {
+            dependentViewSink.clear();
+            engine.getDependentViewGraph().getDependentViews(baseTableToken, dependentViewSink);
+            for (int i = 0, n = dependentViewSink.size(); i < n; i++) {
+                final TableToken viewToken = dependentViewSink.getQuick(i);
+                if (!viewToken.isMatView()) {
+                    continue;
+                }
+                try {
+                    engine.getMatViewStateStore().enqueueAddRefreshRange(
+                            viewToken,
+                            baseTableToken,
+                            changedRangeLo,
+                            changedRangeHi,
+                            changedRangeSeqTxn
+                    );
+                } catch (Throwable th) {
+                    LOG.error().$("could not queue base table range for materialized view refresh [view=").$(viewToken)
+                            .$(", baseTable=").$(baseTableToken)
+                            .$(", seqTxn=").$(changedRangeSeqTxn)
+                            .$(", error=").$(th)
+                            .I$();
+                }
             }
-            try {
-                engine.getMatViewStateStore().enqueueAddRefreshRange(
-                        viewToken,
-                        baseTableToken,
-                        changedRangeLo,
-                        changedRangeHi,
-                        changedRangeSeqTxn
-                );
-            } catch (Throwable th) {
-                LOG.error().$("could not queue base table range for materialized view refresh [view=").$(viewToken)
-                        .$(", baseTable=").$(baseTableToken)
-                        .$(", seqTxn=").$(changedRangeSeqTxn)
-                        .$(", error=").$(th)
-                        .I$();
-            }
+        } catch (Throwable th) {
+            LOG.error().$("could not resolve dependent views to queue base table range [baseTable=").$(baseTableToken)
+                    .$(", seqTxn=").$(changedRangeSeqTxn)
+                    .$(", error=").$(th)
+                    .I$();
+        } finally {
+            dependentViewSink.clear();
+            clearChangedRange();
         }
-        dependentViewSink.clear();
     }
 
     private void processWalSql(TableWriter tableWriter, WalEventCursor.SqlInfo sqlInfo, OperationExecutor operationExecutor, long seqTxn) {
@@ -1369,11 +1501,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 // rewrote for them (see collectChangedRange), and their refresh recomputes it.
                                 // Live views must be invalidated. An UPDATE rewrites base rows in
                                 // place, which the data-removal operations routed through the ALTER
-                                // branch above never do: those only retire settled data below the view's
-                                // replay window, so the view's already-computed rows stay consistent with
-                                // the base rows they came from. An UPDATE instead mutates the very rows a
-                                // live view derives from, and it does so only in the applied partitions -
-                                // the WAL segments the refresh worker drains keep the pre-update values.
+                                // branch above never do: those retire whole rows, and the view keeps the
+                                // rows it derived from them until a repair replaces their range. An UPDATE
+                                // instead mutates the very rows a live view derives from, and it does so
+                                // only in the applied partitions - the WAL segments the refresh worker
+                                // drains keep the pre-update values.
                                 // The two sources the view reads then disagree: the forward drain emits
                                 // pre-update rows, while every recovery path (restart, O3 replay, refresh
                                 // failure) recomputes the same range from the applied base and emits
@@ -1471,29 +1603,48 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         }
     }
 
-    // Reads the base table id from the view's _mv.s state file, the table directory path given. A state file that is
-    // missing or cannot be read gives an unknown id, which skips the base identity check: only a stale id is harmful.
-    private int readMatViewBaseTableId(Path tablePath, TableToken viewToken) {
+    // Reads the base table id and the backfill records that the view's _mv.s state file holds into matViewStateReader,
+    // the table directory path given, for a rewrite of the file that keeps them: a data commit carries no base table
+    // id, and no WAL event carries the backfill records. A node without live state for the view, a replica or a
+    // demoted primary, keeps the records in the file alone, and a promote can load a live state while the WAL apply
+    // writes records into the file, so the rewrite takes the larger of the file's records and the state's. A missing
+    // file gives the defaults, an unknown id and no records, and so does one that cannot be read: an unknown id skips
+    // the base identity check, where only a stale id is harmful.
+    private void readMatViewStateFile(Path tablePath, TableToken viewToken) {
         final int tablePathLen = tablePath.size();
         try {
             final LPSZ statePath = tablePath.concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
             if (!config.getFilesFacade().exists(statePath)) {
-                return MatViewState.BASE_TABLE_ID_UNKNOWN;
+                matViewStateReader.clear();
+                return;
             }
             try {
                 matViewStateBlockReader.of(statePath);
-                return MatViewStateReader.readBaseTableId(matViewStateBlockReader);
+                matViewStateReader.ofFrozenZoneOverlay(matViewStateBlockReader);
             } finally {
                 matViewStateBlockReader.close();
             }
         } catch (Throwable th) {
-            LOG.error().$("could not read base table id of materialized view, keeping it unknown [view=").$(viewToken)
+            matViewStateReader.clear();
+            LOG.error().$("could not read materialized view state file, keeping no base table id and no backfill records from it [view=").$(viewToken)
                     .$(", ex=").$(th)
                     .I$();
-            return MatViewState.BASE_TABLE_ID_UNKNOWN;
         } finally {
             tablePath.trimTo(tablePathLen);
         }
+    }
+
+    // Records that this node's WAL apply of the view passed every transaction up to the seqTxn, see
+    // MatViewState.isBackfillOpening(). Returns true when seqTxn reaches a pending refresh WAL barrier so
+    // the caller can wake deferred refreshes immediately after committing.
+    private boolean recordMatViewWalApplied(TableToken viewToken, long seqTxn) {
+        final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
+        if (state != null) {
+            final long pending = state.getPendingRefreshWalSeqTxn();
+            state.recordWalAppliedSeqTxn(seqTxn);
+            return pending > -1 && seqTxn >= pending;
+        }
+        return false;
     }
 
     // A FULL refresh of an invalid view waits until the view's own WAL is applied, so that it rebuilds under the
@@ -1539,6 +1690,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             long backfillFrontier,
             long frozenBoundaryFloor,
             int frozenBoundaryLimitHoursOrMonths,
+            long backfillBucketEnd,
             int baseTableId,
             @Nullable CharSequence backlogLostReason
     ) {
@@ -1556,6 +1708,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     backfillFrontier,
                     frozenBoundaryFloor,
                     frozenBoundaryLimitHoursOrMonths,
+                    backfillBucketEnd,
                     baseTableId,
                     backlogLostReason,
                     stateWriter
@@ -1564,68 +1717,32 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     }
 
     /**
-     * Minimal backfill-frontier anchor that keeps a backfill whose sample-by bucket ends at
-     * {@code bucketEnd} frozen: the smallest {@code A} for which
-     * {@code boundaryFromAnchor(driver, A, limit) >= bucketEnd}. The refresh job folds the frontier
-     * into its boundary anchor, so recording this guarantees the refresh boundary floor stays
-     * at-or-above {@code bucketEnd} and the bucket is never recomputed. Saturates to
-     * {@link Long#MAX_VALUE} on overflow (an absurd multi-century limit), which the refresh job's own
-     * {@code boundaryFromAnchor} then treats as the whole view frozen -- the conservative direction.
-     * <p>
-     * For an hours limit the inverse is exact ({@code fromHours} is linear). For a MONTHS limit it is
-     * not: {@code addMonths} clamps day-of-month, so {@code addMonths(addMonths(bucketEnd,+L),-L)} can
-     * land strictly below {@code bucketEnd} at a month-end bucket (e.g. Jul-31 +2 -> Sep-30, then -2
-     * -> Jul-30). A naive anchor would let the refresh boundary retreat below the frozen bucket and a
-     * REPLACE_RANGE would wipe the backfill. We therefore advance the months anchor by whole days
-     * until its inverse no longer underflows; the clamp deficit is under one month so it converges in
-     * a few steps, and the small overshoot only freezes a little extra (the conservative direction).
-     */
-    private static long safeBackfillAnchor(TimestampDriver driver, long bucketEnd, int limitHoursOrMonths) {
-        if (limitHoursOrMonths > 0) {
-            final long anchor = bucketEnd + driver.fromHours(limitHoursOrMonths);
-            // anchor must be >= bucketEnd (we add a positive limit); a smaller value means the
-            // arithmetic overflowed -- saturate so we never record a wrapped (too-low) frontier.
-            return anchor < bucketEnd ? Long.MAX_VALUE : anchor;
-        }
-        long anchor = driver.addMonths(bucketEnd, -limitHoursOrMonths);
-        if (anchor < bucketEnd) {
-            return Long.MAX_VALUE; // overflow (absurd multi-century limit) -> whole view frozen
-        }
-        final long oneDay = driver.fromHours(24);
-        // 62 days bounds any single-month day-of-month clamp deficit with margin. Fail safe: never
-        // return an anchor whose boundary still underflows bucketEnd (that would under-protect the
-        // accepted bucket) and never overflow the day-bump -- saturate to Long.MAX_VALUE (whole view
-        // frozen, conservative) instead. In practice the deficit is resolved in a single step and the
-        // anchor is far from overflow; this is defence-in-depth against a future change to the loop.
-        for (int i = 0; i < 62; i++) {
-            if (MatViewBackfillValidator.boundaryFromAnchor(driver, anchor, limitHoursOrMonths) >= bucketEnd) {
-                return anchor;
-            }
-            if (Long.MAX_VALUE - anchor < oneDay) {
-                return Long.MAX_VALUE;
-            }
-            anchor += oneDay;
-        }
-        return MatViewBackfillValidator.boundaryFromAnchor(driver, anchor, limitHoursOrMonths) >= bucketEnd ? anchor : Long.MAX_VALUE;
-    }
-
-    /**
-     * Advances the in-memory backfill frontier of {@code viewToken} from the user-backfill txns in
-     * {@code [fromSeqTxn, toSeqTxn]} just applied. Gated identically to
+     * Advances the backfill frontier and the applied backfill bucket end of {@code viewToken} from the user-backfill
+     * txns in {@code [fromSeqTxn, toSeqTxn]} just applied. Gated identically to
      * {@link MatViewBackfillValidator#validate} -- only generic {@link WalTxnType#DATA} with the
      * default dedup mode (user INSERT, ILP, QWP and HTTP /imp) is considered; refresh writes (MAT_VIEW_DATA, or
      * DATA + REPLACE_RANGE) are skipped. No-op when the view has no {@code REFRESH LIMIT} or the
-     * wall-clock escape-hatch is on. This is the single advance point for the frontier (the
-     * commit-time validator does not advance it -- see {@link MatViewBackfillValidator#validate}),
-     * so it runs uniformly for local commits, crash replay, and replicas. CAS-max, so repeated
-     * calls over an overlapping txn range are idempotent.
+     * wall-clock escape-hatch is on. This is the single advance point for the persisted frontier (the
+     * commit-time validator raises the in-memory accepted-backfill frontier instead -- see
+     * {@link MatViewBackfillValidator#validate}), so it runs uniformly for local commits, crash replay,
+     * and replicas. CAS-max, so repeated calls over an overlapping txn range are idempotent.
+     * <p>
+     * A view without live state, on a replica or a demoted primary, gets the records of the range in
+     * {@code statelessBackfillFrontier} and {@code statelessBackfillBucketEnd} instead, under the definition that the
+     * view's WAL applied so far, which the view graph holds: the state file is the only record such a node keeps, and
+     * the one a promote loads.
+     * <p>
+     * The bucket sampler lives on the definition, see {@link MatViewDefinition#getWalApplyBucketSampler()}: the first
+     * call that meets a user backfill under a definition builds it, and later calls of any apply job reuse it. The
+     * caller holds the view's writer, so one thread at a time uses it.
      */
     private void reconstructBackfillFrontier(TableToken viewToken, WalTxnDetails txnDetails, long fromSeqTxn, long toSeqTxn) {
+        statelessBackfillFrontier = Long.MIN_VALUE;
+        statelessBackfillBucketEnd = Long.MIN_VALUE;
         final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
-        if (state == null) {
-            return;
-        }
-        final MatViewDefinition def = state.getViewDefinition();
+        // DependentViewGraph holds the single authoritative applied definition under the TableWriter lock,
+        // even when a promote swap installs a freshly hydrated MatViewState mid-apply between SQL and DATA.
+        final MatViewDefinition def = engine.getDependentViewGraph().getViewDefinition(viewToken);
         if (def == null || def.getRefreshLimitHoursOrMonths() == 0) {
             return;
         }
@@ -1634,9 +1751,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         }
         final int limit = def.getRefreshLimitHoursOrMonths();
         final TimestampDriver driver = def.getBaseTableTimestampDriver();
-        TimestampSampler sampler = null; // built lazily on the first user-backfill txn in the batch
+        TimestampSampler sampler = null; // read on the first user-backfill txn in the batch
         for (long s = fromSeqTxn; s <= toSeqTxn; s++) {
-            if (txnDetails.getWalTxnType(s) != DATA || txnDetails.getDedupMode(s) != WAL_DEDUP_MODE_DEFAULT) {
+            final byte txnType = txnDetails.getWalTxnType(s);
+            assert WalTxnType.isDataType(txnType);
+            if (txnType != DATA || txnDetails.getDedupMode(s) != WAL_DEDUP_MODE_DEFAULT) {
                 continue;
             }
             final long maxTs = txnDetails.getMaxTimestamp(s);
@@ -1644,55 +1763,96 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 continue; // empty txn
             }
             if (sampler == null) {
-                // tz-aware grid (matches the validator + refresh) so the reconstructed bucketEnd
-                // is consistent for ALIGN TO CALENDAR TIME ZONE views.
-                sampler = MatViewBackfillValidator.createBucketSampler(def);
+                sampler = def.getWalApplyBucketSampler();
                 if (sampler == null) {
-                    return; // stored sampler params unreadable (corruption); refresh would skip too
+                    // tz-aware grid (matches the validator + refresh) so the reconstructed bucketEnd
+                    // is consistent for ALIGN TO CALENDAR TIME ZONE views.
+                    sampler = MatViewBackfillValidator.createBucketSampler(def);
+                    // MatViewDefinition refuses the sampler params that createBucketSampler() cannot read; the check
+                    // below stays as a fail-safe for builds without assertions
+                    assert sampler != null;
+                    if (sampler == null) {
+                        return; // stored sampler params unreadable (corruption); refresh would skip too
+                    }
+                    def.setWalApplyBucketSampler(sampler);
                 }
             }
             final long bucketEnd = sampler.nextTimestamp(sampler.round(maxTs));
-            state.advanceBackfillFrontier(safeBackfillAnchor(driver, bucketEnd, limit));
+            final long anchor = MatViewBackfillValidator.safeBackfillAnchor(driver, bucketEnd, limit);
+            // Always record statelessBackfill* in addition to advancing state so a promote or demote
+            // delegate swap between reconstructBackfillFrontier and persistMatViewBackfillFrontier never drops it.
+            statelessBackfillFrontier = Math.max(statelessBackfillFrontier, anchor);
+            statelessBackfillBucketEnd = Math.max(statelessBackfillBucketEnd, bucketEnd);
+            if (state != null) {
+                state.advanceBackfillFrontier(anchor);
+                // the position next to the anchor, for the period timer's refresh, see MatViewState.advanceBackfillBucketEnd()
+                state.advanceBackfillBucketEnd(bucketEnd);
+            }
         }
     }
 
-    private long matViewBackfillFrontier(TableToken viewToken) {
-        final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
-        return state != null ? state.getBackfillFrontier() : Long.MIN_VALUE;
+    // The applied backfill bucket end that a rewrite of the view's _mv.s carries: the larger of the file's, which
+    // readMatViewStateFile() read, the live state's, and the batch's stateless value.
+    private long carriedBackfillBucketEnd(@Nullable MatViewState state, long statelessBucketEnd) {
+        if (state != null) {
+            if (statelessBucketEnd != Long.MIN_VALUE) {
+                state.advanceBackfillBucketEnd(statelessBucketEnd);
+            }
+            return Math.max(matViewStateReader.getBackfillBucketEnd(), Math.max(state.getBackfillBucketEnd(), statelessBucketEnd));
+        }
+        return Math.max(matViewStateReader.getBackfillBucketEnd(), statelessBucketEnd);
     }
 
-    private long matViewFrozenBoundaryFloor(TableToken viewToken) {
-        final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
-        return state != null ? state.getLastRefreshFrozenBoundaryFloor() : Numbers.LONG_NULL;
-    }
-
-    private int matViewFrozenBoundaryLimitHoursOrMonths(TableToken viewToken) {
-        final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
-        return state != null ? state.getLastRefreshFrozenBoundaryLimitHoursOrMonths() : 0;
+    // The backfill frontier that a rewrite of the view's _mv.s carries, see carriedBackfillBucketEnd().
+    private long carriedBackfillFrontier(@Nullable MatViewState state, long statelessFrontier) {
+        if (state != null) {
+            if (statelessFrontier != Long.MIN_VALUE) {
+                state.advanceBackfillFrontier(statelessFrontier);
+            }
+            return Math.max(matViewStateReader.getBackfillFrontier(), Math.max(state.getBackfillFrontier(), statelessFrontier));
+        }
+        return Math.max(matViewStateReader.getBackfillFrontier(), statelessFrontier);
     }
 
     /**
-     * Persists the live backfill frontier (and boundary floor) of a mat view to its {@code _mv.s}
-     * state file when a user backfill has advanced it since the last persist. This is the only place
+     * Persists the backfill frontier and applied backfill bucket end (and boundary floor) of a mat view to its
+     * {@code _mv.s} state file when a user backfill has advanced either since the last persist. This is the only place
      * a pre-first-refresh backfill becomes durable: a plain user {@code DATA} txn carries no mat-view
      * state, so neither the WAL event nor the refresh-driven state writes capture the frontier.
      * <p>
-     * Reads the existing state file first (preserving the refresh state + invalidation reason) and
-     * rewrites it with the bumped frontier; when no state file exists yet (never refreshed, never
-     * invalidated -> not invalid) it writes a default record carrying just the frozen-zone fields.
-     * No-op when the frontier has not advanced, so refresh-only workloads pay nothing.
+     * Reads the existing committed state file first (preserving the refresh state + invalidation reason) and
+     * rewrites it with the bumped frontier; when no state file exists yet or {@code _mv.s} holds no committed block
+     * (0-byte or {@code version == 0} left by a failed first write), treats the file as absent and writes a default
+     * record carrying just the frozen-zone fields. Read or write failures on an existing committed or corrupted
+     * {@code _mv.s} propagate to the caller so the pre-commit gate aborts and suspends WAL before unprotected backfill
+     * rows commit, while the post-commit caller catches {@link CairoException}.
+     * No-op when neither has advanced, so refresh-only workloads pay nothing. The rewrite keeps the larger of the
+     * file's records and the new ones, see {@link #readMatViewStateFile(Path, TableToken)}. A view without live state
+     * persists the records that the last {@link #reconstructBackfillFrontier} call read, and writes no boundary floor:
+     * the floor describes a refresh this node committed, and a stale one from an earlier primary tenure would cap
+     * backfill until the next refresh.
      */
     private void persistMatViewBackfillFrontier(TableToken viewToken) {
         final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
-        if (state == null) {
-            return;
+        if (state != null) {
+            if (statelessBackfillFrontier != Long.MIN_VALUE) {
+                state.advanceBackfillFrontier(statelessBackfillFrontier);
+            }
+            if (statelessBackfillBucketEnd != Long.MIN_VALUE) {
+                state.advanceBackfillBucketEnd(statelessBackfillBucketEnd);
+            }
         }
-        final long frontier = state.getBackfillFrontier();
-        if (frontier <= state.getPersistedBackfillFrontier()) {
+        final long frontier = state != null ? Math.max(state.getBackfillFrontier(), statelessBackfillFrontier) : statelessBackfillFrontier;
+        final long bucketEnd = state != null ? Math.max(state.getBackfillBucketEnd(), statelessBackfillBucketEnd) : statelessBackfillBucketEnd;
+        // Without live state, the records of a batch that applied a backfill are new to this check: the file read
+        // below tells whether the file holds them.
+        final long persistedFrontier = state != null ? state.getPersistedBackfillFrontier() : Long.MIN_VALUE;
+        final long persistedBucketEnd = state != null ? state.getPersistedBackfillBucketEnd() : Long.MIN_VALUE;
+        // The frontier is an anchor under the LIMIT of each apply, so after a limit shrink a backfill can raise the
+        // bucket end alone.
+        if (frontier <= persistedFrontier && bucketEnd <= persistedBucketEnd) {
             return; // nothing new to persist
         }
-        final long floor = state.getLastRefreshFrozenBoundaryFloor();
-        final int floorLimit = state.getLastRefreshFrozenBoundaryLimitHoursOrMonths();
         final Path path = Path.PATH2.get();
         path.of(engine.getConfiguration().getDbRoot()).concat(viewToken);
         final int rootLen = path.size();
@@ -1700,23 +1860,23 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         boolean haveExisting = false;
         if (config.getFilesFacade().exists(statePath)) {
             try {
-                matViewStateBlockReader.of(statePath);
-                matViewStateReader.of(matViewStateBlockReader, viewToken);
-                haveExisting = true;
-            } catch (Throwable th) {
-                // The state file exists but could not be read (corruption, or a concurrent
-                // writer mid-rewrite). Skip this persist rather than overwrite the file with
-                // default refresh fields -- that would discard the existing refresh state and
-                // invalidation reason. The next accepted backfill retries; the in-memory
-                // frontier is unaffected, so no protection is lost in this process.
-                LOG.error().$("could not read materialized view state for backfill-frontier persist; skipping to avoid clobbering [view=").$(viewToken)
-                        .$(", msg=").$safe(th.getMessage())
-                        .I$();
-                return;
+                if (matViewStateBlockReader.ofCommitted(statePath)) {
+                    matViewStateReader.of(matViewStateBlockReader, viewToken);
+                    haveExisting = true;
+                }
             } finally {
                 matViewStateBlockReader.close();
             }
         }
+        final long newFrontier = haveExisting ? Math.max(frontier, matViewStateReader.getBackfillFrontier()) : frontier;
+        final long newBucketEnd = haveExisting ? Math.max(bucketEnd, matViewStateReader.getBackfillBucketEnd()) : bucketEnd;
+        if (haveExisting && newFrontier == matViewStateReader.getBackfillFrontier() && newBucketEnd == matViewStateReader.getBackfillBucketEnd()) {
+            // the file holds the records already
+            recordBackfillRecordsPersisted(state, newFrontier, newBucketEnd);
+            return;
+        }
+        final long floor = frozenBoundaryFloor(state);
+        final int floorLimit = frozenBoundaryLimitHoursOrMonths(state);
         path.trimTo(rootLen);
         try (BlockFileWriter stateWriter = blockFileWriter) {
             stateWriter.of(path.concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$());
@@ -1729,9 +1889,10 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         matViewStateReader.getLastPeriodHi(),
                         matViewStateReader.getRefreshIntervals(),
                         matViewStateReader.getRefreshIntervalsBaseTxn(),
-                        frontier,
+                        newFrontier,
                         floor,
                         floorLimit,
+                        newBucketEnd,
                         matViewStateReader.getBaseTableId(),
                         matViewStateReader.getBacklogLostReason(),
                         stateWriter
@@ -1747,14 +1908,17 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         Numbers.LONG_NULL,
                         null,
                         -1,
-                        frontier,
+                        newFrontier,
                         floor,
                         floorLimit,
+                        newBucketEnd,
+                        MatViewState.BASE_TABLE_ID_UNKNOWN,
+                        null,
                         stateWriter
                 );
             }
         }
-        state.setPersistedBackfillFrontier(frontier);
+        recordBackfillRecordsPersisted(state, newFrontier, newBucketEnd);
     }
 
     /**
@@ -1815,6 +1979,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     ) {
         final Path tempPath = Path.PATH.get();
         SeqTxnTracker txnTracker = null;
+        boolean isOomCounted = false;
         this.isLastApplyStoppedByDeltaPressure = false;
         this.lastAttemptSeqTxn = -1;
         try {
@@ -1828,15 +1993,17 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             } else {
                 long writerTxn, dirtyWriterTxn;
                 txnTracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
-                if (txnTracker.isSuspended() && txnTracker.consumeIdleEpochRequest()) {
+                if (queueDriven && txnTracker.isSuspended() && txnTracker.consumeIdleEpochRequest()) {
                     // The idle save point request raced a suspension: a suspended table gets no run, so its
-                    // failed transaction is not retried; RESUME WAL notifies the table again.
+                    // failed transaction is not retried; RESUME WAL notifies the table again. A direct caller
+                    // (the live view refresh worker, TableConverter's boot replay) applies what it committed,
+                    // and the run consumes the request it finds after applying.
                     return;
                 }
                 // A run for the idle save point alone has nothing to apply, so any holder of the writer is a
                 // normal one: the request is asked again at a later purge pass.
                 final boolean idleRunOnly = txnTracker.isIdleEpochRequested() && txnTracker.getSeqTxn() <= txnTracker.getWriterTxn();
-                TableWriterPressureControl pressureControl = txnTracker.getMemPressureControl();
+                TableWriterPressureControlImpl pressureControl = txnTracker.getMemPressureControl();
                 TableWriter writer = null;
                 try {
                     writer = engine.getWriterUnsafe(updatedToken, WAL_2_TABLE_WRITE_REASON);
@@ -1845,6 +2012,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         // rely on CheckWalTransactionsJob to notify us when to apply transactions
                         return;
                     }
+                    pressureControl.onApplyStart();
                     applyOutstandingWalTransactions(tableToken, writer, engine, operationExecutor, tempPath, runStatus, pressureControl);
                     // A role switch during the batch is reconciled before the writer goes back to the pool: the
                     // table may get no next batch, and a notification dropped while the writer was busy is not
@@ -1889,7 +2057,8 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         // than marking the table for CheckWalTransactionsJob, which walks every table off disk
                         // and paces itself - the table would sit un-applied for a whole scan interval.
                         //
-                        // Another WAL apply needs neither: it re-notifies on its own way out, below.
+                        // Another WAL apply needs neither: it re-notifies on its own way out, below, also for a
+                        // save point request made after its check for one.
                         engine.notifyWalTxnCommitted(tableToken);
                     }
                     // Do not suspend table. Perhaps writer will be unlocked with no transaction applied.
@@ -1901,6 +2070,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     // It is safer to create new TableWriter after exceptions.
                     if (writer != null) {
                         writer.markDistressed();
+                        final CairoException cairoException = findCairoException(th);
+                        if (cairoException != null && cairoException.isOutOfMemory()) {
+                            // Once the writer is back in the pool, another apply of the table can take it and
+                            // reset the in-flight counts, so this apply counts its error first
+                            pressureControl.onOutOfMemory();
+                            isOomCounted = true;
+                        }
                     }
                     throw th;
                 } finally {
@@ -1909,20 +2085,29 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 if (engine.getTableSequencerAPI().updateWriterTxns(tableToken, writerTxn, dirtyWriterTxn)) {
                     if (isLastApplyStoppedByDeltaPressure) {
                         if (queueDriven) {
-                            // The paced scan re-notifies the still-initialised tracker. A reset would make
-                            // the scan raise the RecentWriteTracker floor over the stopped transactions.
+                            // The paced scan will re-notify the table while its writer still lags.
                             engine.notifyWalTxnRepublisher();
                         }
                     } else {
                         engine.notifyWalTxnCommitted(tableToken);
                     }
+                } else if (queueDriven && txnTracker.isIdleEpochRequested()) {
+                    // A save point request made after this run checked for one came with a notification that
+                    // another apply worker may have taken and dropped on the busy writer. The writer is free now,
+                    // so a caught-up table gets its run for the request. A direct caller is a live view, whose
+                    // refresh worker takes the save point itself.
+                    engine.notifyWalTxnCommitted(tableToken);
                 }
                 if (updatedToken.isMatView()) {
+                    // Passes the transactions that no per-transaction record covers, such as a boot claim on a record
+                    // that the boot load could not read, and a SQL transaction that a failure committed without
+                    // applying it, which the run that RESUME WAL starts passes without committing anything.
+                    recordMatViewWalApplied(updatedToken, writerTxn);
                     redeliverParkedMatViewWork(updatedToken);
                 }
             }
         } catch (Throwable ex) {
-            handleWalApplyFailure(tableToken, ex, txnTracker);
+            handleWalApplyFailure(tableToken, ex, txnTracker, isOomCounted);
         }
     }
 

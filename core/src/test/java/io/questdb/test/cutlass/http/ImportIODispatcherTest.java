@@ -25,6 +25,7 @@
 package io.questdb.test.cutlass.http;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
@@ -32,8 +33,10 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TxnScoreboard;
 import io.questdb.cairo.TxnScoreboardV2;
+import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
@@ -795,6 +798,161 @@ public class ImportIODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testImportMatViewBackfillAfterDropColumn() throws Exception {
+        getSimpleTester().run(newChunkedTxnLogConfiguration(), (engine, context) -> {
+            engine.load();
+            // 1. Mat view (sym, ts, cnt) + DROP COLUMN sym: headerless JSON & plain text, case-mismatched TS,cnt,
+            // and skipCol / skipRow / abort atomicity modes
+            engine.execute("CREATE TABLE base1 (sym SYMBOL, ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
+            engine.execute("INSERT INTO base1 VALUES ('a', '1970-01-01T02:00:00.000000Z', 1)", context);
+            drainWalQueue(engine);
+            engine.execute("CREATE MATERIALIZED VIEW mv1 WITH BASE base1 REFRESH IMMEDIATE AS (SELECT sym, ts, count() AS cnt FROM base1 SAMPLE BY 1h) PARTITION BY DAY", context);
+            drainWalAndMatViewQueues(engine);
+            engine.execute("ALTER MATERIALIZED VIEW mv1 SET REFRESH LIMIT 1 HOUR", context);
+            drainWalAndMatViewQueues(engine);
+            engine.execute("ALTER MATERIALIZED VIEW mv1 DROP COLUMN sym", context);
+            drainWalAndMatViewQueues(engine);
+
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv1&fmt=json", """
+                            1970-01-01T00:01:40.000000Z,10\r
+                            1970-01-01T00:01:41.000000Z,20\r
+                            """),
+                    importResponse(true, "{\"status\":\"OK\",\"location\":\"mv1\",\"rowsRejected\":0,\"rowsImported\":2,\"header\":false,\"partitionBy\":\"DAY\",\"timestamp\":\"ts\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":0},{\"name\":\"cnt\",\"type\":\"LONG\",\"size\":8,\"errors\":0}]}")
+            );
+            // Plain text response on consecutive upload with case-mismatched header TS,cnt
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv1", """
+                            TS,cnt\r
+                            1970-01-01T00:02:40.000000Z,30\r
+                            """),
+                    importResponse(false, """
+                            +-----------------------------------------------------------------------------------------------------------------+\r
+                            |      Location:  |                                               mv1  |        Pattern  | Locale  |      Errors  |\r
+                            |   Partition by  |                                               DAY  |                 |         |              |\r
+                            |      Timestamp  |                                                ts  |                 |         |              |\r
+                            +-----------------------------------------------------------------------------------------------------------------+\r
+                            |   Rows handled  |                                                 1  |                 |         |              |\r
+                            |  Rows imported  |                                                 1  |                 |         |              |\r
+                            +-----------------------------------------------------------------------------------------------------------------+\r
+                            |              0  |                                                ts  |                TIMESTAMP  |           0  |\r
+                            |              1  |                                               cnt  |                     LONG  |           0  |\r
+                            +-----------------------------------------------------------------------------------------------------------------+\r
+                            """)
+            );
+            // skipCol / skipRow / abort atomicity modes with a bad-syntax timestamp row after DROP COLUMN,
+            // using a JSON schema part for "ts" matched case-insensitively against CSV header "TS"
+            final String tsSchema = "[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"pattern\":\"dd/MM/yyyy HH:mm:ss\"}]";
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvWithSchemaRequest("name=mv1&fmt=json&atomicity=skipCol", tsSchema, """
+                            TS,cnt\r
+                            not_a_ts,99\r
+                            01/01/1970 00:03:00,40\r
+                            """),
+                    importResponse(true, "{\"status\":\"OK\",\"location\":\"mv1\",\"rowsRejected\":1,\"rowsImported\":1,\"header\":true,\"partitionBy\":\"DAY\",\"timestamp\":\"ts\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":1},{\"name\":\"cnt\",\"type\":\"LONG\",\"size\":8,\"errors\":0}]}")
+            );
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvWithSchemaRequest("name=mv1&fmt=json&atomicity=skipRow", tsSchema, """
+                            TS,cnt\r
+                            not_a_ts,99\r
+                            01/01/1970 00:03:01,41\r
+                            """),
+                    importResponse(true, "{\"status\":\"OK\",\"location\":\"mv1\",\"rowsRejected\":1,\"rowsImported\":1,\"header\":true,\"partitionBy\":\"DAY\",\"timestamp\":\"ts\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":1},{\"name\":\"cnt\",\"type\":\"LONG\",\"size\":8,\"errors\":0}]}")
+            );
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvWithSchemaRequest("name=mv1&fmt=json&atomicity=abort", tsSchema, """
+                            TS,cnt\r
+                            01/01/1970 00:03:02,42\r
+                            not_a_ts,99\r
+                            """),
+                    importErrorResponse(true, "bad syntax [line=1, col=0]")
+            );
+            drainWalAndMatViewQueues(engine);
+            assertQuery("SELECT ts, cnt FROM mv1")
+                    .withEngine(engine)
+                    .withContext(context)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            1970-01-01T00:01:40.000000Z\t10
+                            1970-01-01T00:01:41.000000Z\t20
+                            1970-01-01T00:02:40.000000Z\t30
+                            1970-01-01T00:03:00.000000Z\t40
+                            1970-01-01T00:03:01.000000Z\t41
+                            1970-01-01T02:00:00.000000Z\t1
+                            """);
+
+            // 2. Mat view (a, ts, ts2) + DROP COLUMN a: second TIMESTAMP at old sparse slot + fence check
+            engine.execute("CREATE TABLE base2 (a INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
+            engine.execute("INSERT INTO base2 VALUES (1, '1970-01-01T02:00:00.000000Z', '1970-01-01T02:00:00.000000Z')", context);
+            drainWalQueue(engine);
+            engine.execute("CREATE MATERIALIZED VIEW mv2 WITH BASE base2 REFRESH IMMEDIATE AS (SELECT a, ts, max(ts2) AS ts2 FROM base2 SAMPLE BY 1h) PARTITION BY DAY", context);
+            drainWalAndMatViewQueues(engine);
+            engine.execute("ALTER MATERIALIZED VIEW mv2 SET REFRESH LIMIT 1 HOUR", context);
+            drainWalAndMatViewQueues(engine);
+            engine.execute("ALTER MATERIALIZED VIEW mv2 DROP COLUMN a", context);
+            drainWalAndMatViewQueues(engine);
+
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv2&fmt=json&delimiter=,", """
+                            1970-01-01T00:01:40.000000Z,1970-01-01T01:30:00.000000Z\r
+                            """),
+                    importResponse(true, "{\"status\":\"OK\",\"location\":\"mv2\",\"rowsRejected\":0,\"rowsImported\":1,\"header\":false,\"partitionBy\":\"DAY\",\"timestamp\":\"ts\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":0},{\"name\":\"ts2\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":0}]}")
+            );
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv2&fmt=json&delimiter=,", """
+                            1970-01-01T01:30:00.000000Z,1970-01-01T00:01:40.000000Z\r
+                            """),
+                    importErrorResponse(true, "backfill row falls in or past the managed zone of materialized view [view=mv2, maxRowTs=1970-01-01T01:30:00.000000Z, rowBucket=[1970-01-01T01:00:00.000000Z, 1970-01-01T02:00:00.000000Z), boundaryBucketFloor=1970-01-01T01:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor")
+            );
+            // Mismatched timestamp=ts2 with unparseable ts reports "not a timestamp 'ts'" (not 'ts2')
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv2&timestamp=ts2", """
+                            ts,ts2\r
+                            not_a_ts,1970-01-01T00:01:40.000000Z\r
+                            """),
+                    importErrorResponse(false, "not a timestamp 'ts'")
+            );
+            // Headed CSV omitting ts and duplicate mapping bogus,ts return clean HTTP errors without breaking follow-up import
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv2&fmt=json&delimiter=,", """
+                            ts2\r
+                            1970-01-01T00:01:40.000000Z\r
+                            """),
+                    importErrorResponse(true, "invalid timestamp column 'ts'")
+            );
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv2&fmt=json", """
+                            bogus,ts\r
+                            1970-01-01T01:30:00.000000Z,1970-01-01T00:01:40.000000Z\r
+                            """),
+                    importErrorResponse(true, "duplicate column mapping [column=ts, table=mv2]")
+            );
+            new SendAndReceiveRequestBuilder().execute(
+                    importRawCsvRequest("name=mv2&fmt=json&delimiter=,", """
+                            1970-01-01T00:01:41.000000Z,1970-01-01T01:31:00.000000Z\r
+                            """),
+                    importResponse(true, "{\"status\":\"OK\",\"location\":\"mv2\",\"rowsRejected\":0,\"rowsImported\":1,\"header\":false,\"partitionBy\":\"DAY\",\"timestamp\":\"ts\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":0},{\"name\":\"ts2\",\"type\":\"TIMESTAMP\",\"size\":8,\"errors\":0}]}")
+            );
+            drainWalAndMatViewQueues(engine);
+            assertQuery("SELECT ts, ts2 FROM mv2")
+                    .withEngine(engine)
+                    .withContext(context)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tts2
+                            1970-01-01T00:01:40.000000Z\t1970-01-01T01:30:00.000000Z
+                            1970-01-01T00:01:41.000000Z\t1970-01-01T01:31:00.000000Z
+                            1970-01-01T02:00:00.000000Z\t1970-01-01T02:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testImportIntoMatViewFailsAtRejectedBatch() throws Exception {
         // Each case imports into a fresh REFRESH LIMIT 1 HOUR view over a base row at 02:00 and commits every
         // maxUncommittedRows rows. The first batch the frozen-zone check rejects fails the import with the check's
@@ -869,6 +1027,86 @@ public class ImportIODispatcherTest extends AbstractTest {
                     assertMatViewBackfill(engine, context, model, txnBeforeImports);
                 }
             }
+        });
+    }
+
+    @Test
+    public void testImportIntoMatViewRefusalRollbackFaultLoggedCritical() throws Exception {
+        // An import into a REFRESH LIMIT 1 HOUR view over a base row at 02:00 commits Files.PAGE_SIZE / 16 + 1 frozen-zone
+        // rows and a row past the frozen zone at once, which the view refuses, and the rollback of the refused transaction
+        // fails: the files facade fails the mmap that remaps the transaction's first WAL page, as its 16-byte WAL
+        // timestamps span two pages of Files.PAGE_SIZE. The import answers with the refusal and logs nothing, so the WAL
+        // writer logs the fault, which distressed it, as a critical line with the fault's stack trace. The import returns
+        // the writer, which the pool expels, and the view takes the next import through a new one.
+        final RollbackFaultFacade ff = new RollbackFaultFacade();
+        final int rowCount = (int) (Files.PAGE_SIZE / 16 + 2);
+        final DefaultTestCairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+            // wal_transactions() reports the row count and the timestamp range of a WAL transaction only from the
+            // chunked sequencer transaction log
+            @Override
+            public int getDefaultSeqPartTxnCount() {
+                return 10;
+            }
+
+            @Override
+            public FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            // a view's own maxUncommittedRows: the import commits its rows at once
+            @Override
+            public int getMaxUncommittedRows() {
+                return rowCount + 1;
+            }
+
+            @Override
+            public long getWalDataAppendPageSize() {
+                return Files.PAGE_SIZE;
+            }
+        };
+        getSimpleTester().run(configuration, (engine, context) -> {
+            // the materialized view state store
+            engine.load();
+            createBaseTable(engine, context, "base_price", "TIMESTAMP");
+            createBackfillableMatViews(engine, context, "base_price", new ObjList<>("v"));
+            final TableToken viewToken = engine.verifyTableName("v");
+            try (TableMetadata metadata = engine.getTableMetadata(viewToken)) {
+                Assert.assertEquals(rowCount + 1, metadata.getMaxUncommittedRows());
+            }
+            // frozen-zone rows a millisecond apart from 00:00, then a row at 01:30
+            final String[][] rows = new String[rowCount][];
+            for (int i = 0; i < rowCount - 1; i++) {
+                rows[i] = new String[]{MatViewBackfillModel.format(i * Micros.MILLI_MICROS, false), Integer.toString(i)};
+            }
+            rows[rowCount - 1] = new String[]{"1970-01-01T01:30:00.000000Z", "7"};
+            final long txnBeforeImports = engine.getTableSequencerAPI().lastTxn(viewToken);
+            final MatViewBackfillModel model = new MatViewBackfillModel("v", false);
+            final int walId = installRollbackFault(engine, viewToken, ff);
+            final LogCapture capture = new LogCapture();
+            try {
+                capture.start();
+                new SendAndReceiveRequestBuilder().execute(
+                        importRequest("name=v&fmt=json", rows),
+                        model.replayImport(rows, rowCount + 1, false, true)
+                );
+                capture.drain();
+                Assert.assertEquals(1, ff.faultCount.get());
+                assertRollbackFaultCriticalLine(capture, walId);
+            } finally {
+                capture.stop();
+            }
+            Assert.assertEquals(0, engine.getBusyWalWriterCount());
+            Assert.assertEquals(txnBeforeImports, engine.getTableSequencerAPI().lastTxn(viewToken));
+            drainWalAndMatViewQueues(engine);
+            assertMatViewBackfill(engine, context, model, txnBeforeImports);
+
+            // the pool expelled the distressed writer, and a new one takes the next import
+            new SendAndReceiveRequestBuilder().execute(
+                    importRequest("name=v&fmt=json&maxUncommittedRows=2", BACKFILL_ROWS_FOLLOW_UP),
+                    model.replayImport(BACKFILL_ROWS_FOLLOW_UP, 2, false, true)
+            );
+            drainWalAndMatViewQueues(engine);
+            assertMatViewBackfill(engine, context, model, txnBeforeImports);
         });
     }
 
@@ -1644,6 +1882,17 @@ public class ImportIODispatcherTest extends AbstractTest {
                 });
     }
 
+    // The WAL writer of view v with the WAL id logged the failed rollback of a refused transaction once, as the only
+    // critical line it logged: the failed remap of a WAL page of Files.PAGE_SIZE that RollbackFaultFacade injects, with
+    // its stack trace.
+    private static void assertRollbackFaultCriticalLine(LogCapture capture, int walId) {
+        Assert.assertEquals(1, capture.countLoggedRE("Z C i\\.q\\.c\\.w\\.WalWriter "));
+        final String regex = "Z C i\\.q\\.c\\.w\\.WalWriter could not roll back the refused transaction, WAL writer will be closed \\[table=v~\\d+, walId="
+                + walId + ", ex=io\\.questdb\\.cairo\\.CairoException: \\[-?\\d+] could not mmap column \\[fd=\\d+, size=" + Files.PAGE_SIZE
+                + "]\\r?\\n(\\tat [^\\n]*\\n)+]\\r?\\n";
+        Assert.assertEquals(regex, 1, capture.countLoggedRE(regex));
+    }
+
     // Views of the base table with REFRESH LIMIT 1 HOUR: over the base row at 02:00 their frozen zone ends at 01:00.
     private static void createBackfillableMatViews(
             CairoEngine engine,
@@ -1736,6 +1985,46 @@ public class ImportIODispatcherTest extends AbstractTest {
                 "]}";
     }
 
+    // A POST /imp of a raw CSV payload (headerless or custom headers).
+    private static String importRawCsvRequest(String urlQuery, String csvContent) {
+        final String body = "--" + MULTIPART_BOUNDARY + "\r\n" +
+                "Content-Disposition: form-data; name=\"data\"; filename=\"backfill.csv\"\r\n" +
+                "Content-Type: application/octet-stream\r\n" +
+                "\r\n" +
+                csvContent +
+                "\r\n--" + MULTIPART_BOUNDARY + "--";
+        return "POST /imp?" + urlQuery + " HTTP/1.1\r\n" +
+                "Host: localhost:9001\r\n" +
+                "User-Agent: curl/7.64.0\r\n" +
+                "Accept: */*\r\n" +
+                "Content-Length: " + body.length() + "\r\n" +
+                "Content-Type: multipart/form-data; boundary=" + MULTIPART_BOUNDARY + "\r\n" +
+                "\r\n" +
+                body;
+    }
+
+    // A POST /imp of a JSON schema part followed by a raw CSV payload.
+    private static String importRawCsvWithSchemaRequest(String urlQuery, String schemaJson, String csvContent) {
+        final String body = "--" + MULTIPART_BOUNDARY + "\r\n" +
+                "Content-Disposition: form-data; name=\"schema\"\r\n" +
+                "\r\n" +
+                schemaJson + "\r\n" +
+                "--" + MULTIPART_BOUNDARY + "\r\n" +
+                "Content-Disposition: form-data; name=\"data\"; filename=\"backfill.csv\"\r\n" +
+                "Content-Type: application/octet-stream\r\n" +
+                "\r\n" +
+                csvContent +
+                "\r\n--" + MULTIPART_BOUNDARY + "--";
+        return "POST /imp?" + urlQuery + " HTTP/1.1\r\n" +
+                "Host: localhost:9001\r\n" +
+                "User-Agent: curl/7.64.0\r\n" +
+                "Accept: */*\r\n" +
+                "Content-Length: " + body.length() + "\r\n" +
+                "Content-Type: multipart/form-data; boundary=" + MULTIPART_BOUNDARY + "\r\n" +
+                "\r\n" +
+                body;
+    }
+
     // A POST /imp of a CSV with the header ts,cnt and the rows, each {ts, cnt}.
     private static String importRequest(String urlQuery, String[][] rows) {
         final StringBuilder body = new StringBuilder()
@@ -1756,6 +2045,24 @@ public class ImportIODispatcherTest extends AbstractTest {
                 "Content-Type: multipart/form-data; boundary=" + MULTIPART_BOUNDARY + "\r\n" +
                 "\r\n" +
                 body;
+    }
+
+    // Installs on the view's pooled WAL writer, which the next import into the view takes, the view's own validator,
+    // which arms the files facade to fail the thread's next mmap when it refuses: the remap of the refused transaction's
+    // first WAL page as the writer rolls the transaction back. Returns the writer's WAL id.
+    private static int installRollbackFault(CairoEngine engine, TableToken viewToken, RollbackFaultFacade ff) {
+        final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken);
+        try (WalWriter viewWriter = engine.getWalWriter(viewToken)) {
+            viewWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                try {
+                    validator.validate(txnType, dedupMode, txnMinTs, txnMaxTs);
+                } catch (CairoException e) {
+                    ff.faultThread = Thread.currentThread();
+                    throw e;
+                }
+            });
+            return viewWriter.getWalId();
+        }
     }
 
     // The /imp answer: HTTP 200 with the body in one chunk, whose size goes in an even number of hex digits.
@@ -2184,6 +2491,22 @@ public class ImportIODispatcherTest extends AbstractTest {
                     .append(batch.size()).append('\n');
             batch.clear();
             return null;
+        }
+    }
+
+    // Fails the next mmap of the thread that a test arms it for, once, and counts the failures.
+    private static class RollbackFaultFacade extends TestFilesFacadeImpl {
+        private final AtomicInteger faultCount = new AtomicInteger();
+        private volatile Thread faultThread;
+
+        @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            if (faultThread == Thread.currentThread()) {
+                faultThread = null;
+                faultCount.incrementAndGet();
+                return FilesFacade.MAP_FAILED;
+            }
+            return super.mmap(fd, len, offset, flags, memoryTag);
         }
     }
 }

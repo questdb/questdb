@@ -71,7 +71,6 @@ import org.jetbrains.annotations.NotNull;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
 public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFactory {
-    private static final int FILTER_KEY_IS_NULL = 0;
     private static final int FIRST_OUT_INDEX = 0;
     private static final int ITEMS_PER_OUT_ARRAY_SHIFT = 2;
     private static final int LAST_OUT_INDEX = 1;
@@ -586,16 +585,22 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                         frameMemory = frameMemoryPool.navigateTo(frameCount++);
                         record.switchFrame();
 
-                        // Switch to new page frame.
+                        // Switch to new page frame. Index rows are file rows (see PageFrame#getIndexRowLo()); the frame
+                        // holds the rows it decoded, which a frame that resolves duplicates on read has fewer of than
+                        // its index span.
                         frameNextRowId = frameLo = frame.getIndexRowLo();
-                        frameHi = frame.getIndexRowHi();
+                        frameHi = frameLo + frameMemory.getRowCount();
+                        if (frameHi == frameLo) {
+                            // The frame decoded no rows: nothing to search, and its pages hold nothing to read.
+                            return STATE_FETCH_NEXT_DATA_FRAME;
+                        }
 
                         // Re-fetch index cursor to correctly position it to frameNextRowId
                         IndexReader symbolIndexReader = frame.getIndexReader(groupBySymbolColIndex, IndexReader.DIR_FORWARD);
                         indexCursor = symbolIndexReader.getFrameCursor(
                                 groupBySymbolKey,
                                 frameLo,
-                                frameHi - 1,
+                                frame.getIndexRowHi() - 1,
                                 frameMemory.getSourceRowResolver(),
                                 indexFrameRows
                         );
@@ -611,15 +616,16 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
                     long indexFrameAddress = indexFrame.getAddress();
                     if (indexFrame.getSize() == 0) {
-                        if (indexFrameAddress != 0 || groupBySymbolKey != FILTER_KEY_IS_NULL) {
-                            // No rows in index for this page frame left, go to next page frame
-                            frameNextRowId = frameHi;
-                            // Jump back to fetch next page frame
-                            return STATE_FETCH_NEXT_DATA_FRAME;
-                        }
-                        // Special case - searching with `where symbol = null` on the partition where this column has not been added
-                        // Effectively all rows in page frame are the match to the symbol filter
-                        // Fall through, search code will figure that this is special case
+                        // No rows in index for this page frame left, go to next page frame
+                        frameNextRowId = frameHi;
+                        // Jump back to fetch next page frame
+                        return STATE_FETCH_NEXT_DATA_FRAME;
+                    } else if (indexFrameAddress > 0 && Unsafe.getLong(indexFrameAddress) >= frameHi) {
+                        // The index frame does not stop at the page frame's last row: its hits are sorted, and the
+                        // first one already belongs to a later page frame. A page frame decoded from a parquet row
+                        // group holds its own rows only, so the timestamp of that hit must not be read from it.
+                        frameNextRowId = frameHi;
+                        return STATE_FETCH_NEXT_DATA_FRAME;
                     }
 
                     if (samplePeriodStart == Numbers.LONG_NULL) {

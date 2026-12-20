@@ -34,7 +34,6 @@ import io.questdb.cairo.wal.MetadataService;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
 import io.questdb.std.Misc;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.tasks.TableWriterTask;
 import org.jetbrains.annotations.NotNull;
@@ -54,10 +53,6 @@ public class UpdateOperation extends AbstractOperation {
     private boolean executingAsync;
     private RecordCursorFactory factory;
     private volatile boolean requesterTimeout;
-    // The highest and the lowest timestamp of the partitions the update rewrote, LONG_NULL until it commits
-    // rewritten rows. The WAL apply job queues the rewritten range for the base's materialized views.
-    private long rewrittenPartitionTimestampHi = Numbers.LONG_NULL;
-    private long rewrittenPartitionTimestampLo = Numbers.LONG_NULL;
 
     public UpdateOperation(
             @NotNull TableToken tableToken,
@@ -139,22 +134,6 @@ public class UpdateOperation extends AbstractOperation {
         return factory;
     }
 
-    /**
-     * Returns the highest timestamp of the partitions that the update rewrote and committed, or
-     * {@link Numbers#LONG_NULL} when it changed no row.
-     */
-    public long getRewrittenPartitionTimestampHi() {
-        return rewrittenPartitionTimestampHi;
-    }
-
-    /**
-     * Returns the lowest timestamp of the partitions that the update rewrote and committed, or
-     * {@link Numbers#LONG_NULL}, see {@link #getRewrittenPartitionTimestampHi()}.
-     */
-    public long getRewrittenPartitionTimestampLo() {
-        return rewrittenPartitionTimestampLo;
-    }
-
     @Override
     public boolean isStructural() {
         return false;
@@ -174,14 +153,6 @@ public class UpdateOperation extends AbstractOperation {
         executingAsync = false;
         closeState.set(0);
         requesterTimeout = false;
-    }
-
-    /**
-     * Records the partitions that the update rewrote, once their rows are committed.
-     */
-    public void setRewrittenPartitionTimestamps(long partitionTimestampLo, long partitionTimestampHi) {
-        this.rewrittenPartitionTimestampLo = partitionTimestampLo;
-        this.rewrittenPartitionTimestampHi = partitionTimestampHi;
     }
 
     @Override

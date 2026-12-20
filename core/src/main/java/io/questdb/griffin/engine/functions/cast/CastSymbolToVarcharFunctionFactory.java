@@ -32,6 +32,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 
@@ -52,8 +53,11 @@ public class CastSymbolToVarcharFunctionFactory implements FunctionFactory {
     ) {
         Function func = args.getQuick(0);
         if (func.isConstant()) {
-            return new VarcharConstant(Chars.toString(func.getSymbol(null)));
+            final Function result = new VarcharConstant(Chars.toString(func.getSymbol(null)));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 
@@ -71,11 +75,6 @@ public class CastSymbolToVarcharFunctionFactory implements FunctionFactory {
         @Override
         public Utf8Sequence getVarcharB(Record rec) {
             return arg.getVarcharB(rec);
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return arg.isThreadSafe();
         }
     }
 }

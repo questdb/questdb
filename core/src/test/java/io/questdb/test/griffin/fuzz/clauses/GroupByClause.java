@@ -43,7 +43,7 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  * Key slots are {@link FuzzExpr}s of a groupable kind; the aggregate
  * operates on an expression of a kind compatible with the chosen
  * aggregate (numeric for sum/avg, any-non-array for count/first/last/
- * min/max/count_distinct/approx_count_distinct). An explicit
+ * min/max/count_distinct/approx_count_distinct/mode). An explicit
  * {@code GROUP BY} clause is emitted on roughly half the queries and
  * either references projection aliases or re-emits the expression,
  * which exercises different parser paths.
@@ -229,7 +229,7 @@ public final class GroupByClause {
     }
 
     private static Aggregate pickAggregate(Rnd rnd, ExpressionGenerator gen) {
-        int pick = rnd.nextInt(7);
+        int pick = rnd.nextInt(8);
         return switch (pick) {
             case 0 -> Aggregate.noArg("count");
             case 1 -> Aggregate.withArg("count", gen.generateAnyKind());
@@ -238,33 +238,60 @@ public final class GroupByClause {
             case 3 -> Aggregate.withArg(rnd.nextBoolean() ? "min" : "max", gen.generateAnyKind());
             case 4 -> Aggregate.withArg(rnd.nextBoolean() ? "first" : "last", gen.generateAnyKind());
             case 5 -> Aggregate.withArg("count_distinct", gen.generateAnyKind());
-            default -> Aggregate.withArg("approx_count_distinct", gen.generateAnyKind());
+            case 6 -> Aggregate.withArg("approx_count_distinct", gen.generateAnyKind());
+            // mode() picks among equally frequent values by hash order, which differs between serial
+            // and parallel runs, so the query reads only whether the mode is NULL. A guarded argument
+            // is NULL wherever its guard is false, which leaves groups whose values are all NULL in
+            // some page frames or in all of them.
+            default -> rnd.nextBoolean()
+                    ? Aggregate.modeIsNull(gen.generateAnyKind(), null)
+                    : Aggregate.modeIsNull(gen.generateAnyKind(), gen.generateOfKind(ColumnKind.BOOLEAN));
         };
     }
 
     private static final class Aggregate {
         private final FuzzExpr arg;
+        // When set, the argument becomes CASE WHEN guard THEN arg END.
+        private final FuzzExpr guard;
+        private final boolean isNullCheck;
         private final String name;
 
-        private Aggregate(String name, FuzzExpr arg) {
+        private Aggregate(String name, FuzzExpr arg, FuzzExpr guard, boolean isNullCheck) {
             this.name = name;
             this.arg = arg;
+            this.guard = guard;
+            this.isNullCheck = isNullCheck;
+        }
+
+        static Aggregate modeIsNull(FuzzExpr arg, FuzzExpr guard) {
+            return new Aggregate("mode", arg, guard, true);
         }
 
         static Aggregate noArg(String name) {
-            return new Aggregate(name, null);
+            return new Aggregate(name, null, null, false);
         }
 
         static Aggregate withArg(String name, FuzzExpr arg) {
-            return new Aggregate(name, arg);
+            return new Aggregate(name, arg, null, false);
         }
 
         void appendSql(StringSink sink, BindContext ctx) {
             sink.put(name).put('(');
+            if (guard != null) {
+                sink.put("CASE WHEN ");
+                guard.appendSql(sink, ctx);
+                sink.put(" THEN ");
+            }
             if (arg != null) {
                 arg.appendSql(sink, ctx);
             }
+            if (guard != null) {
+                sink.put(" END");
+            }
             sink.put(')');
+            if (isNullCheck) {
+                sink.put(" IS NULL");
+            }
         }
 
         boolean isOrderDependent() {

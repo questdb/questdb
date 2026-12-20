@@ -97,6 +97,9 @@ public class MatViewDefinition implements Mutable {
     private @Nullable TimeZoneRules rules;
     private long samplingInterval;
     private char samplingIntervalUnit;
+    // Not persisted. The view WAL sequencer txn of the MAT_VIEW_DEFINITION event that installed matViewSql,
+    // or -1 before any ALTER MATERIALIZED VIEW ... AS has applied in this process.
+    private long sqlDefinitionSeqTxn = -1;
     private @Nullable String timeZone;
     private @Nullable String timeZoneOffset;
     private int timerInterval;
@@ -108,6 +111,11 @@ public class MatViewDefinition implements Mutable {
     // Not persisted, parsed from samplingInterval and samplingIntervalUnit.
     // Access must be synchronized as this object is not thread-safe.
     private TimestampSampler timestampSampler;
+    // Not persisted. The bucket sampler of the view's grid that the WAL apply of the view builds on the first user
+    // backfill it applies under this definition, see ApplyWal2TableJob.reconstructBackfillFrontier(). Only that apply
+    // uses it, and it holds the view's writer, so one thread at a time; other threads build their own, since a
+    // RefreshGridSampler rewrites its iterator on every call. Setting the grid resets it.
+    private @Nullable TimestampSampler walApplyBucketSampler;
 
     public static void append(@NotNull MatViewDefinition matViewDefinition, @NotNull AppendableBlock block) {
         final int refreshTypeRaw = encodeRefreshTypeAndDeferred(matViewDefinition.refreshType, matViewDefinition.deferred);
@@ -194,11 +202,13 @@ public class MatViewDefinition implements Mutable {
         timeZone = null;
         timeZoneOffset = null;
         timestampSampler = null;
+        walApplyBucketSampler = null;
         fixedOffset = 0;
         refreshType = -1;
         deferred = false;
         samplingInterval = 0;
         samplingIntervalUnit = 0;
+        sqlDefinitionSeqTxn = -1;
         passthrough = false;
         refreshLimitHoursOrMonths = 0;
         timerInterval = 0;
@@ -309,6 +319,10 @@ public class MatViewDefinition implements Mutable {
         return samplingIntervalUnit;
     }
 
+    public long getSqlDefinitionSeqTxn() {
+        return sqlDefinitionSeqTxn;
+    }
+
     public boolean isPassthrough() {
         return passthrough;
     }
@@ -347,6 +361,10 @@ public class MatViewDefinition implements Mutable {
 
     public @Nullable TimeZoneRules getTzRules() {
         return rules;
+    }
+
+    public @Nullable TimestampSampler getWalApplyBucketSampler() {
+        return walApplyBucketSampler;
     }
 
     public void init(
@@ -411,6 +429,10 @@ public class MatViewDefinition implements Mutable {
         this.periodSampler = periodSampler;
     }
 
+    public void setWalApplyBucketSampler(@Nullable TimestampSampler walApplyBucketSampler) {
+        this.walApplyBucketSampler = walApplyBucketSampler;
+    }
+
     public MatViewDefinition updateRefreshLimit(int refreshLimitHoursOrMonths) {
         final MatViewDefinition newDefinition = new MatViewDefinition();
         newDefinition.init(
@@ -435,6 +457,7 @@ public class MatViewDefinition implements Mutable {
                 periodDelayUnit,
                 passthrough
         );
+        newDefinition.sqlDefinitionSeqTxn = this.sqlDefinitionSeqTxn;
         return newDefinition;
     }
 
@@ -472,6 +495,7 @@ public class MatViewDefinition implements Mutable {
                 periodDelayUnit,
                 passthrough
         );
+        newDefinition.sqlDefinitionSeqTxn = this.sqlDefinitionSeqTxn;
         return newDefinition;
     }
 
@@ -482,7 +506,7 @@ public class MatViewDefinition implements Mutable {
      * is the view's, which the statement requires of a new base, so the caller passes the view's own and never opens
      * the base table, which may be gone by then.
      */
-    public MatViewDefinition updateSql(@NotNull String baseTableName, @NotNull String matViewSql, int baseTableTimestampType) {
+    public MatViewDefinition updateSql(@NotNull String baseTableName, @NotNull String matViewSql, int baseTableTimestampType, long sqlDefinitionSeqTxn) {
         final MatViewDefinition newDefinition = new MatViewDefinition();
         newDefinition.init(
                 refreshType,
@@ -506,6 +530,7 @@ public class MatViewDefinition implements Mutable {
                 periodDelayUnit,
                 passthrough
         );
+        newDefinition.sqlDefinitionSeqTxn = sqlDefinitionSeqTxn;
         return newDefinition;
     }
 
@@ -533,6 +558,7 @@ public class MatViewDefinition implements Mutable {
                 periodDelayUnit,
                 passthrough
         );
+        newDefinition.sqlDefinitionSeqTxn = this.sqlDefinitionSeqTxn;
         return newDefinition;
     }
 
@@ -701,12 +727,15 @@ public class MatViewDefinition implements Mutable {
         // the names come from the SQL, parsed anew on first use
         this.bareSelectNames = null;
         this.baseTableName = baseTableName;
+        this.sqlDefinitionSeqTxn = -1;
         this.samplingInterval = samplingInterval;
         this.samplingIntervalUnit = samplingIntervalUnit;
         this.timeZone = timeZone;
         this.timeZoneOffset = timeZoneOffset;
         this.baseTableTimestampType = timestampType;
         this.baseTableTimestampDriver = ColumnType.getTimestampDriver(baseTableTimestampType);
+        // the sampler of the grid set below is built anew on first use
+        this.walApplyBucketSampler = null;
 
         try {
             this.timestampSampler = TimestampSamplerFactory.getInstance(
