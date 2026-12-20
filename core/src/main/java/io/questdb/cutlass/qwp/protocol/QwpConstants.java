@@ -113,9 +113,11 @@ public final class QwpConstants {
      * control frame, matched exactly by
      * {@code QwpMessageHeader.isRollback}: zero tables, zero payload, and flags
      * {@link #ROLLBACK_FRAME_FLAGS}. A client sends it only after the 101 upgrade
-     * confirmed {@code X-QWP-Rollback: enabled}.
+     * confirmed {@code X-QWP-Rollback: enabled}. Not {@link #FLAG_CONTROL}'s bit:
+     * the receive loop hands any frame that carries that bit to the schema control
+     * handler, so a rollback frame carrying it would never reach the data path.
      */
-    public static final byte FLAG_ROLLBACK = 0x20;
+    public static final byte FLAG_ROLLBACK = (byte) 0x80;
     /**
      * Flag bit: the frame belongs to a strict transaction, which must commit as one or
      * not at all. A strict client sets it on every data frame. The server never commits
