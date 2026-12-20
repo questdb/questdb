@@ -13020,6 +13020,80 @@ create table tab as (
     }
 
     @Test
+    public void testUpdateWalAfterCopyCancel() throws Exception {
+        // COPY runs outside the query registry and leaves the context of the connection without a cancellation binding
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            execute("CREATE TABLE tab (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO tab VALUES
+                    (1, '2024-01-01T00:00:00.000000Z'),
+                    (2, '2024-01-01T01:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            try (Statement statement = connection.createStatement()) {
+                try (ResultSet resultSet = statement.executeQuery("COPY 'ffffffffffffffff' CANCEL")) {
+                    Assert.assertTrue(resultSet.next());
+                    Assert.assertEquals("unknown", resultSet.getString(2));
+                }
+                statement.executeUpdate("UPDATE tab SET v = v * 10 WHERE v = 2");
+            }
+            drainWalQueue();
+            assertQuery("SELECT v, ts FROM tab")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            v	ts
+                            1	2024-01-01T00:00:00.000000Z
+                            20	2024-01-01T01:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testUpdateWalIgnoresQueryTimeout() throws Exception {
+        maxQueryTime = TIMEOUT_FAIL_ON_FIRST_CHECK;
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            execute("CREATE TABLE tab (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO tab VALUES
+                    (1, '2024-01-01T00:00:00.000000Z'),
+                    (2, '2024-01-01T01:00:00.000000Z'),
+                    (3, '2024-01-01T02:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            try (Statement statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE tab SET v = v + 10");
+            }
+            connection.setAutoCommit(false);
+            try (Statement statement = connection.createStatement()) {
+                statement.executeUpdate("INSERT INTO tab VALUES (4, '2024-01-02T00:00:00.000000Z')");
+                statement.executeUpdate("UPDATE tab SET v = v + 100 WHERE ts < '2024-01-02'");
+            }
+            connection.commit();
+            connection.setAutoCommit(true);
+            drainWalQueue();
+            assertQuery("SELECT v, ts FROM tab")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            v	ts
+                            111	2024-01-01T00:00:00.000000Z
+                            112	2024-01-01T01:00:00.000000Z
+                            113	2024-01-01T02:00:00.000000Z
+                            4	2024-01-02T00:00:00.000000Z
+                            """);
+            try (Statement statement = connection.createStatement()) {
+                statement.executeQuery("SELECT count() FROM tab WHERE v > 100");
+                Assert.fail("the query timeout must still apply to a SELECT");
+            } catch (SQLException e) {
+                assertContains(e.getMessage(), "timeout, query aborted");
+            }
+        });
+    }
+
+    @Test
     public void testUpdateWithNowAndSystimestamp() throws Exception {
         assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             setCurrentMicros(123678000);
