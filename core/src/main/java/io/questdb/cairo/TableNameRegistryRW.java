@@ -237,32 +237,6 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
     }
 
     @Override
-    public synchronized @Nullable TableToken replaceTableToken(TableToken tableToken) {
-        final ReverseTableMapItem reverse = dirNameToTableTokenMap.get(tableToken.getDirName());
-        if (reverse == null || reverse.isDropped()) {
-            return null;
-        }
-        final TableToken live = reverse.getToken();
-        if (live.getTableId() != tableToken.getTableId()) {
-            return null;
-        }
-        final TableToken replacement = tableToken.isDelta() && !live.isDelta() ? live.withDelta() : live;
-        if (replacement == live) {
-            return live;
-        }
-        final TableToken current = tableNameToTableTokenMap.get(live.getTableName());
-        if (current == null || current.getTableId() != live.getTableId()) {
-            return null;
-        }
-        nameStore.replaceTableToken(replacement);
-        if (!tableNameToTableTokenMap.replace(live.getTableName(), current, replacement)) {
-            return null;
-        }
-        dirNameToTableTokenMap.put(replacement.getDirName(), ReverseTableMapItem.of(replacement));
-        return replacement;
-    }
-
-    @Override
     public TableToken rename(CharSequence oldName, CharSequence newName, TableToken tableToken) {
         String newTableNameStr = Chars.toString(newName);
         TableToken renamedTableToken = tableToken.renamed(newTableNameStr);
@@ -292,29 +266,20 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
     }
 
     private @Nullable TableToken renameToNew(TableToken oldToken, TableToken newToken) {
-        TableToken effectiveOld = oldToken;
-        TableToken effectiveNew = newToken;
         boolean renamed = false;
         synchronized (this) {
             final TableToken current = tableNameToTableTokenMap.get(oldToken.getTableName());
             if (current != null && current.equals(oldToken)) {
-                effectiveOld = current;
-                if (current.isDelta() && !newToken.isDelta()) {
-                    effectiveNew = newToken.withDelta();
-                }
                 // Mark the old name as about to be released, do not release the new name in
                 // the map before it is logged in name store file.
                 renamed = tableNameToTableTokenMap.replace(oldToken.getTableName(), current, LOCKED_DROP_TOKEN);
                 if (renamed) {
-                    if (effectiveNew != newToken) {
-                        tableNameToTableTokenMap.replace(effectiveNew.getTableName(), newToken, effectiveNew);
-                    }
                     // Log the change in the name store file.
-                    nameStore.logDropTable(effectiveOld);
-                    nameStore.logAddTable(effectiveNew);
+                    nameStore.logDropTable(oldToken);
+                    nameStore.logAddTable(newToken);
 
                     // Update the reverse map.
-                    dirNameToTableTokenMap.put(effectiveNew.getDirName(), ReverseTableMapItem.of(effectiveNew));
+                    dirNameToTableTokenMap.put(newToken.getDirName(), ReverseTableMapItem.of(newToken));
 
                     // Release the old name in the map.
                     boolean removed = tableNameToTableTokenMap.remove(oldToken.getTableName(), LOCKED_DROP_TOKEN);
@@ -324,16 +289,10 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         }
         if (renamed) {
             try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
-                // Re-read the live token under the cache write lock so a concurrent Delta switch
-                // that already replaced this table token is never overwritten with a stale non-Delta one.
-                final TableToken latest = tableNameToTableTokenMap.get(effectiveNew.getTableName());
-                if (latest != null && latest.equals(effectiveNew) && latest.isDelta() && !effectiveNew.isDelta()) {
-                    effectiveNew = latest;
-                }
                 // Save the new name in the table dir.
-                metadataRW.renameTable(effectiveOld, effectiveNew);
+                metadataRW.renameTable(oldToken, newToken);
             }
-            return effectiveNew;
+            return newToken;
         }
         return null;
     }

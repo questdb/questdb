@@ -125,7 +125,6 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     private static final int FLAG_SCHEMA_MISMATCH = 1 << 9;
     private static final int FLAG_DATA_SYNC_FAILURE = 1 << 10;
     private static final int FLAG_MANAGED_ZONE_REFUSAL = 1 << 11;
-    private static final int FLAG_TABLE_MODE_TRANSITION = 1 << 12;
     protected final StringSink message = new StringSink();
     protected final StringSink nativeBacktrace = new StringSink();
     protected int errno;
@@ -433,10 +432,6 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
                 .put(']');
     }
 
-    public static CairoException tableModeTransition() {
-        return nonCritical().setTableModeTransition();
-    }
-
     public static CairoException tableDoesNotExist(CharSequence tableName) {
         return critical(TABLE_DOES_NOT_EXIST).put("table does not exist [table=").put(tableName).put(']');
     }
@@ -625,10 +620,6 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     public boolean isTableDoesNotExist() {
         return errno == TABLE_DOES_NOT_EXIST;
-    }
-
-    public boolean isTableModeTransition() {
-        return (flags & FLAG_TABLE_MODE_TRANSITION) != 0;
     }
 
     public boolean isTableDropped() {
@@ -832,11 +823,6 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     private CairoException setSchemaMismatch() {
         this.flags |= FLAG_SCHEMA_MISMATCH;
-        return this;
-    }
-
-    private CairoException setTableModeTransition() {
-        this.flags |= FLAG_TABLE_MODE_TRANSITION;
         return this;
     }
 

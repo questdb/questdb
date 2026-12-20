@@ -83,7 +83,6 @@ public class InsertOperationImpl implements InsertOperation {
                             // remains valid). We should not allow user to insert into new table name because they
                             // used "old" table name in SQL text
                             || !Chars.equals(tableToken.getTableName(), writer.getTableToken().getTableName())
-                            || tableToken.isDelta() != writer.getTableToken().isDelta()
             ) {
                 writerSource.releaseWriter(writer);
                 throw TableReferenceOutOfDateException.of(tableToken.getTableName());

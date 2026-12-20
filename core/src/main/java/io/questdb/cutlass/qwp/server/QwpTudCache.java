@@ -1075,8 +1075,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     private void evictStaleTud(int key, Utf8Sequence tableNameUtf8, WalTableUpdateDetails tud) {
         final boolean hadBufferedRows = !tud.isFirstRow();
         final TableToken liveByDir = engine.getTableTokenByDirName(tud.getTableToken().getDirName());
-        final boolean switchedToDelta = liveByDir != null && liveByDir.isDelta() && !tud.getTableToken().isDelta();
-        final boolean isRenamed = liveByDir != null && !switchedToDelta;
+        final boolean isRenamed = liveByDir != null;
         boolean isSalvaged = false;
         Throwable reportFailure = null;
         if (hadBufferedRows && isRenamed && tud.getWriter() instanceof WalWriter walWriter) {
@@ -1133,11 +1132,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         // rejects instead of acknowledging them; the UDP receiver has no ack and
         // simply drops the datagram.
         if (hadBufferedRows && !isSalvaged) {
-            if (switchedToDelta) {
-                throw CairoException.tableModeTransition()
-                        .put("table switched to Delta and discarded buffered rows, cannot acknowledge: ")
-                        .put(tableNameUtf8);
-            }
             throw CairoException.nonCritical()
                     .put(isRenamed ? "renamed" : "dropped")
                     .put(" table discarded buffered rows, cannot acknowledge: ")

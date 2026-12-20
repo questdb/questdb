@@ -27,15 +27,12 @@ package io.questdb.cairo.wal.seq;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.TableToken;
 import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.FiberEventWaitQueue;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
-import io.questdb.mp.continuation.FiberWalWaitRegistration;
-import io.questdb.mp.continuation.SourceRegistrationResult;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.mp.continuation.TimerShards;
 import io.questdb.std.Os;
@@ -44,75 +41,13 @@ import org.jetbrains.annotations.Nullable;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Cooperatively parks a mounted fiber on a table's {@link SeqTxnTracker} until a target writer
- * transaction is applied, a terminal table state or cancellation fires, or a bounded wait slice
- * elapses, with {@link Os#sleep(long)} fallback when no suspendable fiber is mounted.
+ * Cooperatively parks a mounted fiber on a timer or writer-event queue until a wake signal,
+ * cancellation, or bounded wait slice elapses, with {@link Os#sleep(long)} fallback when no
+ * suspendable fiber is mounted.
  */
 public final class WalTxnFiberWait {
 
     private WalTxnFiberWait() {
-    }
-
-    /**
-     * Waits for any pending Delta table switch before admitting a sequenced writer, or throws
-     * {@link EntryUnavailableException} immediately when {@code waitOnDeltaSwitch} is {@code false}.
-     */
-    public static TableToken awaitDeltaWriterAdmission(CairoEngine engine, TableToken token, boolean waitOnDeltaSwitch) {
-        final TableSequencerAPI sequencerAPI = engine.getTableSequencerAPI();
-        long switchTxn = sequencerAPI.getPendingDeltaTableSwitch(token);
-        if (switchTxn <= 0) {
-            return token;
-        }
-        if (!waitOnDeltaSwitch || SuspensionScope.hasAnyRoleSwitchLock()) {
-            final SeqTxnTracker tracker = sequencerAPI.getTxnTracker(token);
-            if (tracker.isDropped()) {
-                throw CairoException.tableDoesNotExist(token.getTableName());
-            }
-            if (tracker.isSuspended()) {
-                throw CairoException.tableModeTransition().put("Delta table switch is suspended [table=").put(token)
-                        .put(", error=").put(tracker.getErrorMessage()).put(']');
-            }
-            if (!waitOnDeltaSwitch) {
-                throw EntryUnavailableException.instance("Delta table switch in progress");
-            }
-            // Never wait for a pending switch while holding a role-switch read lock (e.g. prepared TRUNCATE
-            // in PGPipelineEntry.executeFenced): waiting under the fence blocks demotion and stalls workers.
-            throw CairoException.tableModeTransition().put("Delta table switch is pending [table=").put(token).put(']');
-        }
-        final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
-        while ((switchTxn = sequencerAPI.getPendingDeltaTableSwitch(token)) > 0) {
-            awaitDeltaSwitchStep(engine, token, switchTxn, deadline);
-        }
-        return engine.verifyTableToken(token);
-    }
-
-    /**
-     * Parks the mounted fiber until {@code tracker} reaches {@code targetWriterTxn} (when positive
-     * and not yet reached), the table suspends or drops, cancellation fires, or {@code waitMs}
-     * elapses. Returns {@code false} when no suspendable fiber is mounted.
-     */
-    public static boolean park(CairoEngine engine, SeqTxnTracker tracker, long targetWriterTxn, long waitMs) {
-        return park(engine.getConfiguration(), engine.getTimerShards(), tracker, targetWriterTxn, waitMs);
-    }
-
-    public static boolean park(
-            CairoConfiguration configuration,
-            @Nullable TimerShards timerShards,
-            SeqTxnTracker tracker,
-            long targetWriterTxn,
-            long waitMs
-    ) {
-        return parkInternal(
-                configuration,
-                timerShards,
-                tracker,
-                targetWriterTxn,
-                null,
-                null,
-                null,
-                waitMs,
-                "WAL transaction wait aborted, connection closing"
-        );
     }
 
     /**
@@ -125,8 +60,6 @@ public final class WalTxnFiberWait {
         return parkInternal(
                 engine.getConfiguration(),
                 engine.getTimerShards(),
-                null,
-                0,
                 null,
                 null,
                 null,
@@ -150,8 +83,6 @@ public final class WalTxnFiberWait {
         return parkInternal(
                 engine.getConfiguration(),
                 engine.getTimerShards(),
-                null,
-                0,
                 engine,
                 tableToken,
                 eventQueue,
@@ -173,8 +104,6 @@ public final class WalTxnFiberWait {
     private static boolean parkInternal(
             CairoConfiguration configuration,
             @Nullable TimerShards timerShards,
-            @Nullable SeqTxnTracker tracker,
-            long targetWriterTxn,
             @Nullable CairoEngine engine,
             @Nullable TableToken tableToken,
             @Nullable FiberEventWaitQueue eventQueue,
@@ -213,11 +142,8 @@ public final class WalTxnFiberWait {
                 supplementalCancellationSignalGeneration
         );
         final long wakeIntervalMillis = Math.max(1, configuration.getQueryContinuationWakeIntervalMillis());
-        final boolean watchWal = tracker != null && targetWriterTxn > 0 && tracker.getWriterTxn() < targetWriterTxn;
-        final long maxChunk = (tracker != null && !watchWal) ? Math.min(wakeIntervalMillis, 10L) : wakeIntervalMillis;
-        final long chunk = Math.max(1, Math.min(waitMs, maxChunk));
+        final long chunk = Math.max(1, Math.min(waitMs, wakeIntervalMillis));
         final int sourceCount = 1
-                + (watchWal ? 1 : 0)
                 + (eventQueue != null ? 1 : 0)
                 + (cancellationSignal != null ? 1 : 0)
                 + (supplementalCancellationSignal != null ? 1 : 0);
@@ -234,12 +160,6 @@ public final class WalTxnFiberWait {
             if (supplementalCancellationSignal != null
                     && !coordinator.armCancellation(waitToken, supplementalCancellationSignal, supplementalCancellationSignalGeneration)) {
                 throw CairoException.nonCritical().put(abortMessage);
-            }
-            if (watchWal) {
-                final FiberWalWaitRegistration walRegistration = coordinator.acquireWal(waitToken, targetWriterTxn);
-                if (tracker.registerWaiter(walRegistration) != SourceRegistrationResult.ACCEPTED) {
-                    throw CairoException.nonCritical().put(abortMessage);
-                }
             }
             if (eventQueue != null && !coordinator.armEvent(waitToken, eventQueue)) {
                 throw CairoException.nonCritical().put(abortMessage);
@@ -275,29 +195,6 @@ public final class WalTxnFiberWait {
             cancellationSource.statefulThrowExceptionIfTrippedNoThrottle();
         }
         throw CairoException.queryCancelled();
-    }
-
-    private static void awaitDeltaSwitchStep(CairoEngine engine, TableToken token, long switchTxn, long deadline) {
-        // Every waiter refuses a demotion so rows it holds cannot land after a re-promotion.
-        if (engine.isReadOnlyMode()) {
-            throw CairoException.readOnlyAccess();
-        }
-        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(token);
-        if (tracker.isDropped()) {
-            throw CairoException.tableDoesNotExist(token.getTableName());
-        }
-        if (tracker.isSuspended()) {
-            throw CairoException.tableModeTransition().put("Delta table switch is suspended [table=").put(token)
-                    .put(", error=").put(tracker.getErrorMessage()).put(']');
-        }
-        final long remainingNanos = deadline - System.nanoTime();
-        if (remainingNanos <= 0) {
-            throw CairoException.tableModeTransition().put("timed out waiting for Delta table switch [table=").put(token).put(']');
-        }
-        final long remainingMs = Math.max(1L, (remainingNanos + 999_999L) / 1_000_000L);
-        if (!park(engine, tracker, switchTxn, remainingMs)) {
-            Os.sleep(1);
-        }
     }
 
     private static void throwIfCancelled(

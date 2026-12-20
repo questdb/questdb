@@ -149,12 +149,10 @@ public class LineHttpTudCache implements QuietCloseable {
         int key = tableUpdateDetails.keyIndex(parser.getMeasurementName());
         if (key < 0) {
             WalTableUpdateDetails tud = tableUpdateDetails.valueAt(key);
-            // We only need to check for rename, drop, or completed WAL->Delta switch if there are no
-            // uncommitted rows; it's too taxing to check for them for every row.
-            final boolean isStaleWalAfterSwitch = tud.getWriter() instanceof WalWriter
-                    && engine.getDeltaTableCoordinator().isSwitchComplete(tud.getTableToken(), -1);
+            // We only need to check for rename or drop if there are no uncommitted rows;
+            // it's too taxing to check for them for every row.
             if (!tud.isFirstRow()
-                    || !(tud.isTableRenamed() || engine.isTableDropped(tud.getTableToken()) || isStaleWalAfterSwitch)) {
+                    || !(tud.isTableRenamed() || engine.isTableDropped(tud.getTableToken()))) {
                 // The cache lives as long as the TCP connection, but every HTTP request on that
                 // connection authenticates separately, so the identity that created this entry is
                 // not necessarily the identity writing now. Rebind it, otherwise the commit would
@@ -318,27 +316,17 @@ public class LineHttpTudCache implements QuietCloseable {
 
     private void commitUnderRoleFence(boolean hasWalWriter) throws Throwable {
         final Lock roleLock = engine.getRoleSwitchReadLock();
-        final Lock switchFence = hasWalWriter ? engine.getDeltaTableCoordinator().getSwitchFenceReadLock() : null;
         roleLock.lock();
         try {
-            if (switchFence != null) {
-                switchFence.lock();
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
             }
-            try {
-                if (engine.isReadOnlyMode()) {
-                    throw CairoException.readOnlyAccess();
-                }
-                if (hasWalWriter) {
-                    validatePreCommit();
-                }
-                commitNonStagedWritersUnderFence();
-                if (stagedBatch.acceptAll(true, droppedTuds)) {
-                    committedAnyInLastBatch = true;
-                }
-            } finally {
-                if (switchFence != null) {
-                    switchFence.unlock();
-                }
+            if (hasWalWriter) {
+                validatePreCommit();
+            }
+            commitNonStagedWritersUnderFence();
+            if (stagedBatch.acceptAll(true, droppedTuds)) {
+                committedAnyInLastBatch = true;
             }
         } finally {
             roleLock.unlock();
@@ -479,7 +467,7 @@ public class LineHttpTudCache implements QuietCloseable {
         droppedTuds.clear();
     }
 
-    // Refuse view frozen-zone violations and pending WAL->Delta mode switches before the first commit
+    // Refuse view frozen-zone violations before the first commit
     // so retryable 503 responses never follow a partial commit.
     private void validatePreCommit() {
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
@@ -492,9 +480,6 @@ public class LineHttpTudCache implements QuietCloseable {
                 tud.authorizeCommit();
                 // the cache takes only WAL tables, and a materialized view is always one
                 ((WalWriter) tud.getWriter()).validateUncommittedUserRows();
-            } else if (tud.getWriter() instanceof WalWriter ww && ww.needsDeltaSwitch()) {
-                throw CairoException.tableModeTransition()
-                        .put("Delta table switch is pending or complete [table=").put(tud.getTableToken()).put(']');
             }
         }
     }

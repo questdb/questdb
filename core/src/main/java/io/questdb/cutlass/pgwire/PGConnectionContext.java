@@ -379,41 +379,25 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
         final TableToken updated = engine.getUpdatedTableToken(tableToken);
         final TableToken current = updated != null ? updated : tableToken;
-        TableToken parkedKey = null;
         TableWriterAPI parked = null;
         final int index = pendingWriters.keyIndex(current);
         if (index < 0) {
-            parkedKey = current;
             parked = pendingWriters.valueAt(index);
         } else if (pendingWriters.size() > 0) {
             // A concurrent RENAME TABLE changes TableToken.tableName (which TableToken.equals includes);
-            // match parked writers by tableId + dirName so we never open a second writer for the same table
-            // or bypass the modeChanged guard below.
+            // match parked writers by tableId + dirName so we never open a second writer for the same table.
             for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
                 final TableWriterAPI candidate = entry.value;
                 if (candidate != null
                         && entry.key.getTableId() == current.getTableId()
                         && entry.key.getDirName().equals(current.getDirName())) {
-                    parkedKey = entry.key;
                     parked = candidate;
                     break;
                 }
             }
         }
         if (parked != null) {
-            final boolean parkedIsDelta = parked.getTableToken().isDelta();
-            final boolean modeChanged = parkedIsDelta != current.isDelta()
-                    || (!parkedIsDelta && engine.getTableSequencerAPI().isDeltaTableSwitchPendingIfOpen(current));
-            if (modeChanged) {
-                if (parked.getUncommittedRowCount() == 0) {
-                    pendingWriters.remove(parkedKey);
-                    Misc.free(parked);
-                } else {
-                    throw CairoException.tableModeTransition().put("table switched to Delta [table=").put(current).put(']');
-                }
-            } else {
-                return parked;
-            }
+            return parked;
         }
         return engine.getTableWriterAPI(current, lockReason);
     }

@@ -29,7 +29,6 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.MemorySerializer;
 import io.questdb.cairo.TableUtils;
-import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.wal.LocalDurabilityPolicy;
@@ -227,46 +226,6 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
     }
 
     @Override
-    public long addDeltaTableSwitchEntry(long structureVersion, long timestamp) {
-        openTxnPart();
-        zeroPastTail();
-        startUnsyncedFrom();
-
-        final long recordStart = txnPartMem.getAppendOffset();
-        try {
-            txnPartMem.putLong(structureVersion);
-            txnPartMem.putInt(DELTA_TABLE_SWITCH_WAL_ID);
-            txnPartMem.putInt(DELTA_TABLE_SWITCH_VERSION);
-            txnPartMem.putInt(TableWriteMode.DELTA_RUNS);
-            txnPartMem.putLong(timestamp);
-            txnPartMem.putLong(0L);
-            txnPartMem.putLong(0L);
-            txnPartMem.putLong(0L);
-            // Write CRC over the body [recordStart, recordStart+RESERVED_OFFSET) in the reserved trailing slot.
-            txnPartMem.putLong(TableUtils.calculateCvAreaChecksum(txnPartMem.addressOf(recordStart), RESERVED_OFFSET));
-            // The record lives in a separate mapping; syncing only the header cannot persist it.
-            txnPartMem.sync(false);
-            if (configuration.getCommitMode() == CommitMode.ADAPTIVE) {
-                ff.fdatasync(txnPartMem.getFd());
-            }
-        } catch (Throwable th) {
-            pastTailZeroedPartId = -1;
-            txnPartMem.jumpTo(recordStart);
-            throw th;
-        }
-        storeKnownMaxTxn(this.maxTxn.get() + 1);
-        Unsafe.storeFence();
-        long nextTxn = maxTxn.incrementAndGet();
-        txnMem.putLong(MAX_TXN_OFFSET_64, nextTxn);
-        txnMem.sync(false);
-        if (configuration.getCommitMode() == CommitMode.ADAPTIVE) {
-            ff.fdatasync(txnMem.getFd());
-            markFlushed(nextTxn);
-        }
-        return nextTxn;
-    }
-
-    @Override
     public long addEntry(long structureVersion, int walId, int segmentId, int segmentTxn, long timestamp, long txnMinTimestamp, long txnMaxTimestamp, long txnRowCount) {
         openTxnPart();
         zeroPastTail();
@@ -386,18 +345,6 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             cursor.close();
             throw th;
         }
-    }
-
-    @Override
-    public boolean isDeltaTableSwitchTail() {
-        long lastTxn = maxTxn.get();
-        if (lastTxn > 0) {
-            long prevTxn = lastTxn - 1;
-            openTxnPart(prevTxn);
-            long lastPartTxn = prevTxn % partTransactionCount;
-            return WalUtils.DELTA_TABLE_SWITCH_WAL_ID == txnPartMem.getInt(lastPartTxn * RECORD_SIZE + TX_LOG_WAL_ID_OFFSET);
-        }
-        return false;
     }
 
     @Override

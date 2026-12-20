@@ -82,7 +82,7 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
 
     @Override
     protected boolean shouldReturnToPool(WalWriterTenant tenant) {
-        return !tenant.needsDeltaSwitch() && engine.shouldPoolWalWriter(tenant.getTableToken());
+        return engine.shouldPoolWalWriter(tenant.getTableToken());
     }
 
     public static class WalWriterTenant extends WalWriter implements PoolTenant<WalWriterTenant> {

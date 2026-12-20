@@ -165,16 +165,6 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
 
             if (tud.isWal()) {
-                if (tud.getWriter() != null && !tud.isWriterInError() && scheduler.isDoomedWalWriter(tud)) {
-                    final TableUpdateDetails handedOff = scheduler.handoffDoomedWalWriterForCommit(this, tableNameUtf8, tud);
-                    if (handedOff == null) {
-                        if (!tud.isWriterInError() && tableUpdateDetailsUtf8.get(tableNameUtf8) == tud) {
-                            minTableNextCommitTime = Math.min(minTableNextCommitTime, wallClockMillis + Math.min(commitInterval, 50L));
-                        }
-                        continue;
-                    }
-                    tud = handedOff;
-                }
                 final MillisecondClock millisecondClock = tud.getMillisecondClock();
                 try {
                     long tableNextCommitTime = tud.commitIfIntervalElapsed(wallClockMillis);
@@ -190,14 +180,6 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                         LOG.info().$("closing writer because table has been dropped (2) [table=").$(tud.getTableToken()).I$();
                         tud.setWriterInError();
                         tud.releaseWriter(false);
-                    } else if (LineTcpMeasurementScheduler.isTableModeTransition(ex)) {
-                        if (tud.getWriter() == null || tud.getWriter().getUncommittedRowCount() == 0) {
-                            LOG.info().$("closing empty WAL writer because table switched to Delta [table=").$(tud.getTableToken()).I$();
-                            tud.setWriterInError();
-                            tud.releaseWriter(false);
-                        } else {
-                            minTableNextCommitTime = Math.min(minTableNextCommitTime, wallClockMillis + Math.min(commitInterval, 50L));
-                        }
                     } else if (TableUpdateDetails.isCleanRowRefusal(ex.getReason())) {
                         // The table refused the sender's rows and rolled them back, as a materialized view refuses a
                         // backfill row past its frozen zone, or every row once its REFRESH LIMIT is gone: bad data, not a

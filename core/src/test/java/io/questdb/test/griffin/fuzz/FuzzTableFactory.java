@@ -44,7 +44,6 @@ import io.questdb.test.griffin.fuzz.types.VarcharType;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 
 /**
@@ -138,7 +137,7 @@ public final class FuzzTableFactory {
         // Own stream for the Delta shadow's draws, so the same seed builds the same tables and queries with the option off.
         Rnd shadowRnd = new Rnd(rnd.getSeed0() ^ 0x5DEECE66DL, rnd.getSeed1() + 0xBL);
         ShadowKind shadowKind = config.isShadowDeltaEnabled()
-                ? (shadowRnd.nextBoolean() ? ShadowKind.FRESH_DELTA : ShadowKind.CONVERTED_DELTA)
+                ? ShadowKind.FRESH_DELTA
                 : ShadowKind.WAL;
 
         executor.execute(buildCreateDdl(primaryName, primaryColumns, "WAL"));
@@ -172,7 +171,8 @@ public final class FuzzTableFactory {
         } else {
             applyParquetConversion(primaryName, primaryParquet, executor);
             drainWal.run();
-            shadowParquet = copyIntoDeltaShadow(shadowRnd, shadowKind, primaryName, shadowName, shadowParquet, executor, drainWal);
+            copyIntoDeltaShadow(shadowRnd, primaryName, shadowName, executor, drainWal);
+            shadowParquet = new ParquetConversion(ParquetMode.NONE, null);
         }
 
         // Retype after the conversion, so that a parquet partition keeps the column in its old type.
@@ -424,16 +424,12 @@ public final class FuzzTableFactory {
 
     /**
      * Copies the primary's rows into the Delta shadow as 3 to 8 transactions over shuffled timestamp
-     * ranges, so a partition gets several Runs and late rows land in earlier days. A converted shadow
-     * takes the first part as WAL rows, optionally converts them to Parquet, switches to Delta and
-     * takes the rest. Returns the Parquet conversion applied before the switch.
+     * ranges, so a partition gets several Runs and late rows land in earlier days.
      */
-    private ParquetConversion copyIntoDeltaShadow(
+    private void copyIntoDeltaShadow(
             Rnd rnd,
-            ShadowKind kind,
             String primaryName,
             String shadowName,
-            ParquetConversion planned,
             SqlExecutor executor,
             Runnable drainWal
     ) throws SqlException {
@@ -466,17 +462,7 @@ public final class FuzzTableFactory {
             order[j] = tmp;
         }
 
-        int walChunks = kind == ShadowKind.CONVERTED_DELTA ? 1 + rnd.nextInt(numChunks - 1) : 0;
-        ParquetConversion conversion = new ParquetConversion(ParquetMode.NONE, null);
         for (int i = 0; i < numChunks; i++) {
-            if (i == walChunks && kind == ShadowKind.CONVERTED_DELTA) {
-                drainWal.run();
-                conversion = coveredConversion(planned, cuts, order, walChunks);
-                applyParquetConversion(shadowName, conversion, executor);
-                drainWal.run();
-                executor.execute("ALTER TABLE " + shadowName + " SET TYPE DELTA");
-                drainWal.run();
-            }
             int chunk = order[i];
             // Boundaries sit on row steps; the first and last chunks are open-ended.
             StringSink where = new StringSink();
@@ -492,35 +478,6 @@ public final class FuzzTableFactory {
             executor.execute("INSERT INTO " + shadowName + " SELECT * FROM " + primaryName + where);
             drainWal.run();
         }
-        return conversion;
-    }
-
-    /**
-     * {@code CONVERT PARTITION ... LIST} fails on a day the shadow does not hold yet, so this keeps only the planned
-     * days that the first {@code copiedChunks} chunks of {@code order} cover.
-     */
-    private ParquetConversion coveredConversion(ParquetConversion planned, int[] cuts, int[] order, int copiedChunks) {
-        if (planned.mode != ParquetMode.PARTIAL) {
-            return planned;
-        }
-        final LocalDate start = LocalDate.parse(config.getTsStart(), DateTimeFormatter.ISO_LOCAL_DATE);
-        final StringSink covered = new StringSink();
-        for (String partition : planned.partitions.split(", ")) {
-            final long day = start.until(LocalDate.parse(partition.substring(1, partition.length() - 1)), ChronoUnit.DAYS);
-            for (int i = 0; i < copiedChunks; i++) {
-                final int chunk = order[i];
-                if (rowDay(cuts[chunk]) <= day && day <= rowDay(cuts[chunk + 1] - 1)) {
-                    if (covered.length() > 0) {
-                        covered.put(", ");
-                    }
-                    covered.put(partition);
-                    break;
-                }
-            }
-        }
-        return covered.length() > 0
-                ? new ParquetConversion(ParquetMode.PARTIAL, covered.toString())
-                : new ParquetConversion(ParquetMode.NONE, null);
     }
 
     private boolean isIndexedSymbol(Rnd rnd) {
@@ -640,10 +597,6 @@ public final class FuzzTableFactory {
         return ParquetMode.values()[rnd.nextInt(ParquetMode.values().length)];
     }
 
-    private long rowDay(int row) {
-        return config.getStepMicros() * row / DAY_MICROS;
-    }
-
     private String rowTimestamp(int row) {
         return LocalDate.parse(config.getTsStart(), DateTimeFormatter.ISO_LOCAL_DATE)
                 .atStartOfDay().toInstant(ZoneOffset.UTC)
@@ -662,7 +615,7 @@ public final class FuzzTableFactory {
 
     public enum ParquetMode {NONE, ALL, PARTIAL}
 
-    private enum ShadowKind {WAL, FRESH_DELTA, CONVERTED_DELTA}
+    private enum ShadowKind {WAL, FRESH_DELTA}
 
     /**
      * Result of {@link #applyParquetConversion}: the realised {@link ParquetMode}

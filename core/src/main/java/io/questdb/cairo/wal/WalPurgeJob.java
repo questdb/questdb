@@ -109,7 +109,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
         this.millisecondClock = engine.getConfiguration().getMillisecondClock();
         this.spinLockTimeout = engine.getConfiguration().getSpinLockTimeout();
         this.txReader = new TxReader(ff);
-        this.broadSweepRef = (tableId, tableToken, lastTxn, packStartTxn) -> broadSweep(tableId, tableToken, lastTxn);
+        this.broadSweepRef = this::broadSweep;
         this.walDirectoryPolicy = engine.getWalDirectoryPolicy();
 
         // some code here assumes that WAL_NAME_BASE is "wal", this is to fail the tests if it is not

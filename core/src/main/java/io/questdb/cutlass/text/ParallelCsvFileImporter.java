@@ -666,24 +666,9 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                     phaseBoundaryCheck(length);
                     phaseIndexing();
                     phasePartitionImport();
-                    if (writer.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS
-                            || (tableToken.isWal() && cairoEngine.getTableSequencerAPI().getPendingDeltaTableSwitch(tableToken) > 0)) {
-                        closeWriter();
-                        throw TextImportException.instance(
-                                CopyImportTask.PHASE_SYMBOL_TABLE_MERGE,
-                                "parallel COPY is not supported for Delta tables [table="
-                        ).put(tableName).put(']');
-                    }
                     phaseSymbolTableMerge();
                     phaseUpdateSymbolKeys();
                     phaseBuildSymbolIndex();
-                    if (writer.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS
-                            || (tableToken.isWal() && cairoEngine.getTableSequencerAPI().getPendingDeltaTableSwitch(tableToken) > 0)) {
-                        throw TextImportException.instance(
-                                CopyImportTask.PHASE_ATTACH_PARTITIONS,
-                                "parallel COPY is not supported for Delta tables [table="
-                        ).put(tableName).put(']');
-                    }
                     movePartitions();
                     attachPartitions();
                     flushImportedTable();
@@ -968,8 +953,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
             SecurityContext securityContext
     ) throws TextException {
         final TableWriter writer = cairoEngine.getWriter(tableToken, LOCK_REASON);
-        if (writer.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS
-                || (tableToken.isWal() && cairoEngine.getTableSequencerAPI().getPendingDeltaTableSwitch(tableToken) > 0)) {
+        if (writer.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
             writer.close();
             throw TextException.$("parallel COPY is not supported for Delta tables [table=").put(tableName).put(']');
         }

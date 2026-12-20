@@ -369,9 +369,6 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
                 // for why 409 Conflict is returned instead of a retryable 500/503.
                 errorRec = LOG.critical();
                 status = Status.PARTIAL_COMMIT_ERROR;
-            } else if (exception.isTableModeTransition()) {
-                errorRec = LOG.info();
-                status = Status.TABLE_SCHEMA_CHANGED;
             } else if (exception instanceof EntryUnavailableException) {
                 errorRec = LOG.info();
                 status = Status.SERVER_BUSY;
@@ -477,9 +474,6 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             // the backfill gate's refusal of a view whose REFRESH LIMIT waits in its WAL, which the WAL apply lifts
             // without user action: the client retries
             return Status.MANAGED_ZONE_REFUSAL;
-        }
-        if (ex.isTableModeTransition()) {
-            return Status.TABLE_SCHEMA_CHANGED;
         }
         if (ex instanceof EntryUnavailableException) {
             return Status.SERVER_BUSY;
@@ -593,7 +587,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
          * used intentionally instead of 500/503 because QuestDB's ILP HTTP clients automatically
          * retry every general 5xx status code (500, 503, 504, 507, 509, 523, 524, 529, 599), which
          * would silently duplicate the already-committed tables. Routine pre-detectable refusals
-         * (Delta busyness, Run pressure, pending WAL-to-Delta switches, mat-view frozen zones) are
+         * (Delta busyness, Run pressure, mat-view frozen zones) are
          * validated/staged before the first commit and still return retryable 503.
          */
         PARTIAL_COMMIT_ERROR("partial commit error", 409),

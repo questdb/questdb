@@ -267,7 +267,6 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                             // remains valid). We should not allow user to insert into new table name because they
                             // used "old" table name in SQL text
                             || !Chars.equals(tableToken.getTableName(), writer.getTableToken().getTableName())
-                            || tableToken.isDelta() != writer.getTableToken().isDelta()
             ) {
                 LOG.error().$("insert-as-select table reference out of date [table=").$(tableToken.getTableName())
                         .$(", compileTableId=").$(tableToken.getTableId())

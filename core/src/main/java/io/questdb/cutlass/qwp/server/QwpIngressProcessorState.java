@@ -782,9 +782,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         if (blockRows >= tud.getMetaMaxUncommittedRows()) {
                             return leaveCommitBatch(seq);
                         }
-                        // A Delta table's writer (or a table switching to Delta) keeps no savepoints: its frames take the normal path.
-                        if (!(tud.getWriter() instanceof WalWriter walWriter)
-                                || engine.getTableSequencerAPI().getTxnTracker(tud.getTableToken()).isDeltaOrSwitchPending()) {
+                        // A Delta table's writer keeps no savepoints: its frames take the normal path.
+                        if (!(tud.getWriter() instanceof WalWriter walWriter)) {
                             return leaveCommitBatch(seq);
                         }
                         // A refusal that lands while the table waits in the batch fails its
@@ -2636,7 +2635,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     // rejectCairoError(CairoException) with errorText for the exception's own message.
     private void rejectCairoError(CairoException e, CharSequence errorText) {
-        if ((e.isReadOnlyAccessRefusal() && !isStaticReadOnlyInstance()) || e.isTableModeTransition()) {
+        if (e.isReadOnlyAccessRefusal() && !isStaticReadOnlyInstance()) {
             roleChangeClosePending = true;
             reject(Status.NOT_ACCEPTING_WRITES, errorText, fd);
             return;

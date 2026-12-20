@@ -91,7 +91,6 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     // SET_DEDUP_ENABLE, which carries only the dedup key writer indexes, implies the UPSERT mode. The builder
     // keeps emitting SET_DEDUP_ENABLE for UPSERT so that versions predating the dedup mode can still apply it.
     public final static short SET_DEDUP_ENABLE_WITH_MODE = FORCE_REINDEX + 1; // 30
-    public final static short SET_TABLE_TYPE_DELTA = SET_DEDUP_ENABLE_WITH_MODE + 1; // 31
     private static final int ADD_COLUMN_FLAGS_OFFSET = 3;
     private static final int ADD_COLUMN_PARAM_COUNT = 6;
     // V2 layout (this branch onwards): index type fits in low 3 bits, dedup
@@ -238,7 +237,6 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             case SET_PARAM_MAX_UNCOMMITTED_ROWS, SET_PARAM_COMMIT_LAG, SET_TTL, SET_EXPIRE ->
                     securityContext.authorizeAlterTableSetParam(tableToken);
             case SET_TABLE_FORMAT -> securityContext.authorizeAlterTableSetFormat(tableToken);
-            case SET_TABLE_TYPE_DELTA -> securityContext.authorizeAlterTableSetType(tableToken);
             case SET_DEDUP_ENABLE, SET_DEDUP_ENABLE_WITH_MODE ->
                     securityContext.authorizeAlterTableDedupEnable(tableToken);
             case SET_DEDUP_DISABLE -> securityContext.authorizeAlterTableDedupDisable(tableToken);
@@ -396,7 +394,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     public boolean isForceableWhenSuspended() {
         // Any non-structural change may be force-applied directly to a hard-suspended table,
         // mirroring FORCE DROP PARTITION. Structural changes must stay versioned through the WAL.
-        return command != SET_TABLE_TYPE_DELTA && !isStructural();
+        return !isStructural();
     }
 
     public boolean isIndexedColumnAdded() {

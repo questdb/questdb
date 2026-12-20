@@ -285,8 +285,7 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
 
     @Override
     public int getWriteMode() {
-        // A mode-only conversion keeps the schema version; checkout refreshes the canonical token.
-        return tableToken != null && tableToken.isDelta() ? TableWriteMode.DELTA_RUNS : writeMode;
+        return writeMode;
     }
 
     public int getWriterColumnCount() {
@@ -459,9 +458,6 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
 
     public void updateTableToken(TableToken tableToken) {
         this.tableToken = tableToken;
-        if (tableToken.isDelta()) {
-            this.writeMode = TableWriteMode.DELTA_RUNS;
-        }
     }
 
     private TableReaderMetadataTransitionIndex applyTransition0(MemoryR newMetaMem, int existingColumnCount) {

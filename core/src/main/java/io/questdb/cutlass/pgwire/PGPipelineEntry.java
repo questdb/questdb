@@ -484,16 +484,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     private void commitMultiTable(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters) throws PGMessageProcessingException {
-        boolean hasWalWriter = false;
         boolean hasNonWalTableWriter = false;
         boolean hasStagedWriter = false;
         for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
             final TableWriterAPI writer = entry.value;
             if (writer instanceof StagedTableWriter) {
                 hasStagedWriter = true;
-            } else if (writer instanceof WalWriter) {
-                hasWalWriter = true;
-            } else if (writer instanceof TableWriter) {
+            } else if (!(writer instanceof WalWriter) && writer instanceof TableWriter) {
                 hasNonWalTableWriter = true;
             }
         }
@@ -501,8 +498,8 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         // Multi-table COMMIT:
         // When Delta writers are present, prepare/acquire/stage all of them outside roleLock (sorted by
         // tableId, releasing all acquired writers before parking on contention). Then take one short
-        // roleLock (+ deltaSwitchFenceReadLock if WAL writers are present) to commit non-Delta writers
-        // and accept+publish all pre-staged Delta writers atomically against demotion and SET TYPE DELTA.
+        // roleLock to commit non-Delta writers and accept+publish all pre-staged Delta writers
+        // atomically against demotion.
         stagedWriters.clear();
         stagedTokens.clear();
         stagedKeys.clear();
@@ -528,34 +525,24 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             }
 
             final var roleLock = engine.getRoleSwitchReadLock();
-            final var switchFence = hasWalWriter ? engine.getDeltaTableCoordinator().getSwitchFenceReadLock() : null;
             roleLock.lock();
             try {
-                if (switchFence != null) {
-                    switchFence.lock();
+                if (engine.isReadOnlyMode()) {
+                    throw CairoException.readOnlyAccess();
                 }
-                try {
-                    if (engine.isReadOnlyMode()) {
-                        throw CairoException.readOnlyAccess();
+                checkPendingWalWriters(pendingWriters);
+                for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
+                    final TableWriterAPI writer = entry.value;
+                    if (writer != null && !(writer instanceof StagedTableWriter)) {
+                        writer.commitUnderRoleFence(false);
+                        // Clear the map slot before freeing so rollback() never double-closes a committed writer.
+                        pendingWriters.put(entry.key, null);
+                        Misc.free(writer);
                     }
-                    checkPendingWalWriters(pendingWriters);
-                    for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
-                        final TableWriterAPI writer = entry.value;
-                        if (writer != null && !(writer instanceof StagedTableWriter)) {
-                            writer.commitUnderRoleFence(false);
-                            // Clear the map slot before freeing so rollback() never double-closes a committed writer.
-                            pendingWriters.put(entry.key, null);
-                            Misc.free(writer);
-                        }
-                    }
-                    for (int i = 0, n = stagedWriters.size(); i < n; i++) {
-                        stagedWriters.getQuick(i).acceptAndPublishStagedCommit();
-                        acceptedDeltas = i + 1;
-                    }
-                } finally {
-                    if (switchFence != null) {
-                        switchFence.unlock();
-                    }
+                }
+                for (int i = 0, n = stagedWriters.size(); i < n; i++) {
+                    stagedWriters.getQuick(i).acceptAndPublishStagedCommit();
+                    acceptedDeltas = i + 1;
                 }
             } finally {
                 roleLock.unlock();
@@ -729,11 +716,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         walWriter.validateUncommittedUserRows();
         if (walWriter.getUncommittedRowCount() > 0) {
             final TableToken token = walWriter.getTableToken();
-            if (walWriter.needsDeltaSwitch()) {
-                throw CairoException.tableModeTransition()
-                        .put("WAL writes are not supported for Delta tables [table=")
-                        .put(token).put(']');
-            }
             if (checkDropAndRename) {
                 final TableToken current = engine.getUpdatedTableToken(token);
                 if (current == null || engine.isTableDropped(token)) {

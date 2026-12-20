@@ -78,7 +78,7 @@ public interface DeltaCheckpoint extends QuietCloseable {
     }
 
     /**
-     * Whether a checkpoint may include Delta tables and WAL tables with a pending Delta switch.
+     * Whether a checkpoint may include Delta tables.
      */
     default boolean supportsDeltaTables() {
         return false;

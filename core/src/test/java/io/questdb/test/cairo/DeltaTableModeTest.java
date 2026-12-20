@@ -45,6 +45,9 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.TableSequencerAPI;
+import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
@@ -63,12 +66,11 @@ import org.junit.Test;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 public class DeltaTableModeTest extends AbstractCairoTest {
+    private static boolean isReadOnly;
     private static int providerCalls;
     private static boolean rejectMetadataReads;
 
@@ -84,6 +86,11 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             @Override
             public boolean isDeltaTableSupported() {
                 return true;
+            }
+
+            @Override
+            public boolean isReadOnlyMode() {
+                return isReadOnly || super.isReadOnlyMode();
             }
 
             @Override
@@ -116,58 +123,56 @@ public class DeltaTableModeTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDropRacingReplaceTableTokenDoesNotResurrectDroppedName() throws Exception {
+    public void testDropTableRefusedBeforeNotifyDroppedWhenDeltaPublicationPending() throws Exception {
         assertMemoryLeak(() -> {
-            for (int iter = 0; iter < 50; iter++) {
-                final String name = "race_drop_replace_" + iter;
-                execute("CREATE TABLE " + name + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-                final TableToken token = engine.verifyTableName(name);
-                final CountDownLatch ready = new CountDownLatch(2);
-                final CountDownLatch start = new CountDownLatch(1);
-                final AtomicReference<Throwable> failure = new AtomicReference<>();
-                final Thread dropper = new Thread(() -> {
-                    ready.countDown();
-                    try {
-                        start.await();
-                        engine.getTableNameRegistry().dropTable(token);
-                    } catch (Throwable th) {
-                        failure.compareAndSet(null, th);
-                    } finally {
-                        Path.clearThreadLocals();
-                    }
-                });
-                final Thread replacer = new Thread(() -> {
-                    ready.countDown();
-                    try {
-                        start.await();
-                        try {
-                            engine.getTableNameRegistry().replaceTableToken(token.withDelta());
-                        } catch (CairoException expected) {
-                            Assert.assertTrue(expected.isTableDoesNotExist());
-                        }
-                    } catch (Throwable th) {
-                        failure.compareAndSet(null, th);
-                    } finally {
-                        Path.clearThreadLocals();
-                    }
-                });
-                dropper.start();
-                replacer.start();
-                ready.await();
-                start.countDown();
-                dropper.join(10_000);
-                replacer.join(10_000);
-                Assert.assertFalse("dropper thread hung", dropper.isAlive());
-                Assert.assertFalse("replacer thread hung", replacer.isAlive());
-                if (failure.get() != null) {
-                    throw new AssertionError("race iteration " + iter + " failed", failure.get());
-                }
-                Assert.assertNull("dropped table must not remain live in registry", engine.getTableTokenIfExists(name));
-                Assert.assertNull("dropped table dir must not remain live in reverse map", engine.getTableTokenByDirName(token.getDirName()));
+            node1.setProperty(PropertyKey.CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT, 50);
+            TableToken delta = createDelta();
+            TableSequencerAPI api = engine.getTableSequencerAPI();
+
+            long reservedTxn = api.reserveDeltaTxn(delta, TestUtils.getSequencerMetadataVersion(engine, delta), 0);
+            Assert.assertEquals(1, reservedTxn);
+            try {
+                CairoException error = Assert.assertThrows(CairoException.class, () -> api.dropTableWithNotification(delta));
+                TestUtils.assertContains(error.getFlyweightMessage(), "Delta publication is pending");
+                // Refused DROP must not have removed the table name from the registry.
+                Assert.assertNotNull(engine.getTableTokenIfExists(delta.getTableName()));
+                Assert.assertFalse(engine.isTableDropped(delta));
+            } finally {
+                api.finishDeltaTxn(delta, reservedTxn);
             }
-            Assert.assertTrue(engine.reloadTableNames());
-            for (int iter = 0; iter < 50; iter++) {
-                Assert.assertNull(engine.getTableTokenIfExists("race_drop_replace_" + iter));
+            Assert.assertTrue(api.dropTableWithNotification(delta));
+            Assert.assertTrue(engine.isTableDropped(delta));
+        });
+    }
+
+    @Test
+    public void testForceDropRefusesFinalizedDeltaTable() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken token = createDelta();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                CompiledQuery query = compiler.compile("ALTER TABLE d FORCE DROP PARTITION LIST '2020-01-01'", sqlExecutionContext);
+                CairoException error = Assert.assertThrows(CairoException.class, () -> query.execute(null));
+                TestUtils.assertContains(error.getFlyweightMessage(), "force WAL bypass is not supported for Delta tables");
+            }
+            Assert.assertEquals(0, engine.getTableSequencerAPI().lastTxn(token));
+            Assert.assertTrue(engine.getUpdatedTableToken(token).isDelta());
+        });
+    }
+
+    @Test
+    public void testGetSequencedWriterRefusesReadOnlyOnDeltaTable() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken deltaToken = createDelta();
+            Assert.assertTrue(deltaToken.isDelta());
+            isReadOnly = true;
+            try {
+                CairoException error = Assert.assertThrows(
+                        CairoException.class,
+                        () -> engine.getTableWriterAPI(deltaToken, "read-only-delta")
+                );
+                Assert.assertTrue(error.isReadOnlyAccessRefusal());
+            } finally {
+                isReadOnly = false;
             }
         });
     }
@@ -250,85 +255,12 @@ public class DeltaTableModeTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRenameRacingReplaceTableTokenPreservesDeltaFlag() throws Exception {
-        assertMemoryLeak(() -> {
-            for (int iter = 0; iter < 50; iter++) {
-                final String oldName = "race_ren_old_" + iter;
-                final String newName = "race_ren_new_" + iter;
-                execute("CREATE TABLE " + oldName + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-                final TableToken token = engine.verifyTableName(oldName);
-                final CountDownLatch ready = new CountDownLatch(2);
-                final CountDownLatch start = new CountDownLatch(1);
-                final AtomicReference<Throwable> failure = new AtomicReference<>();
-                final Thread renamer = new Thread(() -> {
-                    ready.countDown();
-                    try {
-                        start.await();
-                        engine.getTableNameRegistry().rename(oldName, newName, token);
-                    } catch (Throwable th) {
-                        failure.compareAndSet(null, th);
-                    } finally {
-                        Path.clearThreadLocals();
-                    }
-                });
-                final Thread replacer = new Thread(() -> {
-                    ready.countDown();
-                    try {
-                        start.await();
-                        try {
-                            engine.getTableNameRegistry().replaceTableToken(token.withDelta());
-                        } catch (CairoException expected) {
-                            Assert.assertTrue(expected.isTableDoesNotExist());
-                        }
-                    } catch (Throwable th) {
-                        failure.compareAndSet(null, th);
-                    } finally {
-                        Path.clearThreadLocals();
-                    }
-                });
-                renamer.start();
-                replacer.start();
-                ready.await();
-                start.countDown();
-                renamer.join(10_000);
-                replacer.join(10_000);
-                Assert.assertFalse("renamer thread hung", renamer.isAlive());
-                Assert.assertFalse("replacer thread hung", replacer.isAlive());
-                if (failure.get() != null) {
-                    throw new AssertionError("rename race iteration " + iter + " failed", failure.get());
-                }
-                final TableToken live = engine.verifyTableName(newName);
-                if (live.isDelta()) {
-                    Assert.assertTrue(engine.reloadTableNames());
-                    Assert.assertTrue("Delta flag lost on reload after rename race", engine.verifyTableName(newName).isDelta());
-                }
-            }
-            // Deterministic ordering: replaceTableToken completes before rename(oldToken, newToken) with stale WAL tokens.
-            execute("CREATE TABLE race_det_old (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken staleOld = engine.verifyTableName("race_det_old");
-            final TableToken staleAlias = engine.getTableNameRegistry().addTableAlias("race_det_new", staleOld);
-            Assert.assertFalse(staleAlias.isDelta());
-            engine.getTableNameRegistry().replaceTableToken(staleOld.withDelta());
-            engine.getTableNameRegistry().rename(staleOld, staleAlias);
-            Assert.assertTrue(engine.verifyTableName("race_det_new").isDelta());
-            Assert.assertTrue(engine.reloadTableNames());
-            Assert.assertTrue(engine.verifyTableName("race_det_new").isDelta());
-        });
-    }
-
-    @Test
-    public void testNativeTtlRefusesDeltaCreationAndConversion() throws Exception {
+    public void testNativeTtlRefusesDeltaCreation() throws Exception {
         assertMemoryLeak(() -> {
             final SqlException createError = Assert.assertThrows(SqlException.class, () -> execute(
                     "CREATE TABLE rejected (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY TTL 1 DAY DELTA"));
             TestUtils.assertContains(createError.getFlyweightMessage(), "TTL is not supported for Delta tables");
             Assert.assertNull(engine.getTableTokenIfExists("rejected"));
-
-            execute("CREATE TABLE original (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY TTL 1 DAY WAL");
-            final TableToken token = engine.verifyTableName("original");
-            assertRefused(() -> engine.getDeltaTableCoordinator().validateSwitch(token), "TTL is not supported for Delta tables");
-            Assert.assertEquals(0, engine.getTableSequencerAPI().lastTxn(token));
-            Assert.assertFalse(engine.verifyTableName("original").isDelta());
         });
     }
 

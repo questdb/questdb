@@ -639,20 +639,6 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 purgeTableFiles(effectiveDropToken, writer, engine, tempPath);
                                 return;
 
-                            case DELTA_TABLE_SWITCH_WAL_ID:
-                                if (segmentId != DELTA_TABLE_SWITCH_VERSION || segmentTxn != TableWriteMode.DELTA_RUNS) {
-                                    throw CairoException.critical(0).put("invalid Delta table switch record");
-                                }
-                                writer.forceWalLagCommit(pressureControl);
-                                if (writer.getSeqTxn() != seqTxn - 1 || writer.getTxWriter().getLagTxnCount() != 0
-                                        || writer.getTxWriter().getLagRowCount() != 0) {
-                                    throw CairoException.critical(0).put("Delta switch requires a fully committed WAL prefix");
-                                }
-                                engine.getTableSequencerAPI().ensureDeltaTableSwitchBoundary(tableToken, seqTxn);
-                                engine.getWalTxnTypeHandler().applyDeltaTableSwitch(writer, seqTxn);
-                                // Ownership passes to the Delta writer. Do not run legacy queued commands.
-                                return;
-
                             default:
                                 if (writer.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
                                     // The coordinator validates the referenced event before recovering Run payloads.
@@ -1381,24 +1367,10 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             } else {
                 boolean appliedDefinition = true;
                 if (info.isBaseTableChange()) {
-                    // Synchronize against TableSequencerAPI.beginDeltaTableSwitch so a base-table
-                    // change cannot attach a materialized view to a Delta (or converting) table,
-                    // without holding the graph monitor across _mv file writes or updateViewDefinition hooks.
                     final String targetBaseName = Chars.toString(info.getBaseTableName());
-                    final DependentViewGraph graph = engine.getDependentViewGraph();
-                    synchronized (graph) {
-                        if (graph.getViewDefinition(viewToken) == null || engine.isTableDropped(viewToken)) {
-                            throw CairoException.tableDropped(viewToken);
-                        }
-                        final TableToken targetBaseToken = engine.getTableTokenIfExists(targetBaseName);
-                        if (engine.getDeltaTableCoordinator().isDeltaOrSwitchPending(targetBaseToken)) {
-                            appliedDefinition = false;
-                            graph.clearPendingBaseTable(viewToken, seqTxn);
-                        } else {
-                            graph.recordPendingBaseTable(viewToken, seqTxn, targetBaseName);
-                        }
-                    }
-                    if (!appliedDefinition) {
+                    final TableToken targetBaseToken = engine.getTableTokenIfExists(targetBaseName);
+                    if (targetBaseToken != null && targetBaseToken.isDelta()) {
+                        appliedDefinition = false;
                         if (state != null) {
                             state.recordSkippedColumnMappingDefinition(seqTxn);
                             state.markAsInvalid("base table is a Delta table");
@@ -1408,9 +1380,6 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 .$(", baseTable=").$safe(targetBaseName)
                                 .I$();
                     } else {
-                        // updateViewDefinition inside setMatViewSql atomically installs the real base edge
-                        // and clears pendingBases up to seqTxn; if setMatViewSql throws, pendingBases keeps
-                        // the claim until RESUME WAL retries, RESUME WAL FROM TXN skips it, or the view drops.
                         writer.setMatViewSql(currentDefinition, targetBaseName, Chars.toString(info.getMatViewSql()), seqTxn);
                     }
                 } else {
@@ -2029,8 +1998,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // normal one: the request is asked again at a later purge pass.
                 final boolean idleRunOnly = txnTracker.isIdleEpochRequested() && txnTracker.getSeqTxn() <= txnTracker.getWriterTxn();
                 TableWriterPressureControlImpl pressureControl = txnTracker.getMemPressureControl();
-                long switchTxn = engine.getTableSequencerAPI().getPendingDeltaTableSwitch(updatedToken);
-                final boolean isDeltaReady = updatedToken.isDelta() && switchTxn < 0;
+                final boolean isDeltaReady = updatedToken.isDelta();
                 if (isDeltaReady) {
                     final TableSequencerAPI sequencer = engine.getTableSequencerAPI();
                     if (txnTracker.isSuspended() || (!txnTracker.isInitialised() && sequencer.isSuspended(updatedToken))) {
@@ -2052,7 +2020,6 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     }
                 }
                 TableWriter writer = null;
-                boolean isDelta = false;
                 try {
                     writer = engine.getWriterUnsafe(updatedToken, WAL_2_TABLE_WRITE_REASON);
                     assert writer.getMetadata().getTableId() == tableToken.getTableId();
@@ -2079,13 +2046,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                             return;
                         }
                         pressureControl.onApplyStart();
-                        if (switchTxn > 0 && writer.getSeqTxn() >= switchTxn) {
-                            // The table commit survived but mode/registry publication did not.
-                            engine.getWalTxnTypeHandler().applyDeltaTableSwitch(writer, switchTxn);
-                        } else {
-                            applyOutstandingWalTransactions(tableToken, writer, engine, operationExecutor, tempPath, runStatus, pressureControl);
-                        }
-                        isDelta = writer.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS;
+                        applyOutstandingWalTransactions(tableToken, writer, engine, operationExecutor, tempPath, runStatus, pressureControl);
                         // A role switch during the batch is reconciled before the writer goes back to the pool: the
                         // table may get no next batch, and a notification dropped while the writer was busy is not
                         // republished.
@@ -2155,46 +2116,27 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 } finally {
                     Misc.free(writer);
                 }
-                TableToken postToken = updatedToken;
-                if (isDelta) {
-                    // Advance writerTxn before finishDeltaTableSwitch admits direct Delta commits,
-                    // so a concurrent Delta commit cannot be regressed by a late updateWriterTxns call.
-                    engine.getTableSequencerAPI().updateWriterTxns(updatedToken, writerTxn, dirtyWriterTxn);
-                    final TableToken currentToken = engine.getUpdatedTableToken(updatedToken);
-                    final TableToken switchToken = currentToken != null ? currentToken : updatedToken;
-                    if (!engine.isTableDropped(switchToken)) {
-                        engine.getDeltaTableCoordinator().finishSwitch(switchToken);
-                    }
-                    final TableToken refreshed = engine.getUpdatedTableToken(switchToken);
-                    if (refreshed != null) {
-                        postToken = refreshed;
-                    }
-                    if (queueDriven && txnTracker.isIdleEpochRequested()) {
-                        engine.notifyWalTxnCommitted(postToken);
-                    }
-                    return;
-                }
                 if (isDeltaReady) {
                     if (queueDriven && txnTracker.isIdleEpochRequested()) {
-                        engine.notifyWalTxnCommitted(postToken);
+                        engine.notifyWalTxnCommitted(updatedToken);
                     }
                     return;
                 }
-                if (engine.getTableSequencerAPI().updateWriterTxns(postToken, writerTxn, dirtyWriterTxn)) {
+                if (engine.getTableSequencerAPI().updateWriterTxns(updatedToken, writerTxn, dirtyWriterTxn)) {
                     if (isLastApplyStoppedByDeltaPressure) {
                         if (queueDriven) {
                             // The paced scan will re-notify the table while its writer still lags.
                             engine.notifyWalTxnRepublisher();
                         }
                     } else {
-                        engine.notifyWalTxnCommitted(postToken);
+                        engine.notifyWalTxnCommitted(updatedToken);
                     }
                 } else if (queueDriven && txnTracker.isIdleEpochRequested()) {
                     // A save point request made after this run checked for one came with a notification that
                     // another apply worker may have taken and dropped on the busy writer. The writer is free now,
                     // so a caught-up table gets its run for the request. A direct caller is a live view, whose
                     // refresh worker takes the save point itself.
-                    engine.notifyWalTxnCommitted(postToken);
+                    engine.notifyWalTxnCommitted(updatedToken);
                 }
                 if (updatedToken.isMatView()) {
                     // Passes the transactions that no per-transaction record covers, such as a boot claim on a record

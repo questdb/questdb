@@ -264,7 +264,7 @@ public class TableUpdateDetails implements Closeable {
                 if (ex.isReadOnlyAccessRefusal()) {
                     throw ex;
                 }
-                if (!ex.isTableDropped() && !(commitOnClose && ex.isTableModeTransition())) {
+                if (!ex.isTableDropped()) {
                     handleCommitException(ex);
                 }
                 throw CommitFailedException.instance(ex, ex.isTableDropped());
@@ -284,7 +284,7 @@ public class TableUpdateDetails implements Closeable {
      * {@link #closeNoLock()}. Returns {@code false} only when the commit is contended or hit
      * a retryable condition and the caller should keep or defer closing this entry.
      */
-    boolean tryCommitOnClose(boolean deferOnModeTransition) {
+    boolean tryCommitOnClose() {
         if (writerAPI == null || !commitOnClose || !writerAPI.hasPendingDataToCommit()) {
             return true;
         }
@@ -299,9 +299,6 @@ public class TableUpdateDetails implements Closeable {
         } catch (EntryUnavailableException retryable) {
             return false;
         } catch (CairoException ex) {
-            if (deferOnModeTransition && ex.isTableModeTransition()) {
-                return false;
-            }
             if (!ex.isTableDropped() && !ex.isReadOnlyAccessRefusal()) {
                 putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), ex).I$();
             }

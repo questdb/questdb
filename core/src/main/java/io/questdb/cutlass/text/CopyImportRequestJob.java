@@ -204,7 +204,7 @@ public class CopyImportRequestJob extends SynchronizedJob implements Closeable {
         if (engine.getTableStatus(path, tableToken) != TableUtils.TABLE_EXISTS) {
             return task.getPartitionBy() >= 0 && task.getPartitionBy() != PartitionBy.NONE;
         }
-        if (tableToken.isDelta() || (tableToken.isWal() && engine.getTableSequencerAPI().getPendingDeltaTableSwitch(tableToken) > 0)) {
+        if (tableToken.isDelta()) {
             // Parallel import installs physical partitions; Delta imports use the table writer API.
             return false;
         }

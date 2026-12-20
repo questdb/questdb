@@ -40,8 +40,6 @@ import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
-import io.questdb.cairo.wal.WalWriter;
-import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -51,7 +49,6 @@ import io.questdb.mp.SCSequence;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.network.IODispatcher;
-import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
@@ -59,14 +56,12 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
-import io.questdb.std.Pool;
 import io.questdb.std.SimpleReadWriteLock;
 import io.questdb.std.Utf8StringObjHashMap;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
-import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryTask;
@@ -364,35 +359,10 @@ public class LineTcpMeasurementScheduler implements Closeable {
 
         if (tud.isWal()) {
             if (tud.getWriter() != null && !tud.isWriterInError()) {
-                final TableToken tudToken = tud.getTableToken();
-                if (tudToken != null && !tudToken.isDelta()) {
-                    final SeqTxnTracker tracker = ((WalTableUpdateDetails) tud).getSeqTxnTracker(engine);
-                    final long switchState = tracker.getDeltaTableSwitchState();
-                    if (switchState != SeqTxnTracker.DELTA_SWITCH_NONE) {
-                        tud = resolveSwitchingWalTud(
-                                securityContext,
-                                netIoJob,
-                                ctx,
-                                parser,
-                                measurementName,
-                                tud,
-                                tudToken,
-                                tracker,
-                                switchState
-                        );
-                        if (tud == null) {
-                            return true;
-                        }
-                        if (!tud.isWal()) {
-                            return dispatchEvent(securityContext, netIoJob, parser, tud);
-                        }
-                    }
-                }
                 // Apply TCP backpressure once buffered Delta rows reach maxUncommittedRows while
                 // the exclusive TableWriter is held (e.g. during a long ADD INDEX build), keeping
                 // the network I/O worker free and preventing unbounded buffer growth or row loss.
-                if (tud.getWriter() != null && !tud.isWriterInError()
-                        && tud.getWriter().getUncommittedRowCount() >= tud.getMetaMaxUncommittedRows()
+                if (tud.getWriter().getUncommittedRowCount() >= tud.getMetaMaxUncommittedRows()
                         && tud.getWriter().isCommitContended(engine)) {
                     ctx.scheduleEarlyCommit(tud.getNextCommitTime());
                     ctx.setTableBusy();
@@ -411,23 +381,6 @@ public class LineTcpMeasurementScheduler implements Closeable {
                     // continue to next line
                     return false;
                 }
-                if (isTableModeTransition(ex)) {
-                    if (tud.getWriter() == null || tud.getWriter().getUncommittedRowCount() == 0) {
-                        LOG.info().$("evicting empty WAL writer on Delta table mode transition [table=").$(measurementName).I$();
-                        evictDoomedWalWriter(ctx, measurementName, tud);
-                        ctx.setTableBusy();
-                        return true;
-                    }
-                    // The line was already appended before commitIfMaxUncommittedRowsCountReached() hit the switch.
-                    // Keep buffered rows for WAL -> Delta handoff, schedule a prompt handoff commit (even when
-                    // commitInterval is long), and return false to advance past this line without duplicating it.
-                    final long earlyCommitAt = tud.getMillisecondClock().getTicks() + Math.min(configuration.getCommitInterval(), 50L);
-                    tud.setNextCommitTime(earlyCommitAt);
-                    ctx.scheduleEarlyCommit(earlyCommitAt);
-                    LOG.info().$("deferring WAL commit for Delta handoff [table=").$(measurementName)
-                            .$(", bufferedRows=").$(tud.getWriter().getUncommittedRowCount()).I$();
-                    return false;
-                }
                 if (TableUpdateDetails.isCleanRowRefusal(ex.getReason())) {
                     // The table refused the sender's rows at the max-uncommitted-rows commit and rolled them back: bad
                     // data, not a writer fault, so the line that met the commit is refused like any other bad line.
@@ -438,19 +391,6 @@ public class LineTcpMeasurementScheduler implements Closeable {
             } catch (LineProtocolException ex) {
                 throw refusedLine(measurementName, ex.getFlyweightMessage());
             } catch (Throwable ex) {
-                if (isTableModeTransition(ex)) {
-                    if (tud.getWriter() == null || tud.getWriter().getUncommittedRowCount() == 0) {
-                        LOG.info().$("evicting empty WAL writer on Delta table mode transition [table=").$(measurementName).I$();
-                        evictDoomedWalWriter(ctx, measurementName, tud);
-                    } else {
-                        // Thrown before row append (e.g. auto addColumn raced with SET TYPE DELTA).
-                        // Keep buffered rows intact for handoff and retry this line once conversion completes.
-                        LOG.info().$("pausing WAL writer for Delta handoff before append [table=").$(measurementName)
-                                .$(", bufferedRows=").$(tud.getWriter().getUncommittedRowCount()).I$();
-                    }
-                    ctx.setTableBusy();
-                    return true;
-                }
                 handleWriterException(measurementName, tud, ex);
             }
             return false;
@@ -706,9 +646,8 @@ public class LineTcpMeasurementScheduler implements Closeable {
         } finally {
             tableUpdateDetailsLock.writeLock().unlock();
         }
-        // create WAL-oriented TUD and DON'T add it to the global cache; non-blocking admission yields
-        // this ILP/TCP connection on EntryUnavailableException without stalling the I/O worker.
-        final TableWriterAPI writer = engine.getTableWriterAPINonBlocking(walTableToken, "ilpTcp");
+        // create WAL-oriented TUD and DON'T add it to the global cache
+        final TableWriterAPI writer = engine.getTableWriterAPI(walTableToken, "ilpTcp");
         final TableUpdateDetails tud;
         try {
             tud = new WalTableUpdateDetails(
@@ -735,11 +674,6 @@ public class LineTcpMeasurementScheduler implements Closeable {
     static final int CLOSE_TUD_KEEP = 2;
     private static final long DEFERRED_CLOSE_RETRY_DELAY_MS = 25L;
 
-    private static void discardWriter(TableUpdateDetails tud) {
-        tud.setWriterInError();
-        tud.releaseWriter(false);
-    }
-
     private boolean deferClosingWalTableUpdateDetails(TableUpdateDetails tud, long retryAfterMillis) {
         synchronized (deferredClosingLock) {
             if (closed) {
@@ -757,32 +691,15 @@ public class LineTcpMeasurementScheduler implements Closeable {
             return CLOSE_TUD_NOW;
         }
         if (!tud.getWriter().hasPendingDataToCommit()) {
-            if (isDoomedWalWriter(tud)) {
-                discardWriter(tud);
-            }
             return CLOSE_TUD_NOW;
         }
-        final TableToken token = tud.getTableToken();
-        if (isDoomedWalWriter(tud)) {
-            if (isTableDropped(token)) {
-                discardWriter(tud);
-                return CLOSE_TUD_NOW;
-            }
-            if (!disconnect && isDeltaTableSwitchPending(token)) {
-                return CLOSE_TUD_KEEP;
-            }
-            if (deferClosingWalTableUpdateDetails(tud, 0L)) {
-                return CLOSE_TUD_DEFERRED;
-            }
-            discardWriter(tud);
-            return CLOSE_TUD_NOW;
-        }
-        if (tud.tryCommitOnClose(!isTableDropped(token))) {
+        if (tud.tryCommitOnClose()) {
             return CLOSE_TUD_NOW;
         }
         if (!disconnect) {
             return CLOSE_TUD_KEEP;
         }
+        final TableToken token = tud.getTableToken();
         final long retryAt = token != null && token.isDelta() ? clock.getTicks() + DEFERRED_CLOSE_RETRY_DELAY_MS : 0L;
         if (deferClosingWalTableUpdateDetails(tud, retryAt)) {
             return CLOSE_TUD_DEFERRED;
@@ -803,17 +720,6 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 final TableUpdateDetails tud = deferredClosingWalTuds.getQuick(i);
                 if (now < tud.getNextDeferredCommitMillis()) {
                     continue;
-                }
-                final TableToken token = tud.getTableToken();
-                if (token != null && !token.isDelta()) {
-                    if (isDeltaTableSwitchPending(token)) {
-                        // Keep waiting until WAL -> DELTA conversion finishes (including across RESUME WAL)
-                        // so buffered rows can hand off instead of being dropped.
-                        continue;
-                    }
-                    if (isTableDropped(token)) {
-                        tud.setWriterInError();
-                    }
                 }
                 // Never pre-gate Delta deferred closes on Run-pressure/write-buffer hints:
                 // tryCommit(false) probes the authoritative gate and backs off via nextDeferredCommitMillis.
@@ -836,16 +742,8 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 if (tud.isWriterInError()) {
                     tud.releaseWriter(false);
                 } else if (tud.getWriter() != null && tud.getWriter().hasPendingDataToCommit()) {
-                    final TableToken token = tud.getTableToken();
-                    if (token != null && !token.isDelta() && isSwitchedToDelta(token)) {
-                        final WalTableUpdateDetails newTud = handoffWalToDelta(tud, null);
-                        if (newTud != null) {
-                            commitOrDeferHandoffTud(newTud);
-                        } else {
-                            tud.releaseWriter(false);
-                        }
-                    } else if (!tud.tryCommitOnClose(!isTableDropped(token))) {
-                        // Contended, under Run pressure, or mid-switch; re-defer with backoff.
+                    if (!tud.tryCommitOnClose()) {
+                        // Contended or under Run pressure; re-defer with backoff.
                         if (deferClosingWalTableUpdateDetails(tud, clock.getTicks() + DEFERRED_CLOSE_RETRY_DELAY_MS)) {
                             reDeferred = true;
                             continue;
@@ -863,12 +761,12 @@ public class LineTcpMeasurementScheduler implements Closeable {
             } catch (CairoException ex) {
                 tud.releaseWriter(false);
                 if (!ex.isReadOnlyAccessRefusal()) {
-                    LOG.error().$("could not hand off deferred WAL writer [table=").$(tud.getTableToken())
+                    LOG.error().$("could not commit deferred WAL writer [table=").$(tud.getTableToken())
                             .$(", ex=").$((Throwable) ex).I$();
                 }
             } catch (Throwable th) {
                 tud.releaseWriter(false);
-                LOG.error().$("could not hand off deferred WAL writer [table=").$(tud.getTableToken())
+                LOG.error().$("could not commit deferred WAL writer [table=").$(tud.getTableToken())
                         .$(", ex=").$(th).I$();
             } finally {
                 if (!reDeferred) {
@@ -879,237 +777,8 @@ public class LineTcpMeasurementScheduler implements Closeable {
         return closedAny;
     }
 
-    private void commitOrDeferHandoffTud(WalTableUpdateDetails newTud) {
-        if (!newTud.tryCommitOnClose(false)
-                && deferClosingWalTableUpdateDetails(newTud, clock.getTicks() + DEFERRED_CLOSE_RETRY_DELAY_MS)) {
-            return;
-        }
-        if (newTud.getWriter() != null && newTud.getWriter().hasPendingDataToCommit()) {
-            newTud.releaseWriter(false);
-        }
-        Misc.free(newTud);
-    }
-
-    @Nullable
-    private WalTableUpdateDetails handoffWalToDelta(TableUpdateDetails oldTud, @Nullable Pool<SymbolCache> symbolCachePool) {
-        final TableWriterAPI oldWriter = oldTud.getWriter();
-        if (!(oldWriter instanceof WalWriter walWriter) || oldWriter.getUncommittedRowCount() <= 0) {
-            return null;
-        }
-        final TableToken updated = engine.getUpdatedTableToken(oldTud.getTableToken());
-        if (updated == null || !updated.isDelta() || engine.isTableDropped(updated)) {
-            return null;
-        }
-        if (engine.isReadOnlyMode()) {
-            throw CairoException.readOnlyAccess();
-        }
-        final SecurityContext secCtx = oldTud.getOwnSecurityContext();
-        if (secCtx != null) {
-            secCtx.authorizeInsert(updated);
-        }
-        final TableWriterAPI deltaWriter = engine.getTableWriterAPINonBlocking(updated, "ilpTcp");
-        WalTableUpdateDetails newTud = null;
-        try {
-            // Construct WalTableUpdateDetails BEFORE transferring rows so writer.setWriteBuffered(true)
-            // executes while the Delta writer has no open transaction.
-            newTud = new WalTableUpdateDetails(
-                    engine,
-                    secCtx,
-                    deltaWriter,
-                    defaultColumnTypes,
-                    new Utf8String(updated.getTableName()),
-                    symbolCachePool,
-                    configuration.getCommitInterval(),
-                    true,
-                    engine.getConfiguration().getMaxUncommittedRows()
-            );
-            newTud.setLastMeasurementMillis(oldTud.getLastMeasurementMillis());
-            newTud.setNextCommitTime(oldTud.getNextCommitTime());
-            walWriter.transferUncommittedRowsTo(deltaWriter);
-            discardWriter(oldTud);
-            return newTud;
-        } catch (Throwable th) {
-            if (newTud != null) {
-                newTud.releaseWriter(false);
-                Misc.free(newTud);
-            } else {
-                Misc.free(deltaWriter);
-            }
-            throw th;
-        }
-    }
-
-    @Nullable
-    private TableUpdateDetails installOrCommitHandoff(
-            LineTcpConnectionContext ctx,
-            Utf8Sequence measurementName,
-            TableUpdateDetails oldTud,
-            WalTableUpdateDetails newTud
-    ) {
-        final boolean renamed = !Chars.equalsIgnoreCase(newTud.getTableToken().getTableName(), oldTud.getTableNameUtf16());
-        final TableUpdateDetails removed = ctx.removeTableUpdateDetails(measurementName);
-        assert oldTud == removed;
-        removed.close();
-        if (!renamed) {
-            final Utf8String key = measurementName instanceof Utf8String existing
-                    ? existing
-                    : Utf8String.newInstance(measurementName);
-            ctx.addTableUpdateDetails(key, newTud);
-            return newTud;
-        }
-        commitOrDeferHandoffTud(newTud);
-        return null;
-    }
-
-    @Nullable
-    TableUpdateDetails handoffDoomedWalWriterForCommit(
-            LineTcpConnectionContext ctx,
-            Utf8String tableNameUtf8,
-            TableUpdateDetails tud
-    ) {
-        final TableToken token = tud.getTableToken();
-        if (tud.getWriter().getUncommittedRowCount() == 0 || isTableDropped(token)) {
-            LOG.info().$("closing WAL writer because table is switching to Delta [table=").$(token).I$();
-            discardWriter(tud);
-            return null;
-        }
-        if (isDeltaTableSwitchPending(token)) {
-            return null;
-        }
-        try {
-            final WalTableUpdateDetails newTud = handoffWalToDelta(tud, null);
-            if (newTud == null) {
-                discardWriter(tud);
-                return null;
-            }
-            return installOrCommitHandoff(ctx, tableNameUtf8, tud, newTud);
-        } catch (EntryUnavailableException | TableReferenceOutOfDateException retryable) {
-            return null;
-        } catch (Throwable ex) {
-            LOG.error().$("WAL to Delta handoff failed [table=").$(token).$(", ex=").$(ex).I$();
-            discardWriter(tud);
-            return null;
-        }
-    }
-
-    @Nullable
-    private TableUpdateDetails resolveSwitchingWalTud(
-            SecurityContext securityContext,
-            NetworkIOJob netIoJob,
-            LineTcpConnectionContext ctx,
-            LineTcpParser parser,
-            DirectUtf8Sequence measurementName,
-            TableUpdateDetails tud,
-            TableToken tudToken,
-            SeqTxnTracker tracker,
-            long switchState
-    ) throws Exception {
-        final boolean pending;
-        final boolean completed;
-        if (switchState > 0) {
-            pending = true;
-            completed = false;
-        } else if (switchState == SeqTxnTracker.DELTA_SWITCH_COMPLETED) {
-            pending = false;
-            completed = true;
-        } else {
-            // DELTA_SWITCH_UNKNOWN fallback: only reachable if the tracker was never initialized.
-            pending = engine.getTableSequencerAPI().isDeltaTableSwitchPendingIfOpen(tudToken);
-            completed = !pending && isSwitchedToDelta(tudToken);
-        }
-
-        if (pending) {
-            if (tracker.isDropped()) {
-                return tud;
-            }
-            if (tracker.isSuspended()) {
-                throw CairoException.nonCritical().put("Delta table switch is suspended [table=").put(tudToken)
-                        .put(", error=").put(tracker.getErrorMessage()).put(']');
-            }
-            if (tud.getWriter().getUncommittedRowCount() == 0) {
-                evictDoomedWalWriter(ctx, measurementName, tud);
-            }
-            ctx.setTableBusy();
-            return null;
-        }
-
-        if (!completed) {
-            return tud;
-        }
-
-        boolean tudEvicted = false;
-        try {
-            final WalTableUpdateDetails newTud = tud.getWriter().getUncommittedRowCount() == 0
-                    ? null
-                    : handoffWalToDelta(tud, netIoJob.getSymbolCachePool());
-            if (newTud == null) {
-                evictDoomedWalWriter(ctx, measurementName, tud);
-                tudEvicted = true;
-                return getTableUpdateDetailsFromSharedArea(securityContext, netIoJob, ctx, parser);
-            }
-            tudEvicted = true;
-            final TableUpdateDetails installed = installOrCommitHandoff(ctx, measurementName, tud, newTud);
-            return installed != null
-                    ? installed
-                    : getTableUpdateDetailsFromSharedArea(securityContext, netIoJob, ctx, parser);
-        } catch (EntryUnavailableException | TableReferenceOutOfDateException ex) {
-            ctx.setTableBusy();
-            return null;
-        } catch (Throwable th) {
-            if (!tudEvicted) {
-                // Non-retryable handoff failure (e.g. auth, read-only, byte limit, type mismatch):
-                // evict the stale WAL TUD once so subsequent lines or disconnect do not replay the failure.
-                evictDoomedWalWriter(ctx, measurementName, tud);
-            }
-            throw th;
-        }
-    }
-
-    private boolean isTableDropped(TableToken tableToken) {
-        if (tableToken == null) {
-            return false;
-        }
-        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken);
-        return tracker != null && tracker.isDropped();
-    }
-
     boolean hasDeferredClosingWalTuds() {
         return deferredClosingCount > 0;
-    }
-
-    static boolean isTableModeTransition(Throwable th) {
-        if (th instanceof CommitFailedException cfe) {
-            th = cfe.getReason();
-        }
-        return th instanceof CairoException ce && ce.isTableModeTransition();
-    }
-
-    private static void evictDoomedWalWriter(LineTcpConnectionContext ctx, DirectUtf8Sequence measurementName, TableUpdateDetails tud) {
-        TableUpdateDetails removed = ctx.removeTableUpdateDetails(measurementName);
-        assert tud == removed;
-        discardWriter(removed);
-        removed.close();
-    }
-
-    boolean isDoomedWalWriter(TableUpdateDetails tud) {
-        final TableToken token = tud.getTableToken();
-        return token != null && !token.isDelta() && (isDeltaTableSwitchPending(token) || isSwitchedToDelta(token));
-    }
-
-    private boolean isSwitchedToDelta(TableToken tableToken) {
-        if (tableToken == null || tableToken.isDelta()) {
-            return false;
-        }
-        final TableToken updated = engine.getUpdatedTableToken(tableToken);
-        return updated != null && updated.isDelta();
-    }
-
-    private boolean isDeltaTableSwitchPending(TableToken tableToken) {
-        if (tableToken == null || !engine.getTableSequencerAPI().isDeltaTableSwitchPendingIfOpen(tableToken)) {
-            return false;
-        }
-        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken);
-        return tracker == null || !tracker.isDropped();
     }
 
     private Throwable closeDeferredClosingWalTuds(Throwable failure) {
@@ -1129,8 +798,8 @@ public class LineTcpMeasurementScheduler implements Closeable {
             final TableUpdateDetails tud = toClose.getQuick(i);
             try {
                 if (tud.getWriter() != null && !tud.isWriterInError() && tud.getWriter().hasPendingDataToCommit()) {
-                    if (isDoomedWalWriter(tud) || !tud.tryCommitOnClose(false)) {
-                        // During shutdown, the apply job, compaction, or DDL owner may already be halted;
+                    if (!tud.tryCommitOnClose()) {
+                        // During shutdown, compaction or DDL owner may already be halted;
                         // release without waiting.
                         tud.releaseWriter(false);
                     }

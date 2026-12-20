@@ -147,43 +147,6 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
         return consistent;
     }
 
-    public synchronized void replaceTableToken(TableToken tableToken) {
-        final FilesFacade ff = configuration.getFilesFacade();
-        // Snapshot committed entries under the same monitor as logAdd/logDrop. Live maps
-        // can contain half-finished creates/renames and cannot be the snapshot source.
-        ConcurrentHashMap<TableToken> names = new ConcurrentHashMap<>(false);
-        ConcurrentHashMap<ReverseTableMapItem> directories = new ConcurrentHashMap<>();
-        if (!reloadFromTablesFile(names, directories, null)) {
-            throw CairoException.critical(0).put("cannot replace mode in inconsistent table registry");
-        }
-        TableToken current = names.get(tableToken.getTableName());
-        if (current == null) {
-            // A legacy WAL table may exist on disk without an entry in tables.d. Verify only this
-            // table's on-disk identity rather than scanning all of dbRoot (which would persist
-            // non-WAL tables and concurrent half-created tables into tables.d).
-            try (Path path = new Path().of(configuration.getDbRoot())) {
-                final long tableIdAndFlags = readTableIdAndFlags(path, tableToken.getDirName(), ff);
-                final int tableId = (int) tableIdAndFlags;
-                if (!tableToken.isWal()
-                        || tableId <= 0
-                        || tableId != tableToken.getTableId()
-                        || (tableIdAndFlags & TABLE_ID_FLAG_WAL) == 0) {
-                    throw CairoException.tableDoesNotExist(tableToken.getTableName());
-                }
-            }
-        } else if (!current.equals(tableToken)) {
-            throw CairoException.tableDoesNotExist(tableToken.getTableName());
-        }
-        names.put(tableToken.getTableName(), tableToken);
-        directories.put(tableToken.getDirName(), ReverseTableMapItem.of(tableToken));
-        try (Path path = new Path().of(configuration.getDbRoot())) {
-            int version = findLastTablesFileVersion(ff, path, nameSink);
-            if (!compactTableNameFile(names, directories, version, ff, path)) {
-                throw CairoException.critical(ff.errno()).put("cannot publish Delta table registry snapshot");
-            }
-        }
-    }
-
     @TestOnly
     public synchronized void resetMemory() {
         if (!isLocked()) {

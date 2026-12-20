@@ -92,7 +92,7 @@ public interface TableWriterAPI extends Closeable {
      * executing a fenced operation (such as draining a Delta write buffer or waiting for an
      * exclusive Delta writer before a DDL command).
      */
-    default void awaitDeltaSwitchIfNeeded() {
+    default void awaitDeltaPublicationReady() {
     }
 
     /**

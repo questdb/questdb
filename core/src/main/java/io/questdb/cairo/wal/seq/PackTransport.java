@@ -25,7 +25,6 @@
 package io.questdb.cairo.wal.seq;
 
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.wal.WalUtils;
 
 /**
@@ -63,8 +62,7 @@ final class PackTransport {
     }
 
     static boolean isPacked(long txn, long packStartTxn, int walId) {
-        return packStartTxn > 0 && txn >= packStartTxn
-                && walId != WalUtils.DROP_TABLE_WAL_ID && walId != WalUtils.DELTA_TABLE_SWITCH_WAL_ID;
+        return packStartTxn > 0 && txn >= packStartTxn && walId != WalUtils.DROP_TABLE_WAL_ID;
     }
 
     /**
@@ -72,11 +70,7 @@ final class PackTransport {
      */
     static void validateRecord(long txn, long packStartTxn, int walId, int segmentId, int segmentTxn) {
         // Controls retain their meaning even when their transaction follows the pack boundary.
-        if (walId == WalUtils.DELTA_TABLE_SWITCH_WAL_ID) {
-            if (segmentId != WalUtils.DELTA_TABLE_SWITCH_VERSION || segmentTxn != TableWriteMode.DELTA_RUNS) {
-                throw CairoException.critical(0).put("invalid Delta table switch record");
-            }
-        } else if (isPacked(txn, packStartTxn, walId)) {
+        if (isPacked(txn, packStartTxn, walId)) {
             checkEventCoordinates(walId, segmentId, segmentTxn);
         } else {
             WalUtils.checkWalId(walId);
@@ -84,7 +78,7 @@ final class PackTransport {
     }
 
     /**
-     * Callers exclude DROP/SWITCH first; local records follow a 32-byte header in 8-byte units.
+     * Callers exclude DROP first; local records follow a 32-byte header in 8-byte units.
      */
     private static void checkEventCoordinates(int walId, int segmentId, int segmentTxn) {
         if (Integer.toUnsignedLong(segmentTxn) < MIN_EVENT_OFFSET8) {

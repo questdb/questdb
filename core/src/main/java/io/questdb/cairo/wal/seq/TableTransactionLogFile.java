@@ -85,13 +85,6 @@ public interface TableTransactionLogFile extends Closeable {
     long TX_LOG_COMMIT_TIMESTAMP_OFFSET = TX_LOG_SEGMENT_TXN_OFFSET + Integer.BYTES;
 
     /**
-     * Persists a Delta switch record before publishing and persisting its transaction number.
-     * The barrier is synchronous regardless of the ordinary row commit mode. A failure after
-     * publication may leave an accepted transaction and requires recovery before admission resumes.
-     */
-    long addDeltaTableSwitchEntry(long structureVersion, long timestamp);
-
-    /**
      * Adds a new data transaction to the log
      * <p>
      * s     * @param structureVersion version of the table structure
@@ -204,11 +197,6 @@ public interface TableTransactionLogFile extends Closeable {
      * Zero for existing event coordinates; otherwise the first transaction addressed through packs.
      */
     long getPackStartTxn();
-
-    /**
-     * @return Returns true if the last transaction is a Delta table switch, read without checking the record
-     */
-    boolean isDeltaTableSwitchTail();
 
     /**
      * @return Returns true if the table is marked as dropped in the sequencer log files

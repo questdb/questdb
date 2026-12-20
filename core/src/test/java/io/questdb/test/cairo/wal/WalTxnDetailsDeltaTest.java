@@ -24,16 +24,11 @@
 
 package io.questdb.test.cairo.wal;
 
-import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.TableToken;
-import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
 import io.questdb.cairo.wal.LocalDurabilityPolicy;
-import io.questdb.cairo.wal.TableWriterPressureControl;
 import io.questdb.cairo.wal.WalTxnDetails;
 import io.questdb.cairo.wal.WalTxnType;
-import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.cairo.wal.seq.TableTransactionLogV1;
 import io.questdb.cairo.wal.seq.TableTransactionLogV2;
@@ -77,7 +72,7 @@ public class WalTxnDetailsDeltaTest extends AbstractCairoTest {
                     WalTxnDetails details = new WalTxnDetails(configuration, 1000)
             ) {
                 createLog(journalPath, log);
-                int[] walIds = {METADATA_WALID, DELTA_TABLE_SWITCH_WAL_ID, DROP_TABLE_WAL_ID};
+                int[] walIds = {METADATA_WALID, DROP_TABLE_WAL_ID};
                 for (int i = 0; i < walIds.length; i++) {
                     log.addEntry(0, walIds[i], i + 1, 0, 100, 0, 0, 0);
                 }
@@ -99,37 +94,6 @@ public class WalTxnDetailsDeltaTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDeltaKindsFailApplyBeforeOpeningWalFiles() throws Exception {
-        assertMemoryLeak(() -> {
-            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, isPartitioned ? 2 : 0);
-            for (int walId : new int[]{DELTA_TABLE_SWITCH_WAL_ID}) {
-                String tableName = "delta_kind_" + -walId;
-                execute("create table " + tableName + " (ts timestamp) timestamp(ts) partition by DAY WAL");
-                TableToken token = engine.verifyTableName(tableName);
-                engine.getTableSequencerAPI().releaseAll();
-                try (Path path = new Path(); TableTransactionLogFile log = newLog()) {
-                    path.of(root).concat(token).concat(SEQ_DIR);
-                    log.open(path);
-                    if (walId == DELTA_TABLE_SWITCH_WAL_ID) {
-                        log.addDeltaTableSwitchEntry(0, 100);
-                    } else {
-                        log.addEntry(0, walId, 1, 0, 100, 0, 0, 0);
-                    }
-                }
-                engine.notifyWalTxnCommitted(token);
-                drainWalQueue();
-                Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(token));
-                String errorMessage = engine.getTableSequencerAPI().getTxnTracker(token).getErrorMessage();
-                TestUtils.assertContains(errorMessage, "unsupported sequencer transaction kind for WAL apply");
-                TestUtils.assertContains(errorMessage, "walId=" + walId);
-                try (TableWriter writer = getWriter(token)) {
-                    Assert.assertEquals(0, writer.getAppliedSeqTxn());
-                }
-            }
-        });
-    }
-
-    @Test
     public void testPackingPreservesKindsAndCoordinates() throws Exception {
         assertMemoryLeak(() -> {
             try (
@@ -139,7 +103,7 @@ public class WalTxnDetailsDeltaTest extends AbstractCairoTest {
             ) {
                 createLog(path, log);
                 int[] walIds = {7, 9, Integer.MAX_VALUE - 3, METADATA_WALID, 1,
-                        Integer.MAX_VALUE - 4, DELTA_TABLE_SWITCH_WAL_ID, Integer.MAX_VALUE - 1, DROP_TABLE_WAL_ID, Integer.MAX_VALUE};
+                        Integer.MAX_VALUE - 4, Integer.MAX_VALUE - 1, DROP_TABLE_WAL_ID, Integer.MAX_VALUE};
                 for (int i = 0; i < walIds.length; i++) {
                     log.addEntry(0, walIds[i], i + 11, i + 21, 100, 0, 0, 0);
                 }
@@ -160,44 +124,6 @@ public class WalTxnDetailsDeltaTest extends AbstractCairoTest {
                     Assert.assertEquals(originalIndex + 11, Numbers.decodeLowInt(coordinates));
                     Assert.assertEquals(originalIndex + 21, Numbers.decodeLowInt(position));
                 }
-            }
-        });
-    }
-
-    @Test
-    public void testSwitchForcesPreviousWalCommit() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("create table x (ts timestamp) timestamp(ts) partition by DAY WAL");
-            TableToken token = engine.verifyTableName("x");
-            try (WalWriter writer = engine.getWalWriter(token)) {
-                writer.newRow(200).append();
-                writer.commit();
-                writer.newRow(100).append();
-                writer.commit();
-            }
-            try (
-                    Path journalPath = new Path();
-                    Path tablePath = new Path();
-                    TableTransactionLogFile log = newLog();
-                    WalTxnDetails details = new WalTxnDetails(configuration, 1000)
-            ) {
-                createLog(journalPath, log);
-                try (TransactionLogCursor original = engine.getTableSequencerAPI().getCursor(token, 0)) {
-                    copyNextEntry(original, log);
-                    log.addDeltaTableSwitchEntry(0, 100);
-                    copyNextEntry(original, log);
-                }
-                tablePath.of(root).concat(token);
-                try (TransactionLogCursor cursor = log.getCursor(0, journalPath)) {
-                    details.readObservableTxnMeta(tablePath, cursor, tablePath.size(), 0, Long.MIN_VALUE, Long.MAX_VALUE);
-                }
-                Assert.assertEquals(3, details.getLastSeqTxn());
-                Assert.assertEquals(WalTxnDetails.FORCE_FULL_COMMIT, details.getCommitToTimestamp(1));
-                Assert.assertEquals(WalTxnDetails.FORCE_FULL_COMMIT, details.getCommitToTimestamp(2));
-                Assert.assertEquals(WalTxnType.DATA, details.getWalTxnType(1));
-                Assert.assertEquals(WalTxnType.NONE, details.getWalTxnType(2));
-                Assert.assertEquals(100, details.getMinTimestamp(3));
-                Assert.assertEquals(1, details.calculateInsertTransactionBlock(1, TableWriterPressureControl.EMPTY, 1000, Long.MIN_VALUE, false));
             }
         });
     }
@@ -226,11 +152,6 @@ public class WalTxnDetailsDeltaTest extends AbstractCairoTest {
                 }
             }
         });
-    }
-
-    private static void copyNextEntry(TransactionLogCursor source, TableTransactionLogFile target) {
-        Assert.assertTrue(source.hasNext());
-        target.addEntry(source.getStructureVersion(), source.getWalId(), source.getSegmentId(), source.getSegmentTxn(), source.getCommitTimestamp(), 0, 0, 1);
     }
 
     private void createLog(Path path, TableTransactionLogFile log) {

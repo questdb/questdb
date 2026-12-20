@@ -363,17 +363,6 @@ public class TxReader implements Closeable, Mutable {
         return lagRowCount;
     }
 
-    public boolean canNormalizePartitionForDelta(int partitionIndex) {
-        final long timestamp = getPartitionTimestampByIndex(partitionIndex);
-        final long logicalTimestamp = getLogicalPartitionTimestamp(timestamp);
-        final boolean isSplit = timestamp != logicalTimestamp
-                || partitionIndex + 1 < getPartitionCount()
-                && getLogicalPartitionTimestamp(getPartitionTimestampByIndex(partitionIndex + 1)) == logicalTimestamp;
-        return !(isSplit && (isPartitionParquet(partitionIndex) || isPartitionDeltaActive(partitionIndex))
-                || isPartitionComposite(partitionIndex) && (isPartitionDeltaActive(partitionIndex) || isPartitionReadOnly(partitionIndex))
-                || getPartitionHasDelta(partitionIndex) && !isPartitionDeltaActive(partitionIndex));
-    }
-
     public int getLagTxnCount() {
         return lagTxnCount;
     }

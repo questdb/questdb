@@ -2544,7 +2544,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (!baseTableToken.isWal()) {
             throw SqlException.$(position, "base table has to be WAL enabled");
         }
-        if (baseTableToken.isDelta() || engine.getTableSequencerAPI().getPendingDeltaTableSwitch(baseTableToken) > 0) {
+        if (baseTableToken.isDelta()) {
             throw SqlException.$(position, "Delta tables are not allowed as base tables [name=").put(baseTableToken.getTableName()).put(']');
         }
         if (Chars.equalsIgnoreCase(baseTableToken.getTableName(), matViewToken.getTableName())) {
@@ -3560,9 +3560,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Converting a WAL table to non-WAL is allowed with parquet partitions: the conversion does
                 // not rewrite them, so they stay parquet and remain readable either way.
             }
-            if (tableToken.isWal()) {
-                engine.getTableSequencerAPI().checkNoTableModeTransition(tableToken);
-            }
             if (engine.verifyTableToken(tableToken).isDelta()) {
                 throw SqlException.$(pos, "cannot change table type of a Delta table");
             }
@@ -3589,22 +3586,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     }
                     engine.fireRoleSwitchMintObserver();
                     path.of(configuration.getDbRoot()).concat(tableToken.getDirName());
-                    synchronized (engine.getDependentViewGraph()) {
-                        TableToken current = engine.verifyTableToken(tableToken);
-                        // Check pending switch BEFORE re-reading token.isDelta() to avoid racing
-                        // finishDeltaTableSwitch (which flips token.isDelta before clearing pending).
-                        if (current.isWal()) {
-                            engine.getTableSequencerAPI().checkNoTableModeTransition(current);
-                        }
-                        current = engine.verifyTableToken(current);
-                        if (current.isDelta()) {
-                            throw SqlException.$(pos, "cannot change table type of a Delta table");
-                        }
-                        if (isCancel) {
-                            ff.removeQuiet(path.concat(WalUtils.CONVERT_FILE_NAME).$());
-                        } else {
-                            TableUtils.createConvertFile(ff, path, walFlag);
-                        }
+                    if (isCancel) {
+                        ff.removeQuiet(path.concat(WalUtils.CONVERT_FILE_NAME).$());
+                    } else {
+                        TableUtils.createConvertFile(ff, path, walFlag);
                     }
                 } finally {
                     lock.unlock();
@@ -4831,7 +4816,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 } else if (isFormatKeyword(tok)) {
                     alterTableSetFormat(tableToken, tableNamePosition, tableMetadata);
                 } else if (isTypeKeyword(tok)) {
-                    tok = expectToken(lexer, "'bypass', 'wal' or 'delta'");
+                    tok = expectToken(lexer, "'bypass' or 'wal'");
                     if (isBypassKeyword(tok)) {
                         tok = expectToken(lexer, "'wal'");
                         if (isWalKeyword(tok)) {
@@ -4841,11 +4826,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         }
                     } else if (isWalKeyword(tok)) {
                         alterTableSetType(executionContext, tableNamePosition, tableToken, (byte) 1);
-                    } else if (SqlKeywords.isDeltaKeyword(tok)) {
-                        executionContext.getSecurityContext().authorizeAlterTableSetType(tableToken);
-                        compiledQuery.ofAlter(alterOperationBuilder.ofSetTableTypeDelta(tableNamePosition, tableToken).build());
                     } else {
-                        throw SqlException.$(lexer.lastTokenPosition(), "'bypass', 'wal' or 'delta' expected");
+                        throw SqlException.$(lexer.lastTokenPosition(), "'bypass' or 'wal' expected");
                     }
                 }
             } else if (isResumeKeyword(tok)) {
@@ -6514,7 +6496,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                         writer.truncateSoft();
                                         return null;
                                     },
-                                    writer::awaitDeltaSwitchIfNeeded
+                                    writer::awaitDeltaPublicationReady
                             );
                         } else {
                             // TRUNCATE queues no compile of the views over the table: a compile over the

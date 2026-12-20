@@ -321,22 +321,15 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
     }
 
     /**
-     * Refuses a Delta table, or a WAL table with a pending Delta switch, when the Delta adapter cannot
-     * capture it, as in OSS. Enterprise checkpoints and backups include both.
+     * Refuses a Delta table when the Delta adapter cannot capture it, as in OSS. Enterprise
+     * checkpoints and backups include Delta tables.
      */
     private void checkDeltaTableSupported(TableToken tableToken, boolean isDeltaReader) {
         if (deltaCheckpoint.supportsDeltaTables()) {
             return;
         }
-        boolean isDelta = isDeltaReader;
-        TableToken current = engine.getUpdatedTableToken(tableToken);
-        if (!isDelta && current != null && !engine.isTableDropped(current)) {
-            final boolean pending = current.isWal() && engine.getTableSequencerAPI().getPendingDeltaTableSwitch(current) > 0;
-            // Completing the switch replaces the token before clearing the pending marker.
-            current = engine.getUpdatedTableToken(current);
-            isDelta = pending || current != null && current.isDelta();
-        }
-        if (isDelta) {
+        final TableToken current = engine.getUpdatedTableToken(tableToken);
+        if (isDeltaReader || tableToken.isDelta() || (current != null && !engine.isTableDropped(current) && current.isDelta())) {
             throw CairoException.nonCritical().put("checkpoint and backup are not supported for Delta tables [table=").put(tableToken).put(']');
         }
     }
@@ -713,15 +706,8 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                 // effect, so a table that changed after this reader is captured again.
                                                 metadata.clear();
                                                 lastTxn = engine.getTableSequencerAPI().getTableMetadata(tableToken, metadata);
-                                                checkDeltaTableSupported(tableToken, isDeltaTable);
-                                                final TableToken current = engine.getUpdatedTableToken(tableToken);
-                                                if (current != null && current.isDelta() != tableToken.isDelta()) {
-                                                    // The registry copy records the Delta flag: follow a completed conversion.
-                                                    tableToken = current;
-                                                }
                                                 // A Delta capture also needs the sequencer at the reader's structure version.
-                                                if (tableToken.isDelta() != isDeltaTable
-                                                        || isDeltaTable && metadata.getMetadataVersion() != reader.getTxFile().getColumnStructureVersion()) {
+                                                if (isDeltaTable && metadata.getMetadataVersion() != reader.getTxFile().getColumnStructureVersion()) {
                                                     LOG.info().$("retrying, table changed during capture [table=").$(tableToken).I$();
                                                     circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
                                                     continue;

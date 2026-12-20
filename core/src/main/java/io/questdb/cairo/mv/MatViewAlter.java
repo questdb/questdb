@@ -302,7 +302,7 @@ public final class MatViewAlter {
                 throw SqlException.matViewDoesNotExist(viewNamePosition, viewToken.getTableName());
             }
             final TableToken preCheckBaseToken = engine.getTableTokenIfExists(baseTableName);
-            if (engine.getDeltaTableCoordinator().isDeltaOrSwitchPending(preCheckBaseToken)) {
+            if (preCheckBaseToken != null && preCheckBaseToken.isDelta()) {
                 throw SqlException.$(viewNamePosition, "Delta tables are not allowed as base tables [name=").put(baseTableName).put(']');
             }
             try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
@@ -314,32 +314,26 @@ public final class MatViewAlter {
                 final long seqTxn;
                 final Lock roleLock = MatViewCommitFence.acquire(engine);
                 try {
-                    // Re-check against concurrent SET TYPE DELTA under role -> graph order,
-                    // matching TableSequencerAPI.beginDeltaTableSwitch, BEFORE resetting view state
-                    // so a refused ALTER leaves the view valid and its backlog intact.
-                    synchronized (engine.getDependentViewGraph()) {
-                        final TableToken currentBaseToken = engine.getTableTokenIfExists(baseTableName);
-                        if (engine.getDeltaTableCoordinator().isDeltaOrSwitchPending(currentBaseToken)) {
-                            throw SqlException.$(viewNamePosition, "Delta tables are not allowed as base tables [name=").put(baseTableName).put(']');
-                        }
-                        walWriter.resetMatViewState(
-                                viewState.getLastRefreshBaseTxn(),
-                                viewState.getLastRefreshFinishTimestampUs(),
-                                true,
-                                MatViewBacklog.LOST_BASE_TABLE_CHANGED,
-                                viewState.getLastPeriodHi(),
-                                viewState.getRefreshIntervals(),
-                                viewState.getRefreshIntervalsBaseTxn(),
-                                viewState.getBaseTableId(),
-                                backlogLostReason
-                        );
-                        viewState.markAsInvalid(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
-                        if (hasRefreshed) {
-                            viewState.markBacklogLost(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
-                        }
-                        seqTxn = walWriter.appendMatViewDefinition(baseTableName, matViewSql, true, baseTableId, baseStructureVersion);
-                        engine.getDependentViewGraph().recordPendingBaseTable(viewToken, seqTxn, baseTableName);
+                    final TableToken currentBaseToken = engine.getTableTokenIfExists(baseTableName);
+                    if (currentBaseToken != null && currentBaseToken.isDelta()) {
+                        throw SqlException.$(viewNamePosition, "Delta tables are not allowed as base tables [name=").put(baseTableName).put(']');
                     }
+                    walWriter.resetMatViewState(
+                            viewState.getLastRefreshBaseTxn(),
+                            viewState.getLastRefreshFinishTimestampUs(),
+                            true,
+                            MatViewBacklog.LOST_BASE_TABLE_CHANGED,
+                            viewState.getLastPeriodHi(),
+                            viewState.getRefreshIntervals(),
+                            viewState.getRefreshIntervalsBaseTxn(),
+                            viewState.getBaseTableId(),
+                            backlogLostReason
+                    );
+                    viewState.markAsInvalid(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
+                    if (hasRefreshed) {
+                        viewState.markBacklogLost(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
+                    }
+                    seqTxn = walWriter.appendMatViewDefinition(baseTableName, matViewSql, true, baseTableId, baseStructureVersion);
                 } finally {
                     roleLock.unlock();
                 }

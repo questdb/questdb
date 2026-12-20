@@ -94,7 +94,7 @@ public class CairoTable implements Sinkable {
         expiryFlipEligibility = fromTab.expiryFlipEligibility;
         expiryQuotedColumnsCsv = fromTab.expiryQuotedColumnsCsv;
         tableFormat = fromTab.getTableFormat();
-        writeMode = token.isDelta() ? TableWriteMode.DELTA_RUNS : fromTab.getWriteMode();
+        writeMode = fromTab.getWriteMode();
         softLink = fromTab.isSoftLink();
         dedup = fromTab.hasDedup();
         dedupMode = fromTab.getDedupMode();
