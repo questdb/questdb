@@ -488,6 +488,10 @@ public class AsyncHashJoinRampTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(JOIN_D1 + " LIMIT 3")) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
                 Assert.assertNotNull(join);
+                // The query's cursor hands the LIMIT to the join as it opens.
+                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertNotNull(ignore);
+                }
                 try (RecordCursor cursor = join.getCursor(sqlExecutionContext)) {
                     for (int i = 0; i < 3; i++) {
                         Assert.assertTrue(cursor.hasNext());
@@ -515,6 +519,10 @@ public class AsyncHashJoinRampTest extends AbstractCairoTest {
                 // with the w of d1's row of key v % 4.
                 final int vIndex = join.getMetadata().getColumnIndex("v");
                 final int wIndex = join.getMetadata().getColumnIndex("w");
+                // The query's cursor hands the LIMIT to the join as it opens.
+                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertNotNull(ignore);
+                }
                 try (RecordCursor cursor = join.getCursor(sqlExecutionContext)) {
                     final Record record = cursor.getRecord();
                     final IntList dispatched = new IntList();

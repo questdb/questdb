@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -75,12 +76,12 @@ public class AsyncHashJoinContextTest extends AbstractCairoTest {
                 // The time-series join on top fixes the join's order, so no swap is possible.
                 Assert.assertFalse(plan, plan.contains("inputSwap"));
             }
-            // A SPLICE join needs a master with random access, which neither plan's join offers.
+            // A SPLICE join needs a master with random access, which neither plan's join offers, so
+            // both plans materialize the join's rows under it.
             final String splice = "SELECT t.ts, t.k, d.w, q.qv FROM t LEFT JOIN d ON t.k = d.k SPLICE JOIN q";
-            assertExceptionNoLeakCheck(splice, splice.indexOf("SPLICE"), "left side of splice join doesn't support random access");
-            sqlExecutionContext.setParallelHashJoinEnabled(false);
-            assertExceptionNoLeakCheck(splice, splice.indexOf("SPLICE"), "left side of splice join doesn't support random access");
-            sqlExecutionContext.setParallelHashJoinEnabled(true);
+            final String plan = assertParallelHashJoin(splice, sqlExecutionContext);
+            TestUtils.assertContains(plan, "Splice Join");
+            TestUtils.assertContains(plan, "Materialize");
         });
     }
 

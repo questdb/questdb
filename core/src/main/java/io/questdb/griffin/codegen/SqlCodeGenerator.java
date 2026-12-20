@@ -722,7 +722,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * and ends the walk, as a parallel hash join does. A LIMIT over the factory and the rows that the client reads first
      * reach the same joins, see {@link LimitRecordCursorFactory} and {@link #markClientRowSource}.
      */
-    private @Nullable ObjList<AsyncHashJoinRecordCursorFactory> collectRowBoundedJoins(RecordCursorFactory factory) {
+    @Nullable ObjList<AsyncHashJoinRecordCursorFactory> collectRowBoundedJoins(RecordCursorFactory factory) {
         // The walk keeps the inputs it has yet to visit, the branches of a UNION ALL, in a list.
         ObjList<AsyncHashJoinRecordCursorFactory> joins = null;
         ObjList<RecordCursorFactory> pendingInputs = null;

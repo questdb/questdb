@@ -61,6 +61,7 @@ import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 
+import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
@@ -556,6 +557,21 @@ public final class ParallelHashJoinTestUtils {
             return result.substring(result.indexOf('\n', result.indexOf('\n') + 1) + 1);
         }
         return result.substring(result.indexOf('\n') + 1);
+    }
+
+    /**
+     * The records of {@link #rows}' result of {@link #result}, two lines each, in sorted order, for
+     * the rows of a join whose order no plan fixes.
+     */
+    public static String sortedRecords(String rows) {
+        final String[] lines = rows.split("\n");
+        Assert.assertEquals(rows, 0, lines.length % 2);
+        final String[] records = new String[lines.length / 2];
+        for (int i = 0; i < records.length; i++) {
+            records[i] = lines[2 * i] + '\n' + lines[2 * i + 1] + '\n';
+        }
+        Arrays.sort(records);
+        return String.join("", records);
     }
 
     /**

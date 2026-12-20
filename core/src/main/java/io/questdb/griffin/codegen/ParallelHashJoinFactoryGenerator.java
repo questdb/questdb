@@ -331,22 +331,52 @@ final class ParallelHashJoinFactoryGenerator {
             return null;
         }
         final HashJoinAggregation.InputRead read = HashJoinAggregationPlanning.inputRead(source);
-        if (read != null || HashJoinAggregationPlanning.frameScan(source) != null) {
+        if (read != null) {
             return read;
+        }
+        final ScanPlan frameScan = HashJoinAggregationPlanning.frameScan(source);
+        if (frameScan != null) {
+            return isLimitedFilterStolen(source, frameScan) ? HashJoinAggregation.InputRead.STOLEN_FILTER : null;
         }
         if (PhysicalProperties.supportsPageFrameCursor(source) == PhysicalProperties.Capability.YES) {
             return HashJoinAggregation.InputRead.PAGE_FRAMES;
         }
         if (source instanceof FilterPlan filter && !PlanToFactoryRules.isFusedFilter(filter)) {
             final LogicalPlan child = filter.getChild();
+            // The filter may stop at the rows a LIMIT over the join needs; the operator takes that LIMIT itself, see
+            // AsyncHashJoinRecordCursorFactory.setLimitRows().
             return PlanToFactoryRules.stolenFilter(filter) == filter
                     && child.getOutputCopy() == null
                     && PhysicalProperties.supportsPageFrameCursor(child) == PhysicalProperties.Capability.YES
-                    && filter.getAlgorithm() != null && filter.getAlgorithm().isParallel() && filter.getLimitCount() == null
+                    && filter.getAlgorithm() != null && filter.getAlgorithm().isParallel()
                     && HashJoinAggregationPlanning.isParallelStable(filter.getPredicate())
                     ? HashJoinAggregation.InputRead.STOLEN_FILTER : null;
         }
         return null;
+    }
+
+    /**
+     * True when the operator steals the parallel filter fused into the page frame scan of a frame source whose consumers
+     * read at most the rows of a LIMIT, see {@link ScanPlan#getLimitLo}, as a LIMIT over a LEFT join reads the join's
+     * master: such a filter would stop at those rows, where {@link HashJoinAggregationPlanning#inputRead} reads no
+     * limited scan. The LIMIT stays over the operator, which takes it at each execution, see
+     * {@code AsyncHashJoinRecordCursorFactory.setLimitRows()}, so the operator reads the frames and filters them as it
+     * does under no LIMIT. A scan whose filter reads the last rows a LIMIT keeps, from the table's end, as under a LIMIT
+     * that may be negative or one that reads the last rows of the join, see {@link ScanPlan#isMasterSuffixRead}, keeps
+     * the serial join, which reads those rows alone.
+     */
+    private static boolean isLimitedFilterStolen(LogicalPlan source, ScanPlan scan) {
+        final BoundExpression limitLo = scan.getLimitLo();
+        if (!(source instanceof FilterPlan filter) || !PlanToFactoryRules.isFusedFilter(filter)
+                || scan.getAccessPath() != ScanPlan.AccessPath.PAGE_FRAMES || scan.isMasterSuffixRead()
+                || limitLo == null && scan.getLimitHi() == null
+                || limitLo != null && LogicalPlans.mayBeNegativeLimit(limitLo)) {
+            return false;
+        }
+        final BoundExpression residual = scan.getResidual();
+        final FilterPlan.Algorithm algorithm = scan.getResidualAlgorithm();
+        return residual != null && algorithm != null && algorithm.isParallel() && algorithm.isFiltering()
+                && HashJoinAggregationPlanning.isParallelStable(residual);
     }
 
     /**
@@ -568,7 +598,8 @@ final class ParallelHashJoinFactoryGenerator {
             BoundExpression postExpression = stepPlan.isJoinedRowFilterAbsorbed ? stepPlan.joinedRowFilter : null;
             if (slaveFilter != null) {
                 if (swapKeyLayout != null) {
-                    rightRowFilter = generateRightRowFilter(slaveFilter, joinedOutput, joinMetadata, workerCount, executionContext);
+                    assert stepPlan.pairFilter != null;
+                    rightRowFilter = generateRightRowFilter(slaveFilter, stepPlan.pairFilter, joinedOutput, joinMetadata, workerCount, executionContext);
                 } else {
                     // A stage that never swaps its inputs runs the conjuncts over each pair, ahead of the rest of the filter.
                     postExpression = postExpression != null
@@ -715,11 +746,13 @@ final class ParallelHashJoinFactoryGenerator {
     /**
      * Compiles the conjuncts the serial light hash join of an INNER first join checks per row of the input it streams,
      * see {@link JoinInput#getSlaveFilter}, in the two forms the stage runs them in, see
-     * {@link HashJoinStageSpec.RightRowFilter}: the conjuncts read the right input and the left input's key columns in
-     * its place, and over a pair, whose keys hold equal values, both forms hold the same value.
+     * {@link HashJoinStageSpec.RightRowFilter}: the conjuncts that read the right input's key columns in place of the
+     * left input's, and the conjuncts as written, see {@link #slaveFilterAsWritten}. Over a pair, whose keys hold equal
+     * values, both forms hold the same value.
      */
     private HashJoinStageSpec.RightRowFilter generateRightRowFilter(
             BoundExpression slaveFilter,
+            BoundExpression pairExpression,
             OutputSchema joinedOutput,
             RecordMetadata joinMetadata,
             int workerCount,
@@ -730,11 +763,11 @@ final class ParallelHashJoinFactoryGenerator {
         HashJoinStageSpec.RightRowFilter rightRowFilter = null;
         try {
             filter = instantiator.instantiate(slaveFilter, joinedOutput, joinMetadata, executionContext);
-            pairFilter = instantiator.instantiate(slaveFilter, joinedOutput, joinMetadata, executionContext);
+            pairFilter = instantiator.instantiate(pairExpression, joinedOutput, joinMetadata, executionContext);
             final IntHashSet filterColumns = new IntHashSet();
             FilterFactoryGenerator.collectColumnIndexes(slaveFilter, joinedOutput, filterColumns);
             final IntHashSet pairFilterColumns = new IntHashSet();
-            pairFilterColumns.addAll(filterColumns);
+            FilterFactoryGenerator.collectColumnIndexes(pairExpression, joinedOutput, pairFilterColumns);
             rightRowFilter = new HashJoinStageSpec.RightRowFilter(filter, filterColumns, pairFilter, pairFilterColumns, 1);
             filter = null;
             pairFilter = null;
@@ -742,7 +775,7 @@ final class ParallelHashJoinFactoryGenerator {
             assert rightRowFilter.supportsParallelism();
             rightRowFilter.ofWorkerFilters(ParallelWorkers.cloneFunction(instantiator, slaveFilter, joinedOutput, joinMetadata,
                     rightRowFilter.getFilter(), workerCount, executionContext));
-            rightRowFilter.ofWorkerPairFilters(ParallelWorkers.cloneFunction(instantiator, slaveFilter, joinedOutput, joinMetadata,
+            rightRowFilter.ofWorkerPairFilters(ParallelWorkers.cloneFunction(instantiator, pairExpression, joinedOutput, joinMetadata,
                     rightRowFilter.getPairFilter(), workerCount, executionContext));
             return rightRowFilter;
         } catch (Throwable th) {
@@ -786,18 +819,33 @@ final class ParallelHashJoinFactoryGenerator {
             JoinPlan join,
             int position,
             Plan plan,
+            LogicalPlan source,
             boolean isSwapCandidate,
+            @Nullable BoundExpression pairFilter,
             SqlExecutionContext executionContext
     ) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final JoinInput step = ordered.getQuick(position);
         final OutputSchema joinedOutput = step.getOutput();
         final int leftColumnCount = ordered.getQuick(0).getInput().getOutput().getColumnCount();
+        final int masterColumnCount = ordered.getQuick(position - 1).getOutput().getColumnCount();
         final IntHashSet columns = new IntHashSet();
         if (step.getMatchFilter() != null) {
             FilterFactoryGenerator.collectColumnIndexes(step.getMatchFilter(), joinedOutput, columns);
         }
-        if (step.getSlaveFilter() != null) {
+        if (pairFilter != null) {
+            // The swapped orientation runs the conjuncts over the rows of the right input that its probe frames
+            // hold, and the other one runs them as written, over the left input's probe rows and the right input's
+            // payload.
+            final IntHashSet pairColumns = new IntHashSet();
+            FilterFactoryGenerator.collectColumnIndexes(pairFilter, joinedOutput, pairColumns);
+            for (int i = 0, n = pairColumns.size(); i < n; i++) {
+                final int column = pairColumns.get(i);
+                if (column >= masterColumnCount && ColumnType.isVarSize(joinedOutput.getColumnType(column)) && isParquetSource(source, executionContext)) {
+                    return true;
+                }
+            }
+        } else if (step.getSlaveFilter() != null) {
             FilterFactoryGenerator.collectColumnIndexes(step.getSlaveFilter(), joinedOutput, columns);
         }
         if (step.getJoinedRowFilter() != null) {
@@ -815,7 +863,6 @@ final class ParallelHashJoinFactoryGenerator {
                 }
             }
         }
-        final int masterColumnCount = ordered.getQuick(position - 1).getOutput().getColumnCount();
         for (int i = 0, n = columns.size(); i < n; i++) {
             final int column = columns.get(i);
             if (!ColumnType.isVarSize(joinedOutput.getColumnType(column))) {
@@ -823,7 +870,7 @@ final class ParallelHashJoinFactoryGenerator {
             }
             final LogicalPlan payloadSource;
             if (column >= masterColumnCount) {
-                payloadSource = plan.pendingSource;
+                payloadSource = source;
             } else if (column < leftColumnCount) {
                 if (!isSwapCandidate) {
                     continue;
@@ -832,16 +879,16 @@ final class ParallelHashJoinFactoryGenerator {
             } else {
                 // a payload column of an earlier stage
                 int stageEnd = leftColumnCount;
-                LogicalPlan source = null;
+                LogicalPlan stageSource = null;
                 for (int s = 1; s < position; s++) {
                     stageEnd += ordered.getQuick(s).getInput().getOutput().getColumnCount();
                     if (column < stageEnd) {
-                        source = plan.getStep(s).source;
+                        stageSource = plan.getStep(s).source;
                         break;
                     }
                 }
-                assert source != null;
-                payloadSource = source;
+                assert stageSource != null;
+                payloadSource = stageSource;
             }
             if (isParquetSource(payloadSource, executionContext)) {
                 return true;
@@ -937,15 +984,45 @@ final class ParallelHashJoinFactoryGenerator {
         final boolean isJoinedRowFilterAbsorbed = joinedRowFilter != null
                 && step.getFilterAlgorithm() == FilterPlan.Algorithm.SERIAL
                 && HashJoinAggregationPlanning.isParallelStable(joinedRowFilter);
-        plan.pendingSource = source;
-        if (isParquetPayloadRead(join, position, plan, isSwapCandidate, executionContext)) {
+        final BoundExpression pairFilter = slaveFilter != null && swapKeys != null ? slaveFilterAsWritten(step, slaveFilter, leftOutput) : null;
+        if (isParquetPayloadRead(join, position, plan, source, isSwapCandidate, pairFilter, executionContext)) {
             return null;
         }
-        final StepPlan stepPlan = new StepPlan(source, frameColumns, keys, swapKeys, stackSwapKeys, joinedRowFilter, isJoinedRowFilterAbsorbed);
+        final StepPlan stepPlan = new StepPlan(source, frameColumns, keys, swapKeys, stackSwapKeys, pairFilter, joinedRowFilter, isJoinedRowFilterAbsorbed);
         if (isFirst) {
             plan.setSwapCandidate(isSwapCandidate);
         }
         return stepPlan;
+    }
+
+    /**
+     * The conjuncts of the step's slave filter, see {@link JoinInput#getSlaveFilter}, as the query wrote them: each key
+     * column of the right input that operator planning read in place of the left input's key column reads that left
+     * column again. Over a pair, whose keys hold equal values, the two hold the same value, but the filter as written
+     * reads the left input's columns, which an execution that does not swap reads from its probe frames rather than
+     * from the right input's payload.
+     */
+    private BoundExpression slaveFilterAsWritten(JoinInput step, BoundExpression slaveFilter, OutputSchema leftOutput) {
+        final OutputSchema joinedOutput = step.getOutput();
+        final OutputSchema slaveOutput = step.getInput().getOutput();
+        final IntIntHashMap columnIds = new IntIntHashMap();
+        for (int i = 0, n = joinedOutput.getColumnCount(); i < n; i++) {
+            columnIds.put(joinedOutput.getColumnId(i), joinedOutput.getColumnId(i));
+        }
+        final ObjList<JoinKey> keys = step.getKeys();
+        for (int k = 0, n = keys.size(); k < n; k++) {
+            final JoinKey key = keys.getQuick(k);
+            final int masterIndex = leftOutput.getColumnIndexById(key.getMasterColumnId());
+            final int slaveIndex = slaveOutput.getColumnIndexById(key.getSlaveColumnId());
+            final int type = leftOutput.getColumnType(masterIndex);
+            // operator planning read the slave column in place of the master column of the same type, see
+            // JoinOperatorPlanning
+            if (type == slaveOutput.getColumnType(slaveIndex) && LogicalPlans.isKeyMatchType(type, type)
+                    && columnIds.get(key.getSlaveColumnId()) == key.getSlaveColumnId()) {
+                columnIds.put(key.getSlaveColumnId(), key.getMasterColumnId());
+            }
+        }
+        return rewriter.copyRemappedColumns(slaveFilter, columnIds);
     }
 
     /**
@@ -955,8 +1032,6 @@ final class ParallelHashJoinFactoryGenerator {
         private final IntList leftFrameColumns;
         private final LogicalPlan leftSource;
         private final ObjList<StepPlan> steps = new ObjList<>();
-        // The frame source of the step under planning, see isParquetPayloadRead().
-        private LogicalPlan pendingSource;
         private boolean isSwapCandidate;
 
         private Plan(LogicalPlan leftSource, IntList leftFrameColumns) {
@@ -1008,6 +1083,9 @@ final class ParallelHashJoinFactoryGenerator {
         private final boolean isJoinedRowFilterAbsorbed;
         private final @Nullable BoundExpression joinedRowFilter;
         private final HashJoinGroupByKeys keys;
+        // The conjuncts of the first join's slave filter as written, see slaveFilterAsWritten(); null for a join
+        // that runs no right row filter.
+        private final @Nullable BoundExpression pairFilter;
         private final LogicalPlan source;
         private final @Nullable HashJoinGroupByKeys stackSwapKeys;
         private final @Nullable HashJoinGroupByKeys swapKeys;
@@ -1018,6 +1096,7 @@ final class ParallelHashJoinFactoryGenerator {
                 HashJoinGroupByKeys keys,
                 @Nullable HashJoinGroupByKeys swapKeys,
                 @Nullable HashJoinGroupByKeys stackSwapKeys,
+                @Nullable BoundExpression pairFilter,
                 @Nullable BoundExpression joinedRowFilter,
                 boolean isJoinedRowFilterAbsorbed
         ) {
@@ -1026,6 +1105,7 @@ final class ParallelHashJoinFactoryGenerator {
             this.keys = keys;
             this.swapKeys = swapKeys;
             this.stackSwapKeys = stackSwapKeys;
+            this.pairFilter = pairFilter;
             this.joinedRowFilter = joinedRowFilter;
             this.isJoinedRowFilterAbsorbed = isJoinedRowFilterAbsorbed;
         }

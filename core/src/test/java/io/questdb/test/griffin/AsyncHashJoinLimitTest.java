@@ -41,9 +41,6 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.join.HashOuterJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
-import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
-import io.questdb.std.Chars;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -132,13 +129,17 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
     public void testBindVariableLimitPerExecution() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            final String sql = STARS[0] + " LIMIT :lim";
+            // A bind-variable LIMIT directly over the join may read the last rows of its first
+            // table, which the serial join does, see assertBindLimitKeepsTheSerialJoin(); over a
+            // UNION ALL of joins, it reaches each join.
+            final long[] limits = {2, 100, -2, Numbers.LONG_NULL, 5, 0};
+            assertBindLimitKeepsTheSerialJoin(STARS[0] + " LIMIT :lim", "lim", limits);
+            final String sql = STARS[0] + " UNION ALL " + STARS[0] + " LIMIT :lim";
             bindVariableService.setLong("lim", 1);
             try (RecordCursorFactory factory = select(sql)) {
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                final AsyncHashJoinRecordCursorFactory join = findAll(factory, sqlExecutionContext).getQuick(0);
                 Assert.assertNotNull(join);
                 // One factory, executed under each value: the first window follows each execution's.
-                final long[] limits = {2, 100, -2, Numbers.LONG_NULL, 5, 0};
                 // The frames a first row needs: one for two rows, two for five; a LIMIT of more rows than
                 // a full window holds dispatches a full window, and none, a negative, NULL or zero one,
                 // starts the ramp at one frame, which goes out with the second once the consumer
@@ -181,11 +182,19 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
             // returns the last rows, whose first comes once the join dispatched every frame, a NULL
             // one starts the ramp at one frame, which goes out with the second once the consumer
             // takes it, and one of more rows than a full window holds dispatches a full window, but
-            // for the LONG one of Long.MAX_VALUE rows, which reads as none.
+            // for the LONG one of Long.MAX_VALUE rows, which reads as none. Over a sub-query of the
+            // join, or an ASOF join whose master is the join, the LIMIT may read the last rows of the
+            // join's first table, which the serial join does.
+            for (String sql : new String[]{
+                    "SELECT * FROM (" + JOIN_D1 + ") LIMIT :lim",
+                    "SELECT t.v, d1.w, q.p FROM t JOIN d1 ON t.k = d1.k ASOF JOIN q ON (k) LIMIT :lim",
+            }) {
+                assertBindLimitKeepsTheSerialJoin(sql, "lim", 1, 5, 17, 0, -1, Numbers.LONG_NULL, Long.MAX_VALUE);
+            }
             final String[] shapes = {
-                    "SELECT * FROM (" + JOIN_D1 + ") LIMIT $1",
-                    "SELECT t.v, d1.w, q.p FROM t JOIN d1 ON t.k = d1.k ASOF JOIN q ON (k) LIMIT $1",
                     JOIN_D1 + " UNION ALL " + JOIN_D1 + " LIMIT $1",
+                    "SELECT * FROM (" + JOIN_D1 + " UNION ALL " + JOIN_D1 + ") LIMIT $1",
+                    "SELECT * FROM (" + JOIN_D1 + " UNION ALL " + JOIN_D1 + " UNION ALL " + JOIN_D1 + ") LIMIT $1",
             };
             for (String sql : shapes) {
                 for (int bindType : new int[]{ColumnType.INT, ColumnType.LONG}) {
@@ -270,6 +279,7 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = select(sql)) {
                     final AsyncHashJoinRecordCursorFactory join = find(factory);
                     Assert.assertNotNull(join);
+                    handOverLimits(factory);
                     // The join's own cursor returns every row: the LIMIT stays above it, and narrows only
                     // the first window, whose capped frame a count after the first row counts to its end.
                     try (RecordCursor cursor = join.getCursor(sqlExecutionContext)) {
@@ -312,15 +322,22 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
             createTables();
             final String select = "SELECT left(t.v::VARCHAR, $1) y, d1.w FROM t JOIN d1 ON t.k = d1.k";
             // The LIMIT of the join's own query, of a sub-query over the join and of a UNION ALL of
-            // joins, whose SELECT lists all read $1.
+            // joins, whose SELECT lists all read $1. The first two may read the last rows of the
+            // join's first table, which the serial join does.
             for (String sql : new String[]{
                     "EXPLAIN " + select + " LIMIT $1",
                     "EXPLAIN SELECT * FROM (" + select + ") LIMIT $1",
                     "EXPLAIN " + select + " UNION ALL " + select + " LIMIT $1",
+                    "EXPLAIN SELECT * FROM (" + select + " UNION ALL " + select + ") LIMIT $1",
             }) {
                 final String ordinary = explainUntyped(sql, false);
                 final String parallel = explainUntyped(sql, true);
-                TestUtils.assertContains(sql, parallel, "Async Hash Join workers:");
+                if (sql.contains("UNION ALL")) {
+                    TestUtils.assertContains(sql, parallel, "Async Hash Join workers:");
+                } else {
+                    Assert.assertEquals(sql, ordinary, parallel);
+                    TestUtils.assertContains(sql, parallel, "Last Rows");
+                }
                 // The LIMIT reads $1 as the INT that left(VARCHAR, INT) made it, as on the ordinary plan.
                 final String limit = parallel.substring(0, parallel.indexOf('\n'));
                 Assert.assertEquals(sql, ordinary.substring(0, ordinary.indexOf('\n')), limit);
@@ -355,15 +372,23 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
                     JOIN_D1 + " UNION ALL " + JOIN_D1 + " LIMIT CASE WHEN NOT (SELECT flag FROM cfg WHERE id = 2) THEN 3 ELSE 10 END",
             };
             for (String sql : queries) {
-                assertParallelHashJoin(sql, sqlExecutionContext);
-                // EXPLAIN must succeed identically without losing WHERE/LATEST ON.
-                assertQuery(sql).noLeakCheck().assertsPlanContaining("Async Hash Join workers:");
+                if (sql.contains("UNION ALL")) {
+                    assertParallelHashJoin(sql, sqlExecutionContext);
+                    // EXPLAIN must succeed identically without losing WHERE/LATEST ON.
+                    assertQuery(sql).noLeakCheck().assertsPlanContaining("Async Hash Join workers:");
+                } else {
+                    // A LIMIT that the query computes may be negative, and keeps the serial join,
+                    // which then reads the last rows of t alone.
+                    assertOrdinaryPlan(sql, sqlExecutionContext);
+                    assertQuery(sql).noLeakCheck().assertsPlanContaining("Last Rows");
+                }
             }
-            // Verify first window narrowed to 1 frame for LIMIT 1 via scalar subquery.
+            // Verify first window narrowed to 1 frame for LIMIT 1 via scalar subquery; the second
+            // branch's join never opens.
             assertDispatched(
-                    JOIN_D1 + " LIMIT (SELECT flag FROM cfg WHERE id = 1)::int",
-                    new int[]{1},
-                    new int[]{1}
+                    JOIN_D1 + " UNION ALL " + JOIN_D1 + " LIMIT (SELECT flag FROM cfg WHERE id = 1)::int",
+                    new int[]{1, 0},
+                    new int[]{1, 0}
             );
             // Multi-row scalar subquery in LIMIT must fail identically to the serial plan.
             final String multiRow = JOIN_D1 + " LIMIT (SELECT flag FROM cfg)::int";
@@ -396,17 +421,19 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
 
             // M9: LimitRecordCursorFactory evaluates the LIMIT expression once per execution
             // and pushes the bound to every reachable join, so a scalar boolean subquery runs
-            // once (not 2x for a single join or 4x for a 3-way UNION ALL).
+            // once (not 4x for a 3-way UNION ALL). The LIMIT of a single join may be negative, so
+            // that join stays serial.
             final String singleSql = JOIN_D1 + " LIMIT (SELECT test_latched_counter() FROM flag_tbl)::int + 2";
+            assertOrdinaryPlan(singleSql, sqlExecutionContext);
             final String unionSql = JOIN_D1 + " UNION ALL " + JOIN_D1 + " UNION ALL " + JOIN_D1
                     + " LIMIT (SELECT test_latched_counter() FROM flag_tbl)::int + 2";
             try {
-                for (String sql : new String[]{singleSql, unionSql}) {
+                for (String sql : new String[]{unionSql}) {
                     TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                     });
                     try (RecordCursorFactory factory = select(sql)) {
                         final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, sqlExecutionContext);
-                        Assert.assertEquals(sql.equals(singleSql) ? 1 : 3, joins.size());
+                        Assert.assertEquals(3, joins.size());
                         for (int pass = 1; pass <= 2; pass++) {
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                 int rows = 0;
@@ -557,14 +584,13 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
     public void testLimitHandOverStopsAtTheInnerLimit() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // The join takes the sub-query's LIMIT 9, which the optimiser also advises the join's
-            // model, and the outer LIMIT 1 stops at the LIMIT 9's own factory: no other LIMIT
-            // reaches the join.
+            // The join takes the sub-query's LIMIT 9, and the outer LIMIT 1 stops at the LIMIT 9's
+            // own factory: no other LIMIT reaches the join.
             final String nested = "SELECT * FROM (SELECT t.v, d1.w FROM t JOIN d1 ON t.k = d1.k LIMIT 9) LIMIT 1";
-            Assert.assertEquals(nested, "9", joinModelLimitAdvice(nested));
             try (RecordCursorFactory factory = select(nested)) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
                 Assert.assertNotNull(nested, join);
+                handOverLimits(factory);
                 // The join holds LIMIT 9: its first row comes with the first three frames, those
                 // that nine rows need.
                 try (RecordCursor cursor = join.getCursor(sqlExecutionContext)) {
@@ -707,35 +733,30 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
     public void testLimitReachesOnlyTheJoinItApplies() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // A window function may read every joined row, so the optimiser gives the join model no
-            // LIMIT, and the LIMIT stops at the window's factory: the join's first row comes with
+            // A window function may read every joined row, so the LIMIT stops at the window's
+            // factory: the join's first row comes with
             // the ramp's first two frames.
             final String window = "SELECT t.v, row_number() OVER () rn FROM t JOIN d1 ON t.k = d1.k LIMIT 1";
-            Assert.assertNull(window, joinModelLimitAdvice(window));
             assertFirstWindow(window, 2);
             assertParallelHashJoin(window, sqlExecutionContext);
-            // The join takes the LIMIT of the sub-query that states it, LIMIT 9, which the optimiser
-            // gives the join model too, and not the outer LIMIT 1, which counts the sub-query's rows:
+            // The join takes the LIMIT of the sub-query that states it, LIMIT 9, and not the outer
+            // LIMIT 1, which counts the sub-query's rows:
             // the join's first row comes with the first three frames, those that nine rows need.
             final String nested = "SELECT * FROM (SELECT t.v, d1.w FROM t JOIN d1 ON t.k = d1.k LIMIT 9) LIMIT 1";
-            Assert.assertEquals(nested, "9", joinModelLimitAdvice(nested));
             assertFirstWindow(nested, 3);
             assertParallelHashJoin(nested, sqlExecutionContext);
             // A LIMIT with an upper bound alone reads the first five rows: the join's first row comes
             // with the first two frames, those that five rows need.
             final String upperBound = "SELECT t.v, d1.w FROM t JOIN d1 ON t.k = d1.k LIMIT , 5";
-            Assert.assertEquals(upperBound, "null, 5", joinModelLimitAdvice(upperBound));
             assertFirstWindow(upperBound, 2);
             assertParallelHashJoin(upperBound, sqlExecutionContext);
             // A range in a sub-query reaches the join; the outer LIMIT does not, whether it states
             // a lower bound or only an upper one.
             for (String outer : new String[]{" LIMIT 1", " LIMIT , 1"}) {
                 final String nestedRange = "SELECT * FROM (SELECT t.v, d1.w FROM t JOIN d1 ON t.k = d1.k LIMIT 2, 9)" + outer;
-                Assert.assertEquals(nestedRange, "2, 9", joinModelLimitAdvice(nestedRange));
                 assertFirstWindow(nestedRange, 3);
                 assertParallelHashJoin(nestedRange, sqlExecutionContext);
                 final String nestedUpperBound = "SELECT * FROM (SELECT t.v, d1.w FROM t JOIN d1 ON t.k = d1.k LIMIT , 9)" + outer;
-                Assert.assertEquals(nestedUpperBound, "null, 9", joinModelLimitAdvice(nestedUpperBound));
                 assertFirstWindow(nestedUpperBound, 3);
                 assertParallelHashJoin(nestedUpperBound, sqlExecutionContext);
             }
@@ -908,6 +929,7 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
                     "SELECT x.v, d1.w FROM t x JOIN d1 ON x.k = d1.k ORDER BY x.ts DESC LIMIT 3",
                     "SELECT t.v, d1.w, t.ts tts FROM t JOIN d1 ON t.k = d1.k ORDER BY tts DESC LIMIT 3",
                     "SELECT * FROM (" + JOIN_D1_TS + ") ORDER BY ts LIMIT 3",
+                    "SELECT * FROM (" + JOIN_D1_TS + ") ORDER BY ts DESC LIMIT 3",
                     "SELECT * FROM (" + JOIN_D1_TS + " ORDER BY t.ts DESC) LIMIT 3",
             }) {
                 assertDispatched(sql, new int[]{1}, new int[]{1});
@@ -997,7 +1019,6 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
                         "SELECT * FROM (" + JOIN_D1 + ") j CROSS JOIN long_sequence(2) c LIMIT 3",
                         "SELECT t.v, d1.w, d4.z FROM t JOIN d1 ON t.k = d1.k LEFT JOIN d4 ON d1.w = d4.w LIMIT 3",
                         "SELECT * FROM (" + JOIN_D1 + ") WHERE rnd_int(0, 1, 0) >= 0 LIMIT 3",
-                        "SELECT * FROM (" + JOIN_D1_TS + ") ORDER BY ts DESC LIMIT 3",
                         "SELECT * FROM (SELECT DISTINCT t.v FROM t JOIN d1 ON t.k = d1.k) LIMIT 3",
                         "SELECT t.k, count() c FROM t JOIN d1 ON t.k = d1.k GROUP BY t.k LIMIT 3",
                         "SELECT ts, count() c FROM (" + JOIN_D1_TS + ") SAMPLE BY 1h LIMIT 3",
@@ -1294,6 +1315,7 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
                         try (RecordCursorFactory factory = select(query)) {
                             final AsyncHashJoinRecordCursorFactory join = find(factory);
                             Assert.assertNotNull(query, join);
+                            handOverLimits(factory);
                             // The join's own cursor returns its first row with the first window in
                             // flight, and goes on to read every row, through the capped frame's
                             // continuation, if any.
@@ -1327,16 +1349,18 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
             // join's first window holds the frames of four rows that five rows need, the second
             // capped at one row, whose continuation the join's own cursor goes on to read, through
             // every row: each of t's rows meets one row of d1 and two of d2. Literal bounds, and
-            // bound ones.
+            // bound ones, which reach the join of each branch of a UNION ALL; directly over the
+            // join, bound ones keep the serial join, as the lower bound may be negative.
             bindVariableService.setLong("lo", 5);
             bindVariableService.setLong("hi", 0);
             try {
-                for (String limit : new String[]{" LIMIT 5, 0", " LIMIT :lo, :hi"}) {
+                assertOrdinaryPlan(STARS[0] + " LIMIT :lo, :hi", sqlExecutionContext);
+                for (String limit : new String[]{" LIMIT 5, 0", " UNION ALL " + STARS[0] + " LIMIT :lo, :hi"}) {
                     final String sql = STARS[0] + limit;
                     final String expected = ordinaryRows(sql, sqlExecutionContext);
                     Assert.assertEquals(sql, ordinaryRows(STARS[0] + " LIMIT 5", sqlExecutionContext), expected);
                     try (RecordCursorFactory factory = select(sql)) {
-                        final AsyncHashJoinRecordCursorFactory join = find(factory);
+                        final AsyncHashJoinRecordCursorFactory join = findAll(factory, sqlExecutionContext).getQuick(0);
                         Assert.assertNotNull(sql, join);
                         Assert.assertEquals(sql, expected, printRows(factory));
                         try (RecordCursor cursor = join.getCursor(sqlExecutionContext)) {
@@ -1361,11 +1385,21 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
     public void testRangeLimitPerExecution() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            final String sql = STARS[0] + " LIMIT :lo, :hi";
+            // A bound lower bound may be negative, so the range directly over the join keeps the
+            // serial join, which then reads the last rows of the join's first table alone; over a
+            // UNION ALL of joins, it reaches each join.
+            final String direct = STARS[0] + " LIMIT :lo, :hi";
+            bindVariableService.setLong("lo", 0);
+            bindVariableService.setLong("hi", 1);
+            assertOrdinaryPlan(direct, sqlExecutionContext);
+            bindVariableService.setLong("lo", -5);
+            bindVariableService.setLong("hi", -2);
+            assertOrdinaryPlan(direct, sqlExecutionContext);
+            final String sql = STARS[0] + " UNION ALL " + STARS[0] + " LIMIT :lo, :hi";
             bindVariableService.setLong("lo", 0);
             bindVariableService.setLong("hi", 1);
             try (RecordCursorFactory factory = select(sql)) {
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                final AsyncHashJoinRecordCursorFactory join = findAll(factory, sqlExecutionContext).getQuick(0);
                 Assert.assertNotNull(join);
                 // One factory, executed under each pair of bounds: the first window follows each
                 // execution's larger bound, unless one bound is negative or NULL, both are zero, or
@@ -1417,8 +1451,9 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
             // none starts the ramp at one frame, which goes out with the second once the consumer
             // takes it, as does a LONG LIMIT of Long.MAX_VALUE rows. A LIMIT that ends inside a frame
             // leaves the rest of that frame to its continuation.
+            // The LIMIT reaches the join of each branch of a UNION ALL.
             assertUntypedLimitPerExecution(
-                    "SELECT t.k + $1 y, d1.w FROM t JOIN d1 ON t.k = d1.k LIMIT $1",
+                    "SELECT t.k + $1 y, d1.w FROM t JOIN d1 ON t.k = d1.k UNION ALL SELECT t.k + $1 y, d1.w FROM t JOIN d1 ON t.k = d1.k LIMIT $1",
                     ColumnType.INT,
                     new long[]{1, FRAME_ROWS, 5, 0, -2, Numbers.INT_NULL, Integer.MAX_VALUE, -Integer.MAX_VALUE},
                     new int[]{1, 1, 2, 2, 2, 2, FRAME_COUNT, 2},
@@ -1426,20 +1461,20 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
             );
             // t.v + $1 makes $1 a LONG.
             assertUntypedLimitPerExecution(
-                    "SELECT t.v + $1 y, d1.w FROM t JOIN d1 ON t.k = d1.k LIMIT $1",
+                    "SELECT t.v + $1 y, d1.w FROM t JOIN d1 ON t.k = d1.k UNION ALL SELECT t.v + $1 y, d1.w FROM t JOIN d1 ON t.k = d1.k LIMIT $1",
                     ColumnType.LONG,
                     new long[]{1, 5, Long.MAX_VALUE, Numbers.LONG_NULL, -1},
                     new int[]{1, 2, 2, 2, 2},
                     new boolean[]{true, true, false, false, false}
             );
-            // A negative LIMIT of an INT $1 returns the last rows and leaves the execution as it is,
-            // whose ramp starts at one frame.
+            // A negative LIMIT of an INT $1 returns the last rows, which the serial join reads from
+            // the last rows of t alone.
             final String last = "SELECT t.k + $1 y, d1.w FROM t JOIN d1 ON t.k = d1.k LIMIT -$1";
             bindVariableService.clear();
             try (RecordCursorFactory factory = select(last)) {
                 Assert.assertEquals("INT", ColumnType.nameOf(bindVariableService.getFunction(0).getType()));
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
-                Assert.assertNotNull(join);
+                Assert.assertNull(find(factory));
+                TestUtils.assertContains(plan(factory, sqlExecutionContext), "Last Rows");
                 bindVariableService.setInt(0, 3);
                 // t's last rows, v = 62, 63 and 64, of keys 2, 3 and 0, meet d1's rows of w = 20, 30
                 // and 40; y = k + 3, an INT.
@@ -1468,10 +1503,6 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
                             .returns(expected);
                 } finally {
                     sqlExecutionContext.setParallelHashJoinEnabled(true);
-                }
-                try (RecordCursor cursor = join.getCursor(sqlExecutionContext)) {
-                    Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(2, join.getDispatchedFrameCount());
                 }
             } finally {
                 bindVariableService.clear();
@@ -1517,67 +1548,70 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
             // reads it as that type, as PostgreSQL's first use of a parameter fixes its type:
             // left(VARCHAR, INT), lpad(STRING, INT, STRING), which takes the VARCHAR and the CHAR
             // fill, substring(VARCHAR, INT, INT), which returns a STRING, dateadd(CHAR, INT,
-            // TIMESTAMP), INT + INT and LONG + LONG.
+            // TIMESTAMP), INT + INT and LONG + LONG. A bind-variable LIMIT over the join, its
+            // sub-query or an ASOF join of which it is the master may read the last rows of t, so
+            // those keep the serial join, see LimitPlan.Application.MASTER_SUFFIX; the operator runs
+            // under a LIMIT of DISTINCT, of a window function or of a UNION ALL of joins.
             final String trigger = "SELECT left(t.v::VARCHAR, $1) y, d1.w" + join + " LIMIT $1";
-            assertUntypedBindVariable(trigger, true, "$1 INT: y VARCHAR, w LONG");
-            assertUntypedBindVariable("SELECT lpad(t.v::VARCHAR, $1, '*') y, d1.w" + join + " LIMIT $1", true, "$1 INT: y STRING, w LONG");
-            assertUntypedBindVariable("SELECT substring(t.v::VARCHAR, 1, $1) y, d1.w" + join + " LIMIT $1", true, "$1 INT: y STRING, w LONG");
-            assertUntypedBindVariable("SELECT dateadd('d', $1, t.ts) y, d1.w" + join + " LIMIT $1", true, "$1 INT: y TIMESTAMP, w LONG");
-            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w" + join + " LIMIT $1", true, "$1 INT: y INT, w LONG");
-            assertUntypedBindVariable("SELECT t.v + $1 y, d1.w" + join + " LIMIT $1", true, "$1 LONG: y LONG, w LONG");
+            assertUntypedBindVariable(trigger, false, "$1 INT: y VARCHAR, w LONG");
+            assertUntypedBindVariable("SELECT lpad(t.v::VARCHAR, $1, '*') y, d1.w" + join + " LIMIT $1", false, "$1 INT: y STRING, w LONG");
+            assertUntypedBindVariable("SELECT substring(t.v::VARCHAR, 1, $1) y, d1.w" + join + " LIMIT $1", false, "$1 INT: y STRING, w LONG");
+            assertUntypedBindVariable("SELECT dateadd('d', $1, t.ts) y, d1.w" + join + " LIMIT $1", false, "$1 INT: y TIMESTAMP, w LONG");
+            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w" + join + " LIMIT $1", false, "$1 INT: y INT, w LONG");
+            assertUntypedBindVariable("SELECT t.v + $1 y, d1.w" + join + " LIMIT $1", false, "$1 LONG: y LONG, w LONG");
             // A negative LIMIT and an expression of $1.
-            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w" + join + " LIMIT -$1", true, "$1 INT: y INT, w LONG");
-            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w" + join + " LIMIT $1 + 1", true, "$1 INT: y INT, w LONG");
+            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w" + join + " LIMIT -$1", false, "$1 INT: y INT, w LONG");
+            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w" + join + " LIMIT $1 + 1", false, "$1 INT: y INT, w LONG");
             // A type that QuestDB's LIMIT rejects fails on every plan, at the LIMIT's $1, and a named
             // variable that nothing defines fails at its first use, in the SELECT list.
             final String doubleLimit = "SELECT t.v::DOUBLE + $1 y, d1.w" + join + " LIMIT $1";
-            assertUntypedBindVariable(doubleLimit, true, "[" + doubleLimit.lastIndexOf("$1") + "] invalid type: DOUBLE");
+            assertUntypedBindVariable(doubleLimit, false, "[" + doubleLimit.lastIndexOf("$1") + "] invalid type: DOUBLE");
             final String stringLimit = "SELECT t.k, $1 y" + join + " LIMIT $1";
-            assertUntypedBindVariable(stringLimit, true, "[" + stringLimit.lastIndexOf("$1") + "] invalid type: STRING");
+            assertUntypedBindVariable(stringLimit, false, "[" + stringLimit.lastIndexOf("$1") + "] invalid type: STRING");
             final String named = "SELECT t.k + :lim y, d1.w" + join + " LIMIT :lim";
-            assertUntypedBindVariable(named, true, "[" + named.indexOf(":lim") + "] undefined bind variable: :lim");
+            assertUntypedBindVariable(named, false, "[" + named.indexOf(":lim") + "] undefined bind variable: :lim");
 
             // The LIMIT applies to the join's rows, and the join takes it, over a LEFT join, a star,
             // a post-join filter that the join absorbs, a probe filter that it steals, a scan in the
             // designated timestamp's order, in a sub-query, a CTE and the branches of a UNION ALL. A
             // WHERE on t alone is left out: the parallel filter over t parses the LIMIT before the
             // SELECT list, on the ordinary plan too.
-            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w FROM t LEFT JOIN d1 ON t.k = d1.k LIMIT $1", true, "$1 INT: y INT, w LONG");
-            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w, d2.w2" + join + " JOIN d2 ON t.k = d2.k LIMIT $1", true, "$1 INT: y INT, w LONG, w2 LONG");
+            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w FROM t LEFT JOIN d1 ON t.k = d1.k LIMIT $1", false, "$1 INT: y INT, w LONG");
+            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w, d2.w2" + join + " JOIN d2 ON t.k = d2.k LIMIT $1", false, "$1 INT: y INT, w LONG, w2 LONG");
             final String postFilter = "SELECT t.k + $1 y, d1.w" + join + " WHERE d1.w > t.v LIMIT $1";
-            assertUntypedBindVariable(postFilter, true, "$1 INT: y INT, w LONG");
+            assertUntypedBindVariable(postFilter, false, "$1 INT: y INT, w LONG");
             final int jitMode = sqlExecutionContext.getJitMode();
             try {
                 for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
                     sqlExecutionContext.setJitMode(mode);
                     assertUntypedBindVariable(
                             "SELECT t.k + $1 y, d1.w FROM (SELECT * FROM t WHERE v % 2 = 0) t JOIN d1 ON t.k = d1.k LIMIT $1",
-                            true,
+                            false,
                             "$1 INT: y INT, w LONG"
                     );
                 }
             } finally {
                 sqlExecutionContext.setJitMode(jitMode);
             }
-            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w" + join + " ORDER BY ts DESC LIMIT $1", true, "$1 INT: y INT, w LONG");
-            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w" + join + " ORDER BY ts LIMIT $1", true, "$1 INT: y INT, w LONG");
+            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w" + join + " ORDER BY ts DESC LIMIT $1", false, "$1 INT: y INT, w LONG");
+            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w" + join + " ORDER BY ts LIMIT $1", false, "$1 INT: y INT, w LONG");
             final String subQuery = "SELECT * FROM (SELECT t.k + $1 y, d1.w" + join + " LIMIT $1)";
-            assertUntypedBindVariable(subQuery, true, "$1 INT: y INT, w LONG");
+            assertUntypedBindVariable(subQuery, false, "$1 INT: y INT, w LONG");
             final String cte = "WITH q AS (SELECT t.k + $1 y, d1.w" + join + " LIMIT $1) SELECT * FROM q";
-            assertUntypedBindVariable(cte, true, "$1 INT: y INT, w LONG");
+            assertUntypedBindVariable(cte, false, "$1 INT: y INT, w LONG");
             assertUntypedBindVariable(
                     "SELECT * FROM (SELECT t.k + $1 y, d1.w" + join + " LIMIT $1) UNION ALL SELECT * FROM (SELECT t.k y, d2.w2 w FROM t JOIN d2 ON t.k = d2.k LIMIT $1)",
-                    true,
+                    false,
                     "$1 INT: y INT, w LONG"
             );
             // An ON condition that reads $1 types it before the SELECT list does, on every plan:
             // d1.w > $1 compares with a LONG.
-            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w FROM t JOIN d1 ON t.k = d1.k AND d1.w > $1 LIMIT $1", true, "$1 LONG: y LONG, w LONG");
-            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w FROM t LEFT JOIN d1 ON t.k = d1.k AND d1.w > $1 LIMIT $1", true, "$1 LONG: y LONG, w LONG");
+            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w FROM t JOIN d1 ON t.k = d1.k AND d1.w > $1 LIMIT $1", false, "$1 LONG: y LONG, w LONG");
+            assertUntypedBindVariable("SELECT t.k + $1 y, d1.w FROM t LEFT JOIN d1 ON t.k = d1.k AND d1.w > $1 LIMIT $1", false, "$1 LONG: y LONG, w LONG");
             // The LIMIT of a query over a sub-query that states no LIMIT, of a UNION ALL whose SELECT
             // lists both read $1, and of an ASOF join of which the join is the master.
             final String outerLimit = "SELECT y, w FROM (SELECT t.k + $1 y, d1.w" + join + ") LIMIT $1";
-            assertUntypedBindVariable(outerLimit, true, "$1 INT: y INT, w LONG");
+            assertUntypedBindVariable(outerLimit, false, "$1 INT: y INT, w LONG");
             final String unionAll = "SELECT t.k + $1 y, d1.w" + join + " UNION ALL SELECT t.k + $1 y, d1.w" + join + " LIMIT $1";
             assertUntypedBindVariable(unionAll, true, "$1 INT: y INT, w LONG");
             execute("""
@@ -1587,27 +1621,22 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
                     ) TIMESTAMP(ts) PARTITION BY DAY
                     """);
             final String asOf = "SELECT t.k + $1 y, d1.w, q.p" + join + " ASOF JOIN q ON (k) LIMIT $1";
-            assertUntypedBindVariable(asOf, true, "$1 INT: y INT, w LONG, p LONG");
+            assertUntypedBindVariable(asOf, false, "$1 INT: y INT, w LONG, p LONG");
             // The LIMIT counts rows other than the join's: of DISTINCT, of GROUP BY and of a window
             // function.
             assertUntypedBindVariable("SELECT DISTINCT t.k + $1 y" + join + " LIMIT $1", true, "$1 INT: y INT");
-            assertUntypedBindVariable("SELECT t.k + $1 y, count(*) c" + join + " GROUP BY 1 LIMIT $1", true, "$1 INT: y INT, c LONG");
+            assertUntypedBindVariable("SELECT t.k + $1 y, count(*) c" + join + " GROUP BY 1 LIMIT $1", false, "$1 INT: y INT, c LONG");
             assertUntypedBindVariable("SELECT t.k + $1 y, row_number() OVER () rn" + join + " LIMIT $1", true, "$1 INT: y INT, rn LONG");
 
-            // The join takes the LIMIT through the sub-query, the CTE, the absorbed post-join filter,
-            // the outer query, each branch of the UNION ALL and the ASOF join: its first row, under
+            // The join takes the LIMIT through each branch of the UNION ALL: its first row, under
             // $1 = 1 as under LIMIT 1, needs the first frame alone.
-            assertFirstWindowOfOneFrame(subQuery);
-            assertFirstWindowOfOneFrame(cte);
-            assertFirstWindowOfOneFrame(postFilter);
-            assertFirstWindowOfOneFrame(outerLimit);
             assertFirstWindowOfOneFrame(unionAll);
-            assertFirstWindowOfOneFrame(asOf);
 
             // The tables still serve the query.
             try {
                 bindVariableService.setInt(0, 3);
-                assertParallelHashJoin(trigger, sqlExecutionContext);
+                assertParallelHashJoin(unionAll, sqlExecutionContext);
+                assertOrdinaryPlan(trigger, sqlExecutionContext);
             } finally {
                 bindVariableService.clear();
             }
@@ -1624,6 +1653,7 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
         final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine, 0);
         try (RecordCursorFactory factory = select(sql)) {
             final AsyncHashJoinRecordCursorFactory join = findAll(factory, sqlExecutionContext).getQuick(0);
+            handOverLimits(factory);
             ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
             try (RecordCursor cursor = join.getCursor(sqlExecutionContext)) {
                 for (int i = 0; i < 3; i++) {
@@ -1724,12 +1754,11 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql)) {
             if (sql.contains("$1")) {
                 bindVariableService.setInt(0, 1);
-                // Open the outer factory once so LimitRecordCursorFactory evaluates $1 and pushes
-                // the bound down to every reachable join before probing each join cursor directly.
-                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertTrue(sql, ignored.hasNext());
-                }
             }
+            // Open the outer factory once so that each LimitRecordCursorFactory evaluates its LIMIT
+            // and hands the rows it reads to every join it reaches before the test probes each join's
+            // cursor directly.
+            handOverLimits(factory);
             final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, sqlExecutionContext);
             Assert.assertTrue(sql, joins.size() > 0);
             Assert.assertTrue(sql, dispatched.length == 1 || dispatched.length == joins.size());
@@ -1742,6 +1771,32 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
             }
         } finally {
             bindVariableService.clear();
+        }
+    }
+
+    // The query, whose bind-variable LIMIT may read the last rows of the join's first table, keeps
+    // the serial join, which reads them alone, see LimitPlan.Application.MASTER_SUFFIX, and returns
+    // the ordinary plan's rows under each value of the named LONG variable.
+    private static void assertBindLimitKeepsTheSerialJoin(String sql, String name, long... values) throws SqlException {
+        try {
+            for (long value : values) {
+                bindVariableService.setLong(name, value);
+                assertOrdinaryPlan(sql, sqlExecutionContext);
+            }
+            try (RecordCursorFactory factory = select(sql)) {
+                TestUtils.assertContains(sql, plan(factory, sqlExecutionContext), "Last Rows");
+            }
+        } finally {
+            bindVariableService.clear();
+        }
+    }
+
+    // Opens and closes the query's cursor after reading its first row, if any, so that each LIMIT of the
+    // query hands the rows it reads to the parallel hash joins it reaches, as each execution does
+    // before it opens the joins.
+    private static void handOverLimits(RecordCursorFactory factory) throws SqlException {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            cursor.hasNext();
         }
     }
 
@@ -1800,7 +1855,7 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
                 bindVariableService.clear();
                 try (RecordCursorFactory factory = select(sql)) {
                     Assert.assertEquals(sql, ColumnType.nameOf(bindType), ColumnType.nameOf(bindVariableService.getFunction(0).getType()));
-                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    final AsyncHashJoinRecordCursorFactory join = findAll(factory, sqlExecutionContext).getQuick(0);
                     Assert.assertNotNull(sql, join);
                     for (int i = 0; i < values.length; i++) {
                         if (bindType == ColumnType.INT) {
@@ -1923,24 +1978,6 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
         } finally {
             sqlExecutionContext.setParallelHashJoinEnabled(isEnabledBefore);
             bindVariableService.clear();
-        }
-    }
-
-    // The LIMIT advice that the optimiser gives the query's join model: its one bound, "lo, hi" for a
-    // range, or null.
-    private static String joinModelLimitAdvice(String sql) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            IQueryModel model = (IQueryModel) compiler.generateExecutionModel(sql, sqlExecutionContext);
-            while (model.getJoinModels().size() < 2) {
-                model = model.getNestedModel();
-                Assert.assertNotNull(sql, model);
-            }
-            final ExpressionNode lo = model.getLimitAdviceLo();
-            final ExpressionNode hi = model.getLimitAdviceHi();
-            if (hi == null) {
-                return lo != null ? Chars.toString(lo.token) : null;
-            }
-            return (lo != null ? Chars.toString(lo.token) : "null") + ", " + Chars.toString(hi.token);
         }
     }
 

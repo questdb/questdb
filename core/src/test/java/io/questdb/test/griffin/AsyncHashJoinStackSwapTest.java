@@ -46,6 +46,7 @@ import io.questdb.griffin.engine.table.AsyncHashJoinSpec;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.griffin.engine.table.HashJoinInput;
 import io.questdb.griffin.engine.table.HashJoinStageSpec;
+import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -186,9 +187,10 @@ public class AsyncHashJoinStackSwapTest extends AbstractCairoTest {
                         + " timestamp_sequence('2024-01-02', 60_000_000) FROM long_sequence(40)");
                 assertExecution(factory, join, sql, true);
                 assertLaterStagePresized(factory, join, true);
-                // An empty left input reports a size of zero, which the rule does not swap by.
+                // An empty left table holds no more rows than the right one, so the rule over the
+                // tables' row counts hashes the left input, as the serial join does.
                 execute("TRUNCATE TABLE l");
-                assertExecution(factory, join, sql, false);
+                assertExecution(factory, join, sql, true);
                 assertLaterStagePresized(factory, join, false);
                 assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("v\ts\tw\tw1\tw2\tw3\tw21\n");
             }
@@ -338,8 +340,9 @@ public class AsyncHashJoinStackSwapTest extends AbstractCairoTest {
                         ) {
                             Assert.assertTrue(join.getSpec().isSwapCandidate());
                             Assert.assertEquals(1, countMatches(plan(join, sqlExecutionContext), "inputSwap"));
-                            // l, the smaller, swaps, until it grows past r.
-                            Assert.assertEquals(rows(ordinary(sql, sqlExecutionContext)), rows(result(join, sqlExecutionContext)));
+                            // l, the smaller, swaps, until it grows past r. The joins' order is the
+                            // ordinary plan's to pick, so the rows may come in another order.
+                            Assert.assertEquals(sortedRecords(rows(ordinary(sql, sqlExecutionContext))), sortedRecords(rows(result(join, sqlExecutionContext))));
                             assertHandPlannedExecution(join, true);
                             final boolean isWarm = warmUpRows < AsyncHashJoinAtom.STEPPER_WARM_UP_ROWS;
                             // Four stages, and the first one's swapped orientation.
@@ -347,7 +350,7 @@ public class AsyncHashJoinStackSwapTest extends AbstractCairoTest {
                             execute("INSERT INTO l SELECT CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 3)::INT END, 100 + x, (x % 5)::LONG, ('s' || (x % 4))::SYMBOL,"
                                     + " CASE WHEN x % 6 = 0 THEN NULL ELSE (x % 6)::INT END, 'str' || (x % 3), ('vc' || (x % 4))::VARCHAR,"
                                     + " timestamp_sequence('2024-01-01T03', 60_000_000) FROM long_sequence(40)");
-                            Assert.assertEquals(rows(ordinary(sql, sqlExecutionContext)), rows(result(join, sqlExecutionContext)));
+                            Assert.assertEquals(sortedRecords(rows(ordinary(sql, sqlExecutionContext))), sortedRecords(rows(result(join, sqlExecutionContext))));
                             Assert.assertFalse(join.getAtom().isSwapped());
                             Assert.assertEquals(0, join.getAtom().getStepperRunCount(AsyncHashJoinAtom.STEPPER_RUN_TASK, !isWarm));
                             Assert.assertTrue(join.getAtom().getStepperRunCount(AsyncHashJoinAtom.STEPPER_RUN_TASK, isWarm) > 0);
@@ -460,8 +463,8 @@ public class AsyncHashJoinStackSwapTest extends AbstractCairoTest {
     public void testOrderDeterminedThroughSwapCandidateStack() throws Exception {
         assertMemoryLeak(() -> {
             createTables(12, 40);
-            // ORDER BY l's timestamp asks the stack for its scan direction, which fixes its order, so
-            // no execution swaps the first join's inputs, and nothing sorts, as in the ordinary plan.
+            // ORDER BY l's timestamp reads the stack's order, so the plan fixes the input the first
+            // join hashes: no execution swaps its inputs, and nothing sorts, as in the ordinary plan.
             for (String sql : new String[]{
                     "SELECT l.ts, l.v, r.w, a.w1, b.w2 FROM l JOIN r ON l.k = r.k LEFT JOIN d1 a ON l.ik = a.ik LEFT JOIN d2 b ON l.lk = b.lk ORDER BY l.ts",
                     "SELECT l.ts, l.v, r.w, a.w1, b.w2 FROM l JOIN r ON l.k = r.k LEFT JOIN d1 a ON l.ik = a.ik LEFT JOIN d2 b ON l.lk = b.lk ORDER BY l.ts DESC",
@@ -473,8 +476,8 @@ public class AsyncHashJoinStackSwapTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = select(sql)) {
                     final AsyncHashJoinRecordCursorFactory join = find(factory);
                     Assert.assertNotNull(join);
-                    Assert.assertTrue(join.getSpec().isSwapCandidate());
-                    Assert.assertTrue(join.getSpec().isOrderDetermined());
+                    Assert.assertFalse(join.getSpec().isSwapCandidate());
+                    Assert.assertFalse(join.getSpec().isInputSwapPossible());
                 }
             }
             // ORDER BY another column sorts the stack's rows, whose order stays open, so the first
@@ -862,6 +865,8 @@ public class AsyncHashJoinStackSwapTest extends AbstractCairoTest {
                 leftScan.followedOrderByAdvice(),
                 leftScan.getScanDirection()
         );
+        // The first join hashes the input whose scan reports fewer rows, as the serial join does.
+        spec.setBuildSide(BuildSide.SMALLER, null);
         try {
             final RecordMetadata d1 = d1Query.getMetadata();
             final RecordMetadata d3 = d3Query.getMetadata();

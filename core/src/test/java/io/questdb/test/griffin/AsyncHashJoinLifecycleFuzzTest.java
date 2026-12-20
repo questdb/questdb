@@ -161,8 +161,9 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
             "SELECT t.v, t.vc, d.w, d.str FROM t LEFT JOIN d ON t.sym = d.s AND d.str LIKE 'i%' WHERE t.ts > '2024-01-01T03'",
             // A backward probe, whose order rules the swap out.
             "SELECT t.ts, t.v, d.w FROM t JOIN d ON t.k = d.k ORDER BY t.ts DESC",
-            // A LIMIT that each execution binds.
-            "SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k LIMIT $1",
+            // A LIMIT that each execution binds, which reaches the join of each branch of a UNION ALL;
+            // directly over a join, it may read the last rows of t, which the serial join does.
+            "SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k UNION ALL SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k LIMIT $1",
     };
     // The most rows that the run adds to t's seed rows, past which an insert starts t over.
     private static final int T_MAX_ADDED_ROWS = 900;
@@ -360,7 +361,7 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
         private void compile(int query, String label) throws SqlException {
             final RecordCursorFactory factory = db.select(QUERIES[query], context);
             factories.setQuick(query, factory);
-            Assert.assertNotNull(label, find(factory));
+            Assert.assertTrue(label, findAll(factory, context).size() > 0);
         }
 
         private void createTables() throws Exception {
@@ -449,7 +450,7 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
                     }
                     default -> throw new AssertionError(op);
                 }
-                final AsyncHashJoinRecordCursorFactory join = find(factories.getQuick(query));
+                final AsyncHashJoinRecordCursorFactory join = findAll(factories.getQuick(query), context).getQuick(0);
                 if (join.getAtom().isSwapped()) {
                     swappedExecutions++;
                 }

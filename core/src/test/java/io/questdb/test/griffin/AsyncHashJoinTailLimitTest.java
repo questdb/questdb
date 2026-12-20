@@ -42,11 +42,13 @@ import org.junit.Test;
 import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
 
 /**
- * The choice between the ordinary hash join and the parallel one under a negative LIMIT. The ordinary
- * plan reads the tail of the first table alone, its tail window, where the parallel hash join would
- * join every row of the table, so a constant negative LIMIT that the tail serves keeps the ordinary
- * plan. Every other LIMIT keeps the parallel hash join. The expected rows are the last lines of the
- * same query without its LIMIT.
+ * The choice between the ordinary hash join and the parallel one under a LIMIT that may be negative.
+ * The ordinary plan reads the last rows of the first table alone, see
+ * {@code LimitPlan.Application.MASTER_SUFFIX}, through a {@code Last Rows} read or a filter that stops
+ * at the rows the LIMIT needs, where the parallel hash join would join every row of the table. So a
+ * negative LIMIT that those rows serve, and a LIMIT whose value only the execution knows, keep the
+ * ordinary plan. Every other LIMIT keeps the parallel hash join. The expected rows are the last lines
+ * of the same query without its LIMIT.
  */
 public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
     private static final String INNER = "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k";
@@ -60,15 +62,18 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testBindVariableLimitKeepsTheParallelJoin() throws Exception {
-        // One compiled query serves every value of the variable, and a positive LIMIT reads no tail.
+    public void testBindVariableLimitReadsTheTail() throws Exception {
+        // One compiled query serves every value of the variable, any of which may be negative, so the
+        // query keeps the ordinary plan, which reads the last rows of the first table for a negative one.
         assertMemoryLeak(() -> {
             createTables();
             final String[] all = lines(INNER);
             bindVariableService.clear();
             bindVariableService.setLong(0, -3);
+            assertOrdinaryPlan(INNER + " LIMIT $1", sqlExecutionContext);
             try (RecordCursorFactory factory = select(INNER + " LIMIT $1")) {
-                Assert.assertNotNull(find(factory));
+                Assert.assertNull(find(factory));
+                TestUtils.assertContains(plan(factory, sqlExecutionContext), "Last Rows");
                 for (int lo : new int[]{-3, 4, -10, 0, -3}) {
                     bindVariableService.setLong(0, lo);
                     final String expected = lo < 0 ? slice(all, all.length + lo, all.length) : slice(all, 0, lo);
@@ -88,7 +93,7 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .withPlanContaining("Hash Join workers:")
+                        .withPlanContaining("Last Rows")
                         .returns("id\tk\n" + slice(all, all.length - 3, all.length));
             }
             bindVariableService.clear();
@@ -97,10 +102,11 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
 
     @Test
     public void testBindVariableLimitReachesTheParallelJoinAndReadsNoTail() throws Exception {
-        // A LIMIT whose bound the compilation does not know reaches the parallel join through each operator
-        // that reads one row of its input per row it returns, and reads no tail: the walk for a tail window
-        // ends at the parallel join and at a UNION ALL. A positive LIMIT narrows the join's first window,
-        // and a zero or negative one leaves it unbounded.
+        // A LIMIT whose bound the compilation does not know reads the last rows of the first table of a join
+        // that it reaches through operators that read one row of their input per row they return, and keeps
+        // the ordinary plan there. It reaches the parallel join of each branch of a UNION ALL, and reads no
+        // tail of it: a positive LIMIT narrows the join's first window, and a zero or negative one leaves it
+        // unbounded.
         assertMemoryLeak(() -> {
             createTables();
             for (String sql : new String[]{
@@ -109,12 +115,29 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                     "WITH j AS (" + INNER + ") SELECT * FROM j",
                     "SELECT t.id + 1 y, w.k FROM t JOIN w ON t.k = w.k",
                     INNER + " WHERE now() > '2020-01-01'::TIMESTAMP",
-                    // the ASOF and LT joins whose tail window walk goes on to their master, the parallel join
+                    // the ASOF and LT joins whose master is the hash join
                     "SELECT t.id, w.k, q.v FROM t JOIN w ON t.k = w.k ASOF JOIN q",
                     "SELECT t.id, w.k, q.v FROM t JOIN w ON t.k = w.k ASOF JOIN q ON t.k = q.v",
                     "SELECT t.id, w.k, q.v FROM t JOIN w ON t.k = w.k LT JOIN q",
                     "SELECT t.id, w.k, q.v FROM t JOIN w ON t.k = w.k ASOF JOIN (SELECT * FROM q WHERE v > 0) q",
                     "SELECT t.id, w.k, q.v FROM t LEFT JOIN w ON t.k = w.k ASOF JOIN q",
+            }) {
+                final String[] all = lines(sql);
+                final String limited = sql + " LIMIT $1";
+                for (int lo : new int[]{-3, 3, -7, 0}) {
+                    bindVariableService.clear();
+                    bindVariableService.setLong(0, lo);
+                    assertOrdinaryPlan(limited, sqlExecutionContext);
+                    assertQuery(limited)
+                            .noLeakCheck()
+                            .inferTimestamp()
+                            .inferRandomAccess()
+                            .expectSize(lo <= 0)
+                            .withPlanContaining("Last Rows")
+                            .returns(header(sql) + (lo < 0 ? slice(all, all.length + lo, all.length) : slice(all, 0, lo)));
+                }
+            }
+            for (String sql : new String[]{
                     INNER + " UNION ALL SELECT id, k FROM t",
                     "SELECT id, k FROM t UNION ALL " + INNER,
             }) {
@@ -137,11 +160,11 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                                 .returns(header + expected);
                         // The first window of the last execution, whose rows the assertion read.
                         Assert.assertEquals(label, lo > 0 ? lo : Long.MAX_VALUE, AsyncHashJoinRecordCursorFactory.takeLastFirstWindowRowsForTesting());
-                        // The plan shows the LIMIT's value and its tail window only while a cursor of the factory is open.
+                        // The plan shows the LIMIT's value only while a cursor of the factory is open.
                         try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
                             final String plan = plan(factory, sqlExecutionContext);
                             TestUtils.assertContains(label, plan, "[" + lo + "]");
-                            TestUtils.assertNotContains(label, plan, "tail-window");
+                            TestUtils.assertNotContains(label, plan, "Last Rows");
                         }
                     }
                 }
@@ -192,7 +215,7 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
 
     @Test
     public void testLimitAtTheMaximumNegativeLimit() throws Exception {
-        // A tail window collects at most cairo.sql.max.negative.limit rows.
+        // The ordinary plan reads at most cairo.sql.max.negative.limit last rows of the first table.
         setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 5);
         assertMemoryLeak(() -> {
             createTables();
@@ -228,13 +251,14 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
-                              tail-window: true
                                 SelectedRecord
                                     Hash Join Light
                                       condition: w.k=t.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t
+                                        Last Rows
+                                          limit: 3
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -255,7 +279,7 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
             final String limited = INNER + " LIMIT -3";
             try (RecordCursorFactory factory = select(limited)) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    TestUtils.assertContains(limited + ", before the INSERT", plan(factory, sqlExecutionContext), "tail-window: true");
+                    TestUtils.assertContains(limited + ", before the INSERT", plan(factory, sqlExecutionContext), "Last Rows");
                     TestUtils.drainCursor(cursor);
                 }
                 // The INSERT lands between the two executions of the held factory, and between the reads
@@ -280,7 +304,7 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                                         """
                         );
                 try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                    TestUtils.assertContains(limited + ", after the INSERT", plan(factory, sqlExecutionContext), "tail-window: true");
+                    TestUtils.assertContains(limited + ", after the INSERT", plan(factory, sqlExecutionContext), "Last Rows");
                 }
             }
         });
@@ -288,7 +312,7 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
 
     @Test
     public void testNegativeLimitsLongerThanTheResult() throws Exception {
-        // The join has fewer rows than the LIMIT asks for, or none, so the tail window reads the first
+        // The join has fewer rows than the LIMIT asks for, or none, so the ordinary plan reads the first
         // table back to its first row. t.x is below 7, and rows 499 and 500 of t have keys 5 and 6, which
         // w holds twice each.
         assertMemoryLeak(() -> {
@@ -370,19 +394,23 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                     "SELECT t.id, w.k, q.v FROM t LEFT JOIN w ON t.k = w.k LT JOIN q",
                     "SELECT t.id, w.k, u.k uk FROM t LEFT JOIN w ON t.k = w.k CROSS JOIN u",
                     "SELECT t.id, w.k, q.v FROM t ASOF JOIN q JOIN w ON t.k = w.k",
-                    "SELECT a.id, a.k, u.k uk FROM (" + INNER + ") a JOIN u ON a.k = u.k",
             }) {
                 assertReadsTail(sql, -1, 0);
                 assertReadsTail(sql, -3, 0);
                 assertReadsTail(sql, -7, -2);
             }
+            // A join over the hash join of a sub-query, whose keys are not the first table's, reads every
+            // row of the hash join.
+            final String nested = "SELECT a.id, a.k, u.k uk FROM (" + INNER + ") a JOIN u ON a.k = u.k";
+            assertKeepsParallel(nested, -3, 0);
+            assertKeepsParallel(nested, -7, -2);
         });
     }
 
     @Test
     public void testNegativeLimitsThatReadTheTailWithTheJitOff() throws Exception {
-        // Without the JIT, the async filter of the first table runs in Java, through a factory that arms a
-        // tail window of its own.
+        // Without the JIT, the async filter of the first table runs in Java, and stops at the rows that the
+        // LIMIT needs, from the table's end.
         assertMemoryLeak(() -> {
             createTables();
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
@@ -410,10 +438,13 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                 final String[] all = lines(INNER);
                 assertReadsTail(INNER + " LIMIT " + limit, slice(all, all.length - 7, all.length - 2));
             }
-            // These skip a number of rows from the first one, or take no row from the last one.
-            for (String limit : new String[]{"3", "2, -3", "0, -1", "-3, -3", "-20_000"}) {
+            // These skip a number of rows from the first one, or read more last rows than the ordinary
+            // plan reads alone.
+            for (String limit : new String[]{"3", "2, -3", "0, -1", "-20_000"}) {
                 assertParallelHashJoin(INNER + " LIMIT " + limit, sqlExecutionContext);
             }
+            // This one takes no row from the last ones, which the ordinary plan reads alone.
+            assertOrdinaryPlan(INNER + " LIMIT -3, -3", sqlExecutionContext);
         });
     }
 
@@ -436,8 +467,10 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
         assertReadsTail(sql + limit(lo, hi), slice(all, all.length + lo, all.length + hi));
     }
 
-    // The ordinary plan reads the tail. The assertion takes the random access and the designated
-    // timestamp from the factory, as in assertKeepsParallel().
+    // The ordinary plan reads the tail: the master scan of its join stops at the rows that the LIMIT
+    // needs, from the table's end, which its plan shows as a limit of a Last Rows read or of a filter.
+    // The assertion takes the random access and the designated timestamp from the factory, as in
+    // assertKeepsParallel().
     private void assertReadsTail(String limited, String expected) throws Exception {
         assertOrdinaryPlan(limited, sqlExecutionContext);
         assertQuery(limited)
@@ -445,17 +478,15 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                 .inferTimestamp()
                 .inferRandomAccess()
                 .expectSize()
-                .withPlanContaining("tail-window: true")
+                .withPlanContaining("limit: ")
                 .returns(header(limited) + expected);
         // Later executions of the same factory read the tail too: the second follows an execution that
-        // read no row, and the third one that read every row. The plan shows the tail window only while
-        // a cursor of the factory is open.
+        // read every row, and the third one that read no row.
         try (RecordCursorFactory factory = select(limited)) {
             for (int execution = 1; execution <= 3; execution++) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    TestUtils.assertContains(limited + ", execution " + execution, plan(factory, sqlExecutionContext), "tail-window: true");
-                    if (execution == 2) {
-                        TestUtils.drainCursor(cursor);
+                    if (execution != 2) {
+                        Assert.assertEquals(limited + ", execution " + execution, expected, print(cursor, factory));
                     }
                 }
             }

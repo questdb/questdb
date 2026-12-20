@@ -562,7 +562,7 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             // The second join's ON residual compiles for the join's own state, and once more for the
-            // worker's copy, which the planner compiles before the first join gives up its spec. Each
+            // worker's copy, which the generator compiles while it stacks the second join. Each
             // construction of the residual in turn fails the compile, and releases the residuals
             // constructed before it and the first join, until a compile constructs them all.
             final String sql = "SELECT t.k, t.v, d1.w, d2.w2 FROM t LEFT JOIN d1 ON t.k = d1.k"
@@ -580,7 +580,7 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
                     Assert.assertEquals(call, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
                     Assert.assertEquals(call - 1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
                     for (StackTraceElement frame : e.getStackTrace()) {
-                        isWorkerCopyFailed |= frame.getMethodName().equals("stackParallelHashJoin");
+                        isWorkerCopyFailed |= frame.getClassName().endsWith(".ParallelWorkers") && frame.getMethodName().equals("cloneFunction");
                     }
                 } finally {
                     TestThrowingFilterFunctionFactory.reset(-1);
@@ -621,10 +621,8 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
             ) {
                 final AsyncHashJoinRecordCursorFactory join = find(query);
                 Assert.assertNotNull(join);
-                Assert.assertFalse(join.getSpec().isOrderDetermined());
-                // A parent asks the first factory about its order, which fixes it.
+                // The first factory answers a parent about its order as the plan derived the answer.
                 Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_FORWARD, join.getScanDirection());
-                Assert.assertTrue(join.getSpec().isOrderDetermined());
                 // A factory that is not warmed up defines no stepper copy.
                 Assert.assertEquals(0, join.getAtom().getStepperCopyCount());
                 // A later join steals the spec, as the planner does, and appends its stage.
@@ -667,7 +665,7 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
                 ) {
                     // The order answer went on with the spec. The stack defines no stepper copy
                     // either, until it is warmed up.
-                    Assert.assertTrue(stack.getSpec().isOrderDetermined());
+                    Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_FORWARD, stack.getScanDirection());
                     TestUtils.assertContains(plan(stack, sqlExecutionContext), "stages: 2");
                     Assert.assertEquals(expected, rows(result(stack, sqlExecutionContext)));
                     Assert.assertEquals(expected, rows(result(stack, sqlExecutionContext)));
@@ -676,13 +674,13 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
                     Assert.assertFalse(stack.getStepperClass(1).isHidden());
                 }
             }
-            // A first join that may swap its inputs keeps a parent's answer through a rebuild over
-            // its stolen spec, and swaps no more.
+            // A first join that may swap its inputs stays a swap candidate through a parent's question
+            // about its order, whose answer the plan derived, and through a rebuild over its stolen spec.
             try (RecordCursorFactory query = select("SELECT * FROM t JOIN d1 ON t.k = d1.k")) {
                 final AsyncHashJoinRecordCursorFactory join = find(query);
                 Assert.assertNotNull(join);
                 Assert.assertTrue(join.getSpec().isInputSwapPossible());
-                join.getScanDirection();
+                Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_OTHER, join.getScanDirection());
                 final AsyncHashJoinSpec spec = join.stealSpec();
                 join.halfClose();
                 try (
@@ -695,9 +693,8 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
                                 1
                         )
                 ) {
-                    Assert.assertTrue(rebuilt.getSpec().isOrderDetermined());
-                    Assert.assertFalse(rebuilt.getSpec().isInputSwapPossible());
-                    Assert.assertFalse(plan(rebuilt, sqlExecutionContext).contains("inputSwap"));
+                    Assert.assertTrue(rebuilt.getSpec().isInputSwapPossible());
+                    TestUtils.assertContains(plan(rebuilt, sqlExecutionContext), "inputSwap");
                 }
             }
         });
@@ -871,16 +868,17 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = select(sql)) {
                     final AsyncHashJoinRecordCursorFactory join = find(factory);
                     Assert.assertNotNull(join);
-                    Assert.assertTrue(join.getSpec().isOrderDetermined());
+                    Assert.assertFalse(join.getSpec().isInputSwapPossible());
                     Assert.assertEquals(sql.endsWith("DESC") ? RecordCursorFactory.SCAN_DIRECTION_BACKWARD : RecordCursorFactory.SCAN_DIRECTION_FORWARD, join.getScanDirection());
                 }
             }
-            // The rows of a stack whose order no parent asked about come in the left input's order
-            // too, and the spec records no answer.
+            // The rows of a stack of LEFT joins whose order no parent asks about come in the left
+            // input's order too.
             try (RecordCursorFactory factory = select("SELECT t.ts, t.k, d1.w, d2.w2 FROM t LEFT JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk")) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
                 Assert.assertNotNull(join);
-                Assert.assertFalse(join.getSpec().isOrderDetermined());
+                Assert.assertFalse(join.getSpec().isInputSwapPossible());
+                Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_FORWARD, join.getScanDirection());
             }
         });
     }
@@ -947,9 +945,8 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
     public void testPostFilterOnLaterStageUnderOrderBy() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // The serial filter over the second join answers followedOrderByAdvice() with false,
-            // without asking the joins, and so does the stack that absorbed it into its second stage;
-            // a parent that asks then plans its sort as over the serial filter.
+            // The stack that absorbed the filter over the second join into its second stage keeps the
+            // order of the serial joins and that filter: it sorts where the ordinary plan sorts.
             for (String orderBy : new String[]{"t.ts DESC", "t.ts", "d2.w2, t.v", "t.v DESC"}) {
                 for (String sql : new String[]{
                         "SELECT t.k, t.v, t.ts, d1.w, d2.w2 FROM t LEFT JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk WHERE d2.w2 IS NULL OR d2.w2 < t.v ORDER BY " + orderBy,
@@ -960,17 +957,10 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
                     Assert.assertEquals(sql + '\n' + plan, ordinaryPlan(sql, sqlExecutionContext).contains("Sort"), plan.contains("Sort"));
                 }
             }
-            try (RecordCursorFactory factory = select("SELECT t.k, t.ts, d1.w, d2.w2 FROM t LEFT JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk WHERE d2.w2 IS NULL ORDER BY t.ts DESC")) {
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
-                Assert.assertNotNull(join);
-                Assert.assertFalse(join.followedOrderByAdvice());
-                Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_BACKWARD, join.getScanDirection());
-            }
-            try (RecordCursorFactory factory = select("SELECT t.k, t.ts, d1.w, d2.w2 FROM t LEFT JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk ORDER BY t.ts DESC")) {
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
-                Assert.assertNotNull(join);
-                Assert.assertTrue(join.followedOrderByAdvice());
-            }
+            // The stack answers a parent's questions about its order as the factory the ordinary plan
+            // builds in its place does: the filter over the serial joins, or the last serial join.
+            assertOrderAnswers("SELECT t.k, t.ts, d1.w, d2.w2 FROM t LEFT JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk WHERE d2.w2 IS NULL ORDER BY t.ts DESC");
+            assertOrderAnswers("SELECT t.k, t.ts, d1.w, d2.w2 FROM t LEFT JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk ORDER BY t.ts DESC");
         });
     }
 
@@ -1102,7 +1092,10 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
                             // copies alone.
                             Assert.assertEquals(label, expected, result(factory, sqlExecutionContext));
                             Assert.assertEquals(label, expected, result(factory, sqlExecutionContext));
-                            Assert.assertEquals(label, stageCount, join.getAtom().getStepperCopyCount());
+                            // One copy per stage, and one more for a first join that may swap its
+                            // inputs, such as an INNER one that a WHERE rejecting its NULLs made of a
+                            // LEFT one.
+                            Assert.assertEquals(label, stageCount + (join.getSpec().isSwapCandidate() ? 1 : 0), join.getAtom().getStepperCopyCount());
                             for (int k = 0; k < stageCount; k++) {
                                 Assert.assertFalse(label, join.getStepperClass(k).isHidden());
                             }
@@ -1245,6 +1238,35 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
 
     // The query runs a stack of the given stages, whose rows equal the ordinary plan's, in order;
     // returns the operator's plan.
+    // Asserts that the query's operator answers a parent's questions about its order, its scan
+    // direction and whether it followed the order advice, as the factory under the ordinary plan's
+    // outermost projection, which stands in its place, does.
+    private static void assertOrderAnswers(String sql) throws SqlException {
+        final boolean isEnabledBefore = sqlExecutionContext.isParallelHashJoinEnabled();
+        try {
+            sqlExecutionContext.setParallelHashJoinEnabled(false);
+            final boolean isAdviceFollowed;
+            final int scanDirection;
+            try (RecordCursorFactory factory = select(sql)) {
+                final RecordCursorFactory serial = factory.getBaseFactory().getBaseFactory();
+                Assert.assertNotNull(sql, serial);
+                isAdviceFollowed = serial.followedOrderByAdvice();
+                scanDirection = serial.getScanDirection();
+            }
+            sqlExecutionContext.setParallelHashJoinEnabled(true);
+            try (RecordCursorFactory factory = select(sql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(sql, join);
+                Assert.assertSame(sql, join, factory.getBaseFactory().getBaseFactory());
+                Assert.assertEquals(sql, isAdviceFollowed, join.followedOrderByAdvice());
+                Assert.assertEquals(sql, scanDirection, join.getScanDirection());
+                Assert.assertEquals(sql, RecordCursorFactory.SCAN_DIRECTION_BACKWARD, join.getScanDirection());
+            }
+        } finally {
+            sqlExecutionContext.setParallelHashJoinEnabled(isEnabledBefore);
+        }
+    }
+
     private static String assertStack(String sql, int stageCount) throws SqlException {
         final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
         Assert.assertEquals(sql + '\n' + plan, stageCount, getStageCount(plan));

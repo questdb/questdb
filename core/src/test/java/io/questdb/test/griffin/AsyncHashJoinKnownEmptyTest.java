@@ -138,7 +138,8 @@ public class AsyncHashJoinKnownEmptyTest extends AbstractCairoTest {
         // The join's cursor is known to be empty too, which spares a CROSS join its left input.
         assertMemoryLeak(() -> {
             createTables();
-            assertGated("SELECT b.v, j.x, j.y FROM " + COUNTED_B + " CROSS JOIN (SELECT a.x, c.y FROM " + GATED_A + " LEFT JOIN c ON a.k = c.k) j WHERE b.v < 20", 0, """
+            // With the gate open, b's filter runs b.v < 20 ahead of the counter, which then counts b's one row below 20.
+            assertGated("SELECT b.v, j.x, j.y FROM " + COUNTED_B + " CROSS JOIN (SELECT a.x, c.y FROM " + GATED_A + " LEFT JOIN c ON a.k = c.k) j WHERE b.v < 20", 0, 1, """
                     v\tx\ty
                     """, """
                     v\tx\ty
@@ -203,6 +204,10 @@ public class AsyncHashJoinKnownEmptyTest extends AbstractCairoTest {
     // Executes the query with the gate shut, open and shut again, under the operator and under the ordinary plan, and
     // asserts the rows, and the rows of b that an execution with the gate shut reads.
     private void assertGated(String sql, int shutReads, String shutRows, String openRows) throws Exception {
+        assertGated(sql, shutReads, B_ROWS, shutRows, openRows);
+    }
+
+    private void assertGated(String sql, int shutReads, int openReads, String shutRows, String openRows) throws Exception {
         for (boolean isParallel : new boolean[]{false, true}) {
             final String label = sql + (isParallel ? " [parallel]" : " [ordinary]");
             sqlExecutionContext.setParallelHashJoinEnabled(isParallel);
@@ -211,7 +216,7 @@ public class AsyncHashJoinKnownEmptyTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(sql)) {
                 Assert.assertEquals(label, isParallel, plan(factory, sqlExecutionContext).contains("Hash Join workers:"));
                 assertExecution(label, factory, 0, shutReads, shutRows);
-                assertExecution(label, factory, 1, B_ROWS, openRows);
+                assertExecution(label, factory, 1, openReads, openRows);
                 assertExecution(label, factory, 0, shutReads, shutRows);
             }
         }

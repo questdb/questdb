@@ -36,7 +36,6 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 /**
  * A parallel hash join as the planner compiled it: the left input, which the join streams, its
@@ -101,8 +100,6 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
     private BuildSide buildSide = BuildSide.SLAVE;
     @Nullable
     private BuildSideRule buildSideRule;
-    // True once a parent asked the join about its order and the answer constrained it.
-    private boolean isOrderDetermined;
     private RecordMetadata metadata;
 
     /**
@@ -274,12 +271,12 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
     }
 
     /**
-     * True while the first join may swap its inputs at execution: it is a candidate, see
-     * {@link #isSwapCandidate()}, and no parent has fixed its order, see
-     * {@link #markOrderDetermined(boolean)}. Every execution then compares the inputs' sizes.
+     * True when the first join may swap its inputs at execution, as a candidate does, see
+     * {@link #isSwapCandidate()}: every execution then picks the input it hashes, see
+     * {@link #setBuildSide(BuildSide, BuildSideRule)}.
      */
     public boolean isInputSwapPossible() {
-        return isSwapCandidate && !isOrderDetermined;
+        return isSwapCandidate;
     }
 
     /**
@@ -287,15 +284,6 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
      */
     public boolean isLeftOrderByAdviceFollowed() {
         return isLeftOrderByAdviceFollowed;
-    }
-
-    /**
-     * True once a parent asked the join, through any of the factories that held the spec, about its
-     * order, and the answer constrained it; see {@link #markOrderDetermined(boolean)}.
-     */
-    @TestOnly
-    public boolean isOrderDetermined() {
-        return isOrderDetermined;
     }
 
     /**
@@ -309,13 +297,6 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
     }
 
     /**
-     * Records the answer to a question a parent asked the join about its order, as the serial hash
-     * join records it: an answer that constrains the order, an advice the left input followed or a
-     * scan direction other than {@code SCAN_DIRECTION_OTHER}, rules the swap out for good, since the
-     * parent depends on the left input's order from then on. Only a parent asks; the join, its cursor
-     * and the planner read the recorded answers instead.
-     */
-    /**
      * Records the input the first join of a swap candidate hashes, as operator planning recorded it
      * for the serial light hash join, and the rule that picks it again at each cursor open, see
      * {@link BuildSideRule#chooseAtExecution()}; {@link BuildSide#SMALLER} leaves the pick to the
@@ -325,12 +306,6 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
         assert isSwapCandidate;
         this.buildSide = buildSide;
         this.buildSideRule = buildSideRule;
-    }
-
-    public void markOrderDetermined(boolean isDetermined) {
-        this.isOrderDetermined |= isDetermined;
-        // The first stage's plan names the swap while it is possible.
-        stages.getQuick(0).setInputSwapPossible(isInputSwapPossible());
     }
 
     /**

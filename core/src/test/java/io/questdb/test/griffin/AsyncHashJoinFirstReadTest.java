@@ -357,6 +357,7 @@ public class AsyncHashJoinFirstReadTest extends AbstractCairoTest {
                     "WITH q AS (SELECT t.v, d1.w" + join + ") SELECT v + 1 y, w FROM q",
                     "SELECT t.ts, d1.w" + join + " ORDER BY t.ts",
                     "SELECT t.ts, d1.w" + join + " ORDER BY t.ts DESC",
+                    "SELECT * FROM (SELECT t.v, d1.w, t.ts" + join + ") ORDER BY ts DESC",
             };
             for (String sql : marked) {
                 final String expected = ordinaryRows(sql, sqlExecutionContext);
@@ -610,7 +611,7 @@ public class AsyncHashJoinFirstReadTest extends AbstractCairoTest {
             createShapeTables();
             // An operator that may read more rows of the join than it returns keeps the hint from
             // the join, as it keeps a LIMIT from it: a CROSS JOIN, a serial join over the join, a
-            // filter that the join cannot run, a sort, DISTINCT, GROUP BY, SAMPLE BY and LATEST ON
+            // filter that the join cannot run, DISTINCT, GROUP BY, SAMPLE BY and LATEST ON
             // over it, UNION, EXCEPT and INTERSECT, a sort over a UNION ALL, the join as the slave of
             // an ASOF join, and a filter over an ASOF join of which the join is the master. None of
             // the query's joins is marked, and each opens with no first window.
@@ -620,7 +621,6 @@ public class AsyncHashJoinFirstReadTest extends AbstractCairoTest {
                         "SELECT * FROM (" + JOIN_D1 + ") j CROSS JOIN long_sequence(2) c",
                         "SELECT t.v, d1.w, d4.z FROM t JOIN d1 ON t.k = d1.k LEFT JOIN d4 ON d1.w = d4.w",
                         "SELECT * FROM (" + JOIN_D1 + ") WHERE rnd_int(0, 1, 0) >= 0",
-                        "SELECT * FROM (" + JOIN_D1_TS + ") ORDER BY ts DESC",
                         "SELECT * FROM (SELECT DISTINCT t.v FROM t JOIN d1 ON t.k = d1.k)",
                         "SELECT t.k, count() c FROM t JOIN d1 ON t.k = d1.k GROUP BY t.k",
                         "SELECT ts, count() c FROM (" + JOIN_D1_TS + ") SAMPLE BY 1h",
@@ -695,6 +695,10 @@ public class AsyncHashJoinFirstReadTest extends AbstractCairoTest {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
                 Assert.assertNotNull(join);
                 Assert.assertFalse(join.isClientRowSource());
+                // The query's cursor hands the LIMIT to the join as it opens.
+                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertNotNull(ignore);
+                }
                 try (RecordCursor cursor = join.getCursor(sqlExecutionContext)) {
                     for (int i = 0; i < 3; i++) {
                         Assert.assertTrue(cursor.hasNext());

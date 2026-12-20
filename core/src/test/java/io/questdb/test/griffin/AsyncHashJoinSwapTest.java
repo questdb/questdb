@@ -45,6 +45,7 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
+import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
 import io.questdb.griffin.engine.table.AsyncFilterResources;
@@ -56,6 +57,7 @@ import io.questdb.griffin.engine.table.HashJoinInput;
 import io.questdb.griffin.engine.table.HashJoinStageSpec;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -106,6 +108,9 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
         // read_parquet() reads files under the input root.
         inputRoot = root;
         sqlExecutionContext.setParallelHashJoinEnabled(true);
+        // The tests aggregate over the operator, which a GROUP BY that the fused hash join GROUP BY takes
+        // would replace.
+        sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
     }
 
     @After
@@ -119,19 +124,20 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             // l's keys alternate, so a frame of three rows holds a key twice, in an order that the
             // build's row direction decides.
             createTables(9, 30, 2);
-            // ORDER BY the left input's timestamp descending runs it backward and fixes the join's
-            // order through the parent's question, so no SQL streams a backward left input whose
-            // order is still open. The test plans the join itself, over a left input that scans l
-            // backward, and nothing asks it about its order. Swapped, it hashes l in that order,
-            // which chains each key's rows from the oldest, as the ordinary join over the sorted
-            // sub-query does; l's timestamps are unique, so the sort yields the backward scan's order.
+            // ORDER BY the left input's timestamp descending runs it backward and fixes the input the
+            // join hashes, so no SQL streams a backward left input whose order is still open. The test
+            // plans the join itself, over a left input that scans l backward. Swapped, it hashes l in
+            // that order, which chains each key's rows from the oldest, as the ordinary join that
+            // hashes the sorted sub-query does; l's timestamps are unique, so the sort yields the
+            // backward scan's order.
             final String expectedSwapped = rows(ordinary(
                     "SELECT l.k, l.v, l.s, l.str, l.vc, l.ts, r.w, r.rvc, r.k, r.s, r.rts FROM r JOIN (SELECT * FROM l ORDER BY ts DESC) l ON r.k = l.k",
                     sqlExecutionContext
             ));
-            // Once a parent fixed the order, the join streams l backward.
+            // A join that never swaps streams l backward, as the ordinary join under an ORDER BY of
+            // l's timestamp does.
             final String expectedStreamed = rows(ordinary(
-                    "SELECT * FROM (SELECT * FROM l ORDER BY ts DESC) l JOIN r ON l.k = r.k",
+                    "SELECT * FROM (SELECT * FROM l ORDER BY ts DESC) l JOIN r ON l.k = r.k ORDER BY l.ts DESC",
                     sqlExecutionContext
             ));
             Assert.assertNotEquals(expectedSwapped, expectedStreamed);
@@ -157,15 +163,23 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                             Assert.assertEquals(minRows == 0, stage.isBuiltInRounds());
                             Assert.assertEquals(minRows == 0, stage.getPartitionCount() > 1);
                         }
-                        // The left input followed the advice to scan backward, so a parent that asks
-                        // fixes the order and the next execution streams l, unless a post-join filter
-                        // answers for the join, as the serial plan's filter does, without asking it.
-                        Assert.assertEquals(!hasPostFilter, factory.followedOrderByAdvice());
-                        Assert.assertEquals(hasPostFilter, plan(factory, sqlExecutionContext).contains(INPUT_SWAP));
-                        Assert.assertEquals(hasPostFilter ? expectedSwapped : expectedStreamed, rows(result(factory, sqlExecutionContext)));
+                        // A parent's questions about the join's order have the answers its planner
+                        // gave it, and leave the input it hashes to the planner: the next execution
+                        // swaps again.
+                        Assert.assertEquals(left.getBaseFactory().followedOrderByAdvice(), factory.followedOrderByAdvice());
                         Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_BACKWARD, factory.getScanDirection());
+                        TestUtils.assertContains(plan(factory, sqlExecutionContext), INPUT_SWAP);
+                        Assert.assertEquals(expectedSwapped, rows(result(factory, sqlExecutionContext)));
+                    }
+                    try (
+                            RecordCursorFactory left = select("SELECT * FROM l ORDER BY ts DESC");
+                            RecordCursorFactory right = select("SELECT * FROM r");
+                            AsyncHashJoinRecordCursorFactory factory = newInnerJoin(left, right, hasPostFilter ? BooleanConstant.TRUE : null,
+                                    false, left.getBaseFactory().getScanDirection())
+                    ) {
                         Assert.assertFalse(plan(factory, sqlExecutionContext).contains(INPUT_SWAP));
                         Assert.assertEquals(expectedStreamed, rows(result(factory, sqlExecutionContext)));
+                        Assert.assertFalse(factory.getAtom().isSwapped());
                     }
                 }
             }
@@ -186,9 +200,10 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                 assertExecution(factory, join, sql, false);
                 execute("INSERT INTO r SELECT 200 + x, 'rv' || x, (x % 4)::INT, ('s' || (x % 4))::SYMBOL, timestamp_sequence('2024-01-01T02', 60_000_000) FROM long_sequence(10)");
                 assertExecution(factory, join, sql, true);
-                // An empty left input reports a size of zero, which the rule does not swap by.
+                // An empty left table holds no more rows than the right one, so the rule over the
+                // tables' row counts hashes the left input, as the serial join does.
                 execute("TRUNCATE TABLE l");
-                assertExecution(factory, join, sql, false);
+                assertExecution(factory, join, sql, true);
                 assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("k\tv\ts\tstr\tvc\tts\tw\trvc\tk1\ts1\trts\n");
             }
         });
@@ -298,30 +313,31 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testFilteredIntervalAndPushdownInputsNeverSwap() throws Exception {
+    public void testFilteredIntervalAndPushdownInputsSwapByTableRowCounts() throws Exception {
         assertMemoryLeak(() -> {
             // l spans three hourly partitions, and r too.
             createTables(13, 30, 3);
             sqlExecutionContext.changePageFrameSizes(2, 3);
-            // l is the smaller, but a filter's cursor and an interval scan's report no size, so the
-            // ordinary plan streams l, and so does the parallel join, which plans no swap.
-            for (String sql : new String[]{
-                    "SELECT * FROM l JOIN r ON l.k = r.k WHERE l.v > 0",
-                    "SELECT * FROM l JOIN (SELECT * FROM r WHERE w > 0) r ON l.k = r.k",
-                    "SELECT * FROM l JOIN r ON l.k = r.k WHERE l.ts IN '2024-01-01'",
-                    "SELECT * FROM l JOIN (SELECT * FROM r WHERE rts IN '2023-12-31') r ON l.k = r.k",
-            }) {
-                Assert.assertFalse(assertExecution(sql, false).contains(INPUT_SWAP));
+            // A filter's cursor and an interval scan's report no size, but the table of a filtered or
+            // interval input bounds its rows: l's 13 rows never exceed r's 30, so the join hashes l
+            // under a filter or an interval of l, as the ordinary plan does. Under one of r, neither
+            // table proves its input the smaller, and the join hashes r, whose size its cursor does
+            // not report.
+            final Object[][] cases = {
+                    {"SELECT * FROM l JOIN r ON l.k = r.k WHERE l.v > 0", true},
+                    {"SELECT * FROM l JOIN (SELECT * FROM r WHERE w > 0) r ON l.k = r.k", false},
+                    {"SELECT * FROM l JOIN r ON l.k = r.k WHERE l.ts IN '2024-01-01'", true},
+                    {"SELECT * FROM l JOIN (SELECT * FROM r WHERE rts IN '2023-12-31') r ON l.k = r.k", false},
+            };
+            for (Object[] c : cases) {
+                assertExecution((String) c[0], (boolean) c[1]);
             }
             // A scan of Parquet partitions that prunes row groups by the filter's conditions reports no
             // size either, and the filter's cursor none in any case.
             execute("ALTER TABLE l CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-01T02'");
             execute("ALTER TABLE r CONVERT PARTITION TO PARQUET WHERE rts < '2023-12-31T02'");
-            for (String sql : new String[]{
-                    "SELECT * FROM l JOIN r ON l.k = r.k WHERE l.v > 0",
-                    "SELECT * FROM l JOIN (SELECT * FROM r WHERE w > 0) r ON l.k = r.k",
-            }) {
-                Assert.assertFalse(assertExecution(sql, false).contains(INPUT_SWAP));
+            for (int i = 0; i < 2; i++) {
+                assertExecution((String) cases[i][0], (boolean) cases[i][1]);
             }
             // Over unfiltered Parquet partitions, the join swaps as over native ones.
             TestUtils.assertContains(assertExecution("SELECT * FROM l JOIN r ON l.k = r.k", true), INPUT_SWAP);
@@ -340,7 +356,9 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                     {6, 30, 1_000, 1},
                     {30, 5, 3, 0},
                     {12, 12, 3, 0},
-                    {0, 12, 3, 0},
+                    // An empty left table holds no more rows than the right one, as the rule over the
+                    // tables' row counts finds.
+                    {0, 12, 3, 1},
                     {12, 0, 3, 0},
             };
             for (int[] shape : shapes) {
@@ -363,7 +381,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                     }
                 }
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
-                if (shape[3] == 1) {
+                if (shape[3] == 1 && shape[0] > 0) {
                     // The rows come in another order than when the left input streams, which the left
                     // input does when it offers no random access.
                     Assert.assertNotEquals(
@@ -428,21 +446,28 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables(9, 30, 2);
             // The serial plan moves l.k <= r.w, which reads l's join key alone of l, into Hash Join
-            // Light, which answers a parent's question about its order as l does: l followed the
-            // advice to scan backward, which fixes the order, so the join streams l backward. So does
-            // the parallel join, whose first stage runs the conjunct, and whose post-join filter, none,
-            // answers for it in no parent's stead.
-            final String moved = "SELECT * FROM (SELECT * FROM l ORDER BY ts DESC) l JOIN r ON r.k = l.k WHERE l.k <= r.w";
+            // Light, and so does the parallel join, whose first stage runs the conjunct, over a left
+            // input that scans l backward. No consumer reads the join's order, so both plans may swap.
+            final String moved = "SELECT * FROM (SELECT * FROM l ORDER BY ts DESC) l JOIN r ON r.k = l.k WHERE l.k::DOUBLE <= r.w";
             final String movedPlan = assertParallelHashJoin(moved, sqlExecutionContext);
-            TestUtils.assertContains(movedPlan, "rightRowFilter: r.w>=r.k");
+            TestUtils.assertContains(movedPlan, "rightRowFilter: r.w>=r.k::double");
+            TestUtils.assertContains(movedPlan, "Frame backward scan on: l");
             Assert.assertFalse(movedPlan, movedPlan.contains("postJoinFilter"));
-            Assert.assertFalse(movedPlan, movedPlan.contains(INPUT_SWAP));
+            TestUtils.assertContains(movedPlan, INPUT_SWAP);
+            // An ORDER BY of l's timestamp reads the join's order, so both plans stream l backward,
+            // never swap, and sort nothing; the serial join still runs the conjunct per row of r.
+            final String ordered = moved + " ORDER BY l.ts DESC";
+            final String orderedPlan = assertParallelHashJoin(ordered, sqlExecutionContext);
+            // A join that never swaps runs the conjunct over each pair.
+            TestUtils.assertContains(orderedPlan, "postJoinFilter: r.w>=r.k::double");
+            TestUtils.assertContains(orderedPlan, "Frame backward scan on: l");
+            Assert.assertFalse(orderedPlan, orderedPlan.contains(INPUT_SWAP));
+            Assert.assertFalse(orderedPlan, orderedPlan.contains("Sort"));
             // A conjunct that stays runs in a filter over the serial join and in the parallel join's
-            // post-join filter, each of which answers false without asking the join: the order stays
-            // open, and both plans swap.
+            // post-join filter.
             final String kept = moved + " AND l.v + r.w > 0";
             final String keptPlan = assertParallelHashJoin(kept, sqlExecutionContext);
-            TestUtils.assertContains(keptPlan, "rightRowFilter: r.w>=r.k");
+            TestUtils.assertContains(keptPlan, "rightRowFilter: r.w>=r.k::double");
             TestUtils.assertContains(keptPlan, "postJoinFilter: 0<l.v+r.w");
             TestUtils.assertContains(keptPlan, INPUT_SWAP);
         });
@@ -473,43 +498,41 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
     public void testOrderDeterminedByOrderBy() throws Exception {
         assertMemoryLeak(() -> {
             createTables(5, 30, 3);
-            // ORDER BY the left input's timestamp asks the join for its scan direction, which fixes
-            // its order, ascending or descending, so the join streams l and sorts nothing.
+            // ORDER BY the left input's timestamp alone reads the join's order, ascending or
+            // descending, so the plan fixes the input the join hashes: the join streams l and sorts
+            // nothing.
             for (String sql : new String[]{
                     "SELECT * FROM l JOIN r ON l.k = r.k ORDER BY l.ts",
                     "SELECT * FROM l JOIN r ON l.k = r.k ORDER BY l.ts DESC",
-                    "SELECT * FROM l JOIN r ON l.k = r.k ORDER BY l.ts, r.w",
             }) {
                 final String plan = assertExecution(sql, false);
                 Assert.assertFalse(plan, plan.contains(INPUT_SWAP));
+                Assert.assertFalse(plan, plan.contains("Sort"));
             }
-            // ORDER BY another column sorts the join's rows, whose order the join keeps open: the left
-            // input's forward scan follows no advice, so the join swaps.
+            // ORDER BY another column, or by more columns, sorts the join's rows, whose order the join
+            // keeps open, so the join swaps.
+            TestUtils.assertContains(assertExecution("SELECT * FROM l JOIN r ON l.k = r.k ORDER BY l.ts, r.w", true), INPUT_SWAP);
             TestUtils.assertContains(assertExecution("SELECT * FROM l JOIN r ON l.k = r.k ORDER BY r.w, l.v", true), INPUT_SWAP);
-            // A parent's questions, asked of the join itself.
+            // A parent's questions, asked of the join itself, have the answers the plan derived for a
+            // join that may swap, and leave the swap to the plan.
             try (RecordCursorFactory factory = select("SELECT * FROM l JOIN r ON l.k = r.k")) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
                 Assert.assertNotNull(join);
                 Assert.assertFalse(join.followedOrderByAdvice());
+                Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_OTHER, join.getScanDirection());
+                TestUtils.assertContains(plan(factory, sqlExecutionContext), INPUT_SWAP);
                 assertExecution(factory, join, "SELECT * FROM l JOIN r ON l.k = r.k", true);
-                Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_FORWARD, join.getScanDirection());
-                Assert.assertFalse(plan(factory, sqlExecutionContext).contains(INPUT_SWAP));
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertTrue(cursor.hasNext());
-                    Assert.assertFalse(join.getAtom().isSwapped());
-                }
-                Assert.assertEquals(ordinary("SELECT * FROM l JOIN r ON l.k = r.k ORDER BY l.ts", sqlExecutionContext), result(factory, sqlExecutionContext));
             }
         });
     }
 
     @Test
-    public void testOtherFramedInputsKeepOrdinaryPlan() throws Exception {
+    public void testOtherFramedInputs() throws Exception {
         assertMemoryLeak(() -> {
             createTables(5, 30, 3);
-            // Page frame inputs other than table scans answer size() from cursors of their own, which
-            // the parallel join does not reproduce: an INNER first join over one, whose ordinary plan
-            // could swap, keeps that plan.
+            // Page frame inputs other than table scans, read_parquet(), a live view and a scan under
+            // a gate, take the operator, which picks the input it hashes as the ordinary plan does,
+            // and returns its rows in its order.
             sqlExecutionContext.setParallelReadParquetEnabled(true);
             writeParquet("r", "r.parquet");
             writeParquet("l", "l.parquet");
@@ -527,9 +550,6 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                 drainWalQueue();
             }
             for (String sql : new String[]{
-                    // A live view's dictionary may hold a text under two keys, so no SYMBOL key
-                    // translates into it, whichever join hashes it.
-                    "SELECT * FROM l LEFT JOIN lv ON l.s = lv.sym",
                     // read_parquet()
                     "SELECT * FROM l JOIN read_parquet('r.parquet') p ON l.k = p.k",
                     "SELECT * FROM read_parquet('l.parquet') p JOIN r ON p.k = r.k",
@@ -539,24 +559,27 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                     // a filter whose value is a runtime constant, which gates its scan
                     "SELECT * FROM l JOIN (SELECT * FROM r WHERE (SELECT b FROM flag LIMIT 1)) r ON l.k = r.k",
                     "SELECT * FROM (SELECT * FROM l WHERE (SELECT b FROM flag LIMIT 1)) l JOIN r ON l.k = r.k",
-                    // a single-symbol lookup on an indexed column
-                    "SELECT * FROM l JOIN (SELECT * FROM ix WHERE s = 's1') i ON l.k = i.k",
             }) {
-                assertOrdinaryPlan(sql, sqlExecutionContext);
+                TestUtils.assertContains(assertParallelHashJoin(sql, sqlExecutionContext), INPUT_SWAP);
             }
+            // A live view's dictionary may hold a text under two keys, so no SYMBOL key translates
+            // into it, and a single-symbol lookup on an indexed column reads no page frames: both
+            // keep the ordinary plan.
+            assertOrdinaryPlan("SELECT * FROM l LEFT JOIN lv ON l.s = lv.sym", sqlExecutionContext);
+            assertOrdinaryPlan("SELECT * FROM l JOIN (SELECT * FROM ix WHERE s = 's1') i ON l.k = i.k", sqlExecutionContext);
             withOrdinaryPlan(sqlExecutionContext, () -> assertQuery("SELECT * FROM l JOIN (SELECT * FROM r WHERE (SELECT b FROM flag LIMIT 1)) r ON l.k = r.k").noLeakCheck().assertsPlanContaining("Filter filter: "));
             withOrdinaryPlan(sqlExecutionContext, () -> assertQuery("SELECT * FROM l JOIN (SELECT * FROM ix WHERE s = 's1') i ON l.k = i.k").noLeakCheck().assertsPlanContaining("DeferredSingleSymbolFilterPageFrame"));
-            // Over such an input, a join whose ordinary plan never swaps takes the operator: a LEFT
-            // join, or an INNER one whose other input scans an interval.
+            // Over such an input, a LEFT join, which never swaps, takes the operator too, and so does an
+            // INNER one whose other input scans an interval.
             for (String sql : new String[]{
                     "SELECT * FROM l LEFT JOIN read_parquet('r.parquet') p ON l.k = p.k",
-                    "SELECT * FROM l JOIN read_parquet('r.parquet') p ON l.k = p.k WHERE l.ts IN '2024-01-01'",
                     "SELECT * FROM lv LEFT JOIN r ON lv.k = r.k",
                     "SELECT * FROM l LEFT JOIN (SELECT * FROM r WHERE (SELECT b FROM flag LIMIT 1)) r ON l.k = r.k",
-                    "SELECT * FROM l JOIN (SELECT * FROM r WHERE (SELECT b FROM flag LIMIT 1)) r ON l.k = r.k WHERE l.ts IN '2024-01-01'",
             }) {
                 Assert.assertFalse(assertParallelHashJoin(sql, sqlExecutionContext).contains(INPUT_SWAP));
             }
+            assertParallelHashJoin("SELECT * FROM l JOIN read_parquet('r.parquet') p ON l.k = p.k WHERE l.ts IN '2024-01-01'", sqlExecutionContext);
+            assertParallelHashJoin("SELECT * FROM l JOIN (SELECT * FROM r WHERE (SELECT b FROM flag LIMIT 1)) r ON l.k = r.k WHERE l.ts IN '2024-01-01'", sqlExecutionContext);
         });
     }
 
@@ -750,7 +773,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             // The moved conjuncts compile in both forms, each with a worker's copy: each construction of
             // test_throwing_filter() in turn fails the compile and releases what the compile
             // constructed before it.
-            final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE (test_throwing_filter() OR a.p < o.x) AND " + RIGHT_ROW_CONDITION;
+            final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE (test_throwing_filter() OR a.p < o.x::DOUBLE) AND " + RIGHT_ROW_CONDITION;
             final String expected = ordinary(sql, sqlExecutionContext);
             int failures = 0;
             for (int call = 1; ; call++) {
@@ -774,7 +797,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             // allocations in turn, those of the inputs that the join takes once it compiled its right
             // row filter included; every failure releases what the compile took, as assertMemoryLeak
             // checks, and the first limit that admits the compile plans the join.
-            final String plain = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE a.p >= o.x";
+            final String plain = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE a.p >= o.x::DOUBLE";
             final String expectedPlain = ordinary(plain, sqlExecutionContext);
             int oomFailures = 0;
             for (long extra = 0; ; extra += 64) {
@@ -790,7 +813,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                     Unsafe.setRssMemLimit(0);
                 }
                 try {
-                    TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: a.p>=a.x");
+                    TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: a.p>=a.x::double");
                     Assert.assertEquals(expectedPlain, result(factory, sqlExecutionContext));
                 } finally {
                     factory.close();
@@ -800,7 +823,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             Assert.assertTrue(oomFailures > 0);
             // A conjunct that fails to compile fails the query once the conjunct before it moved, at
             // its own position, as the ordinary plan does.
-            final String invalid = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE a.p >= o.x AND abs(a.p, o.x) > 0";
+            final String invalid = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE a.p >= o.x::DOUBLE AND abs(a.p, o.x) > 0";
             final int position = invalid.indexOf("abs(");
             sqlExecutionContext.setParallelHashJoinEnabled(false);
             assertExceptionNoLeakCheck(invalid, position, "there is no matching function `abs` with the argument types: (INT, INT)");
@@ -855,15 +878,14 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             createRightRowFilterTables();
             // test_throwing_filter(), which never throws here, holds 64 native bytes per instance, and the
             // moved conjuncts hold one in each form and in each worker's copy of each form.
-            final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE (test_throwing_filter() OR a.p < o.x) AND a.p >= o.x";
+            final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE (test_throwing_filter() OR a.p < o.x::DOUBLE) AND a.p >= o.x::DOUBLE";
             final String expected = ordinary(sql, sqlExecutionContext);
             final int instances = 2 + 2 * sqlExecutionContext.getSharedQueryWorkerCount();
             // A native memory limit just above what the process holds fails the compile at each of its
-            // allocations in turn, those after the moved conjuncts compiled in full included, while the
-            // planner, the spec, its stage or the factory owns them. Every failure releases each
-            // instance that the compile constructed, and the first limit that admits the compile plans
-            // the join.
-            int failuresAfterRightRowFilter = 0;
+            // allocations in turn, those of the moved conjuncts' instances included. Every failure
+            // releases each instance that the compile constructed, and the first limit that admits the
+            // compile plans the join.
+            int failuresWithInstances = 0;
             try {
                 for (long extra = 0; ; extra += 64) {
                     TestThrowingFilterFunctionFactory.reset(-1);
@@ -873,17 +895,13 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                         factory = select(sql);
                     } catch (CairoException e) {
                         Assert.assertTrue(e.getMessage(), e.isOutOfMemory());
-                        Assert.assertEquals(TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get(), TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
-                        if (TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get() == instances) {
-                            failuresAfterRightRowFilter++;
+                        // The allocation of an instance may fail in its constructor, which leaves nothing
+                        // to release: the instances constructed before it are released.
+                        final int failedConstructions = isThrownByFilterConstructor(e) ? 1 : 0;
+                        Assert.assertEquals(TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get() - failedConstructions, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                        if (TestThrowingFilterFunctionFactory.CLOSE_COUNT.get() > 0) {
+                            failuresWithInstances++;
                         }
-                        continue;
-                    } catch (SqlException e) {
-                        // The allocation of an instance failed, which FunctionParser reports as an error
-                        // of its factory: the instances constructed before it are released.
-                        TestUtils.assertContains(e.getFlyweightMessage(), "exception in function factory: ");
-                        TestUtils.assertContains(e.getFlyweightMessage(), "global RSS memory limit exceeded");
-                        Assert.assertEquals(TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get() - 1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
                         continue;
                     } finally {
                         Unsafe.setRssMemLimit(0);
@@ -898,12 +916,12 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                     Assert.assertEquals(instances, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
                     break;
                 }
-                Assert.assertTrue(failuresAfterRightRowFilter > 0);
+                Assert.assertTrue(failuresWithInstances > 0);
                 // A moved conjunct that the workers cannot run, a cast to SYMBOL, keeps the ordinary
-                // plan: the join compiled both forms of the moved conjuncts, and no worker copy, and frees
-                // them before it plans the ordinary join. Every pair passes both conjuncts.
+                // plan, which the generator decides before it compiles any form of the moved
+                // conjuncts. Every pair passes both conjuncts.
                 final String symbol = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x"
-                        + " WHERE (test_throwing_filter() OR a.p < o.x) AND a.p::SYMBOL = (a.p + o.x - o.x)::SYMBOL";
+                        + " WHERE (test_throwing_filter() OR a.p < o.x::DOUBLE) AND a.p::SYMBOL = (a.p + o.x - o.x)::SYMBOL";
                 assertOrdinaryPlan(symbol, sqlExecutionContext);
                 withOrdinaryPlan(sqlExecutionContext, () -> assertQuery(symbol).noLeakCheck().assertsPlanContaining("Hash Join Light"));
                 assertSortedRows(symbol, "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n4\t12\n");
@@ -919,8 +937,8 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                 }
                 TestThrowingFilterFunctionFactory.reset(-1);
                 try (RecordCursorFactory ignore = select(symbol)) {
-                    Assert.assertEquals(ordinaryInstances + 2, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
-                    Assert.assertEquals(ordinaryClosed + 2, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                    Assert.assertEquals(ordinaryInstances, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
+                    Assert.assertEquals(ordinaryClosed, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
                 }
                 Assert.assertEquals(TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get(), TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
             } finally {
@@ -940,8 +958,8 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             execute("INSERT INTO lw SELECT k, v, s, ts FROM l");
             execute("INSERT INTO rw SELECT w, k, rts FROM r");
             drainWalQueue();
-            final String view = "SELECT lw.ts, sum(rw.w) sw, count() c FROM lw JOIN rw ON lw.k = rw.k WHERE rw.w > lw.k SAMPLE BY 1h";
-            TestUtils.assertContains(assertParallelHashJoin(view, sqlExecutionContext), "rightRowFilter: rw.k<rw.w");
+            final String view = "SELECT lw.ts, sum(rw.w) sw, count() c FROM lw JOIN rw ON lw.k = rw.k WHERE rw.w > lw.k::DOUBLE SAMPLE BY 1h";
+            TestUtils.assertContains(assertParallelHashJoin(view, sqlExecutionContext), "rightRowFilter: rw.k::double<rw.w");
             execute("CREATE MATERIALIZED VIEW mv WITH BASE lw AS (" + view + ") PARTITION BY DAY");
             drainWalAndMatViewQueues();
             // lw holds keys 1, 0, 1, 0, 1, 0 in hour 00 and NULL, 0, 1 in hour 01; rw holds w 1, 9, 13,
@@ -994,9 +1012,14 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             final String intersect = "SELECT * FROM (" + q1 + " INTERSECT " + q4 + ") ORDER BY 1, 2";
             assertParallelHashJoin(intersect, sqlExecutionContext);
             assertSortedRows(intersect, "id\tid1\n1\t11\n2\t11\n3\t11\n");
+            // A lateral join's condition reads o's key, which the lateral join keys a's key on, so it
+            // reads a's columns alone and filters a's scan, which the join hashes: the condition runs
+            // once per row of a.
+            final String lateral = "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND " + RIGHT_ROW_CONDITION + ") l";
+            TestUtils.assertContains(assertParallelHashJoin(lateral, sqlExecutionContext), "buildFilter: x::timestamp<test_timestamp_counter");
+            assertEvaluations(lateral, false, 6);
             // Contexts whose join swaps, and runs the condition once per row of a with a match.
             for (String sql : new String[]{
-                    "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND " + RIGHT_ROW_CONDITION + ") l",
                     "SELECT o.id, a.id, row_number() OVER () rn FROM " + join,
                     "SELECT o.id, a.id, row_number() OVER (PARTITION BY o.x ORDER BY a.id) rn FROM " + join,
                     // Stacks, whose first stage walks its matches for the later stage's keys, and
@@ -1040,14 +1063,15 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             final String constant = q1 + " AND now() > '2000-01-01'";
             TestUtils.assertContains(assertParallelHashJoin(constant, sqlExecutionContext), "rightRowFilter: a.x::timestamp<test_timestamp_counter");
             assertEvaluations(constant, true, 3);
-            // A keyed GROUP BY fixes the join's order: both plans run the condition per pair.
+            // A keyed GROUP BY reads no order of the join, so both plans swap and run the condition
+            // once per row of a with a match.
             final String groupBy = "SELECT a.x, count(*) FROM " + join + " GROUP BY a.x ORDER BY 1";
             assertParallelHashJoin(groupBy, sqlExecutionContext);
             assertQuery(groupBy).noLeakCheck().expectSize().returns("x\tcount\n1\t6\n");
-            assertEvaluations(groupBy, false, 7);
+            assertEvaluations(groupBy, true, 3);
             sqlExecutionContext.setParallelHashJoinEnabled(false);
             try {
-                Assert.assertEquals(7, evaluationsOf(groupBy));
+                Assert.assertEquals(3, evaluationsOf(groupBy));
             } finally {
                 sqlExecutionContext.setParallelHashJoinEnabled(true);
             }
@@ -1099,7 +1123,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             // conjunct, the copy on a's key and the conjunct as written, and each holds one
             // test_latched_counter(): an execution that initializes, rewinds and closes the form that
             // its orientation runs, and that form alone, counts as many as there are copies of one.
-            final String sql = "SELECT o.v, a.v FROM o JOIN a ON o.k = a.k WHERE (test_latched_counter() AND a.s ~ 'x') OR a.v < o.k";
+            final String sql = "SELECT o.v, a.v FROM o JOIN a ON o.k = a.k WHERE (test_latched_counter() AND a.s ~ 'x') OR a.v < o.k::DOUBLE";
             final int copies = 1 + sqlExecutionContext.getSharedQueryWorkerCount();
             try (RecordCursorFactory factory = select(sql)) {
                 TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: ");
@@ -1164,9 +1188,9 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                 try {
                     // The moved conjunct reads a column of pa and its key, which a swapped probe task
                     // decodes first in a Parquet frame of pa, with the key's.
-                    final String sql = "SELECT o.id, pa.w FROM o JOIN pa ON o.k = pa.k WHERE pa.v >= o.k";
-                    final String countSql = "SELECT count(*) FROM o JOIN pa ON o.k = pa.k WHERE pa.v >= o.k";
-                    TestUtils.assertContains(assertParallelHashJoin(sql, sqlExecutionContext), "rightRowFilter: pa.v>=pa.k");
+                    final String sql = "SELECT o.id, pa.w FROM o JOIN pa ON o.k = pa.k WHERE pa.v >= o.k::DOUBLE";
+                    final String countSql = "SELECT count(*) FROM o JOIN pa ON o.k = pa.k WHERE pa.v >= o.k::DOUBLE";
+                    TestUtils.assertContains(assertParallelHashJoin(sql, sqlExecutionContext), "rightRowFilter: pa.v>=pa.k::double");
                     assertSwapped(sql);
                     assertParallelHashJoin(countSql, sqlExecutionContext);
                     final long rowCount = ordinaryRowCount(sql, sqlExecutionContext);
@@ -1194,10 +1218,10 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                     Assert.assertEquals(isCopy, findStepperClass(sql).isHidden());
                     // A larger left input streams; the condition as written reads the left input's
                     // VARCHAR key, which its native frames hold, and a fixed-size column of pa's payload.
-                    final String varcharKey = "SELECT big.id, pa.w FROM big JOIN pa ON big.vk = pa.vk WHERE pa.w > length(big.vk) * 4";
+                    final String varcharKey = "SELECT big.id, pa.w FROM big JOIN pa ON big.vk = pa.vk WHERE pa.w > length(big.vk)::DOUBLE * 4";
                     final String varcharPlan = assertParallelHashJoin(varcharKey, sqlExecutionContext);
                     TestUtils.assertContains(varcharPlan, "Async Hash Join");
-                    TestUtils.assertContains(varcharPlan, "rightRowFilter: length(pa.vk)*4<pa.w");
+                    TestUtils.assertContains(varcharPlan, "rightRowFilter: length(pa.vk)::double*4<pa.w");
                     try (RecordCursorFactory factory = select(varcharKey)) {
                         final AsyncHashJoinRecordCursorFactory join = find(factory);
                         Assert.assertNotNull(varcharKey, join);
@@ -1215,9 +1239,9 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             execute("ALTER TABLE pa ADD COLUMN nv LONG");
             execute("INSERT INTO pa SELECT 100 + x, (x % 7)::INT, x % 4, ('v' || (x % 7))::VARCHAR, timestamp_sequence('2024-01-01T03', 360_000_000), x % 5 FROM long_sequence(20)");
             for (String sql : new String[]{
-                    "SELECT o.id, pa.w, pa.nv FROM o JOIN pa ON o.k = pa.k WHERE pa.nv >= o.k",
-                    "SELECT count(*) FROM o JOIN pa ON o.k = pa.k WHERE pa.nv >= o.k",
-                    "SELECT o.id, pa.w, pa.nv FROM o JOIN pa ON o.k = pa.k WHERE coalesce(pa.nv, -1) < o.k",
+                    "SELECT o.id, pa.w, pa.nv FROM o JOIN pa ON o.k = pa.k WHERE pa.nv >= o.k::DOUBLE",
+                    "SELECT count(*) FROM o JOIN pa ON o.k = pa.k WHERE pa.nv >= o.k::DOUBLE",
+                    "SELECT o.id, pa.w, pa.nv FROM o JOIN pa ON o.k = pa.k WHERE coalesce(pa.nv, -1) < o.k::DOUBLE",
             }) {
                 TestUtils.assertContains(assertParallelHashJoin(sql, sqlExecutionContext), "rightRowFilter: ");
                 assertSwapped(sql);
@@ -1259,9 +1283,9 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             assertEvaluations(second, true, 7);
             // Two leading conjuncts move, and run in their order: a.p >= o.x holds for a10 and a11,
             // which pass the first one, and the first fails a12 before the second runs.
-            final String both = q1 + " AND a.p >= o.x";
+            final String both = q1 + " AND a.p >= o.x::DOUBLE";
             final String bothPlan = assertParallelHashJoin(both, sqlExecutionContext);
-            TestUtils.assertContains(bothPlan, "rightRowFilter: (a.x::timestamp<test_timestamp_counter and a.p>=a.x)");
+            TestUtils.assertContains(bothPlan, "rightRowFilter: (a.x::timestamp<test_timestamp_counter and a.p>=a.x::double)");
             Assert.assertFalse(bothPlan, bothPlan.contains("postJoinFilter"));
             assertSortedRows(both, "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n");
             assertEvaluations(both, true, 3);
@@ -1338,19 +1362,21 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables(9, 30, 2);
             execute("CREATE TABLE q AS (SELECT ('s' || (x % 3))::SYMBOL s, x qv, timestamp_sequence('2024-01-01', 450_000_000) qts FROM long_sequence(20)) TIMESTAMP(qts) PARTITION BY DAY");
-            // SAMPLE BY and an ASOF join read the join in l's timestamp order, which they fix by asking
-            // the join for its scan direction: neither plan swaps, and the parallel join runs the moved
-            // conjunct as written, per pair. LATEST ON over the join asks it nothing, and both plans
-            // swap: the first stage runs the conjunct once per row of r.
-            for (String sql : new String[]{
-                    "SELECT l.ts, sum(r.w) sw FROM l JOIN r ON l.k = r.k WHERE r.w > l.k SAMPLE BY 1h",
-                    "SELECT l.ts, l.v, r.w, q.qv FROM l JOIN r ON l.k = r.k ASOF JOIN q ON (s) WHERE r.w > l.k",
-                    "SELECT j.ts, j.v, j.w, q.qv FROM (SELECT l.ts, l.s, l.v, r.w FROM l JOIN r ON l.k = r.k WHERE r.w > l.k) j ASOF JOIN q ON (s)",
-                    "SELECT * FROM (SELECT l.ts, l.s, r.w FROM l JOIN r ON l.k = r.k WHERE r.w > l.k) LATEST ON ts PARTITION BY s",
-            }) {
-                final boolean isSwapped = sql.contains("LATEST ON");
+            // An ASOF join reads the join in l's timestamp order, so the plan fixes the input the join
+            // hashes: neither plan swaps, and the parallel join runs the moved conjunct as written, per
+            // pair. SAMPLE BY, which sorts its groups, and LATEST ON over the join read no order of it,
+            // and both plans swap: the first stage runs the conjunct once per row of r.
+            final Object[][] cases = {
+                    {"SELECT l.ts, sum(r.w) sw FROM l JOIN r ON l.k = r.k WHERE r.w > l.k::DOUBLE SAMPLE BY 1h", true},
+                    {"SELECT l.ts, l.v, r.w, q.qv FROM l JOIN r ON l.k = r.k ASOF JOIN q ON (s) WHERE r.w > l.k::DOUBLE", false},
+                    {"SELECT j.ts, j.v, j.w, q.qv FROM (SELECT l.ts, l.s, l.v, r.w FROM l JOIN r ON l.k = r.k WHERE r.w > l.k::DOUBLE) j ASOF JOIN q ON (s)", false},
+                    {"SELECT * FROM (SELECT l.ts, l.s, r.w FROM l JOIN r ON l.k = r.k WHERE r.w > l.k::DOUBLE) LATEST ON ts PARTITION BY s", true},
+            };
+            for (Object[] c : cases) {
+                final String sql = (String) c[0];
+                final boolean isSwapped = (boolean) c[1];
                 final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
-                TestUtils.assertContains(plan, "rightRowFilter: r.k<r.w");
+                TestUtils.assertContains(plan, (isSwapped ? "rightRowFilter: " : "postJoinFilter: ") + "r.k::double<r.w");
                 Assert.assertEquals(plan, isSwapped, plan.contains(INPUT_SWAP));
                 try (RecordCursorFactory factory = select(sql)) {
                     final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, sqlExecutionContext);
@@ -1438,20 +1464,18 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                     TestUtils.assertContains(plan, INPUT_SWAP);
                     Assert.assertEquals(!sql.contains("rvc"), plan.contains("symbolKeyJoin: true"));
                 }
-                // Two keys on one column become one key and a filter on the other side's columns.
-                final String filtered = assertExecution("SELECT l.s, l.s2, r.s, r.w FROM l JOIN r ON l.s = r.s AND l.s2 = r.s", false);
+                // Two keys on one column become one key and a filter on the other side's columns, l's,
+                // whose table still bounds its rows.
+                final String filtered = assertExecution("SELECT l.s, l.s2, r.s, r.w FROM l JOIN r ON l.s = r.s AND l.s2 = r.s", shape[2] == 1);
                 TestUtils.assertContains(filtered, "filter: s=s2");
-                Assert.assertFalse(filtered, filtered.contains(INPUT_SWAP));
-                // The optimiser matches the names as written, so two keys on one column of r that
-                // name it in another case stay two keys. Swapped, r's column would probe both and
-                // translate into two dictionaries of l, which the operator does not stage, so a
-                // join that may swap keeps the ordinary plan, while one over a filtered l, which
-                // never swaps, translates l's two columns into r's dictionary.
-                assertOrdinaryPlan("SELECT l.s, l.s2, r.s, r.w FROM l JOIN r ON l.s = r.s AND l.s2 = r.S", sqlExecutionContext);
-                assertOrdinaryPlan("SELECT l.s, l.s2, r.s, r.w FROM l JOIN r ON l.s = r.\"S\" AND l.s2 = r.s", sqlExecutionContext);
-                final String unswapped = assertParallelHashJoin("SELECT l.s, l.s2, r.s, r.w FROM l JOIN r ON l.s = r.s AND l.s2 = r.S WHERE l.v > 1", sqlExecutionContext);
-                TestUtils.assertContains(unswapped, "condition: r.S=l.s2 and r.s=l.s");
-                Assert.assertFalse(unswapped, unswapped.contains(INPUT_SWAP));
+                // The optimiser matches column names in any case, so two keys on one column of r that
+                // name it in another case become one key and a filter on l's columns too.
+                for (String sql : new String[]{
+                        "SELECT l.s, l.s2, r.s, r.w FROM l JOIN r ON l.s = r.s AND l.s2 = r.S",
+                        "SELECT l.s, l.s2, r.s, r.w FROM l JOIN r ON l.s = r.\"S\" AND l.s2 = r.s",
+                }) {
+                    TestUtils.assertContains(assertExecution(sql, shape[2] == 1), "filter: s=s2");
+                }
                 try (RecordCursorFactory factory = select("SELECT * FROM l JOIN r ON l.s = r.s")) {
                     final AsyncHashJoinRecordCursorFactory join = find(factory);
                     Assert.assertNotNull(join);
@@ -1618,14 +1642,46 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
         Assert.assertEquals(sql, evaluations, TestTimestampCounterFactory.COUNTER.get());
     }
 
-    // Compares an execution of the factory with the ordinary plan and checks its orientation.
+    // Compares an execution of the factory with the ordinary plan and checks its orientation, which is
+    // the one the serial light hash join of the ordinary plan takes.
     private static void assertExecution(RecordCursorFactory factory, AsyncHashJoinRecordCursorFactory join, String sql, boolean isSwapped) throws SqlException {
         Assert.assertEquals(sql, ordinary(sql, sqlExecutionContext), result(factory, sqlExecutionContext));
+        Assert.assertEquals(sql + ", the serial join", isSwapped, isMasterHashedSerially(sql));
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             Assert.assertEquals(sql, isSwapped, join.getAtom().isSwapped());
             //noinspection StatementWithEmptyBody
             while (cursor.hasNext()) {
             }
+        }
+    }
+
+    // Whether the exception comes from the constructor of a test_throwing_filter() instance.
+    private static boolean isThrownByFilterConstructor(Throwable e) {
+        for (StackTraceElement frame : e.getStackTrace()) {
+            if (frame.getClassName().startsWith(TestThrowingFilterFunctionFactory.class.getName()) && frame.getMethodName().equals("<init>")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether an execution of the ordinary plan of the query, whose one serial light hash join stands
+    // for the parallel one, hashes the join's master, the left input.
+    private static boolean isMasterHashedSerially(String sql) throws SqlException {
+        final boolean isEnabledBefore = sqlExecutionContext.isParallelHashJoinEnabled();
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
+        try (RecordCursorFactory factory = select(sql)) {
+            // A LEFT join hashes its slave, through another factory.
+            final ObjList<HashJoinLightRecordCursorFactory> joins = findAll(factory, sqlExecutionContext, HashJoinLightRecordCursorFactory.class);
+            Assert.assertTrue(sql, joins.size() < 2);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                //noinspection StatementWithEmptyBody
+                while (cursor.hasNext()) {
+                }
+            }
+            return joins.size() > 0 && joins.getQuick(0).isMasterHashed();
+        } finally {
+            sqlExecutionContext.setParallelHashJoinEnabled(isEnabledBefore);
         }
     }
 
@@ -1793,6 +1849,10 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                 leftScanDirection
         );
         Assert.assertEquals(isSwapCandidate, spec.isSwapCandidate());
+        if (isSwapCandidate) {
+            // The join hashes the input whose scan reports fewer rows, as the serial join does.
+            spec.setBuildSide(BuildSide.SMALLER, null);
+        }
         return new AsyncHashJoinRecordCursorFactory(
                 engine,
                 configuration,
@@ -1854,7 +1914,10 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             execute("INSERT INTO o VALUES (1, " + o1 + "), (2, " + o2 + ")");
             execute("INSERT INTO a VALUES (0, " + a1 + ", " + a1 + "), (5, " + a1 + ", " + a2 + "), (1, " + a2 + ", " + a1 + "), (7, " + a2 + ", " + a2 + ")");
         }
-        final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.k = a.k WHERE a.k2 != o.k";
+        // The cast to DOUBLE may fail on a value, as the optimiser judges a cast, so the condition
+        // stays on the join rather than move into a's scan; it holds for every row, whose ids are
+        // positive.
+        final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.k = a.k WHERE CASE WHEN a.id::DOUBLE >= 0 THEN a.k2 != o.k ELSE false END";
         final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
         Assert.assertEquals(label + '\n' + plan, isMoved, plan.contains("rightRowFilter: "));
         Assert.assertEquals(label + '\n' + plan, !isMoved, plan.contains("postJoinFilter: "));

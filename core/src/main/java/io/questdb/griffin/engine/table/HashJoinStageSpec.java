@@ -134,8 +134,8 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
     private final HashJoinStageStepper swapTemplateStepper;
     // The shared template's instance that the query's orientation runs while the operator warms up.
     private final HashJoinStageStepper templateStepper = new HashJoinStageStepperTemplate();
-    // True while the stage, the first join of a swap candidate, may still swap its inputs; see
-    // AsyncHashJoinSpec.isInputSwapPossible(), which keeps it.
+    // True when the stage, the first join of a swap candidate, may swap its inputs; see
+    // AsyncHashJoinSpec.isInputSwapPossible().
     private boolean isInputSwapPossible;
     // True when the ON residual reads the master row alone and holds one value per master row; see
     // isMasterOnlyOnFilter().
@@ -654,7 +654,7 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
     }
 
     /**
-     * Records whether the stage, the first join of a swap candidate, may still swap its inputs, as
+     * Records whether the stage, the first join of a swap candidate, may swap its inputs, as
      * EXPLAIN reports; see {@link AsyncHashJoinSpec#isInputSwapPossible()}.
      */
     void setInputSwapPossible(boolean isInputSwapPossible) {

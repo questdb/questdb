@@ -154,13 +154,15 @@ public class AsyncHashJoinSwapWorkersTest extends AbstractCairoTest {
     private static void assertRightRowFilter(WorkerPoolMode mode) throws Exception {
         assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, null, configuration, LOG, (db, context) -> {
             context.setParallelHashJoinEnabled(true);
+            // The count(*) runs over the operator, which the fused hash join GROUP BY would replace.
+            context.setParallelHashJoinGroupByEnabled(false);
             long matched = 0;
             for (long x = 1; x <= 100_000; x++) {
                 if (x % 150 < 100) {
                     matched++;
                 }
             }
-            final String where = "(test_latched_counter() OR a.v < o.k)";
+            final String where = "(test_latched_counter() OR a.v < o.k::DOUBLE)";
             for (String rest : new String[]{"", " AND a.v + o.v > 0"}) {
                 db.execute("CREATE TABLE o AS (SELECT ((x - 1) % 100)::INT k, x v FROM long_sequence(1_000))", context);
                 db.execute("CREATE TABLE a AS (SELECT (x % 150)::INT k, x v FROM long_sequence(100_000))", context);
@@ -253,6 +255,8 @@ public class AsyncHashJoinSwapWorkersTest extends AbstractCairoTest {
     private static void assertRightRowFilterWorkerCopies(WorkerPoolMode mode) throws Exception {
         assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, bindVariableService, configuration, LOG, (db, context) -> {
             context.setParallelHashJoinEnabled(true);
+            // The count(*) runs over the operator, which the fused hash join GROUP BY would replace.
+            context.setParallelHashJoinGroupByEnabled(false);
             // Frames of 1,000 rows, which the workers join at the same time.
             context.changePageFrameSizes(1_000, 1_000);
             long matched = 0;
@@ -266,7 +270,7 @@ public class AsyncHashJoinSwapWorkersTest extends AbstractCairoTest {
             TestLatchedCounterFunctionFactory.reset(null);
             bindVariableService.clear();
             bindVariableService.setStr(0, "s[03]");
-            final String where = "((test_latched_counter() AND a.s ~ $1) OR a.v < o.k) AND a.v % 7 >= o.k % 3";
+            final String where = "((test_latched_counter() AND a.s ~ $1) OR a.v < o.k::DOUBLE) AND a.v % 7 >= (o.k % 3)::DOUBLE";
             final String sql = "SELECT o.v, a.v FROM o JOIN a ON o.k = a.k WHERE " + where;
             final String countSql = "SELECT count(*) FROM o JOIN a ON o.k = a.k WHERE " + where;
             try (

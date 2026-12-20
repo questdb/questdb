@@ -594,7 +594,8 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                         if (!isFailureArmed.get()) {
                             return true;
                         }
-                        final long v = rec.getLong(0);
+                        // The joined record leads with t's columns that the query reads, k and v.
+                        final long v = rec.getLong(1);
                         if (v > 16) {
                             frame1Failed.countDown();
                             throw CairoException.nonCritical().put("injected non-critical error at v=").put(v);

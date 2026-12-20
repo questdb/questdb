@@ -162,7 +162,9 @@ public class AsyncHashJoinToTopTest extends AbstractCairoTest {
                     {
                             "post filter",
                             "postJoinFilter: ",
-                            "SELECT * FROM (SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE d.w > -1 AND (test_latched_counter() OR d.w < 0)) LIMIT 1_000_000",
+                            // A WHERE that keeps the rows of t without a match keeps the LEFT join, and
+                            // runs over the joined rows; every row of t meets d.
+                            "SELECT * FROM (SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE d.w IS NULL OR test_latched_counter() OR d.w < 0) LIMIT 1_000_000",
                     },
             };
 
@@ -259,7 +261,7 @@ public class AsyncHashJoinToTopTest extends AbstractCairoTest {
                 final String[] queries = {
                         "SELECT * FROM (SELECT t.v, d.w FROM " + t + " t LEFT JOIN " + d + " d ON t.k = d.k WHERE (test_latched_counter() OR t.v < 0)) LIMIT 1_000_000",
                         "SELECT * FROM (SELECT t.v, d.w FROM " + t + " t LEFT JOIN " + d + " d ON t.k = d.k AND (test_latched_counter() OR d.w < 0)) LIMIT 1_000_000",
-                        "SELECT * FROM (SELECT t.v, d.w FROM " + t + " t LEFT JOIN " + d + " d ON t.k = d.k WHERE d.w > -1 AND (test_latched_counter() OR d.w < 0)) LIMIT 1_000_000",
+                        "SELECT * FROM (SELECT t.v, d.w FROM " + t + " t LEFT JOIN " + d + " d ON t.k = d.k WHERE d.w IS NULL OR test_latched_counter() OR d.w < 0) LIMIT 1_000_000",
                 };
 
                 for (String sql : queries) {
@@ -387,7 +389,8 @@ public class AsyncHashJoinToTopTest extends AbstractCairoTest {
                         if (!isFailureArmed.get()) {
                             return true;
                         }
-                        final long v = rec.getLong(0);
+                        // The joined record leads with t's columns that the query reads, k and v.
+                        final long v = rec.getLong(1);
                         if (v > 16) {
                             final CountDownLatch latch = frame1FailedRef.get();
                             if (latch != null) {
