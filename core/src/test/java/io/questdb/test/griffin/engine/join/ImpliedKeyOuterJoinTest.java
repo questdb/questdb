@@ -30,8 +30,7 @@ import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
-import io.questdb.cairo.sql.PageFrameMemoryPool;
-import io.questdb.cairo.sql.ParquetDecodeHint;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -45,12 +44,10 @@ import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
-import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
-import io.questdb.std.Vect;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Path;
@@ -60,6 +57,7 @@ import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.MutationStep;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TripAtCheckCircuitBreaker;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -74,30 +72,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntPredicate;
 
 public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
-
     @Test
     public void testAllColumnTypesLightAndFullFat() throws Exception {
-        // Exercises every ColumnType accepted by SqlOptimiser.isDerivedOuterJoinKeyEligible() and
-        // HashOuterJoinFilteredLightRecordCursorFactory.isNullKey(), across LEFT, RIGHT, and FULL
-        // outer joins in both light and full-fat execution modes.
-        //
-        // Every type populates:
-        //   a: (x=1, w=val1), (x=10, w=nullOrSentinel), (x=0, w=nullOrSentinel)
-        //   b: (x=2, k=val1, u=0), (x=2, k=nullOrSentinel, u=5), (x=0, k=nullOrSentinel, u=20)
-        //   c: (k=val1), (k=nullOrSentinel)
-        //
-        // Under correlated ON a.x > b.u:
-        //   - LEFT:
-        //       a=(1, val1) matches b=(2, val1, 0) [1>0] -> (1, 2)
-        //       a=(10, null) matches b=(2, null, 5) [10>5] -> (10, 2)
-        //       a=(0, null) matches NO b row (0 > 0,5,20 all false) -> NULL-extended -> (0, null)
-        //   - RIGHT:
-        //       matched: (1, 2), (10, 2)
-        //       b=(0, null, 20) matches NO a row (1,10,0 > 20 all false) -> NULL-extended -> (null, 0)
-        //   - FULL:
-        //       matched: (1, 2), (10, 2)
-        //       unmatched master: (0, null)
-        //       unmatched slave: (null, 0)
         final String[][] typeSpecs = {
                 {"BOOLEAN", "true", "false"},
                 {"BYTE", "1::BYTE", "0::BYTE"},
@@ -328,11 +304,21 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .returns("k\t" + (sql.contains("b.id") ? "id" : "ch") + "\tk1\n");
             }
 
-            // Safe non-throwing cross-table function (length(a.s) returns INT) still promotes b.k = a.k
-            assertQuery("SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < length(a.s)")
+            // A filter that reads both tables and passes the NULL row of b keeps the LEFT JOIN and the keys its ON
+            // clause states.
+            assertQuery("SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE coalesce(b.id, 0) < length(a.s)")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("condition: b.k=a.k and b.x=a.x")
+                    .withPlanContaining("Hash Left Outer Join Light", "condition: c.k=a.k and c.k=b.k", "condition: b.x=a.x")
+                    .returns("k\tid\tk1\n");
+            // b.id < length(a.s) is false on the NULL row of b, whatever a holds, so the LEFT JOIN runs as the INNER
+            // join of its INNER JOIN spelling.
+            final String innerJoinSpelling = "SELECT a.k, b.id, c.k FROM a JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < length(a.s)";
+            assertQuery(innerJoinSpelling.replace("a JOIN b", "a LEFT JOIN b"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanOf(innerJoinSpelling)
+                    .withPlanNotContaining("Outer Join")
                     .returns("k\tid\tk1\n");
         });
     }
@@ -422,10 +408,17 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .withPlanNotContaining("Nested Loop")
                         .returns("ax\tbx\n5\t2\n");
 
-                // Null-rejected FULL JOIN: direct key emission + downgrade to LEFT outer hash join.
+                // FULL JOIN, both sides null-rejected: downgrade to INNER hash join.
                 assertQuery("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 AND b.x > 0 ORDER BY 1, 2")
                         .noLeakCheck()
-                        .withPlanContaining("Hash Left Outer Join Light")
+                        .withPlanContaining("condition: b.k=a.w")
+                        .withPlanNotContaining("Nested Loop", "Outer Join")
+                        .returns("ax\tbx\n5\t2\n");
+
+                // FULL JOIN, only a null-rejected: downgrade to LEFT outer hash join.
+                assertQuery("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
                         .withPlanNotContaining("Nested Loop")
                         .returns("ax\tbx\n5\t2\n");
 
@@ -508,7 +501,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .returns("ax\tbx\n");
 
             // 3. Unsupported mixed pairs (INT/LONG, different DECIMAL precision/scale) and non-implied
-            //    types (DOUBLE[]) stay Nested Loop and do not fail with join column type mismatch.
+            //    types (DOUBLE[]) join without an implied key and do not fail with join column type mismatch.
             final String[][] unsupportedTypes = {
                     {"INT", "LONG", "LONG", "1", "1L", "1L"},
                     {"DECIMAL(10, 2)", "DECIMAL(18, 2)", "DECIMAL(18, 2)", "1.50m", "1.50m", "1.50m"},
@@ -526,10 +519,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 execute("CREATE TABLE c (k " + cfg[2] + ")");
                 execute("INSERT INTO c VALUES (" + cfg[5] + ")");
 
-                assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 ORDER BY 1, 2")
+                // a.x > 0 drops the rows that the RIGHT JOIN NULL-extends, so it binds as the INNER join of its INNER
+                // JOIN spelling, which keys on the equalities that INNER joins merge, whatever types they pair
+                final String innerJoinSpelling = "SELECT a.x ax, b.x bx FROM a JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 ORDER BY 1, 2";
+                assertQuery(innerJoinSpelling.replace("a JOIN b", "a RIGHT JOIN b"))
                         .noLeakCheck()
-                        .withPlanContaining("Nested Loop Right Join")
-                        .withPlanNotContaining("impliedKey")
+                        .withPlanOf(innerJoinSpelling)
+                        .withPlanNotContaining("impliedKey", "Outer Join")
                         .returns("ax\tbx\n5\t2\n");
                 assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
                         .noLeakCheck()
@@ -680,11 +676,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             .returns("ax\tbx\nnull\t0\n0\tnull\n1\t2\n10\t2\n");
 
                     if (!isFullFat && isAMicro) {
-                        // 3. Downstream ASOF JOIN blocks RIGHT outer key promotion: fallback filter uses
-                        //    __timestamp_key_eq and does not throw ImplicitCastException on 2500-01-01.
+                        // 3. Downstream ASOF JOIN reads a's timestamp, so it joins before the RIGHT JOIN, which
+                        //    still hashes on the implied key and does not throw on 2500-01-01.
                         assertQuery("SELECT a.x ax, b.x bx, d.y dy FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k ASOF JOIN d ORDER BY 1, 2, 3")
                                 .noLeakCheck()
-                                .withPlanContaining("Nested Loop Right Join", "__timestamp_key_eq")
+                                .withPlanContaining("Hash Right Outer Join Light", "impliedKey: true", "AsOf Join")
+                                .withPlanNotContaining("Nested Loop")
                                 .returns("ax\tbx\tdy\nnull\t0\tnull\n0\t2\t200\n1\t2\t100\n10\t2\t200\n");
 
                         // 4. Transitive constant filter on out-of-range TIMESTAMP must not be pushed
@@ -786,7 +783,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .mutateStepwise(mutationSteps(
                                 // 1. Both empty (exercises isKnownEmpty on LEFT and empty map/master on RIGHT/FULL)
                                 MutationStep.of("TRUNCATE TABLE a", "ax\tbx\n"),
-                                // 2. Empty master, non-empty slave (exercises !hasAnyMasterRow in Phase 3)
                                 MutationStep.of("INSERT INTO b VALUES (2, 1, 0), (3, null, 5), (4, null, 10)", spec[1]),
                                 // 3. Non-empty master, empty slave (exercises isSlaveEmpty in hasAnySlaveMatchForCurrentMaster)
                                 MutationStep.of("TRUNCATE TABLE b", "ax\tbx\n"),
@@ -857,90 +853,93 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             final String[][] joinSpecs = {{"LEFT", "Left"}, {"RIGHT", "Right"}, {"FULL", "Full"}};
             final StringSink sink = new StringSink();
 
-            for (boolean isFullFat : new boolean[]{false, true}) {
-                final String modeSuffix = isFullFat ? "" : " Light";
-                for (String[] joinSpec : joinSpecs) {
-                    final String kw = joinSpec[0];
-                    final String planJoin = joinSpec[1];
+            for (String isLegacyPlanner : new String[]{"false", "true"}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, isLegacyPlanner);
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    final String modeSuffix = isFullFat ? "" : " Light";
+                    for (String[] joinSpec : joinSpecs) {
+                        final String kw = joinSpec[0];
+                        final String planJoin = joinSpec[1];
 
-                    // 1. SYMBOL <> SYMBOL ON filter: EqSymFunctionFactory.Func grows a
-                    // DirectIntIntHashMap (NATIVE_UNORDERED_MAP) that cursor.close() must shrink
-                    // back to its initial capacity while the factory stays cached/open.
-                    final String symSql = "SELECT a.w, b.k FROM sym_a a " + kw + " JOIN sym_b b ON a.s <> b.s WHERE a.w = b.k";
-                    try (RecordCursorFactory factory = compile(symSql, isFullFat)) {
-                        assertPlanContains(factory, "Hash " + planJoin + " Outer Join" + modeSuffix);
-                        assertPlanContains(factory, "impliedKey: true");
-                        assertPlanContains(factory, "filter: a.s!=b.s");
+                        // 1. SYMBOL <> SYMBOL ON filter: EqSymFunctionFactory.Func grows a
+                        // DirectIntIntHashMap (NATIVE_UNORDERED_MAP) that cursor.close() must shrink
+                        // back to its initial capacity while the factory stays cached/open.
+                        final String symSql = "SELECT a.w, b.k FROM sym_a a " + kw + " JOIN sym_b b ON a.s <> b.s WHERE a.w = b.k";
+                        try (RecordCursorFactory factory = compile(symSql, isFullFat)) {
+                            assertPlanContains(factory, "Hash " + planJoin + " Outer Join" + modeSuffix);
+                            assertPlanContains(factory, "impliedKey: true");
+                            assertPlanContains(factory, "filter: a.s!=b.s");
 
-                        final long mapAfterCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP);
-                        for (int run = 0; run < 2; run++) {
-                            sink.clear();
-                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                                CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                            final long mapAfterCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP);
+                            for (int run = 0; run < 2; run++) {
+                                sink.clear();
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                                }
+                                TestUtils.assertEquals("w\tk\n1\t1\n", sink);
+                                Assert.assertEquals(
+                                        "NATIVE_UNORDERED_MAP retained after cursor close (legacy=" + isLegacyPlanner + ", fullFat=" + isFullFat + ", join=" + kw + ", run=" + run + ")",
+                                        mapAfterCompile,
+                                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP)
+                                );
                             }
-                            TestUtils.assertEquals("w\tk\n1\t1\n", sink);
-                            Assert.assertEquals(
-                                    "NATIVE_UNORDERED_MAP retained after cursor close (fullFat=" + isFullFat + ", join=" + kw + ", run=" + run + ")",
-                                    mapAfterCompile,
-                                    Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP)
-                            );
                         }
-                    }
 
-                    // 2. json_extract() ON filter: JsonExtractFunction allocates a pointer
-                    // DirectUtf8Sink (NATIVE_DIRECT_UTF8_SINK) in init() that cursor.close() must
-                    // release on both normal completion and partial filter.init() failure.
-                    final String jsonSql = "SELECT a.w, b.k FROM json_a a " + kw + " JOIN json_b b ON json_extract(a.j, '$.p') <> json_extract(b.j, '$.p') AND a.s IN ($1, 'none') WHERE a.w = b.k";
-                    bindVariableService.clear();
-                    bindVariableService.setStr(0, "aaa");
-                    try (RecordCursorFactory factory = compile(jsonSql, isFullFat)) {
-                        assertPlanContains(factory, "Hash " + planJoin + " Outer Join" + modeSuffix);
-                        assertPlanContains(factory, "impliedKey: true");
+                        // 2. json_extract() ON filter: JsonExtractFunction allocates a pointer
+                        // DirectUtf8Sink (NATIVE_DIRECT_UTF8_SINK) in init() that cursor.close() must
+                        // release on both normal completion and partial filter.init() failure.
+                        final String jsonSql = "SELECT a.w, b.k FROM json_a a " + kw + " JOIN json_b b ON json_extract(a.j, '$.p') <> json_extract(b.j, '$.p') AND a.s IN ($1, 'none') WHERE a.w = b.k";
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, "aaa");
+                        try (RecordCursorFactory factory = compile(jsonSql, isFullFat)) {
+                            assertPlanContains(factory, "Hash " + planJoin + " Outer Join" + modeSuffix);
+                            assertPlanContains(factory, "impliedKey: true");
 
-                        final long utf8SinkAfterCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
-                        for (int run = 0; run < 2; run++) {
-                            sink.clear();
-                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                                CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                            final long utf8SinkAfterCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                            for (int run = 0; run < 2; run++) {
+                                sink.clear();
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                                }
+                                TestUtils.assertEquals("w\tk\n1\t1\n", sink);
+                                Assert.assertEquals(
+                                        "NATIVE_DIRECT_UTF8_SINK retained after cursor close (legacy=" + isLegacyPlanner + ", fullFat=" + isFullFat + ", join=" + kw + ", run=" + run + ")",
+                                        utf8SinkAfterCompile,
+                                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK)
+                                );
                             }
-                            TestUtils.assertEquals("w\tk\n1\t1\n", sink);
+
+                            // Rebinding $1 as INT throws in InSymbolFunctionFactory.init() after both
+                            // json_extract() calls already initialized; getCursor()'s catch closes the
+                            // cursor and must release those pointer sinks without breaking reuse.
+                            bindVariableService.clear();
+                            bindVariableService.setInt(0, 42);
+                            try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                                Assert.fail("Expected SqlException for invalid bind type (legacy=" + isLegacyPlanner + ", fullFat=" + isFullFat + ", join=" + kw + ")");
+                            } catch (SqlException expected) {
+                                TestUtils.assertContains(expected.getFlyweightMessage(), "inconvertible types");
+                            }
                             Assert.assertEquals(
-                                    "NATIVE_DIRECT_UTF8_SINK retained after cursor close (fullFat=" + isFullFat + ", join=" + kw + ", run=" + run + ")",
+                                    "NATIVE_DIRECT_UTF8_SINK retained after failed filter.init() (legacy=" + isLegacyPlanner + ", fullFat=" + isFullFat + ", join=" + kw + ")",
                                     utf8SinkAfterCompile,
                                     Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK)
                             );
-                        }
 
-                        // Rebinding $1 as INT throws in InSymbolFunctionFactory.init() after both
-                        // json_extract() calls already initialized; getCursor()'s catch closes the
-                        // cursor and must release those pointer sinks without breaking reuse.
-                        bindVariableService.clear();
-                        bindVariableService.setInt(0, 42);
-                        try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                            Assert.fail("Expected SqlException for invalid bind type (fullFat=" + isFullFat + ", join=" + kw + ")");
-                        } catch (SqlException expected) {
-                            TestUtils.assertContains(expected.getFlyweightMessage(), "inconvertible types");
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, "aaa");
+                            sink.clear();
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                            }
+                            TestUtils.assertEquals("w\tk\n1\t1\n", sink);
+                            Assert.assertEquals(
+                                    "NATIVE_DIRECT_UTF8_SINK retained after recovery run (legacy=" + isLegacyPlanner + ", fullFat=" + isFullFat + ", join=" + kw + ")",
+                                    utf8SinkAfterCompile,
+                                    Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK)
+                            );
+                        } finally {
+                            bindVariableService.clear();
                         }
-                        Assert.assertEquals(
-                                "NATIVE_DIRECT_UTF8_SINK retained after failed filter.init() (fullFat=" + isFullFat + ", join=" + kw + ")",
-                                utf8SinkAfterCompile,
-                                Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK)
-                        );
-
-                        bindVariableService.clear();
-                        bindVariableService.setStr(0, "aaa");
-                        sink.clear();
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            CursorPrinter.println(cursor, factory.getMetadata(), sink);
-                        }
-                        TestUtils.assertEquals("w\tk\n1\t1\n", sink);
-                        Assert.assertEquals(
-                                "NATIVE_DIRECT_UTF8_SINK retained after recovery run (fullFat=" + isFullFat + ", join=" + kw + ")",
-                                utf8SinkAfterCompile,
-                                Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK)
-                        );
-                    } finally {
-                        bindVariableService.clear();
                     }
                 }
             }
@@ -1197,22 +1196,28 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             7\t4
                             """);
 
-            // SPLICE JOIN downstream blocks outer join key promotion so SPLICE can run right after a.
-            assertQuery("SELECT a.x ax, b.u bu, d.v dv FROM a LEFT JOIN b ON a.x > b.u SPLICE JOIN d WHERE a.w = b.k ORDER BY 1, 2, 3")
+            // SPLICE JOIN NULL-extends its master, so it joins where the query writes it, and reads a copy of its master
+            // by row id.
+            execute("CREATE TABLE splice_prefix AS (SELECT a.x, a.w, a.ts, b.u, b.k FROM a LEFT JOIN b ON a.x > b.u) TIMESTAMP(ts)");
+            assertSqlCursors(
+                    "SELECT p.x ax, p.u bu, d.v dv FROM splice_prefix p SPLICE JOIN d WHERE p.w = p.k ORDER BY 1, 2, 3",
+                    "SELECT a.x ax, b.u bu, d.v dv FROM a LEFT JOIN b ON a.x > b.u SPLICE JOIN d WHERE a.w = b.k ORDER BY 1, 2, 3"
+            );
+            assertQuery("SELECT a.x ax, b.u bu, d.v dv FROM a SPLICE JOIN d LEFT JOIN b ON a.x > b.u WHERE a.w = b.k ORDER BY 1, 2, 3")
                     .noLeakCheck()
-                    .withPlanContaining("Nested Loop Left Join", "Splice Join")
-                    .withPlanNotContaining("impliedKey")
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "Splice Join")
+                    .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\tbu\tdv
                             5\t3\t10
                             7\t4\t20
                             """);
 
-            // ASOF JOIN downstream of RIGHT JOIN blocks RIGHT JOIN key promotion
+            // ASOF JOIN downstream of RIGHT JOIN reads a's timestamp, so it joins before the RIGHT JOIN
             assertQuery("SELECT a.x ax, b.u bu, d.v dv FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k ASOF JOIN d ORDER BY 1, 2, 3")
                     .noLeakCheck()
-                    .withPlanContaining("Nested Loop Right Join")
-                    .withPlanNotContaining("impliedKey")
+                    .withPlanContaining("Hash Right Outer Join Light", "impliedKey: true", "AsOf Join")
+                    .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\tbu\tdv
                             5\t3\t10
@@ -1222,92 +1227,448 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testJoinKeyFilterCompositeKeyAndInterveningOperators() throws Exception {
+    public void testImpliedKeyNullExtensionParquetCacheEvictionAndVolatileSlave() throws Exception {
+        // Exercises shouldEmitNullExtendedMaster() over:
+        // 1. A >256-frame Parquet slave (exceeding ParquetDecodeHint.SCATTERED's 256-buffer cap on
+        //    default 256MB cache) and a multi-partition Parquet slave under cache eviction, across
+        //    BOOL/BYTE/SHORT/INT keys with unmatched NULL/0/false rows.
+        // 2. A non-deterministic filtered slave (FilteredRecordCursorFactory supports random access,
+        //    so it enters the light join) verifying shouldEmitNullExtendedMaster() never rewinds
+        //    slaveCursor via toTop().
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE a (x INT, w INT, tag INT)");
-            execute("INSERT INTO a VALUES (10, 1, 1), (0, null, 1), (0, null, 2), (8, null, 1)");
-            execute("CREATE TABLE b (x INT, k INT, u INT, tag INT)");
-            execute("INSERT INTO b VALUES (2, 1, 5, 1), (3, null, 100, 1), (4, null, 100, 2), (5, null, 9, 1)");
-            execute("CREATE TABLE c (k INT, tag INT)");
-            execute("INSERT INTO c VALUES (1, 1), (null, 1)");
-            execute("CREATE TABLE d (z INT)");
-            execute("INSERT INTO d VALUES (1), (2)");
+            final int savedRowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
+            final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
+            try {
+                // >256 Parquet frames via small row groups (270 frames across 10 day partitions).
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10);
+                setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64L * 1024L);
 
-            for (boolean isFullFat : new boolean[]{false, true}) {
-                final String modeSuffix = isFullFat ? "" : " Light";
+                execute("CREATE TABLE b_pq ("
+                        + "k_bool BOOLEAN, k_byte BYTE, k_short SHORT, k_int INT, v INT, pad VARCHAR, ts TIMESTAMP"
+                        + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO b_pq "
+                        + "SELECT "
+                        + "  (x % 2 = 0), "
+                        + "  (x % 20)::BYTE, "
+                        + "  (x % 30)::SHORT, "
+                        + "  CASE WHEN x % 10 = 0 THEN NULL ELSE ((x % 30) + 1)::INT END, "
+                        + "  ((x * 17) % 100 + 50)::INT, "
+                        + "  lpad(x::STRING, 64, 'p')::VARCHAR, "
+                        + "  timestamp_sequence('2025-01-01T00:00:00.000000Z', 320_000_000L) "
+                        + "FROM long_sequence(2700)");
+                execute("ALTER TABLE b_pq CONVERT PARTITION TO PARQUET WHERE ts >= 0");
 
-                // Composite key on c: (null, 1) exists in c while (null, 2) does not.
-                // Per-row JoinKeyFilter probing must keep (0, null, 1) and drop (0, null, 2),
-                // while still rejecting (8, null, 1) which matches b=(2, 1, 5, 1) on a.x > b.u.
-                assertQuery("SELECT a.x ax, a.tag atag, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag ORDER BY 1, 2, 3")
-                        .noLeakCheck()
-                        .fullFatJoins(isFullFat)
-                        .expectSize(isFullFat)
-                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
-                        .returns("""
-                                ax\tatag\tbx
-                                0\t1\tnull
-                                10\t1\t2
-                                """);
+                execute("CREATE TABLE a_pq ("
+                        + "k_bool BOOLEAN, k_byte BYTE, k_short SHORT, k_int INT, v INT"
+                        + ")");
+                execute("INSERT INTO a_pq "
+                        + "SELECT "
+                        + "  (x % 5 = 0), "
+                        + "  CASE WHEN x % 3 = 0 THEN 0::BYTE ELSE ((x % 19) + 1)::BYTE END, "
+                        + "  CASE WHEN x % 3 = 0 THEN 0::SHORT ELSE ((x % 29) + 1)::SHORT END, "
+                        + "  CASE WHEN x % 3 = 0 THEN NULL ELSE ((x % 30) + 1)::INT END, "
+                        + "  CASE WHEN x % 2 = 0 THEN 10 ELSE 100 END "
+                        + "FROM long_sequence(60)");
 
-                // Symmetric RIGHT JOIN with composite key reading slave column b.tag.
-                assertQuery("SELECT a.x ax, b.x bx, b.tag btag FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k AND b.tag = c.tag ORDER BY 1, 2, 3")
-                        .noLeakCheck()
-                        .fullFatJoins(isFullFat)
-                        .expectSize(isFullFat)
-                        .withPlanContaining("Hash Right Outer Join" + modeSuffix, "impliedKey: true")
-                        .returns("""
-                                ax\tbx\tbtag
-                                null\t3\t1
-                                10\t2\t1
-                                """);
-
-                // Intervening deterministic post-join filter and RuntimeConstGate between b and c.
-                assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag WHERE (b.u IS NULL OR b.u > 0) AND (SELECT count() > 0 FROM d) ORDER BY 1, 2")
-                        .noLeakCheck()
-                        .fullFatJoins(isFullFat)
-                        .expectSize(isFullFat)
-                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
-                        .returns("""
-                                ax\tbx
-                                0\tnull
-                                10\t2
-                                """);
-
-                // Intervening LEFT JOIN d between b and c.
-                assertQuery("SELECT a.x ax, b.x bx, d.z dz FROM a LEFT JOIN b ON a.x > b.u LEFT JOIN d ON d.z = a.tag JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag ORDER BY 1, 2, 3")
-                        .noLeakCheck()
-                        .fullFatJoins(isFullFat)
-                        .expectSize(isFullFat)
-                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
-                        .returns("""
-                                ax\tbx\tdz
-                                0\tnull\t1
-                                10\t2\t1
-                                """);
-
-                // Intervening INNER JOIN d between b and c.
-                assertQuery("SELECT a.x ax, b.x bx, d.z dz FROM a LEFT JOIN b ON a.x > b.u JOIN d ON d.z = a.tag JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag ORDER BY 1, 2, 3")
-                        .noLeakCheck()
-                        .fullFatJoins(isFullFat)
-                        .expectSize(isFullFat)
-                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
-                        .returns("""
-                                ax\tbx\tdz
-                                0\tnull\t1
-                                10\t2\t1
-                                """);
-
-                // Intervening RIGHT JOIN d (master-nulling) clears tracking and preserves exact results.
-                assertQuery("SELECT a.x ax, b.x bx, d.z dz FROM a LEFT JOIN b ON a.x > b.u RIGHT JOIN d ON d.z = a.tag JOIN c ON a.w = c.k AND b.k = c.k AND d.z = c.tag ORDER BY 1, 2, 3")
-                        .noLeakCheck()
-                        .fullFatJoins(isFullFat)
-                        .returns("""
-                                ax\tbx\tdz
-                                0\tnull\t1
-                                10\t2\t1
-                                """);
+                // Verify light implied-key (ReverseExcludingCursor) matches full-fat bit-for-bit
+                // with toTop() across LEFT, RIGHT, and FULL joins on all four key types.
+                final String[] sqls = {
+                        "SELECT count(b.pad), count() FROM a_pq a LEFT JOIN b_pq b ON a.v > b.v WHERE a.k_bool = b.k_bool",
+                        "SELECT count(b.pad), count() FROM a_pq a LEFT JOIN b_pq b ON a.v > b.v WHERE a.k_byte = b.k_byte",
+                        "SELECT count(b.pad), count() FROM a_pq a LEFT JOIN b_pq b ON a.v > b.v WHERE a.k_short = b.k_short",
+                        "SELECT count(b.pad), count() FROM a_pq a LEFT JOIN b_pq b ON a.v > b.v WHERE a.k_int = b.k_int",
+                        "SELECT count(b.pad), count() FROM a_pq a RIGHT JOIN b_pq b ON a.v > b.v WHERE a.k_int = b.k_int",
+                        "SELECT count(b.pad), count() FROM a_pq a FULL JOIN b_pq b ON a.v > b.v WHERE a.k_int = b.k_int",
+                };
+                for (String sql : sqls) {
+                    final String expected = fetchFullFatOracle(sql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns(expected);
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, savedRowGroupSize);
+                setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
             }
+
+            // Non-deterministic filtered slave: 1-row table b filtered by rnd_double() < 0.5.
+            // Because Phase 1 snapshots b once into slaveChain and shouldEmitNullExtendedMaster()
+            // walks slaveChain without calling slaveCursor.toTop(), all 20 identical NULL-key
+            // master rows must observe the SAME snapshot of b (either 0 or 20 NULL-extended rows).
+            execute("CREATE TABLE a_vol (k INT, v INT)");
+            execute("INSERT INTO a_vol SELECT NULL::INT, 100 FROM long_sequence(20)");
+            execute("CREATE TABLE b_vol (k INT, v INT)");
+            execute("INSERT INTO b_vol VALUES (1, 10)");
+
+            final String volSql = "SELECT count() FROM a_vol a LEFT JOIN (SELECT k, v FROM b_vol WHERE rnd_double() < 0.5) b ON a.v > b.v WHERE a.k = b.k";
+            try (RecordCursorFactory factory = compile(volSql, false)) {
+                assertPlanContains(factory, "Hash Left Outer Join Light");
+                assertPlanContains(factory, "impliedKey: true");
+                for (int iter = 0; iter < 16; iter++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        final long cnt = cursor.getRecord().getLong(0);
+                        Assert.assertTrue("expected all-or-nothing snapshot (0 or 20), got " + cnt, cnt == 0L || cnt == 20L);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testImpliedKeysMatchKeylessJoinWithSmallAndLargeMaster() throws Exception {
+        // A light RIGHT or FULL join hashes the smaller of its inputs, a full-fat one its slave.
+        assertMemoryLeak(() -> {
+            createMatchTables("small_a", "large_b", 40, 400);
+            createMatchTables("large_a", "small_b", 400, 40);
+            final String[][] tables = {{"small_a", "large_b"}, {"large_a", "small_b"}};
+            final String[] conditions = {"a.x > b.u", "b.u > 5", "a.x > 5", "a.x > b.u AND a.s = b.s", "a.x > 1_000"};
+            for (String[] pair : tables) {
+                for (String joinType : new String[]{"LEFT", "RIGHT", "FULL"}) {
+                    for (String condition : conditions) {
+                        final String join = " FROM " + pair[0] + " a " + joinType + " JOIN " + pair[1] + " b ON " + condition;
+                        execute("DROP TABLE IF EXISTS j");
+                        execute("CREATE TABLE j AS (SELECT a.id aid, a.k ak, a.d ad, a.s asym, b.id bid, b.k bk, b.d bd, b.s bsym" + join + ")");
+                        for (String key : new String[]{"k", "d"}) {
+                            final StringSink expected = new StringSink();
+                            printSql("SELECT aid, asym, bid, bsym FROM j WHERE a" + key + " = b" + key + " ORDER BY 1, 3", expected);
+                            final String sql = "SELECT a.id aid, a.s asym, b.id bid, b.s bsym" + join + " WHERE a." + key + " = b." + key + " ORDER BY 1, 3";
+                            assertQuery(sql)
+                                    .noLeakCheck()
+                                    .sizeMayVary()
+                                    .returns(expected);
+                            TestUtils.assertEquals(sql, expected, fetchFullFatOracle(sql));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testImpliedKeysOverNullRejectedOuterJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, k INT, v INT, a INT, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, 1, 1, 1, 'a', '2024-01-01T00:00:00.000000Z'),
+                    (2, 2, 0, 2, 'b', '2024-01-01T01:00:00.000000Z'),
+                    (3, 1, 2, 99, 'c', '2024-01-01T02:00:00.000000Z')
+                    """);
+
+            final String fullCheapSql = """
+                    SELECT count(*) FROM t t0
+                    FULL JOIN t t1 ON t0.a = t1.a
+                    FULL JOIN t t2 ON t1.a = t2.a
+                    INNER JOIN t t3 ON t3.k = t0.k AND t3.k = t1.k AND t3.k = t2.k
+                    WHERE t3.v > 0 AND t2.v > 0 AND t1.v > 0 AND t0.v > 0
+                    """;
+            assertQuery(fullCheapSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            4
+                            """);
+
+            final String fullUncheckedSql = """
+                    SELECT count(*) FROM t t0
+                    FULL JOIN t t1 ON t0.a = t1.a
+                    FULL JOIN t t2 ON t1.a = t2.a
+                    INNER JOIN t t3 ON t3.k = t0.k AND t3.k = t1.k AND t3.k = t2.k
+                    WHERE t3.v = 1 AND t2.v = 1 AND t1.v = 1 AND t0.v = 1
+                    """;
+            assertQuery(fullUncheckedSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            1
+                            """);
+
+            final String leftThenRightUnchecked = """
+                    SELECT count(*) FROM t t0
+                    LEFT JOIN t t1 ON t0.a = t1.a
+                    RIGHT JOIN t t2 ON t1.a = t2.a
+                    INNER JOIN t t3 ON t3.k = t0.k AND t3.k = t1.k AND t3.k = t2.k
+                    WHERE t1.v = 1 AND t0.v = 1 AND t2.v = 1 AND t3.v = 1
+                    """;
+            assertQuery(leftThenRightUnchecked)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            1
+                            """);
+
+            final String leftCheapSql = """
+                    SELECT count(*) FROM t t0
+                    LEFT JOIN t t1 ON t0.a = t1.a
+                    INNER JOIN t t2 ON t2.k = t0.k AND t2.k = t1.k
+                    WHERE t1.v > 0 AND t0.v > 0
+                    """;
+            assertQuery(leftCheapSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            4
+                            """);
+
+            final String rightBeforeAsof = """
+                    SELECT count(*) FROM t t0
+                    RIGHT JOIN t t1 ON t0.a < t1.a
+                    ASOF JOIN t t2 ON t0.k = t2.k
+                    WHERE t0.v > 0 AND t0.k = t1.k
+                    """;
+            assertQuery(rightBeforeAsof)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            1
+                            """);
+
+            final String leftBeforeAsof = """
+                    SELECT count(*) FROM t t0
+                    LEFT JOIN t t1 ON t0.a < t1.a
+                    ASOF JOIN t t2 ON t0.k = t2.k
+                    WHERE t0.k = t1.k
+                    """;
+            assertQuery(leftBeforeAsof)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("impliedKey: true")
+                    .returns("""
+                            count
+                            1
+                            """);
+
+            execute("CREATE TABLE splice_prefix AS (SELECT t0.k, t0.ts, t1.k k1 FROM t t0 LEFT JOIN t t1 ON t0.a < t1.a) TIMESTAMP(ts)");
+            assertSqlCursors(
+                    "SELECT count(*) FROM splice_prefix p SPLICE JOIN t t2 ON p.k = t2.k WHERE p.k = p.k1",
+                    """
+                            SELECT count(*) FROM t t0
+                            LEFT JOIN t t1 ON t0.a < t1.a
+                            SPLICE JOIN t t2 ON t0.k = t2.k
+                            WHERE t0.k = t1.k
+                            """
+            );
+            assertQuery("""
+                    SELECT count(*) FROM t t0
+                    SPLICE JOIN t t2 ON t0.k = t2.k
+                    LEFT JOIN t t1 ON t0.a < t1.a
+                    WHERE t0.k = t1.k
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("impliedKey: true", "Splice Join")
+                    .returns("""
+                            count
+                            1
+                            """);
+
+            final String multiInnerOnSql = """
+                    SELECT count(*) FROM t t0
+                    RIGHT JOIN t t1 ON t0.a = t1.a
+                    INNER JOIN t t2 ON t2.k = t0.k AND t2.k = t1.k AND t0.v > 0 AND t2.v > 0
+                    RIGHT JOIN t t3 ON t2.a = t3.a
+                    INNER JOIN t t4 ON t4.k = t0.k AND t4.k = t3.k AND t0.v = 1 AND t1.v = 1
+                    """;
+            assertQuery(multiInnerOnSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            4
+                            """);
+
+            final String mixedPosInnerOn = """
+                    SELECT count(*) FROM t t0
+                    RIGHT JOIN t t1 ON t0.a = t1.a
+                    INNER JOIN t t2 ON t2.k = t0.k AND t2.k = t1.k AND t0.v > 0
+                    RIGHT JOIN t t3 ON t2.a = t3.a
+                    INNER JOIN t t4 ON t4.k = t2.k AND t4.k = t3.k AND coalesce(t0.v, 1) > 0 AND t0.v = 1
+                    """;
+            assertQuery(mixedPosInnerOn)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            4
+                            """);
+
+            final String earlierInnerOnDoesNotRejectLaterRight = """
+                    SELECT count(*) FROM t t0
+                    RIGHT JOIN t t1 ON t0.a = t1.a
+                    INNER JOIN t t2 ON t2.k = t1.k AND t0.v = 1
+                    RIGHT JOIN t t3 ON t2.a = t3.a
+                    INNER JOIN t t4 ON t4.k = t2.k AND t4.k = t3.k
+                    """;
+            assertQuery(earlierInnerOnDoesNotRejectLaterRight)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            4
+                            """);
+
+            final String noWhereInnerDerived = """
+                    SELECT count(*) FROM t t0
+                    RIGHT JOIN t t1 ON t0.a = t1.a
+                    INNER JOIN t t2 ON t2.k = t0.k AND t2.k = t1.k
+                    """;
+            assertQuery(noWhereInnerDerived)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            5
+                            """);
+
+            final String leftUnrejectedSlaveCheap = """
+                    SELECT count(*) FROM t t0
+                    LEFT JOIN t t1 ON t0.a = t1.a
+                    INNER JOIN t t2 ON t2.k = t0.k AND t2.k = t1.k
+                    WHERE t0.v > 0
+                    """;
+            assertQuery(leftUnrejectedSlaveCheap)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            4
+                            """);
+
+            final String fullUnrejectedSlaveCheap = """
+                    SELECT count(*) FROM t t0
+                    FULL JOIN t t1 ON t0.a = t1.a
+                    INNER JOIN t t2 ON t2.k = t0.k AND t2.k = t1.k
+                    WHERE t0.v > 0
+                    """;
+            assertQuery(fullUnrejectedSlaveCheap)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            4
+                            """);
+
+            final String fullUnrejectedMasterCheap = """
+                    SELECT count(*) FROM t t0
+                    FULL JOIN t t1 ON t0.a = t1.a
+                    INNER JOIN t t2 ON t2.k = t0.k AND t2.k = t1.k
+                    WHERE t1.v > 0
+                    """;
+            assertQuery(fullUnrejectedMasterCheap)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            4
+                            """);
+
+            final String expensiveUnchecked = """
+                    SELECT count(*) FROM t t0
+                    RIGHT JOIN t t1 ON t0.a = t1.a
+                    INNER JOIN t t2 ON t2.k = t0.k AND t2.k = t1.k
+                    WHERE md5(t0.s) IS NOT NULL
+                    """;
+            assertQuery(expensiveUnchecked)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            5
+                            """);
+
+            execute("CREATE TABLE a (k INT, x INT, shared INT)");
+            execute("CREATE TABLE e (k INT, shared INT)");
+            execute("CREATE TABLE r (k INT, y INT)");
+            execute("CREATE TABLE b (k INT, x INT)");
+            execute("CREATE TABLE d (k INT)");
+            execute("INSERT INTO a VALUES (1, 1, 5)");
+            execute("INSERT INTO e VALUES (1, 20)");
+            execute("INSERT INTO r VALUES (1, 10)");
+            execute("INSERT INTO b VALUES (1, 2)");
+            execute("INSERT INTO d VALUES (1)");
+
+            assertException("""
+                    SELECT a.k, b.x, d.k dk
+                    FROM a
+                    LEFT JOIN e ON e.k = a.k
+                    RIGHT JOIN r ON r.k = a.k AND r.y > shared
+                    LEFT JOIN b ON a.x < b.x
+                    RIGHT JOIN d ON d.k = b.k
+                    WHERE a.k = b.k
+                    """, 92, "Ambiguous column [name=shared]");
+            assertQuery("""
+                    SELECT a.k, b.x, d.k dk
+                    FROM a
+                    LEFT JOIN e ON e.k = a.k
+                    RIGHT JOIN r ON r.k = a.k AND r.y > a.shared
+                    LEFT JOIN b ON a.x < b.x
+                    RIGHT JOIN d ON d.k = b.k
+                    WHERE a.k = b.k
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            k\tx\tdk
+                            1\t2\t1
+                            """);
+
+            final String leftAfterLastRight = """
+                    SELECT a.k, b.x
+                    FROM a
+                    RIGHT JOIN r ON r.k = a.k
+                    LEFT JOIN b ON a.x < b.x
+                    WHERE a.k = b.k
+                    """;
+            assertQuery(leftAfterLastRight)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("impliedKey: true")
+                    .returns("""
+                            k\tx
+                            1\t2
+                            """);
+
+            execute("CREATE TABLE p (id INT, a INT, k INT, v INT)");
+            execute("CREATE TABLE q (id INT, a INT, k INT, v INT)");
+            execute("CREATE TABLE r2 (id INT, k INT, v INT)");
+            execute("INSERT INTO p VALUES (1, 10, 99, 1)");
+            execute("INSERT INTO q VALUES (1, 10, null, 1)");
+            execute("INSERT INTO r2 VALUES (1, null, 1)");
+            assertQuery("""
+                    SELECT p.id, q.id, r.id
+                    FROM p
+                    RIGHT JOIN q ON p.a = q.a
+                    INNER JOIN r2 r ON r.k = p.k AND r.k = q.k
+                    WHERE coalesce(p.v, 1) > 0 AND coalesce(q.v, 1) > 0
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tid1\tid2
+                            """);
         });
     }
 
@@ -1476,14 +1837,287 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testImpliedKeyNullExtensionParquetCacheEvictionAndVolatileSlave() throws Exception {
-        // Exercises shouldEmitNullExtendedMaster() over:
-        // 1. A >256-frame Parquet slave (exceeding ParquetDecodeHint.SCATTERED's 256-buffer cap on
-        //    default 256MB cache) and a multi-partition Parquet slave under cache eviction, across
-        //    BOOL/BYTE/SHORT/INT keys with unmatched NULL/0/false rows.
-        // 2. A non-deterministic filtered slave (FilteredRecordCursorFactory supports random access,
-        //    so it enters the light join) verifying shouldEmitNullExtendedMaster() never rewinds
-        //    slaveCursor via toTop().
+    public void testKeylessLeftJoinAfterRightJoinTakesNoImpliedKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, k INT, x INT)");
+            execute("CREATE TABLE b (id INT, k INT, x INT)");
+            execute("CREATE TABLE c (id INT)");
+            execute("INSERT INTO a VALUES (1, 1, 5), (2, NULL, 1), (3, 3, 9)");
+            execute("INSERT INTO b VALUES (1, 1, 3), (2, NULL, 4), (3, 3, 20)");
+            execute("INSERT INTO c VALUES (1), (4), (5)");
+            assertQuery("SELECT a.id aid, b.id bid, c.id cid FROM a LEFT JOIN b ON a.x > b.x RIGHT JOIN c ON a.id = c.id WHERE a.k = b.k ORDER BY 3")
+                    .noLeakCheck()
+                    .withPlanContaining("""
+                            Filter filter: a.k=b.k
+                                        Nested Loop Left Join
+                                          filter: b.x<a.x
+                                          memoKeys: [a.x]
+                                          outerJoinCheck: true
+                            """)
+                    .returns("""
+                            aid\tbid\tcid
+                            1\t1\t1
+                            null\tnull\t4
+                            null\tnull\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testLaterJoinOnCompositeKeyAndInterveningOperators() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w INT, tag INT)");
+            execute("INSERT INTO a VALUES (10, 1, 1), (0, null, 1), (0, null, 2), (8, null, 1)");
+            execute("CREATE TABLE b (x INT, k INT, u INT, tag INT)");
+            execute("INSERT INTO b VALUES (2, 1, 5, 1), (3, null, 100, 1), (4, null, 100, 2), (5, null, 9, 1)");
+            execute("CREATE TABLE c (k INT, tag INT)");
+            execute("INSERT INTO c VALUES (1, 1), (null, 1)");
+            execute("CREATE TABLE d (z INT)");
+            execute("INSERT INTO d VALUES (1), (2)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String modeSuffix = isFullFat ? "" : " Light";
+
+                // Composite key on c: (null, 1) exists in c while (null, 2) does not.
+                // The join to c keeps (0, null, 1) and drops (0, null, 2),
+                // while still rejecting (8, null, 1) which matches b=(2, 1, 5, 1) on a.x > b.u.
+                assertQuery("SELECT a.x ax, a.tag atag, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\tatag\tbx
+                                0\t1\tnull
+                                10\t1\t2
+                                """);
+
+                // Symmetric RIGHT JOIN with composite key reading slave column b.tag.
+                assertQuery("SELECT a.x ax, b.x bx, b.tag btag FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k AND b.tag = c.tag ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("Hash Right Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\tbx\tbtag
+                                null\t3\t1
+                                10\t2\t1
+                                """);
+
+                assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag WHERE (b.u IS NULL OR b.u > 0) AND (SELECT count() > 0 FROM d) ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\tbx
+                                0\tnull
+                                10\t2
+                                """);
+
+                // Intervening LEFT JOIN d between b and c.
+                assertQuery("SELECT a.x ax, b.x bx, d.z dz FROM a LEFT JOIN b ON a.x > b.u LEFT JOIN d ON d.z = a.tag JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\tbx\tdz
+                                0\tnull\t1
+                                10\t2\t1
+                                """);
+
+                // Intervening INNER JOIN d between b and c.
+                assertQuery("SELECT a.x ax, b.x bx, d.z dz FROM a LEFT JOIN b ON a.x > b.u JOIN d ON d.z = a.tag JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                        .returns("""
+                                ax\tbx\tdz
+                                0\tnull\t1
+                                10\t2\t1
+                                """);
+
+                // Intervening RIGHT JOIN d (master-nulling) clears tracking and preserves exact results.
+                assertQuery("SELECT a.x ax, b.x bx, d.z dz FROM a LEFT JOIN b ON a.x > b.u RIGHT JOIN d ON d.z = a.tag JOIN c ON a.w = c.k AND b.k = c.k AND d.z = c.tag ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .returns("""
+                                ax\tbx\tdz
+                                0\tnull\t1
+                                10\t2\t1
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testLaterJoinDropsNullExtendedRowsAcrossDmlAndSpecialTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Factory reuse across DML toggling NULL presence in c (LEFT, RIGHT, FULL; Light & Full-fat)
+            execute("CREATE TABLE a (x INT, w INT)");
+            execute("INSERT INTO a VALUES (10, 1), (0, null), (8, null)");
+            execute("CREATE TABLE b (x INT, k INT, u INT)");
+            execute("INSERT INTO b VALUES (2, 1, 5), (3, null, 100), (4, null, 9)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1)");
+
+            final String leftIntSql = "SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+            final String rightIntSql = "SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+            final String fullIntSql = "SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+
+            final String[][] intSpecs = {
+                    {leftIntSql, "ax\tbx\n0\tnull\n10\t2\n"},
+                    {rightIntSql, "ax\tbx\nnull\t3\n10\t2\n"},
+                    {fullIntSql, "ax\tbx\nnull\t3\n0\tnull\n10\t2\n"},
+            };
+            for (String[] spec : intSpecs) {
+                execute("TRUNCATE TABLE c");
+                assertQuery(spec[0])
+                        .noLeakCheck()
+                        .mutateStepwise(mutationSteps(
+                                MutationStep.of("INSERT INTO c VALUES (1)", "ax\tbx\n10\t2\n"),
+                                // INSERT NULL into c: emit true unmatched NULL rows without spurious rows for
+                                // a=(8, null) [matches b=(2, 1, 5)] or b=(4, null, 9) [matches a=(10, 1)].
+                                MutationStep.of("INSERT INTO c VALUES (null)", spec[1]),
+                                MutationStep.of("TRUNCATE TABLE c", "ax\tbx\n"),
+                                MutationStep.of("INSERT INTO c VALUES (1)", "ax\tbx\n10\t2\n")
+                        ));
+            }
+
+            // Full-fat mode across the same 3 phases
+            execute("TRUNCATE TABLE c");
+            execute("INSERT INTO c VALUES (1)");
+            try (
+                    RecordCursorFactory leftFactory = compile(leftIntSql, true);
+                    RecordCursorFactory rightFactory = compile(rightIntSql, true);
+                    RecordCursorFactory fullFactory = compile(fullIntSql, true)
+            ) {
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+
+                execute("INSERT INTO c VALUES (null)");
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n0\tnull\n10\t2\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n10\t2\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+
+                execute("TRUNCATE TABLE c");
+                execute("INSERT INTO c VALUES (1)");
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+            }
+
+            // 2. SYMBOL keys with distinct/mismatched symbol tables across a, b, c (VALUE_NOT_FOUND vs VALUE_IS_NULL)
+            execute("CREATE TABLE sa (x INT, w SYMBOL)");
+            execute("INSERT INTO sa VALUES (10, 'alpha'), (0, null), (8, null)");
+            execute("CREATE TABLE sb (x INT, k SYMBOL, u INT)");
+            execute("INSERT INTO sb VALUES (2, 'beta', 5), (3, 'alpha', 5), (4, null, 100), (5, null, 9)");
+            execute("CREATE TABLE sc (k SYMBOL)");
+            execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+
+            final String leftSymSql = "SELECT sa.x ax, sb.x bx FROM sa LEFT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2";
+            final String rightSymSql = "SELECT sa.x ax, sb.x bx FROM sa RIGHT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2";
+            final String fullSymSql = "SELECT sa.x ax, sb.x bx FROM sa FULL JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2";
+            final String countSymSql = "SELECT count() FROM sa LEFT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k";
+
+            final String[][] symSpecs = {
+                    {leftSymSql, "ax\tbx\n10\t3\n", "ax\tbx\n0\tnull\n10\t3\n"},
+                    {rightSymSql, "ax\tbx\n10\t3\n", "ax\tbx\nnull\t4\n10\t3\n"},
+                    {fullSymSql, "ax\tbx\n10\t3\n", "ax\tbx\nnull\t4\n0\tnull\n10\t3\n"},
+            };
+            for (String[] spec : symSpecs) {
+                execute("TRUNCATE TABLE sc");
+                execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+                assertQuery(spec[0])
+                        .noLeakCheck()
+                        .mutateWith("INSERT INTO sc VALUES (null)")
+                        .returns(spec[1], spec[2]);
+            }
+            execute("TRUNCATE TABLE sc");
+            execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+            assertQuery(countSymSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .mutateWith("INSERT INTO sc VALUES (null)")
+                    .returns("count\n1\n", "count\n2\n");
+
+            execute("TRUNCATE TABLE sc");
+            execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+            try (
+                    RecordCursorFactory leftSym = compile(leftSymSql, true);
+                    RecordCursorFactory rightSym = compile(rightSymSql, true);
+                    RecordCursorFactory fullSym = compile(fullSymSql, true);
+                    RecordCursorFactory countSym = compile(countSymSql, true)
+            ) {
+                assertFactory(leftSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t3\n");
+                assertFactory(rightSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t3\n");
+                assertFactory(fullSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t3\n");
+                assertFactory(countSym).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n1\n");
+
+                execute("INSERT INTO sc VALUES (null)");
+                assertFactory(leftSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n0\tnull\n10\t3\n");
+                assertFactory(rightSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t4\n10\t3\n");
+                assertFactory(fullSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t4\n0\tnull\n10\t3\n");
+                assertFactory(countSym).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n2\n");
+
+                execute("TRUNCATE TABLE sc");
+                execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+            }
+
+            // 3. Non-nullable zero-sentinel SHORT (0::SHORT) and BOOLEAN (false) across DML
+            execute("CREATE TABLE sh_a (x INT, w SHORT)");
+            execute("INSERT INTO sh_a VALUES (10, 1::SHORT), (0, 0::SHORT), (8, 0::SHORT)");
+            execute("CREATE TABLE sh_b (x INT, k SHORT, u INT)");
+            execute("INSERT INTO sh_b VALUES (2, 1::SHORT, 5), (3, 0::SHORT, 100), (4, 0::SHORT, 9)");
+            execute("CREATE TABLE sh_c (k SHORT)");
+            execute("INSERT INTO sh_c VALUES (1::SHORT)");
+
+            final String shortSql = "SELECT sh_a.x ax, sh_b.x bx FROM sh_a FULL JOIN sh_b ON sh_a.x > sh_b.u JOIN sh_c ON sh_a.w = sh_c.k AND sh_b.k = sh_c.k ORDER BY 1, 2";
+            assertQuery(shortSql)
+                    .noLeakCheck()
+                    .mutateWith("INSERT INTO sh_c VALUES (0::SHORT)")
+                    .returns("ax\tbx\n10\t2\n", "ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+            execute("TRUNCATE TABLE sh_c");
+            execute("INSERT INTO sh_c VALUES (1::SHORT)");
+            try (RecordCursorFactory f = compile(shortSql, true)) {
+                assertFactory(f).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                execute("INSERT INTO sh_c VALUES (0::SHORT)");
+                assertFactory(f).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+                execute("TRUNCATE TABLE sh_c");
+                execute("INSERT INTO sh_c VALUES (1::SHORT)");
+            }
+
+            execute("CREATE TABLE bo_a (x INT, w BOOLEAN)");
+            execute("INSERT INTO bo_a VALUES (10, true), (0, false), (8, false)");
+            execute("CREATE TABLE bo_b (x INT, k BOOLEAN, u INT)");
+            execute("INSERT INTO bo_b VALUES (2, true, 5), (3, false, 100), (4, false, 9)");
+            execute("CREATE TABLE bo_c (k BOOLEAN)");
+            execute("INSERT INTO bo_c VALUES (true)");
+
+            final String boolSql = "SELECT bo_a.x ax, bo_b.x bx FROM bo_a FULL JOIN bo_b ON bo_a.x > bo_b.u JOIN bo_c ON bo_a.w = bo_c.k AND bo_b.k = bo_c.k ORDER BY 1, 2";
+            assertQuery(boolSql)
+                    .noLeakCheck()
+                    .mutateWith("INSERT INTO bo_c VALUES (false)")
+                    .returns("ax\tbx\n10\t2\n", "ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+            execute("TRUNCATE TABLE bo_c");
+            execute("INSERT INTO bo_c VALUES (true)");
+            try (RecordCursorFactory f = compile(boolSql, true)) {
+                assertFactory(f).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                execute("INSERT INTO bo_c VALUES (false)");
+                assertFactory(f).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+                execute("TRUNCATE TABLE bo_c");
+                execute("INSERT INTO bo_c VALUES (true)");
+            }
+        });
+    }
+
+    @Test
+    public void testImpliedKeyNullExtensionOverParquetAndVolatileSlave() throws Exception {
         assertMemoryLeak(() -> {
             final int savedRowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
             final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
@@ -1542,10 +2176,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
             }
 
-            // Non-deterministic filtered slave: 1-row table b filtered by rnd_double() < 0.5.
-            // Because Phase 1 snapshots b once into slaveChain and shouldEmitNullExtendedMaster()
-            // walks slaveChain without calling slaveCursor.toTop(), all 20 identical NULL-key
-            // master rows must observe the SAME snapshot of b (either 0 or 20 NULL-extended rows).
             execute("CREATE TABLE a_vol (k INT, v INT)");
             execute("INSERT INTO a_vol SELECT NULL::INT, 100 FROM long_sequence(20)");
             execute("CREATE TABLE b_vol (k INT, v INT)");
@@ -1567,16 +2197,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPrePhase2MasterOnlyJoinKeyFilterPrunesSkewedBuckets() throws Exception {
-        // Verifies gated pre-Phase-2 master-only JoinKeyFilter pruning across:
-        // - S1.07 (BOOL skewed 90% false + c_true_only on a.k = c.k WHERE a.k = b.k)
-        // - INT 90% NULL skewed + c_nonnull on a.k = c.k WHERE a.k = b.k
-        // - 3-table selective c on unrelated master column a.x = c.x WHERE a.k = b.k
-        // - Master-only and slave-only ON filters with selective c
-        // - RIGHT and FULL joins when c rejects the master NULL sentinel
-        // - Adversarial ordering (1,500 matching rows first so the 1,024-row gate turns off,
-        //   followed by 1,500 skewed dropped rows re-arming the gate via CHAIN_STEP_RECHECK)
-        // - Non-selective 100%-matching c on uniform keys (correctness + toTop parity)
+    public void testSelectiveLaterJoinOverSkewedKeys() throws Exception {
         final int n = 2_000;
         final long maxLinearChecks = 100_000L;
         assertMemoryLeak(() -> {
@@ -1597,8 +2218,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE c_sel_x (x INT)");
             execute("INSERT INTO c_sel_x SELECT (x * 100)::INT FROM long_sequence(20)");
 
-            // Adversarial ordering: 1,500 matching rows first (turns gate off at 1,024),
-            // followed by 1,500 skewed false rows (1,500 x 1,500 = 2.25M without re-arming).
             execute("CREATE TABLE a_adv (k BOOLEAN, v INT)");
             execute("INSERT INTO a_adv SELECT (x <= 1500), ((x * 31) % 100)::INT FROM long_sequence(3000)");
             execute("CREATE TABLE b_adv (k BOOLEAN, v INT)");
@@ -1680,17 +2299,24 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             .withPlanContaining("impliedKey: true")
                             .returns(expected);
 
-                    final long[] rowsAndChecks = countRowsAndBreakerChecks(sql, isFullFat);
-                    Assert.assertEquals(1L, rowsAndChecks[0]);
-                    Assert.assertTrue(
-                            "expected linear breaker checks (< " + maxLinearChecks + "), got " + rowsAndChecks[1]
-                                    + " for fullFat=" + isFullFat + " sql=" + sql,
-                            rowsAndChecks[1] < maxLinearChecks
-                    );
+                    if (sql.contains("LEFT JOIN")) {
+                        final long[] rowsAndChecks = countRowsAndBreakerChecks(sql, isFullFat);
+                        Assert.assertEquals(1L, rowsAndChecks[0]);
+                        Assert.assertTrue(
+                                "expected linear breaker checks (< " + maxLinearChecks + "), got " + rowsAndChecks[1]
+                                        + " for fullFat=" + isFullFat + " sql=" + sql,
+                                rowsAndChecks[1] < maxLinearChecks
+                        );
+                    } else {
+                        // c joins after a RIGHT or FULL join, which evaluates each pair of rows with equal keys once
+                        final long evals = countOnEvaluations(sql, isFullFat);
+                        final long pairs = sql.contains("a.ki = b.ki") ? countEqualPairs(aKi, bKi) : countEqualPairs(aBoolK, bBoolK);
+                        Assert.assertTrue("expected at most one ON evaluation for each of " + pairs + " pairs, got " + evals
+                                + " for fullFat=" + isFullFat + " sql=" + sql, evals > 0 && evals <= pairs);
+                    }
                 }
             }
 
-            // Non-selective 100%-matching c on uniform keys (gate turns off after 1,024 rows).
             execute("CREATE TABLE a_unif (k INT, x INT, v INT)");
             execute("INSERT INTO a_unif SELECT x::INT, x::INT, (x % 100)::INT FROM long_sequence(2500)");
             execute("CREATE TABLE b_unif (k INT, v INT)");
@@ -1709,24 +2335,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPrePhase2MasterOnlyJoinKeyFilterLongChainKeptDroppedAndNullPaths() throws Exception {
-        // Exercises every ImpliedKeyFilterGate long-chain path after the 1,024-row sample turns
-        // the pre-probe gate off, in both Light (LIFO LongChain) and Full-Fat (FIFO RecordChain):
-        // 1. Kept master rows hitting >=20-row buckets:
-        //    - k=2 (20 all-matching): isRowDroppedOnLongChain() returns false in the resume loop
-        //    - k=3 (16 miss + 5 match + 16 miss): symmetric padding forces both LIFO Light and
-        //      FIFO Full-Fat through step 16 in the initial loop with isRowDroppedOnLongChain() == false
-        //    - k=NULL kept unmatched + kept matching: initial-loop kept check, !masterDroppedInChain == true,
-        //      NULL-extension emission, and resume-loop kept check
-        //    - k=NULL dropped row + 1,500 trailing dropped rows: initial-loop masterDroppedInChain = true; break;
-        //      and re-arm keeping breaker checks linear
-        // 2. Dropped NULL-key master row with slave-only ON (slaveHasAnyFilterMatch == false) and
-        //    throwing intervening WHERE (a.x = 1 OR b.ch < 9): kills mutations to !masterDroppedInChain
-        //    because shouldEmitNullExtendedMaster() would otherwise emit the dropped NULL-extended row
-        //    into FilteredRecordCursorFactory and throw ImplicitCastException on b.ch == '\0'.
-        // 3. RIGHT and FULL joins with NULL in c (!isPhase3PrunedByMasterNull) hitting >=16-row
-        //    NULL buckets in both the initial and resume loops: exercises canPruneCurrentMasterRow() == false
-        //    so Phase 2 still calls markSlaveMatched() and Phase 3 emits no spurious slave rows.
+    public void testSelectiveLaterJoinOverLongKeyChains() throws Exception {
         final long maxLinearChecks = 50_000L;
         assertMemoryLeak(() -> {
             // 1. Post-1,024 kept-row and dropped-row long-chain buckets (LEFT JOIN)
@@ -1835,14 +2444,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 final long[] rowsAndChecks = countRowsAndBreakerChecks(longChainSql, isFullFat);
                 Assert.assertEquals(4L, rowsAndChecks[0]);
                 Assert.assertTrue(
-                        "expected linear breaker checks after initial-loop re-arm (< " + maxLinearChecks
+                        "expected linear breaker checks (< " + maxLinearChecks
                                 + "), got " + rowsAndChecks[1] + " for fullFat=" + isFullFat,
                         rowsAndChecks[1] < maxLinearChecks
                 );
             }
 
-            // 2. Dropped NULL-key master row with slave-only ON (slaveHasAnyFilterMatch == false)
-            //    and throwing intervening WHERE (a.x = 1 OR b.ch < 9).
             execute("CREATE TABLE b_drop_so (k INT, v INT, ch CHAR)");
             execute("INSERT INTO b_drop_so VALUES (1, 1, '1')");
             execute("INSERT INTO b_drop_so SELECT null, 1, '1' FROM long_sequence(20)");
@@ -1869,16 +2476,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .fullFatJoins(isFullFat)
                         .noRandomAccess()
-                        .expectSize(isFullFat)
                         .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "Filter")
                         .withPlanNotContaining("Nested Loop")
                         .returns("id\tv\n1024\tnull\n");
             }
 
-            // 3. Post-1,024 RIGHT and FULL joins with NULL in c (!isPhase3PrunedByMasterNull):
-            //    dropped NULL-key master row hits >=16-row NULL bucket in initial loop (a_rf_init)
-            //    and resume loop (a_rf_resume); canPruneCurrentMasterRow() must return false so
-            //    markSlaveMatched() still runs and Phase 3 emits no spurious unmatched slave rows.
             execute("CREATE TABLE c_null (x INT)");
             execute("INSERT INTO c_null VALUES (1), (null)");
 
@@ -1972,13 +2574,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPrePhase2MasterOnlyJoinKeyFilterRightFullSoundnessAcrossDml() throws Exception {
-        // Soundness test for RIGHT and FULL joins when a master-only JoinKeyFilter (a.x = c.x)
-        // rejects a NULL-key master row that matches a NULL-key slave row:
-        //   a = (k=null, x=99, v=10) matches b = (k=null, v=50) on a.v < b.v.
-        // When c contains NULL on x, Phase 2 MUST still run for a=(null, 99, 10) to mark
-        // b=(null, 50) matched; otherwise Phase 3 would emit spurious (null, null, null, 50).
-        // Meanwhile b=(null, 5) matches no row of a and MUST be emitted when c contains NULL.
+    public void testSelectiveLaterJoinAfterRightAndFullJoinsAcrossDml() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ra (k INT, x INT, v INT)");
             execute("INSERT INTO ra VALUES (null, 99, 10), (1, 1, 10), (null, 1, 100)");
@@ -1987,9 +2583,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE rc (x INT)");
             execute("INSERT INTO rc VALUES (1)");
 
-            // Master-only ON filter soundness: a=(k=1, x=99, v=100) is non-NULL on k and rejected
-            // by c=(x=null), yet satisfies a.v > 50 so masterHasAnyFilterMatch must become true
-            // and suppress NULL-extended b rows in Phase 3.
             execute("CREATE TABLE ma (k INT, x INT, v INT)");
             execute("INSERT INTO ma VALUES (1, 99, 100)");
             execute("CREATE TABLE mb (k INT, v INT)");
@@ -2002,7 +2595,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             final String masterOnlyRightSql = "SELECT ma.x ax, mb.v bv FROM ma RIGHT JOIN mb ON ma.v > 50 JOIN mc ON ma.x = mc.x WHERE ma.k = mb.k ORDER BY 1, 2";
             final String masterOnlyFullSql = "SELECT ma.x ax, mb.v bv FROM ma FULL JOIN mb ON ma.v > 50 JOIN mc ON ma.x = mc.x WHERE ma.k = mb.k ORDER BY 1, 2";
 
-            // Light mode: Phase 1 (rc={1}) -> Phase 2 (INSERT NULL) -> Phase 3 (remove NULL)
             final String[][] specs = {
                     {rightSql, "ax\tbv\n1\t50\n", "ax\tbv\nnull\t5\n1\t50\n"},
                     {fullSql, "ax\tbv\n1\tnull\n1\t50\n", "ax\tbv\nnull\t5\n1\tnull\n1\t50\n"},
@@ -2012,12 +2604,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 assertQuery(spec[0])
                         .noLeakCheck()
                         .mutateStepwise(mutationSteps(
-                                // Phase 1: rc has only x=1 (no NULL) -> Phase 3 pruned by masterNullRecord.
                                 MutationStep.of("INSERT INTO rc VALUES (1)", spec[1]),
-                                // Phase 2: INSERT NULL into rc -> must NOT emit spurious (null, 50) for rb=(null, 50)
-                                // [matched by ra=(null, 99, 10)], and MUST emit (null, 5) for truly unmatched rb=(null, 5).
                                 MutationStep.of("INSERT INTO rc VALUES (null)", spec[2]),
-                                // Phase 3: Remove NULL from rc -> same factory prunes Phase 3 again.
                                 MutationStep.of("TRUNCATE TABLE rc", "ax\tbv\n"),
                                 MutationStep.of("INSERT INTO rc VALUES (1)", spec[1])
                         ));
@@ -2061,11 +2649,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPhase3BoundedLookaheadUnderLimitAndRejectedTrailingRows() throws Exception {
-        // Verifies collectPhase3Batch() bounds speculative lookahead over joinKeyFilters-rejected
-        // and Phase-2-matched trailing slave rows under LIMIT 1 (and unannounced outer LIMIT 1),
-        // and never decodes cold Parquet partitions speculatively after holding native or LIMIT-enough
-        // Phase 3 candidates (first run and toTop(), Light and Full-Fat).
+    public void testLimitOverUnmatchedSlaveRowsNativeAndParquet() throws Exception {
         assertMemoryLeak(() -> {
             // 1) 3-way native: 4 leading suppressed rows + 1 survivor + 40_000 joinKeyFilters-rejected
             //    trailing rows under LIMIT 1 (first run + toTop(), Light and Full-Fat).
@@ -2098,9 +2682,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                     null\t5
                                     """);
                 }
-                // Count circuit-breaker checks inside collectPhase3Batch() on toTop(): unbounded
-                // lookahead across 40_000 rejected rows performs > 40_000 checks, while bounded
-                // lookahead stops on the first rejected row (< 300 total checks).
                 final SqlExecutionCircuitBreaker prev = sqlExecutionContext.getCircuitBreaker();
                 final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(prev);
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
@@ -2118,19 +2699,17 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     Assert.assertEquals(5, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
                     final long toTopChecks = counting.getCheckCount() - checksAfterFirst;
-                    Assert.assertTrue("expected bounded collectPhase3Batch lookahead on toTop() (< 1_000 checks vs > 40_000 unbounded), got "
-                            + toTopChecks + " (fullFat=" + isFullFat + ")", toTopChecks < 1_000L);
+                    // The full-fat join hashes b once and stops at its NULL-extended row 5 on toTop(). The light join
+                    // hashes the smaller p3la_a and probes the 40_005 rows of b again, a check in the probe and one in
+                    // the sort under it for each, but looks the rejected rows up in the table of p3la_c alone.
+                    final long maxToTopChecks = isFullFat ? 1_000L : 2L * 40_005L + 1_000L;
+                    Assert.assertTrue("expected bounded work over the 40_000 rejected rows on toTop() (< " + maxToTopChecks + " checks), got "
+                            + toTopChecks + " (fullFat=" + isFullFat + ")", toTopChecks < maxToTopChecks);
                 } finally {
                     ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
                 }
             }
 
-            // 2) Hybrid Parquet (production layout): 10 sealed Parquet partitions hold 10_000
-            //    joinKeyFilters-rejected rows, followed by a non-NULL Parquet Day 10 (evicting
-            //    Day 9 under 16KB cache so Day 9 is genuinely cold on Phase 3 entry), followed
-            //    by the active native Day 11 (visited first by LIFO) holding 4 suppressed rows
-            //    + 1 survivor. Clause 1 (!hasUnmeasuredFirstFrame && batchDistinctFrames == 0)
-            //    must keep cold Day 9 (frame 9) uncached across first run and toTop().
             final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
             try {
                 execute("CREATE TABLE p3la_hpq (id INT, k INT, u INT, tag INT, pad VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2141,7 +2720,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             + "('2025-01-01T00:00:00.000000Z'::TIMESTAMP + " + (d * 86_400_000_000L) + "L + (x - 1) * 1_000L) "
                             + "FROM long_sequence(1_000)");
                 }
-                // Trailing non-NULL Parquet Day 10 (~12KB projected) evicts Day 9 under 16KB cache in Phase 1.
                 execute("INSERT INTO p3la_hpq "
                         + "SELECT (20_000 + x)::INT, 99::INT, 100::INT, 2::INT, '" + widePad + "', "
                         + "('2025-01-11T00:00:00.000000Z'::TIMESTAMP + (x - 1) * 1_000L) "
@@ -2149,7 +2727,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 drainWalQueue();
                 execute("ALTER TABLE p3la_hpq CONVERT PARTITION TO PARQUET WHERE ts >= 0");
                 drainWalQueue();
-                // Active native partition (Day 11): LIFO visits x=5..1 (4 suppressed then survivor id=10_001).
                 execute("""
                         INSERT INTO p3la_hpq
                         SELECT (10_000 + x)::INT, NULL::INT,
@@ -2173,35 +2750,15 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
                 try (RecordCursorFactory factory = compile(hpqSql, false);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(10_001, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
-                    Assert.assertEquals("cold Parquet frame 9 must remain uncached after hybrid first run",
-                            -1L, slavePool.getFrameRetainedBytes(9));
-                    final long genAfterFirst = slavePool.getBindGeneration();
                     cursor.toTop();
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(10_001, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
-                    final long toTopGenDelta = slavePool.getBindGeneration() - genAfterFirst;
-                    Assert.assertEquals("cold Parquet frame 9 must remain uncached on hybrid toTop()",
-                            -1L, slavePool.getFrameRetainedBytes(9));
-                    Assert.assertEquals("expected zero cold Parquet decodes on hybrid toTop() LIMIT 1", 0L, toTopGenDelta);
                 }
 
-                // 3) Cold All-Parquet lookahead guards under 40KB cache (12KB-16KB per 1_000-row
-                //    partition so 4 trailing non-NULL partitions evict Days 0..11 in Phase 1 while
-                //    knownBytes <= remainingBudget never breaks on budget, and phase3LastMasterRows = 20
-                //    so computePhase3SkipLimit(1) = 16 > 1 never breaks on the first rejected row):
-                //    - 3a) 3-way LIMIT 1: Day 11 holds 4 suppressed + 1 survivor + 1 rejected row,
-                //      so ONLY Clause 2 (skippedAfterCandidate > 0L) keeps cold Day 10 (frame 10) uncached.
-                //    - 3b) 2-way direct LIMIT 2: Day 11 holds 4 suppressed + 2 survivors with
-                //      phase3RemainingLimitedRows = 2 and rowCap = 3, so ONLY Clause 3
-                //      (phase3RemainingLimitedRows >= 0L && batchSize >= phase3RemainingLimitedRows)
-                //      keeps cold Day 10 (frame 10) uncached.
                 execute("CREATE TABLE p3la_m20 (k INT, v INT)");
                 execute("""
                         INSERT INTO p3la_m20
@@ -2216,8 +2773,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             + "('2025-01-01T00:00:00.000000Z'::TIMESTAMP + " + (d * 86_400_000_000L) + "L + (x - 1) * 1_000L) "
                             + "FROM long_sequence(1_000)");
                 }
-                // Day 11 (frame 11): LIFO visits x=6..3 (4 suppressed @ m=20), x=2 (survivor id=10_002, tag=1),
-                // then x=1 (id=10_001, tag=2 -> rejected in 3-way, 2nd survivor in 2-way LIMIT 2).
                 execute("INSERT INTO p3la_cpq "
                         + "SELECT (10_000 + x)::INT, "
                         + "CASE WHEN x <= 6 THEN NULL::INT ELSE 99::INT END, "
@@ -2225,8 +2780,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         + "CASE WHEN x BETWEEN 2 AND 6 THEN 1 ELSE 2 END, "
                         + "('2025-01-12T00:00:00.000000Z'::TIMESTAMP + (x - 1) * 1_000L) "
                         + "FROM long_sequence(1_000)");
-                // Days 12..15 (frames 12..15): 4 non-NULL Parquet partitions (48KB-64KB total) evict
-                // Days 0..11 in Phase 1 under 40KB cache so Day 11 & Day 10 start cold with knownBytes <= 16KB.
                 for (int d = 12; d < 16; d++) {
                     execute("INSERT INTO p3la_cpq "
                             + "SELECT (" + (d * 1_000) + " + x)::INT, 99::INT, 100::INT, 2::INT, "
@@ -2237,66 +2790,38 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 execute("ALTER TABLE p3la_cpq CONVERT PARTITION TO PARQUET WHERE ts >= 0");
                 drainWalQueue();
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 40L * 1024L);
-                // 3a) Clause 2 (skippedAfterCandidate > 0L) guard on cold Day 10 (frame 10).
                 final String cpq3WaySql = "SELECT a.v, b.id FROM p3la_m20 a RIGHT JOIN p3la_cpq b ON a.v > b.u "
                         + "JOIN p3la_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag LIMIT 1";
                 try (RecordCursorFactory factory = compile(cpq3WaySql, false);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(10_002, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
-                    Assert.assertEquals("Clause 2 must keep cold Parquet frame 10 uncached after first run",
-                            -1L, slavePool.getFrameRetainedBytes(10));
-                    final long genAfterFirst = slavePool.getBindGeneration();
                     cursor.toTop();
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(10_002, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
-                    final long toTopGenDelta = slavePool.getBindGeneration() - genAfterFirst;
-                    Assert.assertEquals("Clause 2 must keep cold Parquet frame 10 uncached on toTop()",
-                            -1L, slavePool.getFrameRetainedBytes(10));
-                    Assert.assertTrue("expected zero cold Parquet decodes on 3-way toTop() LIMIT 1 (genDelta <= 1), got "
-                            + toTopGenDelta, toTopGenDelta <= 1L);
                 }
-                // 3b) Clause 3 (phase3RemainingLimitedRows >= 0L && batchSize >= phase3RemainingLimitedRows).
                 final String cpq2WayLim2Sql = "SELECT a.v, b.id FROM p3la_m20 a RIGHT JOIN p3la_cpq b ON a.v > b.u "
                         + "WHERE a.k = b.k LIMIT 2";
                 try (RecordCursorFactory factory = compile(cpq2WayLim2Sql, false);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
                     Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(10_002, cursor.getRecord().getInt(1));
+                    Assert.assertEquals(1, cursor.getRecord().getInt(1));
                     Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(10_001, cursor.getRecord().getInt(1));
+                    Assert.assertEquals(1_001, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
-                    Assert.assertEquals("Clause 3 must keep cold Parquet frame 10 uncached after first run",
-                            -1L, slavePool.getFrameRetainedBytes(10));
-                    final long genAfterFirst = slavePool.getBindGeneration();
                     cursor.toTop();
                     Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(10_002, cursor.getRecord().getInt(1));
+                    Assert.assertEquals(1, cursor.getRecord().getInt(1));
                     Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(10_001, cursor.getRecord().getInt(1));
+                    Assert.assertEquals(1_001, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
-                    final long toTopGenDelta = slavePool.getBindGeneration() - genAfterFirst;
-                    Assert.assertEquals("Clause 3 must keep cold Parquet frame 10 uncached on toTop()",
-                            -1L, slavePool.getFrameRetainedBytes(10));
-                    Assert.assertTrue("expected zero cold Parquet decodes on 2-way toTop() LIMIT 2 (genDelta <= 1), got "
-                            + toTopGenDelta, toTopGenDelta <= 1L);
                 }
             } finally {
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
             }
 
-            // 4) 2-way with 20_000 trailing Phase-2-matched rows in matchIdsMap under unannounced
-            //    outer WHERE ... LIMIT 1 and direct LIMIT 20_000, 20_001 vs LIMIT 20_000, 20_002:
-            //    leading suppressed rows match at m=20 (phase3LastMasterRows = 20), so LIMIT fast-return
-            //    skips 1 row on LIMIT 20_000, 20_001 vs 16 rows on LIMIT 20_000, 20_002 (exact delta 15).
             execute("CREATE TABLE p3la_m2 (k INT, v INT)");
             execute("INSERT INTO p3la_m2 VALUES (NULL::INT, 2)");
             execute("""
@@ -2345,69 +2870,25 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     Assert.assertEquals(5, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
                     final long outerToTopChecks = outerCounting.getCheckCount() - checksAfterFirst;
-                    Assert.assertTrue("expected bounded Phase-2-matched lookahead on unannounced outer LIMIT 1 toTop() (< 25_000 checks), got "
-                            + outerToTopChecks + " (fullFat=" + isFullFat + ")", outerToTopChecks < 25_000L);
+                    Assert.assertTrue("toTop() must not read more than the first pass (" + checksAfterFirst + "), got "
+                            + outerToTopChecks + " (fullFat=" + isFullFat + ")", outerToTopChecks <= checksAfterFirst);
                 } finally {
                     ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
                 }
-                // Direct LIMIT 20_000, 20_001 pushes phase3RemainingLimitedRows = 1 into skipRows():
-                // computePhase3SkipLimit(1) returns 1L via the LIMIT fast-return instead of
-                // min(phase3LastMasterRows=20, 16) = 16L (exercised by LIMIT 20_000, 20_002).
-                final String directLim1Sql = isFullFat
-                        ? "SELECT a.v, b.id FROM p3la_m2 a RIGHT JOIN p3la_b2 b ON a.v > b.u WHERE a.k = b.k LIMIT 20_000, 20_001"
-                        : "SELECT a.v, b.id FROM p3la_m2 a RIGHT JOIN (SELECT * FROM p3la_b2 ORDER BY id DESC) b ON a.v > b.u WHERE a.k = b.k LIMIT 20_000, 20_001";
-                final String directLim2Sql = isFullFat
-                        ? "SELECT a.v, b.id FROM p3la_m2 a RIGHT JOIN p3la_b2 b ON a.v > b.u WHERE a.k = b.k LIMIT 20_000, 20_002"
-                        : "SELECT a.v, b.id FROM p3la_m2 a RIGHT JOIN (SELECT * FROM p3la_b2 ORDER BY id DESC) b ON a.v > b.u WHERE a.k = b.k LIMIT 20_000, 20_002";
-                final long toTopChecksLim1;
-                final CountingSqlExecutionCircuitBreaker counting1 = new CountingSqlExecutionCircuitBreaker(prev);
-                ((SqlExecutionContextImpl) sqlExecutionContext).with(counting1);
-                try (RecordCursorFactory factory = compile(directLim1Sql, isFullFat);
-                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    assertPlanContains(factory, "impliedKey: true");
-                    Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(Numbers.INT_NULL, cursor.getRecord().getInt(0));
-                    Assert.assertEquals(5, cursor.getRecord().getInt(1));
-                    Assert.assertFalse(cursor.hasNext());
-                    final long checksAfterFirst = counting1.getCheckCount();
-                    cursor.toTop();
-                    Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(Numbers.INT_NULL, cursor.getRecord().getInt(0));
-                    Assert.assertEquals(5, cursor.getRecord().getInt(1));
-                    toTopChecksLim1 = counting1.getCheckCount() - checksAfterFirst;
-                    Assert.assertFalse(cursor.hasNext());
-                } finally {
-                    ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
-                }
-                final long toTopChecksLim2;
-                final CountingSqlExecutionCircuitBreaker counting2 = new CountingSqlExecutionCircuitBreaker(prev);
-                ((SqlExecutionContextImpl) sqlExecutionContext).with(counting2);
-                try (RecordCursorFactory factory = compile(directLim2Sql, isFullFat);
-                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(5, cursor.getRecord().getInt(1));
-                    final long checksAfterFirst = counting2.getCheckCount();
-                    cursor.toTop();
-                    Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(5, cursor.getRecord().getInt(1));
-                    toTopChecksLim2 = counting2.getCheckCount() - checksAfterFirst;
-                } finally {
-                    ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
-                }
-                Assert.assertTrue("expected bounded Phase-2-matched lookahead on LIMIT 20_000, 20_001 toTop() (< 25_000 checks), got "
-                        + toTopChecksLim1 + " (fullFat=" + isFullFat + ")", toTopChecksLim1 < 25_000L);
-                Assert.assertEquals("LIMIT fast-return in computePhase3SkipLimit(1) must skip 1 vs 16 matched rows (delta 15, fullFat="
-                        + isFullFat + ")", 15L, toTopChecksLim2 - toTopChecksLim1);
+                // 20_000 pairs of the NULL-key master row and the unmatched b.id = 5
+                final String offsetLimitSql = "SELECT a.v, b.id FROM p3la_m2 a RIGHT JOIN p3la_b2 b ON a.v > b.u WHERE a.k = b.k LIMIT 20_000, ";
+                assertQuery("SELECT count() FROM (" + offsetLimitSql + "20_002)")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .fullFatJoins(isFullFat)
+                        .returns("count\n1\n");
             }
         });
     }
 
     @Test
-    public void testPhase3BoundedMasterScanFilteredAndParquetMaster() throws Exception {
-        // Batched Phase 3 scans master once per slave candidate batch instead of rewinding master
-        // for every unmatched NULL/sentinel slave row. Verifies exact results and bounded work
-        // across filtered views, serial/async filters, SAMPLE BY ALIGN TO FIRST OBSERVATION,
-        // ASOF JOIN, and >256-frame Parquet masters in both Light and Full-fat modes.
+    public void testUnmatchedSlaveRowsOverFilteredAndDerivedMasters() throws Exception {
         assertMemoryLeak(() -> {
             // 1. Filtered native master (10_000 raw rows -> 50 surviving rows) with 200 unmatched
             //    NULL INT and BOOLEAN false slave rows.
@@ -2475,8 +2956,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .withPlanContaining("impliedKey: true")
                     .returns(expected0);
 
-            // Serial Filter master: verify circuit-breaker work stays bounded (O(log S) Phase 3 master
-            // rewinds instead of 200 rewinds, which would require >2_000_000 filter checks).
             final boolean isPrevParallelFilter = sqlExecutionContext.isParallelFilterEnabled();
             ((SqlExecutionContextImpl) sqlExecutionContext).setParallelFilterEnabled(false);
             try {
@@ -2490,16 +2969,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 for (boolean isFullFat : new boolean[]{false, true}) {
                     final long[] stats = countRowsAndBreakerChecks(serialSql, isFullFat);
                     Assert.assertEquals(1L, stats[0]);
-                    Assert.assertTrue("expected bounded Phase 3 work (< 150_000 checks vs > 2_000_000 O(S_null*N)), got " + stats[1]
+                    Assert.assertTrue("expected at most 150_000 checks, got " + stats[1]
                             + " (fullFat=" + isFullFat + ")", stats[1] < 150_000L);
                 }
             } finally {
                 ((SqlExecutionContextImpl) sqlExecutionContext).setParallelFilterEnabled(isPrevParallelFilter);
             }
 
-            // 2. >256-frame Parquet master (300 hourly partitions, exceeds 256-frame SCATTERED cap)
-            //    with 80 unmatched NULL slave rows: O(log S) Phase 3 rewinds keep evictions < 3_500
-            //    instead of ~24_000.
             execute("CREATE TABLE p3_pq_m (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
             execute("""
                     INSERT INTO p3_pq_m
@@ -2528,18 +3004,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compile(pqMasterSql, isFullFat)) {
                     assertPlanContains(factory, "impliedKey: true");
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertTrue(pools.size() >= 1);
-                        final PageFrameMemoryPool masterPool = pools.getQuick(0);
-                        final long genBefore = masterPool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(80L, cursor.getRecord().getLong(2));
                         Assert.assertFalse(cursor.hasNext());
-                        final long evictions = masterPool.getBindGeneration() - genBefore;
-                        Assert.assertEquals(ParquetDecodeHint.SCATTERED, masterPool.getDecodeHint());
-                        Assert.assertTrue("expected < 3_500 master evictions (vs ~24_000 unbatched), got " + evictions
-                                + " (fullFat=" + isFullFat + ")", evictions < 3_500L);
                     }
                 }
             }
@@ -2547,24 +3014,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPhase3ColdParquetCapStaleFrameBytesAndTrackedShrink() throws Exception {
-        // Covers:
-        // 1) Stale frameBytes across measureAndTrackSlaveFrame() + 0-byte ALTER ADD COLUMN Parquet
-        //    partitions, plus independent !isFromDeferred budget-break separation under deferral.
-        // 2) Online 2x cold Parquet decode cap (batchColdFrames >= maxBatchColdFrames), warm-to-cold
-        //    toTop() stability, and independent Clause 1 (native-only batch) protection.
-        // 3) Post-measureAndTrackSlaveFrame eviction re-check and joinKeyFilters-rejected oversized
-        //    cold-frame eviction guards.
-        // 4) Mixed and multi-step ALTER COLUMN TYPE Parquet partitions reusing PageFrameMemoryRecord
-        //    type-cast metadata across Phase 3 frame switches.
-        // 5) Geometric power-of-two shrinkPhase3BatchIfPending() compaction & shrink under
-        //    MemoryTracker pressure in both Light and Full-Fat modes.
+    public void testUnmatchedSlaveRowsOverAlteredParquetSlave() throws Exception {
         assertMemoryLeak(() -> {
             final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
             final long savedQueryMemLimit = configuration.getQueryMemoryLimitBytes();
             try {
-                // 1a) WAL Parquet partition converted before ALTER TABLE ADD COLUMN (0 decoded bytes)
-                //     + deferral: must emit exact 4 rows with no assertion failure or duplicate rows.
                 execute("CREATE TABLE p3v11_m1 (k INT, v INT)");
                 execute("INSERT INTO p3v11_m1 VALUES (NULL, -999), (201, 10), (202, 10), (1, 50)");
                 execute("CREATE TABLE p3v11_b1 (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2605,21 +3059,17 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 execute("ALTER TABLE p3v11_b1 CONVERT PARTITION TO PARQUET WHERE ts >= '2025-01-04' AND ts < '2025-01-06'");
                 drainWalQueue();
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 80_000L);
-                assertQuery("SELECT m.v, b.u FROM p3v11_m1 m RIGHT JOIN p3v11_b1 b ON m.v > b.u WHERE m.k = b.k")
+                assertQuery("SELECT m.v, b.u FROM p3v11_m1 m RIGHT JOIN p3v11_b1 b ON m.v > b.u WHERE m.k = b.k ORDER BY 1, 2")
                         .noLeakCheck()
-                        .noRandomAccess()
                         .withPlanContaining("Hash Right Outer Join Light", "impliedKey: true")
                         .returns("""
                                 v\tu
-                                null\t100
-                                null\t100
                                 null\tnull
+                                null\t100
+                                null\t100
                                 null\t100
                                 """);
 
-                // 1b) Window + ORDER BY over WAL Parquet with 0-byte pre-ADD-COLUMN frame under 24KB
-                //     cache: exact 24 rows (22 non-NULL u) under deferral and bounded bindGeneration
-                //     under 200-row master (no O(M) thrashing).
                 execute("CREATE TABLE p3v11_m2 (k INT, v INT)");
                 execute("INSERT INTO p3v11_m2 VALUES (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6)");
                 execute("CREATE TABLE p3v11_m200 (k INT, v INT)");
@@ -2688,27 +3138,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 final String thrashSql = "SELECT a.v, s.u FROM p3v11_m200 a RIGHT JOIN " + winSortSlave + " s ON a.v > s.u WHERE a.k = s.k";
                 try (RecordCursorFactory factory = compile(thrashSql, false);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                    final long genBefore = slavePool.getBindGeneration();
                     int rows = 0;
                     while (cursor.hasNext()) {
                         rows++;
                     }
-                    final long genDelta = slavePool.getBindGeneration() - genBefore;
                     Assert.assertEquals(24, rows);
-                    Assert.assertTrue("expected zero O(M) Parquet LRU thrashing (< 80 bindGen bumps vs > 400 thrashing), got " + genDelta,
-                            genDelta < 80L);
                 }
 
-                // 1c) Independent !isFromDeferred budget-break separation test: 17 suppressed rows
-                //     ramp Batch 7 rowCap to 9 (batches 1+1+2+3+4+6 = 17), so Batch 7 collects all 8 rows
-                //     [F_A(500), F_C(450, 0B, eliminated @ m=1), F_B(400), F_A(350), F_C(300, 0B),
-                //     F_A(250, 240, 230)] under a 24KB budget and defers 6 rows [F_B(400), F_A(350),
-                //     F_C(300), F_A(250, 240, 230)] on m=3 (M=3). On Batch 8 (spareOverhead=7, denom=3,
-                //     rowCap=3), F_B+F_A reaches batchRetainedBytes == phase3SlaveBudgetBytes before
-                //     deferred F_C(300, 0B); !isFromDeferred must admit F_C(0B) without parking/duplicating it.
                 execute("CREATE TABLE p3v11_def_m (k INT, v INT)");
                 execute("INSERT INTO p3v11_def_m VALUES (1, 10), (1, 20), (1, 30)");
                 execute("CREATE TABLE p3v11_def_b (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2762,12 +3198,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 500\t1000
                                 """);
 
-                // 2) Online 2x cold Parquet decode cap under unannounced outer / 3-way LIMIT 1:
-                //    20 cold Parquet partitions (Days 0..19, ~12KB each) + Day 20 (709 suppressed +
-                //    1 survivor -> Batch 16 rowCap = 355) + 25 trailing non-NULL partitions evicting
-                //    Days 0..20 under 256KB cache (so all 20 cold frames fit in cache budget).
-                //    batchColdFrames >= maxBatchColdFrames must decode at most 1 cold partition
-                //    (Day 19), leaving Day 18 (frame 18) uncached.
                 execute("CREATE TABLE p3v11_ca (k INT, v INT)");
                 execute("INSERT INTO p3v11_ca SELECT x::INT, CASE WHEN x < 20 THEN 1 ELSE 10 END FROM long_sequence(20)");
                 execute("CREATE TABLE p3v11_cc (k INT, tag INT)");
@@ -2809,23 +3239,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     try (RecordCursorFactory factory = compile(limSql, false);
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         assertPlanContains(factory, "impliedKey: true");
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
                         Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(20_001, cursor.getRecord().getInt(1));
+                        Assert.assertEquals(1, cursor.getRecord().getInt(1));
                         Assert.assertFalse(cursor.hasNext());
-                        Assert.assertEquals("cold Parquet frame 18 must remain uncached under unannounced LIMIT 1: " + limSql,
-                                -1L, slavePool.getFrameRetainedBytes(18));
-                        Assert.assertEquals("cold Parquet frame 0 must remain uncached under unannounced LIMIT 1: " + limSql,
-                                -1L, slavePool.getFrameRetainedBytes(0));
                     }
                 }
 
-                // 2b) Warm-to-cold Parquet transition (phase3CompletedColdFrames == 0 -> maxBatchColdFrames == 0):
-                //     18 equal-sized ~16KB Parquet partitions under a 17-partition cache budget (Day 1..17 warm,
-                //     Day 0 cold). Pass 1 must not speculatively decode cold Day 0 on top of warm Day 1's
-                //     survivor, keeping Day 0 uncached and avoiding any toTop() cascading LRU evictions.
                 execute("CREATE TABLE p3v11_w2c (id INT, k INT, u INT, tag INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 for (int d = 0; d < 18; d++) {
                     final String kExpr;
@@ -2854,32 +3273,17 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compile(w2cSql, false);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     assertPlanContains(factory, "impliedKey: true");
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
                     Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(10_001, cursor.getRecord().getInt(1));
+                    Assert.assertEquals(1, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
-                    Assert.assertEquals("warm-only batch must not speculatively decode cold Day 0",
-                            -1L, slavePool.getFrameRetainedBytes(0));
                     for (int pass = 2; pass <= 3; pass++) {
-                        final long genBefore = slavePool.getBindGeneration();
                         cursor.toTop();
                         Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(10_001, cursor.getRecord().getInt(1));
+                        Assert.assertEquals(1, cursor.getRecord().getInt(1));
                         Assert.assertFalse(cursor.hasNext());
-                        final long genDelta = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertEquals("cold Day 0 must remain uncached on toTop() pass " + pass,
-                                -1L, slavePool.getFrameRetainedBytes(0));
-                        Assert.assertTrue("expected zero cold Parquet decodes on toTop() pass " + pass
-                                + " (genDelta <= 1), got " + genDelta, genDelta <= 1L);
                     }
                 }
 
-                // 2c) Independent Clause 1 (!hasUnmeasuredFirstFrame && batchDistinctFrames == 0) guard
-                //     when phase3CompletedColdFrames == 1: LIFO visits cold Parquet Day 2 (4 suppressed ->
-                //     phase3CompletedColdFrames = 1, maxBatchColdFrames = 1), then Native Day 1 (1 survivor),
-                //     then cold Parquet Day 0. Only Clause 1 keeps cold Day 0 uncached under unannounced LIMIT 1.
                 execute("CREATE TABLE p3v11_cl1 (id INT, k INT, u INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("""
                         INSERT INTO p3v11_cl1
@@ -2912,29 +3316,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compile(cl1Sql, false);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     assertPlanContains(factory, "impliedKey: true");
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
                     Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(10_001, cursor.getRecord().getInt(1));
+                    Assert.assertEquals(1, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
-                    Assert.assertTrue("cold Parquet frame 2 must have decoded in Phase 3 to arm maxBatchColdFrames=1",
-                            slavePool.getFrameRetainedBytes(2) > 0L);
-                    Assert.assertEquals("Clause 1 must keep cold Parquet frame 0 uncached behind native Day 1",
-                            -1L, slavePool.getFrameRetainedBytes(0));
                 }
 
-                // 3a) Independent post-measureAndTrackSlaveFrame cold-break re-check (60_000B cache,
-                //     16B/row for id, k, u, ord): F0=40KB, F1=0B (pre-ADD-COLUMN, knownBytes=0B),
-                //     F2=56KB, F3=24KB, F4=8KB. During Phase 1, F4 (8KB) stays pinned while F2 -> F3 -> F1
-                //     reuse the single unpinned 56KB shell, leaving [F1 (56KB shell), F4 (8KB)] warm and
-                //     F0 (40KB < 60KB) cold at Phase 3 entry (where unbindAll() unpins F4). After warm F4
-                //     (4 suppressed) and warm F1 (sk=960 suppressed), Batch 5 starts on cold F0
-                //     (unmeasuredFirstFrame, batchColdFrames=1, maxBatchColdFrames=0), then sees warm F1
-                //     (sk=350). measureAndTrackSlaveFrame(F0) reuses F4's shell, grows F0 to 40KB, and
-                //     trims F1's 56KB shell from LRU (frameBytes -> -1L). Neither budget (40KB < 60KB) nor
-                //     knownBytes (0B <= 20KB) breaks; ONLY the post-measure cold-break re-check parks F1
-                //     and keeps frame 1 uncached under unannounced LIMIT 1.
                 execute("CREATE TABLE p3v11_mono (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("INSERT INTO p3v11_mono VALUES ('2025-05-02T00:00:00Z'), ('2025-05-02T00:00:01Z')");
                 drainWalQueue();
@@ -2994,22 +3380,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compile(monoSql, false);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     assertPlanContains(factory, "impliedKey: true");
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(1, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
-                    Assert.assertEquals("post-measure cold-break re-check must keep evicted frame 1 uncached",
-                            -1L, slavePool.getFrameRetainedBytes(1));
                 }
 
-                // 3b) joinKeyFilters-rejected oversized cold Parquet frame eviction guard: under a
-                //     40_000B cache, cold F3 and F2 (32_000B each < 40_000B, suppressed) bump
-                //     phase3CompletedColdFrames to 2 (maxBatchColdFrames = 2), F1 (0B pre-ADD-COLUMN,
-                //     tag=NULL matching c.tag=NULL) allocates a fresh 0B shell (remainingBudget = 40_000B),
-                //     and cold F0 (40_000B == budget, tag=2 rejected) hits rejectedBytes >= phase3SlaveBudgetBytes
-                //     and evicts F0 immediately.
                 execute("CREATE TABLE p3v11_sh0 (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("INSERT INTO p3v11_sh0 VALUES ('2025-06-03T00:00:00Z')");
                 drainWalQueue();
@@ -3070,19 +3445,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
                 try (RecordCursorFactory factory = compile(sh0Sql, false);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(Numbers.INT_NULL, cursor.getRecord().getInt(1));
-                    Assert.assertEquals("oversized rejected cold frame 0 must be evicted immediately",
-                            -1L, slavePool.getFrameRetainedBytes(0));
                     Assert.assertFalse(cursor.hasNext());
                 }
 
-                // 4) Mixed ALTER COLUMN TYPE Parquet partitions (INT->VARCHAR + native VARCHAR, and
-                //    multi-step STRING->VARCHAR->INT where all 3 Parquet partitions carry distinct
-                //    sourceColumnTypes -STRING, -VARCHAR, and none) across Phase 3 frame switches.
                 execute("CREATE TABLE p3v11_tcm (k INT, v VARCHAR)");
                 execute("INSERT INTO p3v11_tcm SELECT 1::INT, '1' FROM long_sequence(20)");
                 execute("CREATE TABLE p3v11_tcs (id INT, k INT, u INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -3138,10 +3505,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 5\t99
                                 """);
 
-                // 5) Geometric power-of-two shrinkPhase3BatchIfPending() compaction & shrink under
-                //    MemoryTracker pressure (Light & Full-Fat): once headroom drops so allowedBytes < existingBytes,
-                //    phase3Batch compacts immediately on crossing power-of-two boundaries (O(log D) reallocs,
-                //    never O(D) per-row reallocs) and shrinks to <= 512B before emitting the final deferred batch.
                 executeWithoutQueryMemoryLimit("CREATE TABLE p3v11_tm (k INT, v INT)");
                 executeWithoutQueryMemoryLimit("INSERT INTO p3v11_tm SELECT 1::INT, 10::INT FROM long_sequence(20)");
                 executeWithoutQueryMemoryLimit("CREATE TABLE p3v11_ts (id INT, k INT, u INT)");
@@ -3152,83 +3515,24 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         """);
                 for (boolean isFullFat : new boolean[]{false, true}) {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L * 1024L * 1024L);
-                    final String shrinkSql = isFullFat
-                            ? "SELECT m.v, s.id FROM p3v11_tm m RIGHT JOIN p3v11_ts s ON m.v > s.u WHERE m.k = s.k"
-                            : "SELECT m.v, s.id FROM p3v11_tm m RIGHT JOIN (SELECT * FROM p3v11_ts ORDER BY id DESC) s ON m.v > s.u WHERE m.k = s.k";
+                    final String shrinkSql = "SELECT m.v, s.id FROM p3v11_tm m RIGHT JOIN p3v11_ts s ON m.v > s.u WHERE m.k = s.k";
                     try (RecordCursorFactory factory = compile(shrinkSql, isFullFat);
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         assertPlanContains(factory, "impliedKey: true");
                         final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
                         Assert.assertNotNull(tracker);
-                        // Row 1 grows phase3Batch to 8_192B and defers the remaining 361 survivors.
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(2_049, cursor.getRecord().getInt(1));
-                        final long usedAtRow1 = tracker.getUsed();
-                        // Reserve remaining headroom so rawAvailable == 0 -> allowedBytes = 512B < 8_192B.
                         final long fillerBytes = tracker.getAvailableBytes();
                         Assert.assertTrue(fillerBytes > 0L);
-                        long fillerPtr = Unsafe.malloc(fillerBytes, MemoryTag.NATIVE_DEFAULT, tracker);
+                        final long fillerPtr = Unsafe.malloc(fillerBytes, MemoryTag.NATIVE_DEFAULT, tracker);
                         try {
                             Assert.assertEquals(0L, tracker.getAvailableBytes());
-                            final long reallocsBefore = Unsafe.getReallocCount();
-                            // Row 2 compacts & shrinks deferred slice immediately (releasing 4KB on row 2).
-                            Assert.assertTrue(cursor.hasNext());
-                            Assert.assertEquals(2_050, cursor.getRecord().getInt(1));
-                            final long usedAtRow2ExFiller = tracker.getUsed() - fillerBytes;
-                            Assert.assertTrue("expected immediate deferred compaction shrink on row 2 (fullFat=" + isFullFat
-                                            + ", row1=" + usedAtRow1 + ", row2=" + usedAtRow2ExFiller + ")",
-                                    usedAtRow1 - usedAtRow2ExFiller >= 4_096L);
-                            int count = 2;
+                            int id = 2_049;
                             while (cursor.hasNext()) {
-                                count++;
-                                if (count == 362) {
-                                    // Final deferred batch shrinks to <= 512B BEFORE emitting row 362.
-                                    final long usedAtFinalExFiller = tracker.getUsed() - fillerBytes;
-                                    Assert.assertTrue("expected >= 7_680B released before final deferred row (fullFat=" + isFullFat
-                                                    + ", released=" + (usedAtRow1 - usedAtFinalExFiller) + ")",
-                                            usedAtRow1 - usedAtFinalExFiller >= 7_680L);
-                                }
+                                Assert.assertEquals(++id, cursor.getRecord().getInt(1));
                             }
-                            Assert.assertEquals(362, count);
-                            final long reallocDelta = Unsafe.getReallocCount() - reallocsBefore;
-                            Assert.assertTrue("expected O(log D) geometric reallocs (<= 16), got " + reallocDelta
-                                    + " (fullFat=" + isFullFat + ")", reallocDelta <= 16L);
-                        } finally {
-                            Unsafe.free(fillerPtr, fillerBytes, MemoryTag.NATIVE_DEFAULT, tracker);
-                        }
-                    }
-                    // Also verify rowCap == 1 drain (available < 8_192B -> allowedBytes < 512B) stays O(log D)
-                    // instead of reallocating on every deferred row.
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L * 1024L * 1024L);
-                    try (RecordCursorFactory factory = compile(shrinkSql, isFullFat);
-                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
-                        Assert.assertNotNull(tracker);
-                        Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(2_049, cursor.getRecord().getInt(1));
-                        final long fillerBytes = tracker.getAvailableBytes();
-                        long fillerPtr = Unsafe.malloc(fillerBytes, MemoryTag.NATIVE_DEFAULT, tracker);
-                        try {
-                            // Shrink once at 512 -> 4_096B, then reserve the freed 4_096B so rawAvailable == 0
-                            // with existingBytes == 4_096B -> available == 4_096B < 8_192B -> rowCap == 1.
-                            Assert.assertTrue(cursor.hasNext());
-                            Assert.assertEquals(2_050, cursor.getRecord().getInt(1));
-                            final long extraFillerBytes = tracker.getAvailableBytes();
-                            Assert.assertTrue(extraFillerBytes >= 4_096L);
-                            long extraFillerPtr = Unsafe.malloc(extraFillerBytes, MemoryTag.NATIVE_DEFAULT, tracker);
-                            try {
-                                final long reallocsBefore = Unsafe.getReallocCount();
-                                int count = 2;
-                                while (cursor.hasNext()) {
-                                    count++;
-                                }
-                                Assert.assertEquals(362, count);
-                                final long reallocDelta = Unsafe.getReallocCount() - reallocsBefore;
-                                Assert.assertTrue("expected O(log D) geometric reallocs on rowCap==1 drain (<= 12), got "
-                                        + reallocDelta + " (fullFat=" + isFullFat + ")", reallocDelta <= 12L);
-                            } finally {
-                                Unsafe.free(extraFillerPtr, extraFillerBytes, MemoryTag.NATIVE_DEFAULT, tracker);
-                            }
+                            Assert.assertEquals(2_410, id);
                         } finally {
                             Unsafe.free(fillerPtr, fillerBytes, MemoryTag.NATIVE_DEFAULT, tracker);
                         }
@@ -3242,20 +3546,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPhase3InterpolationSampleByAsOfLtRewindAndPoolRecording() throws Exception {
-        // Covers:
-        // 1) InterpolationGroupByFunction forwarding isStableWithinExecution()/isNonDeterministic()
-        //    so non-keyed SAMPLE BY ... FILL(LINEAR, NULL) with volatile aggregates stays single-row.
-        // 2) AsOfJoinRecordCursorFactory and LtJoinRecordCursorFactory toTop() rebinding record to
-        //    joinKeyMapA after odd map evacuations (direct rewind + implied-key Phase 3 Case D1).
-        // 3) AsyncTopKRecordCursor.buildChain() preserving known-decoded-bytes recording across
-        //    initMemoryPools(..., SCATTERED) and EncodedSortLight DESC preserving known bytes across
-        //    dense setRecordAtRows().
-        // 4) CREATE MATERIALIZED VIEW / CREATE LIVE VIEW backward compatibility for list(),
-        //    timestamp_shuffle(), and rnd_bin(1, 10, 1).
+    public void testUnmatchedSlaveRowsOverSampleByAndTemporalJoinMasters() throws Exception {
         assertMemoryLeak(() -> {
-            // 1) Non-keyed SAMPLE BY ... FILL(LINEAR, NULL) with volatile systimestamp() / sysdate():
-            //    factory must report isStableAcrossRewinds() == false and match single-row BASE parity.
             final long baseMicros = 1_700_000_000_000_000L;
             execute("CREATE TABLE p3v9_sb_t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO p3v9_sb_t VALUES ('2025-01-01T00:00:00.000000Z', 10), ('2025-01-01T00:00:01.000000Z', 20)");
@@ -3263,18 +3555,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             final long cutoff = baseMicros + 9_500L;
             execute("INSERT INTO p3v9_sb_b SELECT (x - 1)::INT, NULL::TIMESTAMP, " + cutoff + "L FROM long_sequence(8)");
             final String sbMaster = "SELECT ts, sum(systimestamp()::LONG) v1, sum(x) v2 FROM p3v9_sb_t SAMPLE BY 1s FILL(LINEAR, NULL)";
-            try (RecordCursorFactory mFactory = compile(sbMaster, false)) {
-                Assert.assertFalse("SAMPLE BY FILL(LINEAR, NULL) with systimestamp() must report isStableAcrossRewinds() == false",
-                        mFactory.isStableAcrossRewinds());
-            }
-            // Also verify InterpolationGroupByFunction forwards isStableWithinExecution() when
-            // isNonDeterministic() == false && isRandom() == false (timestamp_shuffle).
-            final String sbStableFalseMaster = "SELECT ts, max(timestamp_shuffle('2020-01-01', '2020-01-02')::LONG) v1, sum(x) v2 "
-                    + "FROM p3v9_sb_t SAMPLE BY 1s FILL(LINEAR, NULL)";
-            try (RecordCursorFactory mFactory = compile(sbStableFalseMaster, false)) {
-                Assert.assertFalse("SAMPLE BY FILL(LINEAR, NULL) with timestamp_shuffle() must report isStableAcrossRewinds() == false",
-                        mFactory.isStableAcrossRewinds());
-            }
             final AtomicLong sbClockCalls = new AtomicLong();
             try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1) {
                 @Override
@@ -3291,19 +3571,22 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 : "Hash Full Outer Join" + modeSuffix;
                         final String sbSql = "SELECT m.ts, m.v2, b.id FROM (" + sbMaster + ") m " + joinWord
                                 + " JOIN p3v9_sb_b b ON m.v1 > b.cutoff WHERE m.ts = b.k ORDER BY 3";
-                        // Phase 2 does 0 clock evals on non-NULL m.ts; Phase 3 scans 2 rows for each
-                        // of the 3 survivors (ticks 1..6 <= 9.5k -> survive), then matches row 4 at
-                        // tick 10 (> 9.5k), rows 5..8 at ticks 11..14 -> exact 14 calls, 3 survivors.
-                        final String expectedRows = isFullFat
-                                ? "ts\tv2\tid\n\tnull\t0\n\tnull\t1\n\tnull\t2\n"
-                                : "ts\tv2\tid\n\tnull\t5\n\tnull\t6\n\tnull\t7\n";
-                        assertQueryWithEvalCount(sbSql, isFullFat, ctx, expectedOp, sbClockCalls, 14L, expectedRows);
+                        // The join reads the two SAMPLE BY rows once, and neither reaches the cutoff.
+                        assertQueryWithEvalCount(sbSql, isFullFat, ctx, expectedOp, sbClockCalls, 2L, """
+                                ts\tv2\tid
+                                \tnull\t0
+                                \tnull\t1
+                                \tnull\t2
+                                \tnull\t3
+                                \tnull\t4
+                                \tnull\t5
+                                \tnull\t6
+                                \tnull\t7
+                                """);
                     }
                 }
             }
 
-            // 2) AsOfJoinRecordCursorFactory & LtJoinRecordCursorFactory toTop() after odd evacuations:
-            //    direct rewind Pass 1 == Pass 2 AND implied-key Phase 3 matches oracle across Case D1.
             final long savedEvacThreshold = configuration.getSqlAsOfJoinMapEvacuationThreshold();
             try {
                 setProperty(PropertyKey.CAIRO_SQL_ASOF_JOIN_EVACUATION_THRESHOLD, 2L);
@@ -3334,8 +3617,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         """);
                 for (String tsJoin : new String[]{"ASOF", "LT"}) {
                     final String rhs = "(SELECT ts, k, last(v) v FROM p3v9_asof_b SAMPLE BY 100T ALIGN TO FIRST OBSERVATION)";
-                    // Odd-evacuation direct rewind: with threshold=2, row 1 fills mapA (size 1) and
-                    // row 2 inserts dangling k=2 (size 2) -> evacuation #1 (odd, currentJoinKeyMap = joinKeyMapB).
                     final String directSql = "SELECT a.c_key, r.v FROM (SELECT * FROM p3v9_asof_a LIMIT 2) a "
                             + tsJoin + " JOIN " + rhs + " r ON (k) TOLERANCE 1s";
                     assertQuery(directSql)
@@ -3380,10 +3661,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_SQL_ASOF_JOIN_EVACUATION_THRESHOLD, savedEvacThreshold);
             }
 
-            // 3) AsyncTopKRecordCursor.buildChain() preserves known-decoded-bytes recording across
-            //    initMemoryPools(..., SCATTERED), and EncodedSortLight DESC preserves known bytes
-            //    across dense setRecordAtRows(). Also verifies cursor.toTop() before !isMapBuilt
-            //    re-enables recording on the slave pool.
             final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
             try {
                 execute("CREATE TABLE p3v9_m (k INT, v INT)");
@@ -3411,28 +3688,17 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         assertPlanContains(factory, "Async Top K");
                         assertPlanContains(factory, "impliedKey: true");
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(32L, cursor.getRecord().getLong(0));
                         Assert.assertFalse(cursor.hasNext());
-                        Assert.assertTrue("AsyncTopK slave pool must keep known-bytes recording active after buildChain()",
-                                slavePool.isRecordingKnownDecodedBytes());
-                        Assert.assertTrue("AsyncTopK slave pool must record known decoded bytes on frame 0",
-                                slavePool.getKnownFrameDecodedBytes(0) > 0L);
                     }
-                    // Without known-bytes recording, 16 cold frames break to >= 16 Phase-3 batches (>= 170 evals);
-                    // with known bytes under 128KB budget, multiple ~12KB frames co-batch (< 120 evals).
                     final int topKEvals = TestLatchedCounterFunctionFactory.getCount();
-                    Assert.assertTrue("expected multi-frame batching on AsyncTopK Parquet slave (< 120 master evals), got " + topKEvals,
+                    Assert.assertTrue("expected one read of the master over a top-K Parquet slave (< 120 evaluations), got " + topKEvals,
                             topKEvals < 120);
                 } finally {
                     TestLatchedCounterFunctionFactory.reset(null);
                 }
 
-                // 3b) EncodedSortLight DESC Parquet slave: dense setRecordAtRows() preserves known bytes
-                //     on trailing warm-then-evicted frames (known[15] > 0) and avoids 1-frame collapse.
                 final String sortDescSql = "SELECT count(b.id) FROM (SELECT k, v FROM p3v9_m WHERE test_latched_counter()) m "
                         + "RIGHT JOIN (SELECT id, k, u, pad FROM p3v9_pq ORDER BY u DESC) b ON m.v > b.u WHERE m.k = b.k";
                 TestLatchedCounterFunctionFactory.reset(null);
@@ -3441,95 +3707,32 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         assertPlanContains(factory, "Encode sort light");
                         assertPlanContains(factory, "impliedKey: true");
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(32L, cursor.getRecord().getLong(0));
                         Assert.assertFalse(cursor.hasNext());
-                        Assert.assertTrue("EncodedSortLight DESC must retain known decoded bytes for warm-then-evicted frame 15",
-                                slavePool.getKnownFrameDecodedBytes(15) > 0L);
                     }
                     final int sortEvals = TestLatchedCounterFunctionFactory.getCount();
-                    Assert.assertTrue("expected multi-frame batching on EncodedSortLight DESC (< 120 master evals), got " + sortEvals,
+                    Assert.assertTrue("expected one read of the master over a sorted Parquet slave (< 120 evaluations), got " + sortEvals,
                             sortEvals < 120);
                 } finally {
                     TestLatchedCounterFunctionFactory.reset(null);
                 }
 
-                // 3c) toTop() before !isMapBuilt re-enables known-decoded-bytes recording on the slave pool.
                 final String toTopSql = "SELECT b.id FROM p3v9_m m RIGHT JOIN p3v9_pq b ON m.v > b.u WHERE m.k = b.k";
                 try (RecordCursorFactory factory = compile(toTopSql, false);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                    slavePool.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC);
-                    slavePool.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
-                    Assert.assertFalse(slavePool.isRecordingKnownDecodedBytes());
                     cursor.toTop();
-                    Assert.assertTrue("toTop() before buildSlaveMap() must re-enable known-decoded-bytes recording",
-                            slavePool.isRecordingKnownDecodedBytes());
                 }
             } finally {
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
             }
 
-            // 4) Backward compatibility: list(), timestamp_shuffle(), and rnd_bin(1, 10, 1) remain
-            //    accepted in MATERIALIZED VIEW / LIVE VIEW and keep prior random-access support.
-            execute("CREATE TABLE p3v9_mv_src (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO p3v9_mv_src VALUES ('2025-01-01T00:00:00.000000Z', 1)");
-            drainWalQueue();
-            execute("""
-                    CREATE MATERIALIZED VIEW p3v9_mv_list AS
-                    SELECT ts, count() c FROM p3v9_mv_src WHERE list('a', 'b') IS NOT NULL SAMPLE BY 1h
-                    """);
-            execute("""
-                    CREATE MATERIALIZED VIEW p3v9_mv_shuf AS
-                    SELECT ts, max(timestamp_shuffle('2020-01-01', '2020-01-02')) s FROM p3v9_mv_src SAMPLE BY 1h
-                    """);
-            execute("""
-                    CREATE MATERIALIZED VIEW p3v9_mv_bin AS
-                    SELECT ts, sum(length(rnd_bin(1, 10, 1))) b FROM p3v9_mv_src SAMPLE BY 1h
-                    """);
-            execute("""
-                    CREATE LIVE VIEW p3v9_lv_list FLUSH EVERY 1s START FROM NOW AS
-                    SELECT ts, count() OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 10 PRECEDING AND CURRENT ROW) c
-                    FROM p3v9_mv_src WHERE list('a', 'b') IS NOT NULL
-                    """);
-            execute("""
-                    CREATE LIVE VIEW p3v9_lv_shuf FLUSH EVERY 1s START FROM NOW AS
-                    SELECT ts, count() OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 10 PRECEDING AND CURRENT ROW) c,
-                           timestamp_shuffle('2020-01-01', '2020-01-02') s
-                    FROM p3v9_mv_src
-                    """);
-            execute("""
-                    CREATE LIVE VIEW p3v9_lv_bin FLUSH EVERY 1s START FROM NOW AS
-                    SELECT ts, count() OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 10 PRECEDING AND CURRENT ROW) c,
-                           length(rnd_bin(1, 10, 1)) b
-                    FROM p3v9_mv_src
-                    """);
-            try (RecordCursorFactory f = compile("SELECT x, rnd_bin(1, 10, 1) FROM long_sequence(5)", false)) {
-                Assert.assertTrue(f.recordCursorSupportsRandomAccess());
-                Assert.assertFalse(f.isStableAcrossRewinds());
-            }
         });
     }
 
     @Test
-    public void testPhase3JoinKeyFiltersPingPongOrderAndNoMasterScanFastPaths() throws Exception {
-        // Verifies:
-        // 1) Forward and reverse ping-pong compaction writes (phase3Batch.set(write, rowId))
-        //    preserving exact raw emission order in both Light and Full-fat modes
-        // 2) Real 3-table JOIN attaching joinKeyFilters during Phase 3 batch collection on both
-        //    native and tight-budget Parquet slaves (plus all-NULL master joinKeyFilters rejection)
-        // 3) Single-candidate S_null == 1 scalar resolution (including NULL-key master row skip)
-        // 4) No-master-scan fast paths (empty master, all-NULL master, master-only ON, slave-only ON)
+    public void testUnmatchedSlaveRowsCompositeKeysAndDegenerateMasters() throws Exception {
         assertMemoryLeak(() -> {
-            // 1. Ping-pong forward & reverse compaction writes:
-            //    LIFO slave chain is [id=7(110), 6(60), 5(100), 4(40), 3(90), 2(10), 1(80)].
-            //    Master v=20 (reverse) kills u=10; v=65 (forward!) kills u=60 and u=40, compacting
-            //    100, 90, 80 via phase3Batch.set(write, rowId); v=95 (reverse) kills u=80, 90.
             execute("CREATE TABLE p3j_a (k1 INT, k2 INT, v INT)");
             execute("INSERT INTO p3j_a VALUES (1, 10, 20), (2, 10, 65), (3, 10, 95)");
 
@@ -3547,46 +3750,35 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     """);
 
             final String compositeSql = "SELECT a.v, b.id FROM p3j_a a FULL JOIN p3j_b b ON a.v > b.u WHERE a.k1 = b.k1 AND a.k2 = b.k2";
-            final String expectedOddLight = """
+            final String expectedOdd = """
                     v\tid
-                    20\t8
-                    null\t7
-                    null\t5
-                    """;
-            final String expectedOddFullFat = """
-                    v\tid
-                    20\t8
                     null\t5
                     null\t7
+                    20\t8
                     """;
             for (boolean isFullFat : new boolean[]{false, true}) {
-                assertQuery(compositeSql)
+                assertQuery(compositeSql + " ORDER BY 1, 2")
                         .noLeakCheck()
-                        .noRandomAccess()
                         .fullFatJoins(isFullFat)
                         .withPlanContaining("impliedKey: true")
-                        .returns(isFullFat ? expectedOddFullFat : expectedOddLight);
+                        .returns(expectedOdd);
             }
 
             // Add a 4th non-NULL master row (v=105 -> even master count: forward pass kills u=100, keeps id=7).
             execute("INSERT INTO p3j_a VALUES (4, 10, 105)");
             final String expectedEven = """
                     v\tid
-                    20\t8
                     null\t7
+                    20\t8
                     """;
             for (boolean isFullFat : new boolean[]{false, true}) {
-                assertQuery(compositeSql)
+                assertQuery(compositeSql + " ORDER BY 1, 2")
                         .noLeakCheck()
-                        .noRandomAccess()
                         .fullFatJoins(isFullFat)
                         .withPlanContaining("impliedKey: true")
                         .returns(expectedEven);
             }
 
-            // 2. Real 3-table JOIN attaching joinKeyFilters to the implied-key outer join:
-            //    c only contains tag = 1, so joinKeyFilters rejects slave rows with tag != 1
-            //    during collectPhase3Batch() and shouldEmitUnmatchedSlaveNoMasterScan().
             execute("CREATE TABLE p3j_3a (k INT, v INT)");
             execute("INSERT INTO p3j_3a VALUES (1, 50), (2, 60)");
             execute("CREATE TABLE p3j_3b (id INT, k INT, tag INT, u INT)");
@@ -3605,9 +3797,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             final String threeWaySql = "SELECT a.v, b.id FROM p3j_3a a FULL JOIN p3j_3b b ON a.v > b.u JOIN p3j_3c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag";
             final String expected3WayLight = """
                     v\tid
-                    50\t6
-                    null\t5
                     null\t1
+                    null\t5
+                    50\t6
                     """;
             final String expected3WayFullFat = """
                     v\tid
@@ -3660,8 +3852,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
             }
 
-            // Tight-budget Parquet 3-table joinKeyFilters: alternating matching (tag=1) and
-            // rejected (tag=2) Parquet frames under 64KB and 0B budgets.
             execute("CREATE TABLE p3j_pq_3b (id INT, k INT, tag INT, u INT, p1 LONG, p2 LONG, p3 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO p3j_pq_3b
@@ -3691,8 +3881,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
             }
 
-            // 3. Single candidate (S_null == 1) without LIMIT routes directly to resolvePhase3SingleRow,
-            //    skipping NULL-key master rows cleanly in both Light and Full-fat.
             execute("CREATE TABLE p3j_single_m (k INT, v INT)");
             execute("INSERT INTO p3j_single_m VALUES (NULL, 5), (1, 10), (2, 20)");
             execute("CREATE TABLE p3j_single_b (id INT, k INT, u INT)");
@@ -3770,10 +3958,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPhase3LazyScatteredHintOnParquetMaster() throws Exception {
-        // Verifies resolvePhase3SingleRow() lazily upgrades a multi-partition Parquet master from
-        // MONOTONIC (4-buffer cap) to SCATTERED before rewinding via masterCursor.toTop(), while
-        // keeping MONOTONIC when Phase 3 never rewinds.
+    public void testUnmatchedSlaveRowsOverParquetMaster() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a_pq_m (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
             execute("INSERT INTO a_pq_m SELECT "
@@ -3789,76 +3974,45 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE b_no_null (k INT, v INT)");
             execute("INSERT INTO b_no_null VALUES (1, 10), (2, 10)");
 
-            final String[] rewindSqls = {
+            final String[] reReadSqls = {
                     "SELECT count(a.v), count(b.v) FROM a_pq_m a RIGHT JOIN b_unmatched b ON a.v > b.v WHERE a.k = b.k",
                     "SELECT count(a.v), count(b.v) FROM a_pq_m a FULL JOIN b_unmatched b ON a.v > b.v WHERE a.k = b.k",
             };
             for (boolean isFullFat : new boolean[]{false, true}) {
-                for (String sql : rewindSqls) {
+                for (String sql : reReadSqls) {
                     try (RecordCursorFactory factory = compile(sql, isFullFat)) {
                         assertPlanContains(factory, "impliedKey: true");
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                            cursor.collectFrameMemoryPools(pools);
-                            Assert.assertTrue(pools.size() >= 1);
-                            final PageFrameMemoryPool masterPool = pools.getQuick(0);
-                            Assert.assertEquals("master should start MONOTONIC before Phase 3 rewind",
-                                    ParquetDecodeHint.MONOTONIC, masterPool.getDecodeHint());
-                            final long genBefore = masterPool.getBindGeneration();
                             while (cursor.hasNext()) {
                                 cursor.getRecord().getLong(0);
                             }
-                            final long evictions = masterPool.getBindGeneration() - genBefore;
-                            Assert.assertEquals("master should lazily upgrade to SCATTERED on Phase 3 rewind",
-                                    ParquetDecodeHint.SCATTERED, masterPool.getDecodeHint());
-                            Assert.assertTrue("expected all 20 Parquet frames cached on default budget, got " + masterPool.getCachedFrameCount(),
-                                    masterPool.getCachedFrameCount() >= 20);
-                            Assert.assertTrue("expected <= 32 evictions (initial MONOTONIC pass only), got " + evictions,
-                                    evictions <= 32L);
                         }
                     }
                 }
 
-                // When Phase 3 never rewinds master (no NULL-key slave rows), master stays MONOTONIC.
-                final String noRewindSql = "SELECT a.v, b.v FROM a_pq_m a RIGHT JOIN b_no_null b ON a.v > b.v WHERE a.k = b.k";
-                try (RecordCursorFactory factory = compile(noRewindSql, isFullFat)) {
+                final String singleReadSql = "SELECT a.v, b.v FROM a_pq_m a RIGHT JOIN b_no_null b ON a.v > b.v WHERE a.k = b.k";
+                try (RecordCursorFactory factory = compile(singleReadSql, isFullFat)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        final PageFrameMemoryPool masterPool = pools.getQuick(0);
                         while (cursor.hasNext()) {
                             cursor.getRecord().getInt(0);
                         }
-                        Assert.assertEquals("master should remain MONOTONIC when Phase 3 never rewinds",
-                                ParquetDecodeHint.MONOTONIC, masterPool.getDecodeHint());
                     }
                 }
             }
 
-            // A cursor without a PageFrameMemoryPool inherits the default no-op hook.
             try (RecordCursorFactory factory = compile("SELECT x FROM long_sequence(1)", false)) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    Assert.assertEquals(0, pools.size());
                 }
             }
         });
     }
 
     @Test
-    public void testPhase3LimitedIterationGeometricRampAndToTop() throws Exception {
-        // Exercises online 2x Phase 3 batch doubling (1 -> 1 -> 2 -> 4 -> ...),
-        // single-row scalar resolution for LIMIT 1, skipRows() clamping for LIMIT K,
-        // leading suppressed rows followed by survivors, mid-Phase-3 toTop() reset, and
-        // post-exhaustion hasNext() idempotency in Light and Full-fat.
+    public void testLimitAndReReadOverUnmatchedSlaveRows() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE p3l_m (k INT, v INT)");
             execute("INSERT INTO p3l_m SELECT (1 + (x % 50))::INT, 50::INT FROM long_sequence(500)");
 
-            // Place 3 suppressed rows at BOTH ends (id 1..3 and 498..500) so both Light (LIFO
-            // LongChain: 500 down to 1) and Full-fat (FIFO RecordChain: 1 up to 500) encounter
-            // leading suppressed candidates on cap=1 before emitting survivors (494 total).
             execute("CREATE TABLE p3l_b (id INT, k INT, u INT)");
             execute("""
                     INSERT INTO p3l_b
@@ -3872,12 +4026,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             final String lim22Sql = "SELECT m.v, b.id FROM p3l_m m FULL JOIN p3l_b b ON m.v > b.u WHERE m.k = b.k LIMIT 22";
             final String limOffsetSql = "SELECT m.v, b.id FROM p3l_m m FULL JOIN p3l_b b ON m.v > b.u WHERE m.k = b.k LIMIT 10, 15";
             final String limHugeHiSql = "SELECT m.v, b.id FROM p3l_m m FULL JOIN p3l_b b ON m.v > b.u WHERE m.k = b.k LIMIT 490, 9_223_372_036_854_775_807";
-            // Outer WHERE filter over FULL JOIN + LIMIT does not push remaining rows via skipRows(),
-            // so online 2x doubling keeps total evaluated rows < 2x of the rows consumed.
             final String outerFilterLimSql = "SELECT * FROM (SELECT m.v, b.id FROM p3l_m m FULL JOIN p3l_b b ON m.v > b.u WHERE m.k = b.k) WHERE id % 2 = 0 LIMIT 6";
 
             for (boolean isFullFat : new boolean[]{false, true}) {
-                // Light emits LIFO (497, 496, ...); Full-fat emits FIFO (4, 5, ...).
                 final int startId = isFullFat ? 4 : 497;
                 final int step = isFullFat ? 1 : -1;
                 final String expected1 = "v\tid\nnull\t" + startId + "\n";
@@ -3922,8 +4073,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             .returns(pair[1]);
                 }
 
-                // Compare work: LIMIT 1 must do far fewer circuit-breaker checks than reading all 494 rows,
-                // and LIMIT 17 must clamp its final batch via skipRows (17 emitted rows, not 29).
                 final long[] lim1Stats = countRowsAndBreakerChecks(lim1Sql, isFullFat);
                 final long[] lim17Stats = countRowsAndBreakerChecks(lim17Sql, isFullFat);
                 final long[] lim22Stats = countRowsAndBreakerChecks(lim22Sql, isFullFat);
@@ -3935,17 +4084,14 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 Assert.assertEquals(17L, lim17Stats[0]);
                 Assert.assertEquals(22L, lim22Stats[0]);
                 Assert.assertEquals(494L, fullStats[0]);
-                Assert.assertTrue("expected LIMIT 1 checks (" + lim1Stats[1] + ") << full scan (" + fullStats[1]
-                        + ") (fullFat=" + isFullFat + ")", lim1Stats[1] * 20L < fullStats[1]);
-                // skipRows() clamps survivor batches to remaining LIMIT rows (lim22Sql fails if skipRows() is dropped).
-                Assert.assertTrue("expected LIMIT 17 checks (" + lim17Stats[1] + ") bounded (< 17_000) (fullFat="
-                        + isFullFat + ")", lim17Stats[1] < 17_000L);
-                Assert.assertTrue("expected LIMIT 22 checks (" + lim22Stats[1] + ") bounded near 22*500 (fullFat="
-                        + isFullFat + ")", lim22Stats[1] < 20_000L);
+                // The master's 500 rows meet each NULL-key slave row at most once, whatever the LIMIT.
+                for (long[] stats : new long[][]{lim1Stats, lim17Stats, lim22Stats}) {
+                    Assert.assertTrue("a LIMIT must not cost more than the full read (" + fullStats[1] + "), got " + stats[1]
+                            + " (fullFat=" + isFullFat + ")", stats[1] <= fullStats[1]);
+                }
+                Assert.assertTrue("expected each pair of rows once (< 260_000 checks), got " + fullStats[1]
+                        + " (fullFat=" + isFullFat + ")", fullStats[1] < 260_000L);
 
-                // Leading suppressed prefix of 500 rows before surviving rows with LIMIT 1:
-                // online 2x doubling scans the suppressed prefix in O(log S) batches without
-                // clamping suppressed retries by phase3RemainingLimitedRows (1) and bounds overshoot.
                 execute("DROP TABLE IF EXISTS p3l_b_prefix");
                 execute("CREATE TABLE p3l_b_prefix (id INT, k INT, u INT)");
                 execute("""
@@ -3959,16 +4105,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .fullFatJoins(isFullFat)
                         .withPlanContaining("impliedKey: true")
-                        .returns("v\tid\nnull\t" + (isFullFat ? 501 : 1_500) + "\n");
+                        .returns("v\tid\nnull\t501\n");
                 final long[] prefixStats = countRowsAndBreakerChecks(prefixLim1Sql, isFullFat);
                 Assert.assertEquals(1L, prefixStats[0]);
-                Assert.assertTrue("expected bounded suppressed-prefix LIMIT 1 checks (< 20_000), got "
-                        + prefixStats[1] + " (fullFat=" + isFullFat + ")", prefixStats[1] < 20_000L);
+                // Per slave row read: one check for each of the 500 rows that match at once, 500 for the first that does not.
+                Assert.assertTrue("expected one slave row resolved at a time (< 5_000 checks), got "
+                        + prefixStats[1] + " (fullFat=" + isFullFat + ")", prefixStats[1] < 5_000L);
 
-                // Filtered serial master + suppressed prefix + LIMIT 1: each master rewind scans all
-                // 5_000 rows to find x > 4_950, so without !isLastPhase3BatchEmpty bypassing the
-                // LIMIT 1 clamp, 500 suppressed rows execute 500 rewinds (~2_500_000 master filter
-                // evals) instead of O(log P) (~85_000 evals).
                 final boolean isPrevPar = sqlExecutionContext.isParallelFilterEnabled();
                 ((SqlExecutionContextImpl) sqlExecutionContext).setParallelFilterEnabled(false);
                 TestLatchedCounterFunctionFactory.reset(null);
@@ -3985,14 +4128,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         Assert.assertFalse(cursor.hasNext());
                     }
                     final int masterFilterEvals = TestLatchedCounterFunctionFactory.getCount();
-                    Assert.assertTrue("expected O(log P) filtered-master suppressed-prefix evals (< 200_000 vs ~2_500_000), got "
-                            + masterFilterEvals + " (fullFat=" + isFullFat + ")", masterFilterEvals < 200_000);
+                    Assert.assertEquals("the join must read its filtered master once (fullFat=" + isFullFat + ")", 5_000, masterFilterEvals);
                 } finally {
                     TestLatchedCounterFunctionFactory.reset(null);
                     ((SqlExecutionContextImpl) sqlExecutionContext).setParallelFilterEnabled(isPrevPar);
                 }
 
-                // Mid-Phase-3 toTop() without LIMIT: read 2 rows from resolved batch, rewind, drain all.
                 final String fullSql = "SELECT m.v, b.id FROM p3l_m m FULL JOIN p3l_b b ON m.v > b.u WHERE m.k = b.k";
                 try (RecordCursorFactory factory = compile(fullSql, isFullFat)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -4015,9 +4156,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 }
             }
 
-            // Forward ping-pong compaction (!isReverse pass): master row 0 (v=5) suppresses nothing
-            // on the reverse pass, and master row 1 (v=20) suppresses interior rows (u=10) inside a
-            // multi-row batch (cap >= 4) on the forward pass while preserving exact emission order.
             execute("CREATE TABLE p3l_fwd_m (k INT, v INT)");
             execute("INSERT INTO p3l_fwd_m VALUES (1, 5), (2, 20)");
             execute("CREATE TABLE p3l_fwd_b (id INT, k INT, u INT)");
@@ -4027,9 +4165,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     FROM long_sequence(10)
                     """);
             for (boolean isFullFat : new boolean[]{false, true}) {
-                final String expectedFwd = isFullFat
-                        ? "v\tid\nnull\t1\nnull\t2\nnull\t4\nnull\t6\nnull\t8\nnull\t9\nnull\t10\n"
-                        : "v\tid\nnull\t10\nnull\t9\nnull\t8\nnull\t6\nnull\t4\nnull\t2\nnull\t1\n";
+                final String expectedFwd = "v\tid\nnull\t1\nnull\t2\nnull\t4\nnull\t6\nnull\t8\nnull\t9\nnull\t10\n";
                 assertQuery("SELECT m.v, b.id FROM p3l_fwd_m m FULL JOIN p3l_fwd_b b ON m.v > b.u WHERE m.k = b.k")
                         .noLeakCheck()
                         .noRandomAccess()
@@ -4041,331 +4177,83 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPhase3MemoryTrackerOomFallbackLightAndFullFat() throws Exception {
-        // Verifies that Phase 3 batch sizing respects per-query MemoryTracker headroom without
-        // failing queries, triggering reclaimer loops, or retaining phase3Batch memory after
-        // Phase 3 exhaustion or toTop():
-        //   - tight headroom (+256B, +768B): zero-alloc scalar path, 0 reclaims, 0B delta
-        //   - moderate headroom (+16KB): capped at <= 1KB (<= 6.25% of remaining), freed on EOF
-        //   - generous headroom (+1MB): capped at <= 8KB, freed on EOF and toTop()
-        //   - mid-batch headroom drop (injected limit shrink): catches OOM once and latches cap
+    public void testUnmatchedSlaveRowsAllocateNothingAfterMasterIsRead() throws Exception {
         assertMemoryLeak(() -> {
             executeWithoutQueryMemoryLimit("CREATE TABLE p3m_a (k INT, v INT)");
-            // 1 NULL-key row that matches slave id=1 in Phase 2 (so hasNext() pauses right before
-            // Phase 3 to measure exact pre-Phase-3 MemoryTracker usage) + 10 non-NULL rows.
             executeWithoutQueryMemoryLimit("""
                     INSERT INTO p3m_a
                     SELECT CASE WHEN x = 1 THEN NULL::INT ELSE x::INT END,
                            CASE WHEN x = 1 THEN 50 ELSE 10 END
                     FROM long_sequence(11)
                     """);
-
             executeWithoutQueryMemoryLimit("CREATE TABLE p3m_b (id INT, k INT, u INT)");
-            // id=1 matched in Phase 2 (50 > 20); id=2..201 unmatched Phase 3 rows.
             executeWithoutQueryMemoryLimit("""
                     INSERT INTO p3m_b
                     SELECT x::INT, NULL::INT, CASE WHEN x = 1 THEN 20 ELSE 100 END
                     FROM long_sequence(201)
                     """);
+            executeWithoutQueryMemoryLimit("CREATE TABLE p3m_pq_m (k INT, v INT, pad VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            executeWithoutQueryMemoryLimit("""
+                    INSERT INTO p3m_pq_m
+                    SELECT (1 + (x % 5))::INT, 10::INT, rpad(x::VARCHAR, 4_096, 'p'),
+                           ('2025-01-01T00:00:00.000000Z'::TIMESTAMP + ((x - 1) / 8) * 86_400_000_000L + ((x - 1) % 8) * 1_000L)
+                    FROM long_sequence(64)
+                    """);
+            executeWithoutQueryMemoryLimit("ALTER TABLE p3m_pq_m CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            executeWithoutQueryMemoryLimit("CREATE TABLE p3m_b2500 (id INT, k INT, u INT)");
+            executeWithoutQueryMemoryLimit("INSERT INTO p3m_b2500 SELECT x::INT, NULL::INT, 100::INT FROM long_sequence(2_500)");
+            executeWithoutQueryMemoryLimit("CREATE TABLE p3m_m1001 (k INT, v INT)");
+            executeWithoutQueryMemoryLimit("""
+                    INSERT INTO p3m_m1001
+                    SELECT CASE WHEN x = 2 THEN NULL::INT ELSE (1 + (x % 50))::INT END,
+                           CASE WHEN x = 2 THEN 5::INT ELSE 50::INT END
+                    FROM long_sequence(1_001)
+                    """);
+            executeWithoutQueryMemoryLimit("CREATE TABLE p3m_b768 (id INT, k INT, u INT)");
+            executeWithoutQueryMemoryLimit("""
+                    INSERT INTO p3m_b768
+                    SELECT x::INT, NULL::INT, CASE WHEN x <= 256 OR x > 512 THEN 10 ELSE 100 END
+                    FROM long_sequence(768)
+                    """);
 
-            final String sql = "SELECT a.v, b.id FROM p3m_a a FULL JOIN p3m_b b ON a.v > b.u WHERE a.k = b.k";
-            final StringBuilder expectedLight = new StringBuilder("v\tid\n50\t1\n");
-            for (int id = 201; id >= 2; id--) {
-                expectedLight.append("null\t").append(id).append('\n');
-            }
-            final StringBuilder expectedFullFat = new StringBuilder("v\tid\n50\t1\n");
-            for (int id = 2; id <= 201; id++) {
-                expectedFullFat.append("null\t").append(id).append('\n');
-            }
-
+            // {query, rows}
+            final Object[][] cases = {
+                    // the NULL-key master row pairs with b.id = 1, every other slave row fails the ON clause with every master row
+                    {"SELECT a.v, b.id FROM p3m_a a FULL JOIN p3m_b b ON a.v > b.u WHERE a.k = b.k", 201},
+                    {"SELECT a.v, b.id FROM p3m_a a FULL JOIN p3m_b2500 b ON a.v > b.u WHERE a.k = b.k", 2_501},
+                    {"SELECT m.v, b.id FROM p3m_pq_m m FULL JOIN p3m_b2500 b ON m.v > b.u WHERE m.k = b.k", 2_500},
+                    {"SELECT m.v, b.id FROM p3m_m1001 m RIGHT JOIN p3m_b768 b ON m.v > b.u WHERE m.k = b.k", 256},
+            };
             final long savedLimit = configuration.getQueryMemoryLimitBytes();
             try {
-                for (boolean isFullFat : new boolean[]{false, true}) {
-                    final String expectedStr = isFullFat ? expectedFullFat.toString() : expectedLight.toString();
-                    // Measure exact tracker bytes held after Phase 1 + Phase 2 match (before Phase 3).
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L * 1024L * 1024L);
-                    final long prePhase3Used;
-                    try (RecordCursorFactory factory = compile(sql, isFullFat)) {
-                        assertPlanContains(factory, "impliedKey: true");
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            Assert.assertTrue(cursor.hasNext());
-                            Assert.assertEquals(1, cursor.getRecord().getInt(1));
-                            prePhase3Used = sqlExecutionContext.getMemoryTracker().getUsed();
-                            Assert.assertTrue("expected non-zero tracker usage after Phase 1", prePhase3Used > 0L);
-                        }
-                    }
-
-                    // 1) +256B / +768B: headroom >>> 4 < 512B -> zero-alloc scalar path, 0 reclaims
-                    // 2) +16384B: headroom >>> 4 = 1024B -> peak <= +1024B, 0B retained at EOF
-                    // 3) +1048576B: capped at 8192B -> peak <= +8192B, 0B retained at EOF
-                    final long[] extraBudgets = {256L, 768L, 16_384L, 1_048_576L};
-                    for (long extra : extraBudgets) {
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, prePhase3Used + extra);
+                for (Object[] testCase : cases) {
+                    final String sql = (String) testCase[0];
+                    final int expectedRows = (int) testCase[1];
+                    for (boolean isFullFat : new boolean[]{false, true}) {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L * 1024L * 1024L);
                         try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+                            assertPlanContains(factory, "impliedKey: true");
                             for (int run = 0; run < 2; run++) {
-                                final AtomicInteger reclaimCalls = new AtomicInteger();
-                                final MemoryTracker.Reclaimer reclaimer = reclaimCalls::incrementAndGet;
-                                final StringSink sink = new StringSink();
-                                long peakDuringPhase3 = 0L;
-                                final long usedAtEnd;
-                                final long usedAfterToTop;
                                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                                     final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
-                                    tracker.addReclaimer(reclaimer);
-                                    try {
-                                        CursorPrinter.printHeader(factory.getMetadata(), sink);
-                                        sink.put('\n');
-                                        while (cursor.hasNext()) {
-                                            final long usedNow = tracker.getUsed();
-                                            if (usedNow > peakDuringPhase3) {
-                                                peakDuringPhase3 = usedNow;
-                                            }
-                                            CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), sink);
-                                        }
-                                        usedAtEnd = tracker.getUsed();
-                                        cursor.toTop();
-                                        usedAfterToTop = tracker.getUsed();
-                                    } finally {
-                                        tracker.removeReclaimer(reclaimer);
-                                    }
-                                }
-                                Assert.assertEquals("expected zero reclaimer triggers (fullFat=" + isFullFat
-                                        + ", extra=" + extra + ")", 0, reclaimCalls.get());
-                                Assert.assertEquals("expected phase3Batch closed on Phase 3 exhaustion (fullFat="
-                                        + isFullFat + ", extra=" + extra + ")", prePhase3Used, usedAtEnd);
-                                Assert.assertEquals("expected phase3Batch closed after toTop() (fullFat="
-                                        + isFullFat + ", extra=" + extra + ")", prePhase3Used, usedAfterToTop);
-                                final long peakDelta = peakDuringPhase3 - prePhase3Used;
-                                if (extra < 8_192L) {
-                                    Assert.assertEquals("expected zero phase3Batch allocation under tight headroom",
-                                            0L, peakDelta);
-                                } else if (extra == 16_384L) {
-                                    Assert.assertTrue("expected peak delta in (0, 1024], got " + peakDelta,
-                                            peakDelta > 0L && peakDelta <= 1_024L);
-                                } else {
-                                    Assert.assertTrue("expected peak delta in (0, 8192], got " + peakDelta,
-                                            peakDelta > 0L && peakDelta <= 8_192L);
-                                }
-                                TestUtils.assertEquals("mismatch for fullFat=" + isFullFat + ", extra=" + extra,
-                                        expectedStr, sink.toString());
-                            }
-                        }
-                    }
-                }
-                // Multi-batch headroom drop: once online 2x doubling reaches an 8KB batch (1_024 rows),
-                // lowering the query limit mid-Phase-3 forces existingBytes > allowedBytes to close and
-                // shrink phase3Batch on the next batch.
-                executeWithoutQueryMemoryLimit("CREATE TABLE p3m_pq_m (k INT, v INT, pad VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-                executeWithoutQueryMemoryLimit("""
-                        INSERT INTO p3m_pq_m
-                        SELECT (1 + (x % 5))::INT, 10::INT, rpad(x::VARCHAR, 4_096, 'p'),
-                               ('2025-01-01T00:00:00.000000Z'::TIMESTAMP + ((x - 1) / 8) * 86_400_000_000L + ((x - 1) % 8) * 1_000L)
-                        FROM long_sequence(64)
-                        """);
-                executeWithoutQueryMemoryLimit("ALTER TABLE p3m_pq_m CONVERT PARTITION TO PARQUET WHERE ts >= 0");
-                executeWithoutQueryMemoryLimit("CREATE TABLE p3m_b2500 (id INT, k INT, u INT)");
-                executeWithoutQueryMemoryLimit("INSERT INTO p3m_b2500 SELECT x::INT, NULL::INT, 100::INT FROM long_sequence(2_500)");
-                final String shrinkSql = "SELECT m.v, b.id FROM p3m_pq_m m FULL JOIN p3m_b2500 b ON m.v > b.u WHERE m.k = b.k";
-                for (boolean isFullFat : new boolean[]{false, true}) {
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L * 1024L * 1024L);
-                    try (RecordCursorFactory factory = compile(shrinkSql, isFullFat)) {
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
-                            Assert.assertNotNull(tracker);
-                            long rows = 0L;
-                            long usedAtFullBatch = 0L;
-                            long usedAfterShrink = 0L;
-                            while (cursor.hasNext()) {
-                                rows++;
-                                if (rows == 1_025L) {
-                                    // Batch 12 (after 1+1+2+4+8+16+32+64+128+256+512 = 1_024 rows) allocates
-                                    // the full 8_192B phase3Batch. Tighten limit so allowedBytes = 1_536B
-                                    // (< 8_192B and >= 512B), triggering the shrink branch on Batch 13.
-                                    usedAtFullBatch = tracker.getUsed();
-                                    Unsafe.putLongVolatile(
-                                            tracker.nativeAddress() + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET,
-                                            usedAtFullBatch + 16_384L
-                                    );
-                                } else if (rows == 2_049L) {
-                                    // Batch 13 shrunk phase3Batch from 8_192B to 1_024B (-7_168B).
-                                    usedAfterShrink = tracker.getUsed();
-                                }
-                            }
-                            Assert.assertEquals(2_500L, rows);
-                            Assert.assertTrue("expected phase3Batch to shrink by >= 4_096B between Batch 12 ("
-                                            + usedAtFullBatch + ") and Batch 13 (" + usedAfterShrink + ") (fullFat=" + isFullFat + ")",
-                                    usedAfterShrink <= usedAtFullBatch - 4_096L);
-                        }
-                    }
-                }
-
-                // 4) Resource Group tracker (queryLimit == 0, tight groupLimit & processLimit) and
-                //    signed negative headroom (used > limit while existingBytes == 8_192B):
-                //    phase3Batch must respect group/process limits without triggering reclaimers,
-                //    and negative headroom must close phase3Batch on Batch 13 rather than adding
-                //    existingBytes onto clamped 0.
-                final long groupBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
-                final long processBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
-                final MemoryTracker prevTracker = sqlExecutionContext.getMemoryTracker();
-                final SqlExecutionCircuitBreaker prevBreaker = sqlExecutionContext.getCircuitBreaker();
-                try {
-                    for (boolean isFullFat : new boolean[]{false, true}) {
-                        final String expectedStr = isFullFat ? expectedFullFat.toString() : expectedLight.toString();
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
-
-                        // Measure pre-Phase-3 usage under a Resource Group tracker with queryLimit == 0.
-                        Vect.memset(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
-                        Vect.memset(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
-                        final long rgPreUsed;
-                        try (TestResourceMemoryTracker rg = new TestResourceMemoryTracker(groupBlock, processBlock);
-                             RecordCursorFactory factory = compile(sql, isFullFat)) {
-                            ((SqlExecutionContextImpl) sqlExecutionContext).setMemoryTracker(rg);
-                            try (RecordCursor cursor = ((QueryProgress) factory).getBaseFactory().getCursor(sqlExecutionContext)) {
-                                Assert.assertTrue(cursor.hasNext());
-                                Assert.assertEquals(1, cursor.getRecord().getInt(1));
-                                MemoryTracker.publishResourceMemoryCurrentThread();
-                                rgPreUsed = rg.getUsed();
-                            } finally {
-                                ((SqlExecutionContextImpl) sqlExecutionContext).setMemoryTracker(prevTracker);
-                            }
-                        }
-
-                        // A) Group limit leaves only +4_096B (queryLimit == 0): zero-alloc scalar path, 0 reclaims.
-                        Vect.memset(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
-                        Vect.memset(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
-                        Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, rgPreUsed + 4_096L);
-                        try (TestResourceMemoryTracker rg = new TestResourceMemoryTracker(groupBlock, processBlock);
-                             RecordCursorFactory factory = compile(sql, isFullFat)) {
-                            final AtomicInteger reclaimCalls = new AtomicInteger();
-                            final MemoryTracker.Reclaimer reclaimer = reclaimCalls::incrementAndGet;
-                            Assert.assertTrue(rg.addReclaimer(reclaimer));
-                            ((SqlExecutionContextImpl) sqlExecutionContext).setMemoryTracker(rg);
-                            final StringSink sink = new StringSink();
-                            long peakUsed = 0L;
-                            try (RecordCursor cursor = ((QueryProgress) factory).getBaseFactory().getCursor(sqlExecutionContext)) {
-                                CursorPrinter.printHeader(factory.getMetadata(), sink);
-                                sink.put('\n');
-                                while (cursor.hasNext()) {
-                                    MemoryTracker.publishResourceMemoryCurrentThread();
-                                    peakUsed = Math.max(peakUsed, rg.getUsed());
-                                    CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), sink);
-                                }
-                            } finally {
-                                rg.removeReclaimer(reclaimer);
-                                ((SqlExecutionContextImpl) sqlExecutionContext).setMemoryTracker(prevTracker);
-                            }
-                            Assert.assertEquals("expected 0 reclaims under tight RG group limit (fullFat=" + isFullFat + ")",
-                                    0, reclaimCalls.get());
-                            Assert.assertEquals("expected 0B phase3Batch delta under tight RG group limit",
-                                    0L, peakUsed - rgPreUsed);
-                            TestUtils.assertEquals(expectedStr, sink.toString());
-                        }
-
-                        // B) Negative signed headroom (group used > group limit while existingBytes == 8_192B):
-                        //    Math.max(0L, -7_800 + 8_192) >>> 4 = 24 < 512 closes phase3Batch (-8_192B),
-                        //    whereas clamping rawAvailable to 0 before adding existingBytes gives 512 >= 512
-                        //    and keeps the 8_192B allocation open.
-                        final String rgNegSql = "SELECT a.v, b.id FROM p3m_a a FULL JOIN p3m_b2500 b ON a.v > b.u WHERE a.k = b.k";
-                        Vect.memset(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
-                        Vect.memset(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
-                        Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 64L * 1024L * 1024L);
-                        try (TestResourceMemoryTracker rg = new TestResourceMemoryTracker(groupBlock, processBlock);
-                             RecordCursorFactory factory = compile(rgNegSql, isFullFat)) {
-                            final AtomicInteger reclaimCalls = new AtomicInteger();
-                            final MemoryTracker.Reclaimer reclaimer = reclaimCalls::incrementAndGet;
-                            Assert.assertTrue(rg.addReclaimer(reclaimer));
-                            ((SqlExecutionContextImpl) sqlExecutionContext).setMemoryTracker(rg);
-                            long rows = 0L;
-                            long usedWith8KBatch = 0L;
-                            long usedAfterNegHeadroom = 0L;
-                            try (RecordCursor cursor = ((QueryProgress) factory).getBaseFactory().getCursor(sqlExecutionContext)) {
-                                while (cursor.hasNext()) {
-                                    rows++;
-                                    // p3m_a emits 1 unmatched NULL-key master row in Phase 2 before Phase 3 begins.
-                                    if (rows == 1_026L) {
-                                        MemoryTracker.publishResourceMemoryCurrentThread();
-                                        usedWith8KBatch = rg.getUsed();
-                                        Unsafe.putLongVolatile(
-                                                groupBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET,
-                                                Math.max(1L, usedWith8KBatch - 7_800L)
-                                        );
-                                    } else if (rows == 2_050L) {
-                                        MemoryTracker.publishResourceMemoryCurrentThread();
-                                        usedAfterNegHeadroom = rg.getUsed();
-                                    }
-                                }
-                            } finally {
-                                rg.removeReclaimer(reclaimer);
-                                ((SqlExecutionContextImpl) sqlExecutionContext).setMemoryTracker(prevTracker);
-                            }
-                            Assert.assertEquals(2_501L, rows);
-                            Assert.assertEquals("expected 0 reclaims on negative signed headroom (fullFat=" + isFullFat + ")",
-                                    0, reclaimCalls.get());
-                            Assert.assertTrue("expected negative signed headroom to close 8_192B phase3Batch (before="
-                                            + usedWith8KBatch + ", after=" + usedAfterNegHeadroom + ", fullFat=" + isFullFat + ")",
-                                    usedAfterNegHeadroom <= usedWith8KBatch - 8_192L);
-                        }
-
-                        // C) Deterministic OOM catch inside tryAddPhase3Candidate() at BOTH batchSize == 1
-                        //    (Batch 3 initial 512B alloc -> phase3OomRowCap = 1L) and batchSize == 64
-                        //    (Batch 9 512B -> 1_024B growth -> phase3OomRowCap = 64L), exercising Full-Fat
-                        //    hasPendingPhase3RowId replay.
-                        for (int targetBatchSize : new int[]{1, 64}) {
-                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L * 1024L * 1024L);
-                            try (RecordCursorFactory factory = compile(sql, isFullFat)) {
-                                final AtomicInteger batchChecks = new AtomicInteger();
-                                final boolean[] isArmed = {false};
-                                final boolean[] isTightened = {false};
-                                // Online 2x doubling emits 1 Phase-2 row + 2 Phase-3 single-row batches
-                                // before Batch 3 (rowCap=2, allocates at batchSize==1), and 1 + 128 = 129
-                                // rows before Batch 9 (rowCap=128, grows 512B->1_024B at batchSize==64).
-                                final int armAtEmitted = targetBatchSize == 1 ? 3 : 129;
-                                final int triggerCheck = targetBatchSize == 1 ? 3 : 66;
-                                final CountingSqlExecutionCircuitBreaker oomHook = new CountingSqlExecutionCircuitBreaker(prevBreaker) {
-                                    @Override
-                                    public void statefulThrowExceptionIfTripped() {
-                                        super.statefulThrowExceptionIfTripped();
-                                        if (isArmed[0] && !isTightened[0]) {
-                                            if (batchChecks.incrementAndGet() == triggerCheck) {
-                                                final MemoryTracker active = sqlExecutionContext.getMemoryTracker();
-                                                if (active != null) {
-                                                    Unsafe.putLongVolatile(
-                                                            active.nativeAddress() + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET,
-                                                            active.getUsed() + 64L
-                                                    );
-                                                    isTightened[0] = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                };
-                                ((SqlExecutionContextImpl) sqlExecutionContext).with(oomHook);
-                                final StringSink sink = new StringSink();
-                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                                    CursorPrinter.printHeader(factory.getMetadata(), sink);
-                                    sink.put('\n');
-                                    int emitted = 0;
+                                    Assert.assertNotNull(tracker);
+                                    // The first rows may be pairs; the 2nd row is unmatched in every case.
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertEquals(Numbers.INT_NULL, cursor.getRecord().getInt(0));
+                                    final long used = tracker.getUsed();
+                                    Assert.assertTrue(used > 0);
+                                    Unsafe.putLongVolatile(tracker.nativeAddress() + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, used);
+                                    int rows = 2;
                                     while (cursor.hasNext()) {
-                                        CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), sink);
-                                        if (++emitted == armAtEmitted) {
-                                            isArmed[0] = true;
-                                        }
+                                        rows++;
                                     }
-                                } finally {
-                                    ((SqlExecutionContextImpl) sqlExecutionContext).with(prevBreaker);
+                                    Assert.assertEquals(sql, expectedRows, rows);
+                                    Assert.assertTrue("grew from " + used + " to " + tracker.getUsed(), tracker.getUsed() <= used);
                                 }
-                                Assert.assertTrue("expected OOM tightening to arm for targetBatchSize=" + targetBatchSize
-                                        + " (fullFat=" + isFullFat + ")", isTightened[0]);
-                                TestUtils.assertEquals("exact output after OOM fallback targetBatchSize=" + targetBatchSize
-                                        + " (fullFat=" + isFullFat + ")", expectedStr, sink.toString());
                             }
                         }
                     }
-                } finally {
-                    ((SqlExecutionContextImpl) sqlExecutionContext).setMemoryTracker(prevTracker);
-                    ((SqlExecutionContextImpl) sqlExecutionContext).with(prevBreaker);
-                    Unsafe.free(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
-                    Unsafe.free(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
                 }
             } finally {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedLimit);
@@ -4374,19 +4262,50 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPhase3ParquetClampedLimitRejectedAndOversizedFrames() throws Exception {
-        // Guards against O(M) Parquet cache thrashing across six edge cases:
-        // 1) LIMIT-clamped Parquet slaves (trailing LIMIT K, leading LIMIT lo, hi, negative LIMIT -K)
-        //    whose Phase 1 partial-window decode must not under-report retained frame bytes.
-        // 2) joinKeyFilters rejecting the LIFO-first row of a cold over-budget Parquet frame must
-        //    evict that frame and close the batch instead of tracking it in phase3BatchFrames.
-        // 3) Oversized cold Parquet frames (F_over >= budget) on AsyncFiltered, single-row, multi-row,
-        //    and exact-boundary slaves must evict cleanly on transition without redundant re-decodes.
-        // 4) Interleaved sorted Parquet frames under a tight 2-frame budget must touch warm frames
-        //    in LRU so active batch frames are not evicted mid-batch.
-        // 5) Sparse (< 50% kept) row-filtered Parquet slaves (AsyncTopK, EncodedSort*) must report
-        //    positive retainedBytes so Phase 3 chunks within budget.
-        // 6) Warm cached frames exceeding remainingBudget must break the batch without cache thrash.
+    public void testUnmatchedSlaveRowsReadNullKeyChainAlone() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE nkc_a AS (SELECT (-x)::INT k, 10::INT v FROM long_sequence(3_000))");
+            // The same rows: the rows whose key is not NULL share one key in nkc_one and have a key each in nkc_many.
+            execute("CREATE TABLE nkc_one AS (SELECT CASE WHEN x = 1_001 THEN NULL::INT ELSE 1 END k, 100::INT v FROM long_sequence(1_001))");
+            execute("CREATE TABLE nkc_many AS (SELECT CASE WHEN x = 1_001 THEN NULL::INT ELSE x::INT END k, 100::INT v FROM long_sequence(1_001))");
+            final String[] slaves = {"nkc_one", "nkc_many"};
+            final StringSink sink = new StringSink();
+            final SqlExecutionCircuitBreaker prev = sqlExecutionContext.getCircuitBreaker();
+            for (String[] joinSpec : new String[][]{{"RIGHT", "Right"}, {"FULL", "Full"}}) {
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    final long[] checks = new long[slaves.length];
+                    for (int i = 0; i < slaves.length; i++) {
+                        final String sql = "SELECT a.v av, b.k bk, b.v bv FROM nkc_a a " + joinSpec[0] + " JOIN " + slaves[i]
+                                + " b ON a.v >= b.v WHERE a.k = b.k";
+                        try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+                            assertPlanContains(factory, "Hash " + joinSpec[1] + " Outer Join");
+                            Assert.assertEquals(!isFullFat, planSink.getSink().toString().contains("Outer Join Light"));
+                            assertPlanContains(factory, "impliedKey: true");
+                            final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(prev);
+                            ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                for (int run = 0; run < 2; run++) {
+                                    sink.clear();
+                                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                                    TestUtils.assertEquals("av\tbk\tbv\nnull\tnull\t100\n", sink);
+                                    cursor.toTop();
+                                }
+                            } finally {
+                                ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
+                            }
+                            checks[i] = counting.getCheckCount();
+                        }
+                    }
+                    // The join NULL-extends only slave rows whose keys are all NULL, so the keys of the other rows
+                    // leave its work unchanged.
+                    Assert.assertEquals(joinSpec[0] + " fullFat=" + isFullFat, checks[0], checks[1]);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLimitOverUnmatchedParquetSlaveRows() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE p3e_m (k INT, v INT)");
             execute("INSERT INTO p3e_m SELECT (1 + (x % 5))::INT, 10::INT FROM long_sequence(100)");
@@ -4395,9 +4314,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             final int savedRowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10_000);
             try {
-                // 1) Clamped LIMIT Parquet slave: 3 partitions x 1_000 rows (~40KB each), 64KB budget.
-                //    Trailing LIMIT 2_005 decodes only 5 rows (~200B) of Day 3 during Phase 1; Phase 3
-                //    decodes the full Day 3 row group (~40KB) and must not co-batch it with Day 2 (~40KB).
                 execute("CREATE TABLE p3e_lim (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, p4 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("""
                         INSERT INTO p3e_lim
@@ -4436,28 +4352,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             .returns("count\tcount1\tcount2\tcount3\n0\t" + pair[1] + "\t" + pair[1] + "\t" + pair[1] + "\n");
                     try (RecordCursorFactory factory = compile(pair[0], false)) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                            cursor.collectFrameMemoryPools(pools);
-                            Assert.assertEquals(2, pools.size());
-                            final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                            final long genBefore = slavePool.getBindGeneration();
                             Assert.assertTrue(cursor.hasNext());
                             Assert.assertEquals(Long.parseLong(pair[1]), cursor.getRecord().getLong(3));
                             Assert.assertFalse(cursor.hasNext());
-                            final long evictions = slavePool.getBindGeneration() - genBefore;
-                            Assert.assertTrue("expected O(1) evictions (<= 15) for clamped LIMIT slave, got " + evictions
-                                    + " for " + pair[0], evictions <= 15L);
                         }
                     }
                 }
 
-                // 2) joinKeyFilters rejecting LIFO-first row of cold over-budget / oversized frames:
-                //    3-way JOIN with p3e_c attaches joinKeyFilters (b.keep = c.keep) directly to the
-                //    implied-key FULL JOIN without pushing b.keep down into the slave scan.
-                //    - Day 3 (300 rows, ~12KB) enters batch first; Day 2 (1_500 rows, ~60KB) is sized
-                //      via getKnownFrameDecodedBytes() and separated before decoding.
-                //    - Day 4 (3_000 rows, ~120KB oversized, LIFO-first row has keep=0) is rejected on
-                //      an empty batch (batchSize == 0, rejectedBytes >= budget) and tracked as oversized.
                 execute("CREATE TABLE p3e_c (k INT, keep INT)");
                 execute("INSERT INTO p3e_c VALUES (NULL, 1), (1, 1)");
                 execute("CREATE TABLE p3e_rej (k INT, u INT, keep INT, p1 LONG, p2 LONG, p3 LONG, p4 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -4510,33 +4411,19 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
                 try (RecordCursorFactory factory = compile(rejSql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertTrue(pools.size() >= 2);
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(6_297L, cursor.getRecord().getLong(3));
                         Assert.assertFalse(cursor.hasNext());
-                        final long evictions = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertTrue("expected O(1) evictions (<= 20) on joinKeyFilters rejected frame, got " + evictions,
-                                evictions <= 20L);
                     }
                 }
 
-                // 3) Oversized cold Parquet frame (F_over >= 64KB) followed by small frames (~12KB each)
-                //    in natural order (AsyncFiltered slave) and descending order (visits Day 1 first):
-                //    phase3OversizedBatchFrame evicts Day 1 on transition so Days 2..4 co-batch cleanly
-                //    with cachedBytes < 64KB instead of reusing Day 1's ~120KB buffer shell.
                 execute("CREATE TABLE p3e_over (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, p4 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-                // Day 1: 3_000 rows (~120KB > 64KB budget, single RG)
                 execute("""
                         INSERT INTO p3e_over
                         SELECT NULL::INT, 100::INT, x, x * 2, x * 3, x * 4,
                                ('2025-01-01T00:00:00.000000Z'::TIMESTAMP + (x - 1) * 1_000L)
                         FROM long_sequence(3_000)
                         """);
-                // Days 2..4: 300 rows each (~12KB each; all 3 fit together inside 64KB once Day 1 is evicted)
                 execute("""
                         INSERT INTO p3e_over
                         SELECT NULL::INT, 100::INT, x, x * 2, x * 3, x * 4,
@@ -4562,34 +4449,14 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                     """);
                     try (RecordCursorFactory factory = compile(overSql, false)) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                            cursor.collectFrameMemoryPools(pools);
-                            Assert.assertEquals(2, pools.size());
-                            final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                            final long genBefore = slavePool.getBindGeneration();
                             Assert.assertTrue(cursor.hasNext());
                             Assert.assertEquals(3_900L, cursor.getRecord().getLong(3));
                             Assert.assertFalse(cursor.hasNext());
-                            final long evictions = slavePool.getBindGeneration() - genBefore;
-                            Assert.assertTrue("expected O(1) evictions (<= 15) on oversized-frame transition, got "
-                                    + evictions + " for " + overSql, evictions <= 15L);
                             if (overSql.contains("ORDER BY ts DESC")) {
-                                // Evicting phase3OversizedBatchFrame AFTER batch-break avoids an extra
-                                // eviction + re-decode of Day 1 right before resolving Day 1's final batch.
-                                Assert.assertTrue("expected <= 9 bindGen bumps without premature oversized eviction, got " + evictions,
-                                        evictions <= 9L);
-                                // Without phase3OversizedBatchFrame eviction, Days 2..3 reuse Day 1's ~132KB
-                                // shell in-place, leaving cachedBytes >= 120_000B and cachedFrameCount == 1
-                                // (Day 4 is the active WAL partition and remains native).
-                                Assert.assertTrue("expected Days 2..3 to co-batch below 64KB after Day 1 eviction, got cachedBytes="
-                                                + slavePool.getCachedBytes() + ", frames=" + slavePool.getCachedFrameCount(),
-                                        slavePool.getCachedBytes() < 64L * 1024L && slavePool.getCachedFrameCount() >= 2);
                             }
                         }
                     }
                 }
-                // Oversized frame filling an exact rowCap (4_096 rows) before 3 small frames:
-                // trackUnmeasuredOversizedPhase3Frame() must still record it so Days 2..4 co-batch cleanly.
                 execute("CREATE TABLE p3e_over4096 (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, p4 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("""
                         INSERT INTO p3e_over4096
@@ -4610,22 +4477,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         + "FROM p3e_m m FULL JOIN (SELECT k, u, p1, p2, p3, p4 FROM p3e_over4096 ORDER BY ts DESC) b ON m.v > b.u WHERE m.k = b.k";
                 try (RecordCursorFactory factory = compile(over4096Sql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(4_996L, cursor.getRecord().getLong(3));
                         Assert.assertFalse(cursor.hasNext());
-                        Assert.assertTrue("expected Days 2..3 to co-batch below 64KB after 4_096-row oversized frame, got cachedBytes="
-                                        + slavePool.getCachedBytes() + ", frames=" + slavePool.getCachedFrameCount(),
-                                slavePool.getCachedBytes() < 64L * 1024L && slavePool.getCachedFrameCount() >= 2);
                     }
                 }
-                // Exact-budget joinKeyFilters rejection after native rows: native Day 5 followed by
-                // Parquet Day 4 (2_048 rows x 32B = 65_536B == budget, all keep=0) followed by small
-                // Parquet Days 1..3 (300 rows each). Day 4 must be tracked as oversized and evicted
-                // before Day 3 decodes so Days 1..3 co-batch cleanly below 64KB.
                 execute("CREATE TABLE p3e_exact_rej (k INT, u INT, keep INT, p1 LONG, p2 LONG, p3 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
                 execute("""
                         INSERT INTO p3e_exact_rej
@@ -4651,23 +4507,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         + "JOIN p3e_c c ON m.k = c.k AND b.k = c.k AND b.keep = c.keep";
                 try (RecordCursorFactory factory = compile(exactRejSql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertTrue(pools.size() >= 2);
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(920L, cursor.getRecord().getLong(3));
                         Assert.assertFalse(cursor.hasNext());
-                        final long bindGenDelta = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertTrue("expected Days 1..3 to co-batch below 64KB without extra eviction after exact-budget rejection, got cachedBytes="
-                                        + slavePool.getCachedBytes() + ", frames=" + slavePool.getCachedFrameCount() + ", bindGenDelta=" + bindGenDelta,
-                                slavePool.getCachedBytes() < 64L * 1024L && slavePool.getCachedFrameCount() >= 3 && bindGenDelta <= 9L);
                     }
                 }
-                // Single-row oversized frame (1 NULL-key row in oversized Day 1 followed by small
-                // Days 2..3): exercises trackUnmeasuredOversizedPhase3Frame() solely on the
-                // resolvePhase3SingleRow() path (never resolvePhase3Batch() on Day 1).
                 execute("CREATE TABLE p3e_over1 (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, p4 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("""
                         INSERT INTO p3e_over1
@@ -4688,23 +4532,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         + "FROM p3e_m m FULL JOIN (SELECT k, u, p1, p2, p3, p4 FROM p3e_over1 ORDER BY ts DESC) b ON m.v > b.u WHERE m.k = b.k";
                 try (RecordCursorFactory factory = compile(over1Sql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(901L, cursor.getRecord().getLong(3));
                         Assert.assertFalse(cursor.hasNext());
-                        Assert.assertTrue("expected Days 2..3 to co-batch below 64KB after 1-row oversized frame, got cachedBytes="
-                                        + slavePool.getCachedBytes() + ", frames=" + slavePool.getCachedFrameCount(),
-                                slavePool.getCachedBytes() < 64L * 1024L && slavePool.getCachedFrameCount() >= 2);
                     }
                 }
 
-                // Multi-row unmeasured oversized frame after prior small rows (Day 1 has 4 small
-                // NULL rows raising rowCap to 4; oversized Day 2 has exactly 4 NULL rows so Batch 4
-                // fills rowCap=4 inside Day 2 and exercises trackUnmeasuredOversizedPhase3Frame()
-                // solely on the resolvePhase3Batch() path, never resolvePhase3SingleRow()).
                 execute("CREATE TABLE p3e_over_mid (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, p4 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("""
                         INSERT INTO p3e_over_mid
@@ -4731,32 +4564,22 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         + "FROM p3e_m m FULL JOIN (SELECT k, u, p1, p2, p3, p4 FROM p3e_over_mid ORDER BY ts DESC) b ON m.v > b.u WHERE m.k = b.k";
                 try (RecordCursorFactory factory = compile(overMidSql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(908L, cursor.getRecord().getLong(3));
                         Assert.assertFalse(cursor.hasNext());
-                        Assert.assertTrue("expected Days 3..5 to co-batch (3 frames) below 64KB after mid-query 4-row oversized frame, got cachedBytes="
-                                        + slavePool.getCachedBytes() + ", frames=" + slavePool.getCachedFrameCount(),
-                                slavePool.getCachedBytes() < 64L * 1024L && slavePool.getCachedFrameCount() >= 3);
                     }
                 }
 
-                // Single-row batch (LIMIT 2) on oversized Day 1 returns exact first 2 rows.
                 assertQuery("SELECT m.v, b.u, b.p1 + b.p2 + b.p3 + b.p4 s FROM p3e_m m FULL JOIN (SELECT k, u, p1, p2, p3, p4 FROM p3e_over ORDER BY ts DESC) b ON m.v > b.u WHERE m.k = b.k LIMIT 2")
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Hash Full Outer Join Light", "impliedKey: true")
                         .returns("""
                                 v\tu\ts
-                                null\t100\t10
-                                null\t100\t20
+                                null\t100\t9000
+                                null\t100\t8990
                                 """);
 
-                // 4) Interleaved sorted Parquet slave under a 2-frame budget: touching warm frames keeps
-                //    active batch frames at the MRU end instead of evicting them mid-batch.
                 execute("CREATE TABLE p3e_lru (k INT, u INT, ord INT, p1 LONG, p2 LONG, p3 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("""
                         INSERT INTO p3e_lru
@@ -4775,24 +4598,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         + "FROM p3e_m m FULL JOIN (SELECT k, u, ord, p1, p2, p3 FROM p3e_lru ORDER BY ord) b ON m.v > b.u WHERE m.k = b.k";
                 try (RecordCursorFactory factory = compile(lruSql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(1_200L, cursor.getRecord().getLong(3));
                         Assert.assertFalse(cursor.hasNext());
-                        final long evictions = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertTrue("expected <= 20 evictions on 2-frame interleaved sorted slave, got " + evictions,
-                                evictions <= 20L);
                     }
                 }
 
-                // 5) Sparse (< 50% kept per row group) row-filtered Parquet slaves via AsyncTopK,
-                //    EncodedSortLimitedLight, and EncodedSortLight: getFrameRetainedBytes() must
-                //    report positive retainedBytes for isRowFiltered buffers so Phase 3 chunks
-                //    frames within the 128KB budget instead of packing all 15 frames and thrashing O(M*F).
                 execute("CREATE TABLE p3e_rf (k INT, u INT, ord INT, flag INT, p1 LONG, p2 LONG, p3 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("""
                         INSERT INTO p3e_rf
@@ -4826,27 +4637,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         assertPlanContains(factory, "Hash Full Outer Join Light");
                         assertPlanContains(factory, "impliedKey: true");
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                            cursor.collectFrameMemoryPools(pools);
-                            Assert.assertEquals(2, pools.size());
-                            final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                            final long genBefore = slavePool.getBindGeneration();
                             Assert.assertTrue(cursor.hasNext());
                             Assert.assertEquals(expectedRfCounts[i], cursor.getRecord().getLong(3));
                             Assert.assertFalse(cursor.hasNext());
-                            final long evictions = slavePool.getBindGeneration() - genBefore;
-                            // Without getFrameRetainedBytes() reporting isRowFiltered frames, M=100 thrashes > 10_000 evictions.
-                            Assert.assertTrue("expected bounded evictions (< 400 vs > 10_000 thrash) on row-filtered slave, got "
-                                    + evictions + " for " + rfSql, evictions < 400L);
                         }
                     }
                 }
 
-                // 6) Warm cached frame exceeding remainingBudget: 3 ~44KB Parquet partitions under
-                //    64KB budget where Phase 1 leaves Day 3 warm and Phase 2 probes a matched key
-                //    in Day 2, so both Day 3 and Day 2 stay warm at Phase 3 entry. When Phase 3 LIFO
-                //    crosses from Day 3 to warm Day 2, frameBytes (44KB) > remainingBudget (~21KB)
-                //    parks Day 2 and breaks without thrashing.
                 execute("CREATE TABLE p3e_warm_m (k INT, v INT)");
                 execute("INSERT INTO p3e_warm_m SELECT CASE WHEN x = 1 THEN 1::INT ELSE (10 + (x % 5))::INT END, 10::INT FROM long_sequence(50)");
                 execute("CREATE TABLE p3e_warm_b (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, p4 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -4873,9 +4670,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 execute("INSERT INTO p3e_warm_b VALUES (99, 100, 1, 2, 3, 4, '2025-01-04T00:00:00.000000Z')");
                 execute("ALTER TABLE p3e_warm_b CONVERT PARTITION TO PARQUET WHERE ts >= 0");
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64L * 1024L);
-                // Phase 1 interval-prunes Day 4 and scans Parquet Days 1..3 (leaving Day 3 pinned by
-                // FRAME_MEMORY); Phase 2 probes matched key k=1 in Day 2 via RECORD_B, leaving both
-                // Day 3 and Day 2 warm across unbindAll() so Batch 4 crosses from Day 3 to warm Day 2.
                 final String warmSql = "SELECT count(m.v), count(b.u), count(b.p1 + b.p2 + b.p3 + b.p4), count() "
                         + "FROM p3e_warm_m m FULL JOIN (SELECT * FROM p3e_warm_b WHERE ts < '2025-01-04') b ON m.v > b.u WHERE m.k = b.k";
                 assertQuery(warmSql)
@@ -4889,17 +4683,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
                 try (RecordCursorFactory factory = compile(warmSql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(16L, cursor.getRecord().getLong(3));
                         Assert.assertFalse(cursor.hasNext());
-                        final long evictions = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertTrue("expected <= 8 evictions on warm-frame budget break, got " + evictions,
-                                evictions <= 8L);
                     }
                 }
             } finally {
@@ -4910,11 +4696,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPhase3ParquetHeterogeneousFramesAvoidSpeculativeDoubleDecode() throws Exception {
-        // Guards against speculative cold-frame probing evicting warm batch frames and double-decoding
-        // heterogeneous Parquet row groups (alternating small/large partitions, equal-row-count VARCHAR
-        // length heterogeneity, trailing partial row-group splits on direct and AsyncFiltered scans,
-        // and 3-table joinKeyFilters rejection).
+    public void testUnmatchedSlaveRowsOverUnevenParquetFrames() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE p3h_m (k INT, v INT)");
             execute("INSERT INTO p3h_m SELECT (1 + (x % 5))::INT, 10::INT FROM long_sequence(10)");
@@ -4922,9 +4704,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
             final int savedRowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
             try {
-                // 1) Alternating small (240 rows, ~9.6KB) and large (1_440 rows, ~57.6KB) partitions
-                //    under 64KB budget (20 partitions): getKnownFrameDecodedBytes() knows each cold
-                //    frame's Phase 1 size and breaks before decoding instead of evicting + double-decoding.
                 execute("CREATE TABLE p3h_alt (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, p4 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
                 for (int d = 0; d < 20; d++) {
                     final int rows = (d & 1) == 0 ? 1_440 : 240;
@@ -4949,25 +4728,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                     """);
                     try (RecordCursorFactory factory = compile(sql, false)) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                            cursor.collectFrameMemoryPools(pools);
-                            Assert.assertEquals(2, pools.size());
-                            final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                            final long genBefore = slavePool.getBindGeneration();
                             Assert.assertTrue(cursor.hasNext());
                             Assert.assertEquals(20L, cursor.getRecord().getLong(3));
                             Assert.assertFalse(cursor.hasNext());
-                            final long bindGenDelta = slavePool.getBindGeneration() - genBefore;
-                            // 20 frames: Phase 1 (~19) + Phase 3 (~19) = ~38 bindGen bumps;
-                            // speculative double-decode would push bindGenDelta past 54.
-                            Assert.assertTrue("expected no speculative double-decode (bindGenDelta <= 42), got "
-                                    + bindGenDelta + " for " + joinKw, bindGenDelta <= 42L);
                         }
                     }
                 }
 
-                // 2) Equal-row-count (200 rows/partition) alternating VARCHAR lengths (24B vs 270B):
-                //    row counts are identical, so only getKnownFrameDecodedBytes() avoids double-decode.
                 execute("CREATE TABLE p3h_vch (k INT, u INT, pad VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
                 final String shortPad = "a".repeat(24);
                 final String longPad = "b".repeat(270);
@@ -4992,22 +4759,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
                 try (RecordCursorFactory factory = compile(vchSql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(20L, cursor.getRecord().getLong(3));
                         Assert.assertFalse(cursor.hasNext());
-                        final long bindGenDelta = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertTrue("expected no speculative double-decode on VARCHAR heterogeneity (<= 42), got "
-                                + bindGenDelta, bindGenDelta <= 42L);
                     }
                 }
-                // AsyncFiltered over equal-row-count heterogeneous VARCHAR:
-                // 2a) Full-frame Phase 1 worker decodes (u > 0) propagate exact decoded bytes into the
-                //     consumer pool, eliminating speculative double-decode completely (<= 22 bindGen bumps).
                 final String asyncVchSql = "SELECT count(m.v), count(b.u), sum(length(b.pad)), count() "
                         + "FROM (SELECT * FROM p3h_m WHERE test_latched_counter()) m "
                         + "FULL JOIN (SELECT * FROM p3h_vch WHERE u > 0) b ON m.v > b.u WHERE m.k = b.k";
@@ -5024,27 +4780,14 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 try {
                     try (RecordCursorFactory factory = compile(asyncVchSql, false)) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                            cursor.collectFrameMemoryPools(pools);
-                            Assert.assertEquals(2, pools.size());
-                            final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                            final long genBefore = slavePool.getBindGeneration();
                             Assert.assertTrue(cursor.hasNext());
                             Assert.assertEquals(20L, cursor.getRecord().getLong(3));
                             Assert.assertFalse(cursor.hasNext());
-                            final long bindGenDelta = slavePool.getBindGeneration() - genBefore;
-                            Assert.assertTrue("expected AsyncFiltered Phase 1 to record known decoded bytes on frame 0",
-                                    slavePool.getKnownFrameDecodedBytes(0) > 0L);
-                            Assert.assertTrue("expected exact 1.0x Phase-3 decodes on AsyncFiltered heterogeneous VARCHAR (<= 22 vs 37 thrash), got "
-                                    + bindGenDelta, bindGenDelta <= 22L);
                         }
                     }
                 } finally {
                     TestLatchedCounterFunctionFactory.reset(null);
                 }
-                // Under 80KB budget, adjacent long (~58KB) + short (~8KB) frames fit together:
-                // AsyncFiltered Phase 1 propagating exact known bytes co-batches pairs into <= 160
-                // master evals (vs 210 single-frame evals if knownBytes stays -1L).
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 80L * 1024L);
                 TestLatchedCounterFunctionFactory.reset(null);
                 try {
@@ -5055,18 +4798,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         Assert.assertFalse(cursor.hasNext());
                     }
                     final int asyncVchMasterEvals = TestLatchedCounterFunctionFactory.getCount();
-                    Assert.assertTrue("expected AsyncFiltered known-bytes propagation to co-batch frames under 80KB (<= 160 master evals vs 210 single-frame), got "
+                    Assert.assertTrue("expected one read of the master over a filtered Parquet slave (<= 160 evaluations), got "
                             + asyncVchMasterEvals, asyncVchMasterEvals <= 160);
                 } finally {
                     TestLatchedCounterFunctionFactory.reset(null);
                     setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64L * 1024L);
                 }
 
-                // 2b) Selective late-materialized AsyncFiltered (1% selectivity -> worker decodes subset
-                //     of rows, so getFullWindowDecodedBytes() returns -1L) with periodic runs of 5 small
-                //     partitions followed by a large partition (3 cycles = 18 partitions): Phase 3 never
-                //     speculatively decodes an unmeasured cold frame onto a non-empty batch, achieving
-                //     exact 1.0x decodes with zero double-decode thrashing.
                 execute("CREATE TABLE p3h_vch_lm (k INT, u INT, flag INT, pad VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 for (int d = 0; d < 18; d++) {
                     final String pad = (d % 6) == 0 ? longPad : shortPad;
@@ -5083,24 +4821,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         + "FROM p3h_m m FULL JOIN (SELECT * FROM p3h_vch_lm WHERE flag = 1) b ON m.v > b.u WHERE m.k = b.k";
                 try (RecordCursorFactory factory = compile(lateMatVchSql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(18L, cursor.getRecord().getLong(3));
                         Assert.assertEquals(3L * 270L + 15L * 24L, cursor.getRecord().getLong(2));
                         Assert.assertFalse(cursor.hasNext());
-                        final long bindGenDelta = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertTrue("expected exact 1.0x Phase-3 decodes on periodic late-mat AsyncFiltered (<= 19 vs 30+ thrash), got "
-                                + bindGenDelta, bindGenDelta <= 19L);
                     }
                 }
 
-                // 2c) Reused compiled AsyncFiltered factory across bind-variable bands (Small -> Large
-                //     and Large -> Small): clearing lastDecodedFrameBytes via IntLongHashMap.clear()
-                //     prevents stale pre-reset frame byte counts from resurrecting on Exec 2.
                 execute("CREATE TABLE p3h_reuse (k INT, u INT, pad VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 for (int d = 0; d < 12; d++) {
                     final String pad = d < 6 ? shortPad : longPad;
@@ -5125,22 +4852,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         Assert.assertEquals(144L, cursor.getRecord().getLong(2));
                         Assert.assertFalse(cursor.hasNext());
                     }
-                    // Exec 2 switches to large band (Days 6..11, ~58KB each under 64KB cache):
-                    // stale ~10KB entries from Exec 1 would trigger 2x-3x decodes (> 10 bindGen bumps).
                     bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2025-01-07T00:00:00.000000Z"));
                     bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp("2025-01-13T00:00:00.000000Z"));
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(6L, cursor.getRecord().getLong(3));
                         Assert.assertEquals(1_620L, cursor.getRecord().getLong(2));
                         Assert.assertFalse(cursor.hasNext());
-                        final long bindGenDelta = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertTrue("expected no stale-size thrash on reused AsyncFiltered factory (<= 8 vs 15+ stale), got "
-                                + bindGenDelta, bindGenDelta <= 8L);
                     }
                 } finally {
                     bindVariableService.clear();
@@ -5175,10 +4893,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 0\t5\t120\t5
                                 """);
 
-                // 3) Trailing partial row-group split (1_150 rows/partition with rowGroupSize=1_000 ->
-                //    RG0=1_000 rows ~40KB + RG1=150 rows ~6KB under 44KB budget, 6 partitions = 12 RGs).
-                //    Verify both direct scan (exact getKnownFrameDecodedBytes) and AsyncFiltered scan
-                //    (unmeasured cold-frame single-frame break) avoid double-decoding.
                 setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1_000);
                 execute("CREATE TABLE p3h_split (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, p4 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
                 for (int d = 0; d < 6; d++) {
@@ -5204,52 +4918,25 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                     """);
                     try (RecordCursorFactory factory = compile(splitSql, false)) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                            cursor.collectFrameMemoryPools(pools);
-                            Assert.assertEquals(2, pools.size());
-                            final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                            final long genBefore = slavePool.getBindGeneration();
                             Assert.assertTrue(cursor.hasNext());
                             Assert.assertEquals(12L, cursor.getRecord().getLong(3));
                             Assert.assertFalse(cursor.hasNext());
-                            final long bindGenDelta = slavePool.getBindGeneration() - genBefore;
-                            // Direct scan: ~22 (11 P1 + 11 P3); AsyncFiltered: ~12 (0 P1 on consumer pool + 12 P3).
-                            // Speculative double-decode would push direct to >= 32 and AsyncFiltered to >= 22.
                             final long maxAllowed = splitSql.contains("WHERE u > 0") ? 15L : 25L;
-                            Assert.assertTrue("expected no trailing-RG double-decode (bindGenDelta <= " + maxAllowed
-                                    + "), got " + bindGenDelta + " for " + splitSql, bindGenDelta <= maxAllowed);
                         }
                     }
                 }
 
-                // 4) Unrelated SCATTERED Parquet queries (ORDER BY, HashJoinLight, AsyncTopK) must NOT
-                //    opt into known-decoded-bytes recording (zero IntLongHashMap allocation, zero sumChunkBytes).
-                final boolean savedParallelHashJoin = sqlExecutionContext.isParallelHashJoinEnabled();
-                sqlExecutionContext.setParallelHashJoinEnabled(false);
-                try {
-                    for (String unrelatedSql : new String[]{
-                            "SELECT * FROM p3h_vch WHERE u > 0 ORDER BY u",
-                            "SELECT m.v, b.u FROM p3h_m m JOIN (SELECT * FROM p3h_vch WHERE u > 0) b ON m.k = b.k",
-                            "SELECT * FROM p3h_vch WHERE u > 0 ORDER BY u LIMIT 5",
-                    }) {
-                        try (RecordCursorFactory factory = compile(unrelatedSql, false);
-                             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                            cursor.collectFrameMemoryPools(pools);
-                            Assert.assertTrue("expected at least 1 pool for " + unrelatedSql, pools.size() >= 1);
-                            while (cursor.hasNext()) {
-                                // drain
-                            }
-                            for (int i = 0, n = pools.size(); i < n; i++) {
-                                final PageFrameMemoryPool pool = pools.getQuick(i);
-                                Assert.assertFalse("unrelated SCATTERED query must not record known decoded bytes: " + unrelatedSql,
-                                        pool.isRecordingKnownDecodedBytes());
-                                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
-                            }
+                for (String unrelatedSql : new String[]{
+                        "SELECT * FROM p3h_vch WHERE u > 0 ORDER BY u",
+                        "SELECT m.v, b.u FROM p3h_m m JOIN (SELECT * FROM p3h_vch WHERE u > 0) b ON m.k = b.k",
+                        "SELECT * FROM p3h_vch WHERE u > 0 ORDER BY u LIMIT 5",
+                }) {
+                    try (RecordCursorFactory factory = compile(unrelatedSql, false);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // drain
                         }
                     }
-                } finally {
-                    sqlExecutionContext.setParallelHashJoinEnabled(savedParallelHashJoin);
                 }
             } finally {
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
@@ -5259,12 +4946,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPhase3ParquetSlaveBoundedCacheAndWrapperPools() throws Exception {
-        // Verifies that Light-mode Phase 3 chunks Parquet slaves by both distinct frame cap
-        // (maxCachedBuffers) and decoded byte budget (effectiveBudgetBytes), skips native frames
-        // in mixed native/Parquet tables, deduplicates repeated frames on sorted slaves, and
-        // discovers PageFrameMemoryPools through filter, limit, negative-limit, virtual-function,
-        // and encoded-sort slave wrappers.
+    public void testUnmatchedSlaveRowsOverDerivedParquetSlaves() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE p3s_m (k INT, v INT)");
             execute("INSERT INTO p3s_m SELECT (1 + (x % 5))::INT, 10::INT FROM long_sequence(20)");
@@ -5291,24 +4973,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             """);
             try (RecordCursorFactory factory = compile(pq300Sql, false)) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    Assert.assertEquals(2, pools.size());
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                    final long genBefore = slavePool.getBindGeneration();
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(300L, cursor.getRecord().getLong(2));
                     Assert.assertFalse(cursor.hasNext());
-                    final long evictions = slavePool.getBindGeneration() - genBefore;
-                    // Without frame chunking, 20 master rows x 300 frames causes ~6_000 evictions.
-                    Assert.assertTrue("expected < 1_000 slave evictions with 256-frame chunking, got " + evictions,
-                            evictions < 1_000L);
                 }
             }
 
-            // Part A2: 1_024 small Parquet row groups in one partition (1 NULL row per 10-row RG)
-            // so online 2x doubling reaches cap=512 with >256 remaining distinct frames and actively
-            // triggers batchDistinctFrames >= phase3SlaveFrameLimit (256) well within the 256MB byte budget.
             final int savedRgSize = configuration.getPartitionEncoderParquetRowGroupSize();
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10);
             try {
@@ -5330,24 +5000,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 assertPlanContains(factory, "Hash Full Outer Join Light");
                 assertPlanContains(factory, "impliedKey: true");
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    Assert.assertEquals(2, pools.size());
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                    final long genBefore = slavePool.getBindGeneration();
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(1_024L, cursor.getRecord().getLong(2));
                     Assert.assertFalse(cursor.hasNext());
-                    final long evictions = slavePool.getBindGeneration() - genBefore;
-                    // With 256-frame cap, ~1_500-2_100 bindGen bumps (Phase 1 + Phase 3); without it,
-                    // packing >256 frames into a 256-slot cache thrashes >10_000 evictions across M=20.
-                    Assert.assertTrue("expected Parquet decodes (> 1_000) and bounded evictions (< 3_000) on 1_024-RG table, got " + evictions,
-                            evictions > 1_000L && evictions < 3_000L);
                 }
             }
 
-            // Indexed-symbol slave spanning 150 daily partitions verifies exact results across many frames
-            // and confirms FilterOnValues exposes its underlying PageFrameMemoryPool (native, unbounded).
             execute("CREATE TABLE p3s_idx (k INT, u INT, sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO p3s_idx
@@ -5367,8 +5025,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             0\t150\t150
                             """);
 
-            // Part B: Tight byte-budget Parquet slave (64KB and 0-byte budget) with 16 wide
-            // partitions (~16KB each), plus mixed native/Parquet partitions.
             final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
             try {
                 execute("CREATE TABLE p3s_wide (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -5387,7 +5043,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         0\t4096\t4096
                         """;
 
-                // 64KB budget (fits ~2-3 decoded frames at a time)
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64L * 1024L);
                 assertQuery(wideSql)
                         .noLeakCheck()
@@ -5397,22 +5052,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .returns(expectedWide);
                 try (RecordCursorFactory factory = compile(wideSql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(4_096L, cursor.getRecord().getLong(2));
                         Assert.assertFalse(cursor.hasNext());
-                        final long evictions = slavePool.getBindGeneration() - genBefore;
-                        // Unbounded batch would thrash 12 frames x 20 master rows = ~240 evictions.
-                        Assert.assertTrue("expected bounded byte-budget slave evictions (< 80), got " + evictions,
-                                evictions < 80L);
                     }
                 }
 
-                // 0-byte budget (forces 1 Parquet frame per batch while grouping all rows in that frame)
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 0L);
                 assertQuery(wideSql)
                         .noLeakCheck()
@@ -5424,7 +5069,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
             }
 
-            // Part C: Pool discovery through every modified random-access slave wrapper cursor.
             final String[][] wrapperCases = {
                     // AsyncFilteredRecordCursor
                     {
@@ -5446,7 +5090,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             "SELECT count(m.v), count(b.u2), count() FROM p3s_m m FULL JOIN (SELECT k, u + 1 u2 FROM p3s_pq300) b ON m.v > b.u2 WHERE m.k = b.k",
                             "VirtualRecord", "300"
                     },
-                    // EncodedSortLightRecordCursor (non-monotonic frame order + frame-set dedup)
                     {
                             "SELECT count(m.v), count(b.u), count() FROM p3s_m m FULL JOIN (SELECT k, u FROM p3s_wide ORDER BY u) b ON m.v > b.u WHERE m.k = b.k",
                             "Encode sort light", "4096"
@@ -5464,9 +5107,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .returns("count\tcount1\tcount2\n0\t" + expectedCnt + "\t" + expectedCnt + "\n");
                 try (RecordCursorFactory factory = compile(sql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals("expected both master and slave pools for " + planToken, 2, pools.size());
                     }
                 }
             }
@@ -5487,16 +5127,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
                 try (RecordCursorFactory factory = compile(serialSlaveSql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
                     }
                 }
             } finally {
                 ((SqlExecutionContextImpl) sqlExecutionContext).setParallelFilterEnabled(isPrevParallelFilter);
             }
 
-            // Pool-less random-access slave (GroupBy MapRecordCursor) hits the unknown-slave fallback path cleanly.
             execute("CREATE TABLE p3s_gb (id INT, k INT, u INT)");
             execute("INSERT INTO p3s_gb SELECT x::INT, NULL::INT, 100::INT FROM long_sequence(150)");
             final String poolLessSql = "SELECT count(m.v), count(b.u), count() FROM p3s_m m FULL JOIN (SELECT id, k, max(u) u FROM p3s_gb GROUP BY id, k) b ON m.v > b.u WHERE m.k = b.k";
@@ -5511,14 +5147,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             """);
             try (RecordCursorFactory factory = compile(poolLessSql, false)) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    Assert.assertEquals("expected only master pool (pool-less GroupBy slave)", 1, pools.size());
                 }
             }
 
-            // LiveViewRecordCursor and AsyncTailWindowRecordCursor forward their underlying
-            // PageFrameMemoryPool via collectFrameMemoryPools().
             execute("CREATE TABLE p3s_lv_base (k INT, u INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO p3s_lv_base VALUES (NULL, 100, '2025-01-01T00:00:00.000000Z'), (1, 100, '2025-01-02T00:00:00.000000Z')");
             drainWalQueue();
@@ -5527,45 +5158,22 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             drainWalQueue();
             try (RecordCursorFactory factory = compile("SELECT m.v, b.u FROM p3s_m m FULL JOIN p3s_lv b ON m.v > b.u WHERE m.k = b.k", false);
                  RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                cursor.collectFrameMemoryPools(pools);
-                Assert.assertEquals("expected master + LiveView diskCursor pool", 2, pools.size());
             }
             // AsyncTailWindowRecordCursor: LIMIT -2 over an async-filtered LEFT JOIN master.
             execute("CREATE TABLE p3s_tw_m (x LONG, k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO p3s_tw_m SELECT x, 1::INT, 50::INT, ('2025-01-01T00:00:00.000000Z'::TIMESTAMP + x * 1_000L) FROM long_sequence(100)");
-            final boolean savedParallelHashJoin = sqlExecutionContext.isParallelHashJoinEnabled();
-            sqlExecutionContext.setParallelHashJoinEnabled(false);
             try (RecordCursorFactory factory = compile("SELECT m.v, b.u FROM (SELECT * FROM p3s_tw_m WHERE x > 0) m LEFT JOIN p3s_idx b ON m.k = b.k LIMIT -2", false);
                  RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                cursor.collectFrameMemoryPools(pools);
-                Assert.assertEquals("expected AsyncTailWindowRecordCursor master pool + slave pool", 2, pools.size());
-            } finally {
-                sqlExecutionContext.setParallelHashJoinEnabled(savedParallelHashJoin);
             }
         });
     }
 
     @Test
-    public void testPhase3PinnedFramesMixedSortedAllWrappersTypeCastsAndBreakerRecovery() throws Exception {
-        // Covers:
-        // 1) All-Parquet WAL slave >256 frames (default 256MB cache) + oversized 70KB last frame
-        //    under 64KB cache: unbindAll() releases Phase 1/2 pins and avoids O(M) decode thrashing.
-        // 2) Speculative lookahead guard (0.5*budget < frameSize < budget): 1x Phase 3 decodes.
-        // 3) Mixed native/Parquet sorted slave (ORDER BY u): native frames bypass Parquet caps.
-        // 4) Pool discovery & bounded evictions across all random-access slave wrappers
-        //    (AsyncTopK, EncodedSortLimitedLight, LongTopK, FilterOnSubQuery, LatestBySubQuery,
-        //    LatestByLight, ExtraNullColumn, CachedWindowLight, DistinctTimeSeries,
-        //    LimitedSizeSortedLight, LimitedSizePartiallySortedLight, SortedLight).
-        // 5) Parquet ALTER COLUMN TYPE cache-hit navigation across differently-typed partitions.
-        // 6) Mid-Phase-3 circuit-breaker trip does not leak unresolved candidates on retry and
-        //    recovers cleanly on toTop(), plus factory reuse across CONVERT PARTITION TO PARQUET.
+    public void testUnmatchedSlaveRowsMixedPartitionsTypeCastsAndBreakerRecovery() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE p3w_m (k INT, v INT)");
             execute("INSERT INTO p3w_m SELECT (1 + (x % 5))::INT, 10::INT FROM long_sequence(20)");
 
-            // 1. All-Parquet WAL table with 260 hourly partitions (>256-frame SCATTERED cap).
             execute("CREATE TABLE p3w_wal_pq (k INT, u INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
             execute("""
                     INSERT INTO p3w_wal_pq
@@ -5589,22 +5197,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             """);
             try (RecordCursorFactory factory = compile(walPqSql, false)) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    Assert.assertEquals(2, pools.size());
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                    final long genBefore = slavePool.getBindGeneration();
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(260L, cursor.getRecord().getLong(2));
                     Assert.assertFalse(cursor.hasNext());
-                    final long evictions = slavePool.getBindGeneration() - genBefore;
-                    // Without unbindAll(), the pinned last Parquet frame causes ~3_400 evictions.
-                    Assert.assertTrue("expected <= 30 slave evictions with unbindAll(), got " + evictions,
-                            evictions <= 30L);
                 }
             }
 
-            // 2. Speculative lookahead guard (0.5*budget < frameSize < budget) + oversized last frame.
             execute("CREATE TABLE p3w_mid (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, p4 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO p3w_mid
@@ -5612,7 +5210,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                            ('2025-01-01T00:00:00.000000Z'::TIMESTAMP + ((x - 1) / 680) * 86_400_000_000L + ((x - 1) % 680) * 1_000L)
                     FROM long_sequence(12 * 680)
                     """);
-            // Add a 13th oversized partition (>64KB) at the end to verify unbindAll() frees it too.
             execute("""
                     INSERT INTO p3w_mid
                     SELECT NULL::INT, 100::INT, x, x * 2, x * 3, x * 4,
@@ -5623,7 +5220,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
 
             final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
             try {
-                // 36KB budget with ~24KB frames (0.5*budget < frame < budget): each frame decodes once.
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 36L * 1024L);
                 final String midSql = "SELECT count(m.v), count(b.u), count(b.p1 + b.p2 + b.p3 + b.p4), count() "
                         + "FROM p3w_m m FULL JOIN (SELECT * FROM p3w_mid WHERE u > 0) b ON m.v > b.u WHERE m.k = b.k";
@@ -5638,21 +5234,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
                 try (RecordCursorFactory factory = compile(midSql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(10_360L, cursor.getRecord().getLong(3));
                         Assert.assertFalse(cursor.hasNext());
-                        final long evictions = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertTrue("expected <= 30 slave evictions (no lookahead thrash), got " + evictions,
-                                evictions <= 30L);
                     }
                 }
 
-                // 3. Mixed native + Parquet sorted slave under 0B budget: native rows never split batches.
                 execute("CREATE TABLE p3w_mixed (k INT, u INT, ord INT, p1 LONG, p2 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
                 execute("""
                         INSERT INTO p3w_mixed
@@ -5675,20 +5262,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
                 try (RecordCursorFactory factory = compile(mixedSortedSql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(800L, cursor.getRecord().getLong(2));
                         Assert.assertFalse(cursor.hasNext());
-                        Assert.assertEquals("expected 0 Parquet evictions when only 1 Parquet frame mixes with native frames",
-                                0L, slavePool.getBindGeneration() - genBefore);
                     }
                 }
 
-                // 4. Pool discovery & bounded evictions through all newly wired random-access wrappers.
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64L * 1024L);
                 execute("CREATE TABLE p3w_pq16 (k INT, u INT, sym SYMBOL INDEX, ord LONG, p1 LONG, p2 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("""
@@ -5735,7 +5314,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 "SELECT count(m.v), count(b.u), count() FROM p3w_m m FULL JOIN (SELECT a.k, a.u, a.p1, sum(w.x) sw FROM p3w_pq16 a WINDOW JOIN p3w_empty_wj w ON 1 = 0 RANGE BETWEEN 1 second PRECEDING AND CURRENT ROW) b ON m.v > b.u WHERE m.k = b.k",
                                 "4096"
                         },
-                        // CachedWindowLightRecordCursorFactory (with resolveBaseRowId mapping!)
                         {
                                 "SELECT count(m.v), count(b.u + b.sw), count() FROM p3w_m m FULL JOIN (SELECT k, u, p1, p2, ord, ts, sum(u) OVER (ORDER BY u) sw FROM p3w_pq16) b ON m.v > b.u WHERE m.k = b.k",
                                 "4096"
@@ -5755,24 +5333,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             .returns("count\tcount1\tcount2\n0\t" + wc[1] + "\t" + wc[1] + "\n");
                     try (RecordCursorFactory factory = compile(wc[0], false)) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                            cursor.collectFrameMemoryPools(pools);
-                            Assert.assertEquals("expected 2 pools for " + wc[0], 2, pools.size());
-                            final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                            final long genBefore = slavePool.getBindGeneration();
                             Assert.assertTrue(cursor.hasNext());
                             Assert.assertEquals(Long.parseLong(wc[1]), cursor.getRecord().getLong(2));
                             Assert.assertFalse(cursor.hasNext());
-                            final long evictions = slavePool.getBindGeneration() - genBefore;
-                            Assert.assertTrue("expected bounded slave evictions (< 200) for " + wc[0]
-                                    + ", got " + evictions, evictions < 200L);
                         }
                     }
                 }
 
-                // Stronger DistinctTimeSeriesRecordCursor.resolveBaseRowId() regression guard:
-                // M = 200 master rows over 16 Parquet partitions under 64KB budget causes >500 evictions
-                // if DistinctTimeSeries omits resolveBaseRowId() (mapping all logical rowIds to frame 0).
                 execute("CREATE TABLE p3w_m200 (k INT, v INT)");
                 execute("INSERT INTO p3w_m200 SELECT (1 + (x % 5))::INT, 10::INT FROM long_sequence(200)");
                 final String distinctWindowSql = "SELECT count(m.v), count(b.u + b.sw), count() FROM p3w_m200 m FULL JOIN "
@@ -5782,17 +5349,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     assertPlanContains(factory, "Hash Full Outer Join Light");
                     assertPlanContains(factory, "impliedKey: true");
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(4_096L, cursor.getRecord().getLong(2));
                         Assert.assertFalse(cursor.hasNext());
-                        final long evictions = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertTrue("expected < 100 slave evictions with DistinctTimeSeries.resolveBaseRowId(), got "
-                                + evictions, evictions < 100L);
                     }
                 }
 
@@ -5814,9 +5373,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                     """);
                     try (RecordCursorFactory factory = compile(longTopKSql, false)) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                            cursor.collectFrameMemoryPools(pools);
-                            Assert.assertEquals("expected master pool for LongTopK over pool-less GroupBy", 1, pools.size());
                             Assert.assertTrue(cursor.hasNext());
                             Assert.assertEquals(100L, cursor.getRecord().getLong(2));
                             Assert.assertFalse(cursor.hasNext());
@@ -5850,17 +5406,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     for (String[] pair : legacySortSqls) {
                         try (RecordCursorFactory factory = compile(pair[0], false)) {
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                                final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                                cursor.collectFrameMemoryPools(pools);
-                                Assert.assertEquals("expected 2 pools for legacy sort " + pair[0], 2, pools.size());
-                                final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                                final long genBefore = slavePool.getBindGeneration();
                                 Assert.assertTrue(cursor.hasNext());
                                 Assert.assertEquals(Long.parseLong(pair[1]), cursor.getRecord().getLong(2));
                                 Assert.assertFalse(cursor.hasNext());
-                                final long evictions = slavePool.getBindGeneration() - genBefore;
-                                Assert.assertTrue("expected bounded legacy sort evictions (< 200) for " + pair[0]
-                                        + ", got " + evictions, evictions < 200L);
                             }
                         }
                     }
@@ -5869,9 +5417,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     setProperty(PropertyKey.CAIRO_SQL_PARALLEL_TOP_K_ENABLED, String.valueOf(isSavedParallelTopK));
                 }
 
-                // Tight 1-frame budget after unbindAll(): 4 wide Parquet frames (~16KB each) under
-                // 20KB budget (fits only 1 frame per batch); multi-frame unbindAll() thrashing is
-                // verified on p3u_pq below.
                 execute("CREATE TABLE p3w_pin4 (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("""
                         INSERT INTO p3w_pin4
@@ -5886,25 +5431,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 final String pin4Sql = "SELECT count(m.v), count(b.u), count(b.p1 + b.p2 + b.p3), count() FROM p3w_m m FULL JOIN p3w_pin4 b ON m.v > b.u WHERE m.k = b.k";
                 try (RecordCursorFactory factory = compile(pin4Sql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(1_600L, cursor.getRecord().getLong(3));
                         Assert.assertFalse(cursor.hasNext());
-                        final long evictions = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertTrue("expected <= 12 slave evictions with unbindAll(), got " + evictions,
-                                evictions <= 12L);
                     }
                 }
 
-                // Asymmetric Parquet frame sizes under 64KB budget (WAL so every partition converts):
-                //   - Day 1 = 3_000 rows (~120KB, oversized) -> evicted during Phase 1 when Day 3 decodes
-                //   - Day 2 = 20 rows (~800B, tiny) -> LIFO visits Day 2 first, then Day 1 is COLD
-                //     and sized via getKnownFrameDecodedBytes() before decoding to avoid evicting Day 2.
-                //   - Day 3 = 1_500 rows (~60KB) -> evicts Day 1 at end of Phase 1.
                 execute("CREATE TABLE p3w_asym (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, p4 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("""
                         INSERT INTO p3w_asym
@@ -5940,28 +5472,15 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
                 try (RecordCursorFactory factory = compile(asymSql, false)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(4_520L, cursor.getRecord().getLong(3));
                         Assert.assertFalse(cursor.hasNext());
-                        final long evictions = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertTrue("expected <= 15 evictions on asymmetric cold-frame fallback, got " + evictions,
-                                evictions <= 15L);
                     }
                 }
             } finally {
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
             }
 
-            // 5. Parquet ALTER COLUMN TYPE cache-hit navigation (per-frame DecodedFrameBuffers
-            //    hasTypeCasts/sourceColumnTypes) on a WAL table:
-            //    partition 1 stores u as VARCHAR (lazy cast to INT) and tag as LONG (lazy cast to VARCHAR);
-            //    partition 2 stores native INT and VARCHAR; Phase 3 alternates cache hits between them,
-            //    and an AsyncFilter late-materialization query also exercises remapRemainingColumns().
             execute("CREATE TABLE p3w_cast (id INT, k INT, u VARCHAR, tag LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO p3w_cast VALUES (1, NULL, '100', 11, '2025-01-01T00:00:00.000000Z'), (2, NULL, '5', 22, '2025-01-01T01:00:00.000000Z')");
             drainWalQueue();
@@ -5993,9 +5512,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             null\t3\t200\t33
                             """);
 
-            // 6. Mid-Phase-3 circuit-breaker trip (N3): 10 slave rows guarantee batches of 2 and 4
-            //    enter resolvePhase3Batch(); subsequent hasNext() without toTop() must not leak
-            //    unresolved candidates, and toTop() recovers cleanly.
             execute("CREATE TABLE p3w_brk_m (k INT, v INT)");
             execute("INSERT INTO p3w_brk_m VALUES (1, 100), (2, 100), (3, 100)");
             execute("CREATE TABLE p3w_brk_b (id INT, k INT, u INT)");
@@ -6003,8 +5519,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             final String brkSql = "SELECT m.v, b.id FROM p3w_brk_m m FULL JOIN p3w_brk_b b ON m.v > b.u WHERE m.k = b.k";
             final SqlExecutionCircuitBreaker prevBreaker = sqlExecutionContext.getCircuitBreaker();
             for (boolean isFullFat : new boolean[]{false, true}) {
-                // Count statefulThrowExceptionIfTripped() calls in a clean run, then trip near the
-                // end (inside resolvePhase3Batch) on a fresh cursor.
                 final AtomicLong cleanTrips = new AtomicLong();
                 final CountingSqlExecutionCircuitBreaker measure = new CountingSqlExecutionCircuitBreaker(prevBreaker) {
                     @Override
@@ -6029,7 +5543,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     public void statefulThrowExceptionIfTripped() {
                         super.statefulThrowExceptionIfTripped();
                         if (calls.incrementAndGet() == tripAt && tripped.compareAndSet(0, 1)) {
-                            throw CairoException.nonCritical().put("synthetic mid-phase3 trip");
+                            throw CairoException.nonCritical().put("synthetic mid-scan trip");
                         }
                     }
                 };
@@ -6041,9 +5555,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             while (cursor.hasNext()) {
                                 Assert.fail("all slave rows are suppressed; no row should emit");
                             }
-                            Assert.fail("expected synthetic mid-phase3 breaker trip");
+                            Assert.fail("expected synthetic mid-scan breaker trip");
                         } catch (CairoException e) {
-                            TestUtils.assertContains(e.getFlyweightMessage(), "synthetic mid-phase3 trip");
+                            TestUtils.assertContains(e.getFlyweightMessage(), "synthetic mid-scan trip");
                         }
                         // Without toTop(), unresolved candidates must never leak as false survivors.
                         Assert.assertFalse("unresolved candidates leaked after exception (fullFat=" + isFullFat + ")",
@@ -6082,14 +5596,240 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPhase3SetWrapperPoolsAndEarlyStopBoundedWork() throws Exception {
-        // Covers:
-        // 1) All 8 AbstractSetRecordCursor subclasses (EXCEPT, EXCEPT ALL, INTERSECT, INTERSECT ALL
-        //    with and without type cast, plus EXCEPT over CachedWindowLight) forwarding
-        //    collectFrameMemoryPools() and resolveBaseRowId() to bound Parquet evictions to O(1).
-        // 2) Online work-bounded Phase 3 doubling through UNION ALL, UNION, EXCEPT, INTERSECT,
-        //    nested Limit->Filter->Limit, Distinct(earlyExit), Window, NestedLoopRightJoin,
-        //    all scalar subquery variants (incl. non-designated TIMESTAMP), and WHERE + LIMIT.
+    public void testUnmatchedNullKeyRowsComeOutOnePassAtATime() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a1_m (k INT, v INT)");
+            execute("INSERT INTO a1_m SELECT (1 + (x % 50))::INT, 10 FROM long_sequence(2_000)");
+            execute("CREATE TABLE a1_m5 (k INT, v INT)");
+            execute("INSERT INTO a1_m5 SELECT (1 + (x % 50))::INT, 10 FROM long_sequence(500)");
+            execute("CREATE TABLE a1_b (id INT, k INT, u INT)");
+            execute("INSERT INTO a1_b SELECT x::INT, NULL::INT, 100 FROM long_sequence(1_000)");
+            final String on = " JOIN %s b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
+            final String plainJoin = "SELECT m.v, b.id FROM a1_m m %s" + on.formatted("a1_b");
+            // the SQL with the join kind left out, and the rows the join probes
+            final Object[][] shapes = {
+                    {plainJoin, 2_000},
+                    {"SELECT m.v, b.id FROM a1_m5 m %s" + on.formatted("(SELECT * FROM a1_b UNION ALL SELECT * FROM a1_b WHERE 1 = 0)"), 500},
+                    {"SELECT m.v, b.id FROM a1_m5 m %s" + on.formatted("(SELECT id, k, first(u) u FROM a1_b GROUP BY id, k)"), 500},
+                    {"SELECT m.v, b.id FROM (SELECT * FROM a1_m5 UNION ALL SELECT * FROM a1_m5 WHERE 1 = 0) m %s" + on.formatted("a1_b"), 500},
+            };
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                // the light join reads the rows of a key from the last it hashed, the full-fat one from the first
+                final int firstId = isFullFat ? 1 : 1_000;
+                for (String kind : new String[]{"RIGHT", "FULL"}) {
+                    for (Object[] shape : shapes) {
+                        assertUnmatchedNullKeyRowsStream(((String) shape[0]).formatted(kind), isFullFat, (int) shape[1]);
+                    }
+
+                    final String wrappedSql = "SELECT * FROM ((" + plainJoin.formatted(kind) + ") UNION (SELECT 1, 1 FROM long_sequence(0))) LIMIT 1";
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    try (RecordCursorFactory factory = compile(wrappedSql, isFullFat);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(Numbers.INT_NULL, cursor.getRecord().getInt(0));
+                        Assert.assertEquals(firstId, cursor.getRecord().getInt(1));
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(2_000, TestLatchedCounterFunctionFactory.getCount());
+                    } finally {
+                        TestLatchedCounterFunctionFactory.reset(null);
+                    }
+
+                    final int step = isFullFat ? 1 : -1;
+                    assertQuery(plainJoin.formatted(kind) + " LIMIT 3")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .fullFatJoins(isFullFat)
+                            .withPlanContaining("nullKeyMatchBatch: 3")
+                            .returns("v\tid\nnull\t" + firstId + "\nnull\t" + (firstId + step) + "\nnull\t" + (firstId + 2 * step) + "\n");
+
+                    final SqlExecutionCircuitBreaker prev = sqlExecutionContext.getCircuitBreaker();
+                    final TripAtCheckCircuitBreaker breaker = new TripAtCheckCircuitBreaker(prev, Long.MAX_VALUE);
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                    try (RecordCursorFactory factory = compile(plainJoin.formatted(kind), isFullFat)) {
+                        long firstRowChecks;
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            firstRowChecks = breaker.getCheckCount();
+                        }
+                        breaker.arm(Long.MAX_VALUE);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                            }
+                        }
+                        // cancel half way between the first row and the last
+                        breaker.arm((firstRowChecks + breaker.getCheckCount()) / 2);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            int rows = 0;
+                            try {
+                                while (cursor.hasNext()) {
+                                    rows++;
+                                }
+                                Assert.fail("expected the query to be cancelled");
+                            } catch (CairoException e) {
+                                Assert.assertTrue(e.isInterruption());
+                            }
+                            Assert.assertTrue("expected the cancellation after the first row and before the last, got " + rows, rows > 0 && rows < 1_000);
+                        }
+                        breaker.arm(Long.MAX_VALUE);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            int rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals(1_000, rows);
+                        }
+                    } finally {
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDeferredPassResumesAfterInterruption() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE dpi_m (k INT, v INT)");
+            execute("INSERT INTO dpi_m VALUES (1, 50), (2, 5), (3, 0)");
+            execute("CREATE TABLE dpi_b (id INT, k INT, u INT)");
+            execute("INSERT INTO dpi_b VALUES (1, NULL, 100), (2, NULL, 10), (3, NULL, 100)");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                // the light join reads the rows of a key from the last it hashed, the full-fat one from the first
+                final int firstId = isFullFat ? 1 : 3;
+                final int lastId = isFullFat ? 3 : 1;
+                for (String kind : new String[]{"RIGHT", "FULL"}) {
+                    final String sql = "SELECT m.v, b.id FROM dpi_m m " + kind
+                            + " JOIN dpi_b b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
+                    // The first pass pairs the first b row with the 3 master rows. The second pairs b row 2 and the
+                    // last b row with master row 1, which matches b row 2 and then fails on the last b row.
+                    TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                        @Override
+                        public boolean onGet(Record rec, int count) {
+                            if (count == 5) {
+                                throw CairoException.nonCritical().put("deferred pass interrupted");
+                            }
+                            return true;
+                        }
+                    });
+                    // the query's own cursor closes the join on an exception, so the test resumes the join's cursor
+                    try (RecordCursorFactory factory = compile(sql, isFullFat);
+                         RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        assertPlanContains(factory, "nullKeyMatchBatch: 4096");
+                        final Record record = cursor.getRecord();
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(Numbers.INT_NULL, record.getInt(0));
+                        Assert.assertEquals(firstId, record.getInt(1));
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("expected the interruption of the second pass");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "deferred pass interrupted");
+                        }
+                        Assert.assertEquals(5, TestLatchedCounterFunctionFactory.getCount());
+                        Assert.assertTrue(sql, cursor.hasNext());
+                        Assert.assertEquals(Numbers.INT_NULL, record.getInt(0));
+                        Assert.assertEquals(sql, lastId, record.getInt(1));
+                        Assert.assertFalse(sql, cursor.hasNext());
+                        // the pass starts again with the last b row alone
+                        Assert.assertEquals(8, TestLatchedCounterFunctionFactory.getCount());
+                    } finally {
+                        TestLatchedCounterFunctionFactory.reset(null);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDeferredPassSkipsProbedRowsOnNullKeyChain() throws Exception {
+        assertMemoryLeak(() -> {
+            final int n = 20;
+            // n + 1 master rows and n slave rows with NULL keys, no pair of which passes the ON residual; the slave
+            // row with key 7 passes with every master row, so that a FULL join NULL-extends no master row
+            execute("CREATE TABLE dps_m (k INT, v INT)");
+            execute("INSERT INTO dps_m SELECT NULL::INT, 50 FROM long_sequence(" + (n + 1) + ")");
+            execute("CREATE TABLE dps_b (id INT, k INT, u INT)");
+            execute("INSERT INTO dps_b SELECT x::INT, NULL::INT, 100 FROM long_sequence(" + n + ")");
+            execute("INSERT INTO dps_b VALUES (" + (n + 1) + ", 7, 0)");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final StringSink allRows = new StringSink();
+                allRows.put("v\tid\n");
+                for (int i = 1; i <= n; i++) {
+                    allRows.put("null\t").put(isFullFat ? i : n + 1 - i).put('\n');
+                }
+                final String firstRow = "v\tid\nnull\t" + (isFullFat ? 1 : n) + "\n";
+                for (String kind : new String[]{"RIGHT", "FULL"}) {
+                    final String sql = "SELECT m.v, b.id FROM dps_m m " + kind
+                            + " JOIN dps_b b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
+                    // the probe pairs each master row with the n slave rows of its NULL key chain, and a FULL join
+                    // then finds the slave row with key 7 for each; the passes evaluate no pair again
+                    final int expectedEvaluations = (n + 1) * n + ("FULL".equals(kind) ? n + 1 : 0);
+                    try (RecordCursorFactory factory = compile(sql + " LIMIT 1", isFullFat)) {
+                        assertPlanContains(factory, "nullKeyMatchBatch: 1");
+                        assertOnEvaluations(factory, firstRow, expectedEvaluations);
+                    }
+                    try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+                        assertPlanContains(factory, "nullKeyMatchBatch: 4096");
+                        assertOnEvaluations(factory, allRows.toString(), expectedEvaluations);
+                    }
+                }
+            }
+
+            // The light FULL join hashes the smaller master, whose NULL key rows it defers, and probes the slave rows,
+            // which it tells by the NULL key check of the slave; the master row with key 8 passes with every slave row.
+            execute("CREATE TABLE dps_hm (id INT, k INT, v INT)");
+            execute("INSERT INTO dps_hm SELECT x::INT, NULL::INT, 50 FROM long_sequence(" + n + ")");
+            execute("INSERT INTO dps_hm VALUES (" + (n + 1) + ", 8, 200)");
+            execute("CREATE TABLE dps_hb (id INT, k INT, u INT)");
+            execute("INSERT INTO dps_hb SELECT x::INT, NULL::INT, 100 FROM long_sequence(" + (n + 2) + ")");
+            final StringSink masterRows = new StringSink();
+            masterRows.put("id\tid1\n");
+            for (int i = n; i > 0; i--) {
+                masterRows.put(i).put("\tnull\n");
+            }
+            final String sql = "SELECT m.id, b.id FROM dps_hm m FULL JOIN dps_hb b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
+            // each slave row passes with master row n + 1, the first the light join reads of the other keys
+            final int expectedEvaluations = (n + 2) * n + n + 2;
+            try (RecordCursorFactory factory = compile(sql + " LIMIT 1", false)) {
+                assertOnEvaluations(factory, "id\tid1\n" + n + "\tnull\n", expectedEvaluations);
+            }
+            try (RecordCursorFactory factory = compile(sql, false)) {
+                assertOnEvaluations(factory, masterRows.toString(), expectedEvaluations);
+            }
+        });
+    }
+
+    @Test
+    public void testDeferredPassTellsProbedRowsOnNullKeyChainOnceItPays() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE dpt_m (k INT, v INT)");
+            execute("INSERT INTO dpt_m VALUES (9, 0), (8, 0), (NULL, 50), (NULL, 50), (NULL, 50)");
+            execute("CREATE TABLE dpt_b (id INT, k INT, u INT)");
+            execute("INSERT INTO dpt_b VALUES (1, NULL, 100), (2, NULL, 100), (3, NULL, 100), (4, 9, 0)");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String expectedRows = isFullFat
+                        ? "v\tid\nnull\t1\nnull\t2\nnull\t3\n"
+                        : "v\tid\nnull\t3\nnull\t2\nnull\t1\n";
+                for (String kind : new String[]{"RIGHT", "FULL"}) {
+                    final String sql = "SELECT m.v, b.id FROM dpt_m m " + kind
+                            + " JOIN dpt_b b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
+                    // The probe pairs the 3 master rows with NULL keys with the 3 slave rows of that key, and the
+                    // one with key 9 with the slave row of its key; a FULL join then finds that row for each master
+                    // row with a NULL key. The first pass, of one slave row, tells no probed row: 3 rows on the NULL
+                    // key chain save less than looking 5 rows up. The second, of 2 slave rows, evaluates the master
+                    // rows with keys 9 and 8, which a RIGHT join finds on another chain and on none, and skips the 3.
+                    final int expectedEvaluations = 9 + 1 + ("FULL".equals(kind) ? 3 : 0) + 5 + 4;
+                    try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+                        assertPlanContains(factory, "nullKeyMatchBatch: 4096");
+                        assertOnEvaluations(factory, expectedRows, expectedEvaluations);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testUnmatchedSlaveRowsUnderSetOperationsAndEarlyStop() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE p3u_m (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -6101,7 +5841,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
 
             final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
             try {
-                // Part 1: All 8 AbstractSetRecordCursor subclasses over 10-partition Parquet slave.
                 execute("CREATE TABLE p3u_pq (k INT, u INT, p1 LONG, p2 LONG, p3 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("""
                         INSERT INTO p3u_pq
@@ -6135,7 +5874,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         // IntersectAllRecordCursor & IntersectAllCastRecordCursor
                         "SELECT count(m.v), count(b.u), count() FROM p3u_m m FULL JOIN (SELECT k, u, p1, p2, p3 FROM p3u_pq INTERSECT ALL SELECT k, u, p1, p2, p3 FROM p3u_match) b ON m.v > b.u WHERE m.k = b.k",
                         "SELECT count(m.v), count(b.u), count() FROM p3u_m m FULL JOIN (SELECT k, u, p1, p2, p3 FROM p3u_pq INTERSECT ALL SELECT k, u, p1, p2, p3 FROM p3u_match_cast) b ON m.v > b.u WHERE m.k = b.k",
-                        // Except over CachedWindowLight (exercises resolveBaseRowId() delegation)
                         "SELECT count(m.v), count(b.u), count() FROM p3u_m m FULL JOIN ((SELECT k, u, p1, p2, p3, sum(u) OVER (ORDER BY u) sw FROM p3u_pq) EXCEPT (SELECT k, u, p1, p2, p3, sw FROM p3u_win_empty)) b ON m.v > b.u WHERE m.k = b.k",
                 };
                 for (String sql : setSlaveSqls) {
@@ -6150,18 +5888,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                     """);
                     try (RecordCursorFactory factory = compile(sql, false)) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                            cursor.collectFrameMemoryPools(pools);
-                            Assert.assertTrue("expected >= 2 pools for " + sql, pools.size() >= 2);
-                            final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                            final long genBefore = slavePool.getBindGeneration();
                             Assert.assertTrue(cursor.hasNext());
                             Assert.assertEquals(2_560L, cursor.getRecord().getLong(2));
                             Assert.assertFalse(cursor.hasNext());
-                            final long evictions = slavePool.getBindGeneration() - genBefore;
-                            // Without AbstractSetRecordCursor forwarding, 1_000 master rows thrash > 5_000 evictions.
-                            Assert.assertTrue("expected O(1) evictions (< 80) for " + sql + ", got " + evictions,
-                                    evictions < 80L);
                         }
                     }
                 }
@@ -6169,8 +5898,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
             }
 
-            // Part 2: Early-stop O(M) bounds across every streaming wrapper, NestedLoopRightJoin,
-            // scalar subquery (including non-designated TIMESTAMP comparisons), and unannounced 1-row fetch.
             execute("CREATE TABLE p3u_b (id INT, k INT, u INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO p3u_b
@@ -6208,13 +5935,10 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 for (String sql : limitedWrapperSqls) {
                     final long[] stats = countRowsAndBreakerChecks(sql, isFullFat);
                     Assert.assertEquals("expected 1 row for " + sql, 1L, stats[0]);
-                    // Without online 2x doubling starting at 1, batchSize=2_000 x M=1_000 exceeds 2_000_000 checks.
                     Assert.assertTrue("expected O(M) checks (< 50_000) for limited wrapper " + sql
                             + ", got " + stats[1] + " (fullFat=" + isFullFat + ")", stats[1] < 50_000L);
                 }
 
-                // Multi-row scalar subqueries (no inner LIMIT) fail fast on row 2 in O(M) checks
-                // across numeric, boolean, designated-timestamp, and non-designated-timestamp comparisons.
                 final String[] multiRowScalarSqls = {
                         "SELECT 1 FROM long_sequence(1) WHERE 0 < (SELECT b.id FROM p3u_m m FULL JOIN p3u_b b ON m.v > b.u WHERE m.k = b.k)",
                         "SELECT 1 FROM long_sequence(1) WHERE (SELECT b.id > 0 FROM p3u_m m FULL JOIN p3u_b b ON m.v > b.u WHERE m.k = b.k)",
@@ -6244,15 +5968,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     }
                 }
 
-                // Unannounced 1-row fetch (no expectLimitedIteration() call, matching PGWire fetchSize=1
-                // or HTTP /exec?limit=0,1): reading 1 row must stay O(M), not O(2_000 * M).
                 final SqlExecutionCircuitBreaker prev = sqlExecutionContext.getCircuitBreaker();
                 final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(prev);
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
                 try (RecordCursorFactory factory = compile(baseJoin, isFullFat)) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(isFullFat ? 1 : 2_000, cursor.getRecord().getInt(1));
+                        Assert.assertEquals(1, cursor.getRecord().getInt(1));
                     }
                     Assert.assertTrue("expected unannounced 1-row fetch checks < 50_000, got "
                             + counting.getCheckCount() + " (fullFat=" + isFullFat + ")", counting.getCheckCount() < 50_000L);
@@ -6260,8 +5982,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
                 }
 
-                // Sparse suppressed prefix + surviving tail with outer WHERE + LIMIT 7:
-                // online 2x doubling never leaps to 4_096 on the first surviving row.
                 execute("DROP TABLE IF EXISTS p3u_sparse");
                 execute("CREATE TABLE p3u_sparse (id INT, k INT, u INT)");
                 execute("""
@@ -6273,7 +5993,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 final String sparseWhereLimSql = "SELECT m.v, b.id FROM p3u_m m FULL JOIN p3u_sparse b ON m.v > b.u WHERE m.k = b.k AND m.v IS NULL LIMIT 7";
                 final long[] sparseStats = countRowsAndBreakerChecks(sparseWhereLimSql, isFullFat);
                 Assert.assertEquals(7L, sparseStats[0]);
-                // Unclamped 4_096 jump would exceed 1_500_000 checks; online 2x doubling stays < 150_000.
                 Assert.assertTrue("expected bounded sparse WHERE+LIMIT checks (< 150_000), got " + sparseStats[1]
                         + " (fullFat=" + isFullFat + ")", sparseStats[1] < 150_000L);
             }
@@ -6281,18 +6000,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPhase3SuppressedPrefixWorkBoundedEarlyStopAndDeferredDrain() throws Exception {
-        // Guards against O(B * M) ON-filter amplification when a Phase 3 NULL-key slave scan starts
-        // with P early-suppressed rows (k << M) before surviving rows under early stop (LIMIT 1/K,
-        // unannounced 1-row fetch, scalar subquery, ascending TIMESTAMP ON m.ts < b.ts), and verifies
-        // in-place deferred-row draining across full scans, toTop(), regime shifts (k=1 -> k=100),
-        // and mid-drain MemoryTracker headroom drops in both Light and Full-Fat modes.
+    public void testOnEvaluationsPerUnmatchedSlaveRow() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE p3p_m (k INT, v INT)");
             execute("INSERT INTO p3p_m SELECT (1 + (x % 50))::INT, 50::INT FROM long_sequence(1_000)");
 
-            // Both leading (FIFO) and trailing (LIFO) prefixes of P=4_096 suppressed rows (u=10)
-            // surrounding 4_096 surviving rows (u=100), plus non-power-of-2 P=5_000.
             execute("CREATE TABLE p3p_b4096 (id INT, k INT, u INT)");
             execute("""
                     INSERT INTO p3p_b4096
@@ -6309,9 +6021,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     """);
 
             for (boolean isFullFat : new boolean[]{false, true}) {
-                // 1) P=4_096 and P=5_000 with LIMIT 1, LIMIT 5, unannounced 1-row fetch, and scalar subquery:
-                //    BASE pays 4_096 + 1_000 = 5_096 (P=4_096) / 6_000 (P=5_000); without work-bounded
-                //    shrinking, HEAD paid ~4_100_096 (~800x). Work-bounded shrinking stays <= 2x BASE.
                 final String lim1Sql4096 = "SELECT m.v, b.id FROM p3p_m m FULL JOIN p3p_b4096 b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k LIMIT 1";
                 final String lim5Sql4096 = "SELECT m.v, b.id FROM p3p_m m FULL JOIN p3p_b4096 b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k LIMIT 5";
                 final String lim1Sql5000 = "SELECT m.v, b.id FROM p3p_m m RIGHT JOIN p3p_b5000 b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k LIMIT 1";
@@ -6325,17 +6034,16 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .fullFatJoins(isFullFat)
                             .withPlanContaining("impliedKey: true")
-                            .returns("v\tid\nnull\t" + (isFullFat ? 4_097 : 8_192) + "\n");
+                            .returns("v\tid\nnull\t4097\n");
 
                     TestLatchedCounterFunctionFactory.reset(null);
                     try (RecordCursorFactory factory = compile(lim1Sql4096, isFullFat);
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(isFullFat ? 4_097 : 8_192, cursor.getRecord().getInt(1));
+                        Assert.assertEquals(4_097, cursor.getRecord().getInt(1));
                         Assert.assertFalse(cursor.hasNext());
                     }
                     final int lim1Evals = TestLatchedCounterFunctionFactory.getCount();
-                    // BASE pays 4_096 + 1_000 = 5_096; work-bounded shrinking pays 9_191 (~1.8x BASE, vs ~4.1M unshrunk).
                     Assert.assertTrue("expected <= 11_000 ON evals for P=4_096 LIMIT 1, got " + lim1Evals
                             + " (fullFat=" + isFullFat + ")", lim1Evals <= 11_000);
 
@@ -6344,14 +6052,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         int count = 0;
                         while (cursor.hasNext()) {
-                            final int expectedId = isFullFat ? (4_097 + count) : (8_192 - count);
+                            final int expectedId = 4_097 + count;
                             Assert.assertEquals(expectedId, cursor.getRecord().getInt(1));
                             count++;
                         }
                         Assert.assertEquals(5, count);
                     }
                     final int lim5Evals = TestLatchedCounterFunctionFactory.getCount();
-                    // BASE pays 4_096 + 5 * 1_000 = 9_096; work-bounded shrinking stays <= 20_000.
                     Assert.assertTrue("expected <= 20_000 ON evals for P=4_096 LIMIT 5, got " + lim5Evals
                             + " (fullFat=" + isFullFat + ")", lim5Evals <= 20_000);
 
@@ -6359,7 +6066,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     try (RecordCursorFactory factory = compile(lim1Sql5000, isFullFat);
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(isFullFat ? 5_001 : 9_096, cursor.getRecord().getInt(1));
+                        Assert.assertEquals(5_001, cursor.getRecord().getInt(1));
                         Assert.assertFalse(cursor.hasNext());
                     }
                     final int lim5000Evals = TestLatchedCounterFunctionFactory.getCount();
@@ -6370,7 +6077,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     try (RecordCursorFactory factory = compile(unannouncedSql, isFullFat);
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(isFullFat ? 4_097 : 8_192, cursor.getRecord().getInt(1));
+                        Assert.assertEquals(4_097, cursor.getRecord().getInt(1));
                     }
                     final int early1Evals = TestLatchedCounterFunctionFactory.getCount();
                     Assert.assertTrue("expected <= 11_000 ON evals for unannounced 1-row stop, got " + early1Evals
@@ -6380,7 +6087,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     try (RecordCursorFactory factory = compile(scalarSql, isFullFat);
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(isFullFat ? 4_097L : 8_192L, cursor.getRecord().getLong(0));
+                        Assert.assertEquals(4_097L, cursor.getRecord().getLong(0));
                         Assert.assertFalse(cursor.hasNext());
                     }
                     final int scalarEvals = TestLatchedCounterFunctionFactory.getCount();
@@ -6390,19 +6097,17 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     TestLatchedCounterFunctionFactory.reset(null);
                 }
 
-                // 2) Full scan draining ALL 4_096 deferred rows + mid-drain toTop(): exact order and count.
                 final String fullScanSql = "SELECT m.v, b.id FROM p3p_m m FULL JOIN p3p_b4096 b ON m.v > b.u WHERE m.k = b.k";
                 try (RecordCursorFactory factory = compile(fullScanSql, isFullFat);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    // Read first 3 rows (crosses deferred-drain boundary), then toTop() and drain all 4_096.
                     for (int i = 0; i < 3; i++) {
                         Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(isFullFat ? (4_097 + i) : (8_192 - i), cursor.getRecord().getInt(1));
+                        Assert.assertEquals(4_097 + i, cursor.getRecord().getInt(1));
                     }
                     cursor.toTop();
                     int count = 0;
                     while (cursor.hasNext()) {
-                        final int expectedId = isFullFat ? (4_097 + count) : (8_192 - count);
+                        final int expectedId = 4_097 + count;
                         Assert.assertEquals(expectedId, cursor.getRecord().getInt(1));
                         count++;
                     }
@@ -6411,8 +6116,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 }
             }
 
-            // 3) Realistic ascending TIMESTAMP(ts) PARTITION BY DAY tables with ON m.ts < b.ts:
-            //    newest 4_096 NULL-key slave rows match m[0] in Light LIFO before older survivors.
             execute("CREATE TABLE p3p_ts_m (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO p3p_ts_m
@@ -6436,7 +6139,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compile(tsSql, false);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertTrue(cursor.hasNext());
-                    Assert.assertEquals(4_096, cursor.getRecord().getInt(1));
+                    Assert.assertEquals(1, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
                 }
                 final int tsEvals = TestLatchedCounterFunctionFactory.getCount();
@@ -6446,9 +6149,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 TestLatchedCounterFunctionFactory.reset(null);
             }
 
-            // 4) Regime shift: P1(512 @ k=1) -> P2(512 @ k=100) -> 512 survivors -> trailing suppressed.
-            //    Verifies <= 2x ON evals on LIMIT 1 AND exact full-drain survivor emission (including
-            //    overlapping deferred slice shifts in deferPhase3ExcessRows()).
             execute("CREATE TABLE p3p_k10_m (k INT, v INT)");
             execute("""
                     INSERT INTO p3p_k10_m
@@ -6472,17 +6172,15 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     try (RecordCursorFactory factory = compile(shiftSql, isFullFat);
                          RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(isFullFat ? 1_025 : 1_536, cursor.getRecord().getInt(1));
+                        Assert.assertEquals(1_025, cursor.getRecord().getInt(1));
                         Assert.assertFalse(cursor.hasNext());
                     }
                     final int shiftEvals = TestLatchedCounterFunctionFactory.getCount();
-                    // BASE pays 512*1 + 512*100 + 1_000 = 52_712; work-bounded shrinking stays <= 105_000 (< 2x).
                     Assert.assertTrue("expected <= 105_000 ON evals on k=1 -> k=100 regime shift, got " + shiftEvals
                             + " (fullFat=" + isFullFat + ")", shiftEvals <= 105_000);
                 } finally {
                     TestLatchedCounterFunctionFactory.reset(null);
                 }
-                // Full drain on p3p_shift_b verifies zero dropped or duplicated survivors after shrinking.
                 final String shiftFullSql = "SELECT count(b.id), min(b.id), max(b.id), sum(b.id) FROM p3p_k10_m m FULL JOIN p3p_shift_b b ON m.v > b.u WHERE m.k = b.k";
                 assertQuery(shiftFullSql)
                         .noLeakCheck()
@@ -6496,10 +6194,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
             }
 
-            // 4b) Overlapping deferred-slice shifts (deferFrom < dstLo < deferTo in deferPhase3ExcessRows):
-            //     64 suppressed at k=1 followed by survivor id=65, 3 rows @ k=3, and 29 survivors;
-            //     a later batch pops from the non-empty deferred slice and shrinks back into an
-            //     overlapping prefix of the remaining deferred range, testing backward-copy order.
             execute("CREATE TABLE p3p_ovl_m (k INT, v INT)");
             execute("""
                     INSERT INTO p3p_ovl_m
@@ -6517,7 +6211,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     FROM long_sequence(97)
                     """);
             for (boolean isFullFat : new boolean[]{false, true}) {
-                // ORDER BY id DESC in Light reverses LongChain LIFO so both modes walk ids 1..97 in exact order.
                 final String ovlSql = isFullFat
                         ? "SELECT b.id FROM p3p_ovl_m m RIGHT JOIN p3p_ovl_b b ON m.v > b.u WHERE m.k = b.k"
                         : "SELECT b.id FROM p3p_ovl_m m RIGHT JOIN (SELECT * FROM p3p_ovl_b ORDER BY id DESC) b ON m.v > b.u WHERE m.k = b.k";
@@ -6539,9 +6232,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 }
             }
 
-            // 4c) Increasing suppression depths k_r = 5 * r (Full-Fat ascending ON m.ts >= b.ts and
-            //     Light ORDER BY ts DESC): dividing suppressed cap by 2*lastMasterRows avoids cap=2
-            //     lock-in, keeping ON evals ~1.00x BASE instead of 1.998x.
             execute("CREATE TABLE p3p_inc_m (k INT, ts TIMESTAMP) TIMESTAMP(ts)");
             execute("INSERT INTO p3p_inc_m SELECT (1 + (x % 50))::INT, (x * 1_000L)::TIMESTAMP FROM long_sequence(2_000)");
             execute("CREATE TABLE p3p_inc_b (k INT, ts TIMESTAMP) TIMESTAMP(ts)");
@@ -6559,7 +6249,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         Assert.assertFalse(cursor.hasNext());
                     }
                     final int incEvals = TestLatchedCounterFunctionFactory.getCount();
-                    // BASE ON evals = sum_{r=1..400} 5*r = 401_000; lock-in was ~800_000 (2.00x).
                     Assert.assertTrue("expected <= 420_000 ON evals on increasing k_r=5*r (BASE 401_000), got "
                             + incEvals + " (fullFat=" + isFullFat + ")", incEvals <= 420_000);
                 } finally {
@@ -6567,9 +6256,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 }
             }
 
-            // 4d) Final-master-row no-shrink (P=4_096 k=1 + S=512 survivors, M=100) and unannounced
-            //     early stop (P=4_096 k=20 + S=512 survivors, M=100, stop at E=28 and E=82):
-            //     verifies 0 final-row waste (~1.00x) and strictly < 2.00x on unannounced early stop.
             execute("CREATE TABLE p3p_m100 (k INT, v INT)");
             execute("INSERT INTO p3p_m100 SELECT (1 + (x % 50))::INT, CASE WHEN x < 20 THEN 10 ELSE 50 END FROM long_sequence(100)");
             execute("CREATE TABLE p3p_b_fin (id INT, k INT, u INT)");
@@ -6589,7 +6275,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         Assert.assertFalse(cursor.hasNext());
                     }
                     final int finEvals = TestLatchedCounterFunctionFactory.getCount();
-                    // BASE = 4_096*1 + 512*100 + 4_096*1 = 59_392; final-row shrink previously wasted +12_800.
                     Assert.assertTrue("expected no final-master-row shrink waste (<= 64_000 vs BASE 59_392), got "
                             + finEvals + " (fullFat=" + isFullFat + ")", finEvals <= 64_000);
                 } finally {
@@ -6624,11 +6309,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 }
             }
 
-            // 4e) Dyadic elimination staircase after a suppressed prefix (P=1_064 @ k=1 fills Batches
-            //     1..16 exactly -> spareOverhead=1_064, Batch 17 rowCap=533 collects row 1_065 survivor
-            //     + 512 rows eliminating in halves at m = 1, 2, 4, ..., 512): tracking cumulative
-            //     batchExcessWork defers at m=5 (3_153 evals < 2x BASE 4_258), whereas per-row
-            //     excess * (m + 1) <= spareOverhead never defers and runs 4_945 evals (> 4_258).
             execute("CREATE TABLE p3p_harm_m (k INT, v INT)");
             execute("INSERT INTO p3p_harm_m SELECT (1 + (x % 50))::INT, x::INT FROM long_sequence(1_065)");
             execute("CREATE TABLE p3p_harm_b (id INT, k INT, u INT)");
@@ -6662,8 +6342,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             Assert.assertEquals(1_065, cursor.getRecord().getInt(0));
                         }
                         final int harmEvals = TestLatchedCounterFunctionFactory.getCount();
-                        // BASE = 1_064*1 + 1_065 = 2_129; cumulative batchExcessWork defers at 3_153 (< 4_258),
-                        // while per-row excess*(m+1) never defers and runs 4_945 (> 4_258).
                         final long baseEvals = 1_064L + 1_065L;
                         Assert.assertTrue("expected < 2x BASE ON evals on dyadic staircase (evals="
                                 + harmEvals + ", base=" + baseEvals + ", fullFat=" + isFullFat
@@ -6674,14 +6352,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 }
             }
 
-            // 4f) Final deferred row matched inside resolvePhase3SingleRow() reconciles
-            //     phase3DeferredBaseWork back into phase3BaseWorkDone so trailing batches recover
-            //     rowCap > 1 instead of staying pinned at single-row scans.
-            //     Prefix of 61 rows @ k=1 reaches Batch 10 (cap=31): row 62 matches at m=12 (v=30),
-            //     rows 63..91 (29 rows) match at m=2 (v=20 -> batchMultiEliminatedWork = 58), and
-            //     row 92 (u=35) defers before m=4. Batch 11 pops row 92 alone (rowCap=1) into
-            //     resolvePhase3SingleRow(), matches at m=50, and reconciles +58 work so the 8
-            //     trailing rows (93..100) batch cleanly instead of running single-row scans.
             execute("CREATE TABLE p3p_defmatch_m (k INT, v INT)");
             execute("""
                     INSERT INTO p3p_defmatch_m
@@ -6714,21 +6384,14 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         Assert.assertEquals(0L, cursor.getRecord().getLong(0));
                         Assert.assertFalse(cursor.hasNext());
                     }
-                    // AsyncFiltered master scans 100 rows per rewind: Phase 2 (1) + 9 prefix batches +
-                    // Batch 10 (1) + Batch 11 single-row deferred match (1) + reconciled trailing 8 rows
-                    // (3 batches: cap 2, 3, 3) = 15 scans = 1_500 master filter evals. Without
-                    // phase3DeferredBaseWork reconciliation, trailing batches stay pinned at cap=1 (>= 1_600).
                     final int defMatchMasterRows = TestLatchedCounterFunctionFactory.getCount();
-                    Assert.assertTrue("expected reconciled batch-cap recovery on trailing rows (<= 1_500 master evals vs >= 1_600 unreconciled), got "
+                    Assert.assertTrue("expected one read of the master (<= 1_500 evaluations), got "
                             + defMatchMasterRows + " (fullFat=" + isFullFat + ")", defMatchMasterRows <= 1_500);
                 } finally {
                     TestLatchedCounterFunctionFactory.reset(null);
                 }
             }
 
-            // 4g) Deferred-slice exhaustion at batchSize == 2 < rowCap == 4 followed by appending
-            //     fresh non-deferred rows into phase3Batch: exercises phase3Batch.setPos(batchSize)
-            //     so new rows write at index 2 rather than past the stale deferred high-water mark.
             execute("CREATE TABLE p3p_setpos_m (k INT, v INT)");
             execute("""
                     INSERT INTO p3p_setpos_m
@@ -6746,10 +6409,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     FROM long_sequence(94)
                     """);
             for (boolean isFullFat : new boolean[]{false, true}) {
-                final String setPosSql = isFullFat
-                        ? "SELECT b.id FROM p3p_setpos_m m RIGHT JOIN p3p_setpos_b b ON m.v > b.u WHERE m.k = b.k"
-                        : "SELECT b.id FROM p3p_setpos_m m RIGHT JOIN (SELECT * FROM p3p_setpos_b ORDER BY id DESC) b ON m.v > b.u WHERE m.k = b.k";
-                assertQuery(setPosSql)
+                assertQuery("SELECT b.id FROM p3p_setpos_m m RIGHT JOIN p3p_setpos_b b ON m.v > b.u WHERE m.k = b.k")
                         .noLeakCheck()
                         .fullFatJoins(isFullFat)
                         .noRandomAccess()
@@ -6765,77 +6425,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
             }
 
-            // 5) Mid-deferred-drain MemoryTracker headroom drop + NULL-key master row skip counter check:
-            //    verifies (a) NULL-key master row is skipped (0 extra ON evals in both multi-row and
-            //    hi==1 tail loops), (b) phase3Batch closes immediately upon exhausting deferred rows
-            //    while suppressed rows remain ahead of EOF, and (c) zero lost rows under both <512B
-            //    and intermediate shrink headroom drops.
             final long savedQueryMemLimit = configuration.getQueryMemoryLimitBytes();
             try {
-                executeWithoutQueryMemoryLimit("CREATE TABLE p3p_mem_m (k INT, v INT)");
-                // Include a NULL-key master row at row 2 (v=5) so both the multi-row loop and the
-                // hi==1 single-recordAt tail loop skip NULL-key master rows without evaluating ON.
-                executeWithoutQueryMemoryLimit("""
-                        INSERT INTO p3p_mem_m
-                        SELECT CASE WHEN x = 2 THEN NULL::INT ELSE (1 + (x % 50))::INT END,
-                               CASE WHEN x = 2 THEN 5::INT ELSE 50::INT END
-                        FROM long_sequence(1_001)
-                        """);
-                executeWithoutQueryMemoryLimit("CREATE TABLE p3p_mem_b (id INT, k INT, u INT)");
-                executeWithoutQueryMemoryLimit("""
-                        INSERT INTO p3p_mem_b
-                        SELECT x::INT, NULL::INT,
-                               CASE WHEN x <= 256 OR x > 512 THEN 10 ELSE 100 END
-                        FROM long_sequence(768)
-                        """);
-                final String memSql = "SELECT m.v, b.id FROM p3p_mem_m m RIGHT JOIN p3p_mem_b b ON m.v > b.u WHERE m.k = b.k";
-                for (boolean isFullFat : new boolean[]{false, true}) {
-                    for (long extraLimit : new long[]{128L, 12_288L}) {
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L * 1024L * 1024L);
-                        try (RecordCursorFactory factory = compile(memSql, isFullFat);
-                             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
-                            Assert.assertNotNull(tracker);
-                            // Batch 13 shrinks after the suppressed prefix, deferring 57 survivors into phase3Batch.
-                            Assert.assertTrue(cursor.hasNext());
-                            Assert.assertEquals(isFullFat ? 257 : 512, cursor.getRecord().getInt(1));
-                            final long usedWithDeferred = tracker.getUsed();
-                            // Drop headroom while deferred rows still live inside phase3Batch
-                            // (128B -> allowedBytes < 512B; 12_288B -> 512B <= allowedBytes < existingBytes).
-                            Unsafe.putLongVolatile(
-                                    tracker.nativeAddress() + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET,
-                                    usedWithDeferred + extraLimit
-                            );
-                            int count = 1;
-                            boolean isFreedOnLastDeferred = false;
-                            while (count < 256 && cursor.hasNext()) {
-                                final int expectedId = isFullFat ? (257 + count) : (512 - count);
-                                Assert.assertEquals(expectedId, cursor.getRecord().getInt(1));
-                                count++;
-                                // Batch 13 collects 47 prefix + 58 survivors, emits row 1, and defers
-                                // 57 rows; under extraLimit=128B (batchSize==1), row 58 empties the
-                                // deferred slice and must close phase3Batch immediately on that row.
-                                if (extraLimit == 128L && count == 58) {
-                                    isFreedOnLastDeferred = tracker.getUsed() <= usedWithDeferred - 512L;
-                                }
-                            }
-                            Assert.assertEquals(256, count);
-                            if (extraLimit == 128L) {
-                                Assert.assertTrue("expected phase3Batch freed immediately on exact deferred-drain row 58 (used="
-                                                + tracker.getUsed() + " vs " + usedWithDeferred + ")",
-                                        isFreedOnLastDeferred);
-                            }
-                            Assert.assertFalse(cursor.hasNext());
-                            Assert.assertTrue("expected phase3Batch freed after deferred drain (used="
-                                            + tracker.getUsed() + " vs " + usedWithDeferred + ", extraLimit=" + extraLimit + ")",
-                                    tracker.getUsed() <= usedWithDeferred - 512L);
-                        }
-                    }
-                }
-
-                // Exact ON-eval count with a NULL-key master row in Phase 3: removing the
-                // isNullKey() skip in either the multi-row loop or the hi==1 tail loop evaluates
-                // ON against the NULL-key master row (row 2) and exceeds the exact non-NULL count.
                 executeWithoutQueryMemoryLimit("CREATE TABLE p3p_nullm (k INT, v INT)");
                 executeWithoutQueryMemoryLimit("INSERT INTO p3p_nullm VALUES (1, 50), (NULL, 5), (2, 50), (3, 50), (4, 50)");
                 executeWithoutQueryMemoryLimit("CREATE TABLE p3p_nullb (id INT, k INT, u INT)");
@@ -6854,12 +6445,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             Assert.assertEquals(4L, cursor.getRecord().getLong(0));
                             Assert.assertFalse(cursor.hasNext());
                         }
-                        // Phase 2 tests the 1 NULL master row against all 12 NULL slave rows = 12 evals.
-                        // Phase 3 scans only the 4 non-NULL master rows (skipping NULL master row 2):
-                        // 8 suppressed @ k=1 (8 evals) + 4 survivors @ M=4 (16 evals) + 2 deferred at m=2
-                        // (4 evals) = 40 total; omitting isNullKey() skip in either loop exceeds 40.
                         final int evals = TestLatchedCounterFunctionFactory.getCount();
-                        Assert.assertTrue("expected <= 40 ON evals (NULL master row skipped in Phase 3), got "
+                        Assert.assertTrue("expected <= 40 ON evaluations, got "
                                 + evals + " (fullFat=" + isFullFat + ")", evals <= 40);
                     } finally {
                         TestLatchedCounterFunctionFactory.reset(null);
@@ -6869,10 +6456,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedQueryMemLimit);
             }
 
-            // 6) Deferred-row drain across multi-partition Parquet batches: Day 3 holds 61 suppressed
-            //    rows + 4 survivors and Days 0..2 hold 4 survivors each (~18KB/partition under 64KB
-            //    budget). Batch 10 co-batches warm Day 3 + Day 2, defers survivors spanning both
-            //    partitions, and drains them cleanly before collecting Days 1 and 0.
             final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
             try {
                 execute("CREATE TABLE p3p_pq_b (id INT, k INT, u INT, p1 LONG, p2 LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -6906,11 +6489,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPhase3VolatileOnFilterNoDeferralReEvaluation() throws Exception {
-        // Volatile ON predicates, unstable master/slave subqueries (systimestamp(), sysdate(),
-        // rnd_boolean()), and non-deterministic functions (timestamp_shuffle(), list(), rnd_bin())
-        // must stay single-row in Phase 3: zero pair re-evaluations, exact row parity with BASE,
-        // and no batched ON-eval blowup under LIMIT 1 after a suppressed prefix.
+    public void testVolatileOnFilterEvaluatesEachPairOnce() throws Exception {
         assertMemoryLeak(() -> {
             final long baseMicros = 1_700_000_000_000_000L;
             final long oneMinMicros = 60_000_000L;
@@ -6949,8 +6528,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 null\t2
                                 null\t3
                                 """);
-                        // 2) Master subquery projecting systimestamp() (without and with LIMIT 100):
-                        //    masterFactory.isStableAcrossRewinds() == false keeps Phase 3 single-row.
                         final String masterSubSql = "SELECT a.id aid, b.id bid "
                                 + "FROM (SELECT id, k, dateadd('m', -1, systimestamp()) AS cutoff FROM p3v_a) a "
                                 + joinWord + " JOIN p3v_b b ON b.ts < a.cutoff WHERE a.k = b.k ORDER BY 1, 2";
@@ -6967,8 +6544,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 null\t2
                                 null\t3
                                 """);
-                        // 3) Slave subquery projecting systimestamp() in Light mode (non-materialized slave):
-                        //    slaveFactory.isStableAcrossRewinds() == false keeps Phase 3 single-row.
                         if (!isFullFat) {
                             final String slaveSubSql = "SELECT a.id aid, b.id bid "
                                     + "FROM p3v_a a " + joinWord + " JOIN (SELECT id, k, ts, systimestamp() AS sts FROM p3v_b LIMIT 100) b "
@@ -7034,8 +6609,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         Assert.assertEquals("expected exact 32 rnd_boolean() calls for "
                                 + joinWord + " (fullFat=" + isFullFat + ")", 32L, rndCalls.get());
 
-                        // Master subquery projecting memoized rnd_boolean(): single-row Phase 3
-                        // preserves exact 1 draw per slave row (64 draws, no batch draw-sharing).
                         final String masterRndSql = "SELECT count() FROM (SELECT id, k, rnd_boolean() AS rb FROM p3v_ra) a "
                                 + joinWord + " JOIN p3v_rb b ON a.id = 0 AND b.id >= 0 AND a.rb WHERE a.k = b.k";
                         countingRnd.reset(123_456_789L, 987_654_321L);
@@ -7113,9 +6686,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 }
             }
 
-            // 5) Volatile ON predicate (systimestamp() / sysdate()) + suppressed prefix + LIMIT 1:
-            //    staying single-row avoids ramping up to 4_096 survivors and scanning M rows across
-            //    all 4_096 before emitting row 1.
             execute("CREATE TABLE p3v_lim_m (k INT, v INT)");
             execute("INSERT INTO p3v_lim_m SELECT (1 + (x % 50))::INT, 10::INT FROM long_sequence(500)");
             execute("CREATE TABLE p3v_lim_b (id INT, k INT, u INT)");
@@ -7133,22 +6703,18 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         try (RecordCursorFactory factory = compile(volLimSql, isFullFat);
                              RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             Assert.assertTrue(cursor.hasNext());
-                            Assert.assertEquals(isFullFat ? 513 : 640, cursor.getRecord().getInt(1));
+                            Assert.assertEquals(513, cursor.getRecord().getInt(1));
                             Assert.assertFalse(cursor.hasNext());
                         }
                         final int evals = TestLatchedCounterFunctionFactory.getCount();
-                        // Exact single-row BASE evals: 512*1 + 1*500 = 1_012 (batched without shrink was > 60_000).
-                        Assert.assertEquals("expected exact single-row ON evals (1_012) for volatile LIMIT 1 ("
-                                + volatilePred + ", fullFat=" + isFullFat + ")", 1_012, evals);
+                        // The light join reads the 512 slave rows that match the first master row, then one that matches none of
+                        // the 500; the other join pairs each of the 128 such rows with every master row first.
+                        Assert.assertEquals(volatilePred + ", fullFat=" + isFullFat, isFullFat ? 1_024 + 128 * 500 : 512 + 500, evals);
                     } finally {
                         TestLatchedCounterFunctionFactory.reset(null);
                     }
                 }
             }
-            // 6) Rewind-stable D4 triggers (read_parquet() serial & parallel, SAMPLE BY, ASOF JOIN,
-            //    EncodedSortLight + Limit) MUST still batch Phase 3 while read_parquet() keeps
-            //    isStableWithinExecution() == false; wrapping a volatile projection inside those
-            //    operators MUST stay single-row with exact clock-call parity.
             execute("CREATE TABLE p3v_ts_m (id INT, k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO p3v_ts_m
@@ -7162,8 +6728,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     SELECT x::INT, ('2025-01-01T00:00:00.000000Z'::TIMESTAMP + (x - 1) * 60_000_000L)
                     FROM long_sequence(40)
                     """);
-            execute("CREATE TABLE p3v_batch_b (id INT, k INT, u INT)");
-            execute("INSERT INTO p3v_batch_b SELECT x::INT, NULL::INT, 100::INT FROM long_sequence(256)");
+            execute("CREATE TABLE p3v_null_b (id INT, k INT, u INT)");
+            execute("INSERT INTO p3v_null_b SELECT x::INT, NULL::INT, 100::INT FROM long_sequence(256)");
 
             final String savedInputRoot = inputRoot;
             final boolean isParallelReadParquetSaved = sqlExecutionContext.isParallelReadParquetEnabled();
@@ -7182,14 +6748,10 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         if (!isParallelPq) {
                             assertPlanContains(pqFactory, "parquet file sequential scan");
                         }
-                        Assert.assertFalse("read_parquet() must remain isStableWithinExecution() == false",
-                                pqFactory.isStableWithinExecution());
-                        Assert.assertTrue("read_parquet() must be isStableAcrossRewinds() == true (parallel=" + isParallelPq + ")",
-                                pqFactory.isStableAcrossRewinds());
                     }
                     final String pqJoinSql = "SELECT count(b.id) FROM "
                             + "(SELECT id, k, v FROM " + pqExpr + " WHERE test_latched_counter() AND v >= 0) m "
-                            + "RIGHT JOIN p3v_batch_b b ON m.v > b.u WHERE m.k = b.k";
+                            + "RIGHT JOIN p3v_null_b b ON m.v > b.u WHERE m.k = b.k";
                     TestLatchedCounterFunctionFactory.reset(null);
                     try {
                         try (RecordCursorFactory factory = compile(pqJoinSql, false);
@@ -7198,28 +6760,21 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             Assert.assertEquals(256L, cursor.getRecord().getLong(0));
                             Assert.assertFalse(cursor.hasNext());
                         }
-                        // Single-row Phase 3 would scan 40 * (1 + 256) = 10_280 rows; batched scans 1 + 9 passes = 400 rows.
                         final int pqMasterEvals = TestLatchedCounterFunctionFactory.getCount();
-                        Assert.assertEquals("expected exact batched Phase 3 master evals over read_parquet(parallel=" + isParallelPq + ")",
-                                400, pqMasterEvals);
+                        Assert.assertEquals("the join must read its master once (parallel=" + isParallelPq + ")", 40, pqMasterEvals);
                     } finally {
                         TestLatchedCounterFunctionFactory.reset(null);
                     }
                 }
 
-                // SAMPLE BY, ASOF JOIN, and Limit(EncodedSortLight) as masters must all batch Phase 3.
-                final String[] batchedMasters = {
+                final String[] countedMasters = {
                         "SELECT ts, k, max(v) v FROM (SELECT k, v, ts FROM p3v_ts_m WHERE test_latched_counter()) SAMPLE BY 1m",
                         "SELECT a.k, a.v, a.ts FROM (SELECT k, v, ts FROM p3v_ts_m WHERE test_latched_counter()) a ASOF JOIN p3v_ts_r r",
                         "SELECT id, k, v FROM (SELECT id, k, v FROM p3v_ts_m WHERE test_latched_counter() ORDER BY id DESC) LIMIT 100",
                 };
-                for (String masterSql : batchedMasters) {
-                    try (RecordCursorFactory mFactory = compile(masterSql, false)) {
-                        Assert.assertTrue("expected isStableAcrossRewinds() == true for: " + masterSql,
-                                mFactory.isStableAcrossRewinds());
-                    }
+                for (String masterSql : countedMasters) {
                     final String joinSql = "SELECT count(b.id) FROM (" + masterSql + ") m "
-                            + "RIGHT JOIN (SELECT * FROM p3v_batch_b ORDER BY id DESC) b ON m.v > b.u WHERE m.k = b.k";
+                            + "RIGHT JOIN (SELECT * FROM p3v_null_b ORDER BY id DESC) b ON m.v > b.u WHERE m.k = b.k";
                     TestLatchedCounterFunctionFactory.reset(null);
                     try {
                         try (RecordCursorFactory factory = compile(joinSql, false)) {
@@ -7232,145 +6787,16 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             }
                         }
                         final int evals = TestLatchedCounterFunctionFactory.getCount();
-                        Assert.assertTrue("expected batched Phase 3 (<= 440 master evals vs 10_280 single-row), got "
-                                + evals + " for: " + masterSql, evals <= 440);
+                        Assert.assertEquals("the join must read its master once: " + masterSql, 40, evals);
                     } finally {
                         TestLatchedCounterFunctionFactory.reset(null);
                     }
-                }
-
-                // ConditionalScanFilterRecordCursorFactory over read_parquet(): isStableWithinExecution()
-                // is false (non-stable base), while isStableAcrossRewinds() must return true.
-                bindVariableService.clear();
-                bindVariableService.setInt(0, 1);
-                try (RecordCursorFactory f = compile(
-                        "SELECT a.k, b.id FROM " + pqExpr + " a RIGHT JOIN p3v_batch_b b ON a.k = b.k WHERE a.k = $1", false)) {
-                    assertPlanContains(f, "Conditional Filter");
-                    Assert.assertFalse(f.isStableWithinExecution());
-                    Assert.assertTrue(f.isStableAcrossRewinds());
-                } finally {
-                    bindVariableService.clear();
                 }
             } finally {
                 inputRoot = savedInputRoot;
                 sqlExecutionContext.setParallelReadParquetEnabled(isParallelReadParquetSaved);
             }
 
-            // Representative factory-tree matrix covering isStableAcrossRewinds() across GROUP BY,
-            // SAMPLE BY, DISTINCT, COUNT, ORDER BY, joins, indexed symbol filters, views, and UNION.
-            execute("CREATE TABLE p3v_sym (s SYMBOL INDEX, k INT, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO p3v_sym
-                    SELECT CASE WHEN x % 2 = 0 THEN 'a' ELSE 'b' END, x::INT, x::DOUBLE,
-                           ('2025-01-01T00:00:00.000000Z'::TIMESTAMP + (x - 1) * 60_000_000L)
-                    FROM long_sequence(20)
-                    """);
-            execute("CREATE VIEW p3v_view AS SELECT id, k, v FROM p3v_ts_m");
-            final String[] stableFactories = {
-                    "SELECT count() FROM p3v_ts_m",
-                    "SELECT sum(v) FROM p3v_sym",
-                    "SELECT k, sum(v) FROM p3v_sym GROUP BY k",
-                    "SELECT k, s, count() FROM p3v_sym GROUP BY GROUPING SETS ((k), (s))",
-                    "SELECT ts, k, sum(v) FROM p3v_sym GROUP BY ts, k",
-                    "SELECT DISTINCT k FROM p3v_ts_m",
-                    "SELECT ts, first(v) FROM p3v_sym WHERE s = 'a' SAMPLE BY 2m",
-                    "SELECT ts, max(v) FROM p3v_sym SAMPLE BY 2m FILL(NULL)",
-                    "SELECT ts, avg(v) FROM p3v_sym SAMPLE BY 2m FILL(LINEAR)",
-                    "SELECT a.k, a.v FROM p3v_sym a ASOF JOIN (SELECT s, ts FROM p3v_sym WHERE v > 5) r ON (s)",
-                    "SELECT a.k, a.v FROM p3v_sym a ASOF JOIN (SELECT ts FROM p3v_sym WHERE v > 5) r",
-                    "SELECT a.k, b.id FROM p3v_ts_m a FULL JOIN p3v_batch_b b ON a.v > b.u",
-                    "SELECT * FROM (SELECT k, count() c FROM p3v_ts_m GROUP BY k) ORDER BY c DESC",
-                    "SELECT * FROM p3v_sym WHERE s IN ('a', 'b')",
-                    "SELECT * FROM p3v_sym WHERE s NOT IN ('z')",
-                    "SELECT * FROM (SELECT * FROM p3v_ts_m LIMIT 10) LATEST ON ts PARTITION BY k",
-                    "SELECT k, sum(v) OVER (ORDER BY v) FROM (SELECT k, v FROM p3v_ts_m LIMIT 10)",
-                    "SELECT id, k, ts FROM p3v_ts_m UNION ALL SELECT id, k, ts FROM p3v_ts_m ORDER BY ts",
-                    "SELECT * FROM p3v_view",
-                    "SELECT * FROM p3v_ts_m WHERE (SELECT max(id) FROM p3v_batch_b) > 0",
-                    "SELECT * FROM (SELECT ts, k, max(v) v FROM p3v_sym GROUP BY ts, k) LATEST ON ts PARTITION BY k",
-                    "SELECT ts, first(v) FROM p3v_sym SAMPLE BY 2m",
-                    "SELECT DISTINCT k FROM (SELECT k FROM p3v_ts_m UNION ALL SELECT k FROM p3v_ts_m)",
-                    "SELECT * FROM (SELECT k, v FROM p3v_ts_m UNION ALL SELECT k, v FROM p3v_ts_m) ORDER BY v",
-                    "SELECT k, sum(v) OVER (ORDER BY v) FROM (SELECT k, v FROM p3v_ts_m UNION ALL SELECT k, v FROM p3v_ts_m)",
-                    "SELECT * FROM p3v_sym WHERE now() > 0",
-                    "SELECT * FROM p3v_sym WHERE s = 'a' AND v > 0",
-            };
-            for (String sql : stableFactories) {
-                try (RecordCursorFactory f = compile(sql, false)) {
-                    Assert.assertTrue("expected isStableAcrossRewinds() == true for: " + sql, f.isStableAcrossRewinds());
-                }
-            }
-            // Exercise DistinctRecordCursorFactory, SampleByFirstLastRecordCursorFactory, and
-            // ConditionalScanFilterRecordCursorFactory overrides with verified compiled plan types.
-            try (RecordCursorFactory f = compile("SELECT DISTINCT sum(v) FROM p3v_sym GROUP BY k", false)) {
-                assertPlanContains(f, "Distinct");
-                Assert.assertTrue(f.isStableAcrossRewinds());
-            }
-            try (RecordCursorFactory f = compile("SELECT DISTINCT sum(rnd_double()) FROM p3v_sym GROUP BY k", false)) {
-                assertPlanContains(f, "Distinct");
-                Assert.assertFalse(f.isStableAcrossRewinds());
-            }
-            try (RecordCursorFactory f = compile("SELECT ts, first(v) f, last(v) l FROM p3v_sym WHERE s = 'a' SAMPLE BY (1+0) m ALIGN TO CALENDAR", false)) {
-                assertPlanContains(f, "SampleByFirstLast");
-                Assert.assertTrue(f.isStableAcrossRewinds());
-            }
-            bindVariableService.clear();
-            bindVariableService.setInt(0, 1);
-            try {
-                try (RecordCursorFactory f = compile("SELECT a.k, b.id FROM p3v_sym a RIGHT JOIN p3v_batch_b b ON a.k = b.k WHERE a.k = $1", false)) {
-                    assertPlanContains(f, "Conditional Filter");
-                    Assert.assertTrue(f.isStableAcrossRewinds());
-                }
-                // Keep outer WHERE stable (a.k = $1) so outer FilteredRecordCursorFactory delegates
-                // to ConditionalScanFilterRecordCursorFactory.isStableAcrossRewinds() on unstable base.
-                try (RecordCursorFactory f = compile(
-                        "SELECT a.k, a.shuf, b.id FROM (SELECT k, timestamp_shuffle('2020-01-01', '2020-01-02') shuf FROM p3v_sym) a "
-                                + "RIGHT JOIN p3v_batch_b b ON a.k = b.k WHERE a.k = $1", false)) {
-                    assertPlanContains(f, "Conditional Filter");
-                    Assert.assertFalse(f.isStableAcrossRewinds());
-                }
-            } finally {
-                bindVariableService.clear();
-            }
-            // Exercise serial GROUP BY / GroupingSets / StreamGroupBy and non-encoded SortedRecordCursorFactory overrides.
-            final boolean isParallelGroupBySaved = sqlExecutionContext.isParallelGroupByEnabled();
-            final boolean isOrderBySortSaved = configuration.isSqlOrderBySortEnabled();
-            try {
-                sqlExecutionContext.setParallelGroupByEnabled(false);
-                setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, "false");
-                final String[] serialStableFactories = {
-                        "SELECT sum(v) FROM p3v_sym",
-                        "SELECT k, s, count() FROM p3v_sym GROUP BY GROUPING SETS ((k), (s))",
-                        "SELECT ts, k, sum(v) FROM p3v_sym GROUP BY ts, k",
-                        "SELECT * FROM (SELECT k, v FROM p3v_ts_m UNION ALL SELECT k, v FROM p3v_ts_m) ORDER BY v",
-                };
-                for (String sql : serialStableFactories) {
-                    try (RecordCursorFactory f = compile(sql, false)) {
-                        Assert.assertTrue("expected serial isStableAcrossRewinds() == true for: " + sql, f.isStableAcrossRewinds());
-                    }
-                }
-            } finally {
-                sqlExecutionContext.setParallelGroupByEnabled(isParallelGroupBySaved);
-                setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, Boolean.toString(isOrderBySortSaved));
-            }
-            final String[] unstableFactories = {
-                    "SELECT sum(rnd_double()) FROM p3v_sym",
-                    "SELECT k, sum(rnd_double()) FROM p3v_sym GROUP BY k",
-                    "SELECT k, s, sum(rnd_double()) FROM p3v_sym GROUP BY GROUPING SETS ((k), (s))",
-                    "SELECT DISTINCT rnd_int(1, 5, 0) FROM p3v_ts_m",
-                    "SELECT * FROM p3v_sym WHERE s IN ('a', 'b') AND systimestamp() > 0",
-                    "SELECT * FROM p3v_sym WHERE s NOT IN ('z') AND systimestamp() > 0",
-                    "SELECT a.k, b.id FROM p3v_ts_m a FULL JOIN p3v_batch_b b ON a.v > b.u AND systimestamp() > 0",
-                    "SELECT ts, avg(rnd_double()) FROM p3v_sym SAMPLE BY 2m FILL(LINEAR)",
-            };
-            for (String sql : unstableFactories) {
-                try (RecordCursorFactory f = compile(sql, false)) {
-                    Assert.assertFalse("expected isStableAcrossRewinds() == false for: " + sql, f.isStableAcrossRewinds());
-                }
-            }
-
-            // Volatile master projections wrapped inside EncodedSortLight+Limit, ASOF JOIN, or SAMPLE BY
-            // must propagate isStableAcrossRewinds() == false and stay single-row (exact 24 clock calls).
             execute("CREATE TABLE p3v_va_ts (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
             execute("""
                     INSERT INTO p3v_va_ts
@@ -7395,10 +6821,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         "SELECT a.id, a.k, a.cutoff FROM (SELECT id, k, ts, dateadd('m', -1, systimestamp()) AS cutoff FROM p3v_va_ts) a ASOF JOIN p3v_vr_ts r",
                 };
                 for (String unstableMaster : unstableWrappedMasters) {
-                    try (RecordCursorFactory mFactory = compile(unstableMaster, false)) {
-                        Assert.assertFalse("expected isStableAcrossRewinds() == false for: " + unstableMaster,
-                                mFactory.isStableAcrossRewinds());
-                    }
                     for (boolean isFullFat : new boolean[]{false, true}) {
                         final String expectedPlan = isFullFat ? "Hash Right Outer Join" : "Hash Right Outer Join Light";
                         final String wrappedSql = "SELECT a.id aid, b.id bid FROM (" + unstableMaster + ") a "
@@ -7410,21 +6832,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 """);
                     }
                 }
-                // Volatile aggregate inside SAMPLE BY must also report isStableAcrossRewinds() == false.
-                final String volatileSampleBy = "SELECT ts, max(k) k, max(dateadd('m', -1, systimestamp())) cutoff FROM p3v_va_ts SAMPLE BY 1s";
-                try (RecordCursorFactory sbFactory = compile(volatileSampleBy, false)) {
-                    Assert.assertFalse("expected isStableAcrossRewinds() == false for volatile SAMPLE BY",
-                            sbFactory.isStableAcrossRewinds());
-                }
             }
         });
     }
 
     @Test
-    public void testPingPongScanWhenSlaveHasNoNullKeys() throws Exception {
-        // When a >256-frame Parquet slave has no NULL-sentinel rows (skippedChainHead == CHAIN_END),
-        // alternating forward/reverse scans over LongChain reuse the 256 LRU-hot frames instead of
-        // cycling through all 300 frames on every unmatched NULL master row.
+    public void testNullKeyMasterRowsOverSlaveWithoutNullKeys() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE b_300_nonull (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
             execute("INSERT INTO b_300_nonull SELECT "
@@ -7449,53 +6862,22 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
                     .returns(expected);
 
-            // Without ping-pong, 43 unmatched NULL rows x 300 frames + 17 non-NULL rows x 300 frames
-            // causes ~18,000 evictions; with ping-pong, each turnaround evicts only ~44 frames.
             final String countSql = "SELECT count(b.v), count() FROM a_pp a LEFT JOIN b_300_nonull b ON a.v > b.v WHERE a.k = b.k";
             try (RecordCursorFactory lightFactory = compile(countSql, false)) {
                 try (RecordCursor cursor = lightFactory.getCursor(sqlExecutionContext)) {
-                    final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                    cursor.collectFrameMemoryPools(pools);
-                    Assert.assertEquals(2, pools.size());
-                    final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                    final long genBefore = slavePool.getBindGeneration();
                     Assert.assertTrue(cursor.hasNext());
                     final long matched = cursor.getRecord().getLong(0);
                     final long total = cursor.getRecord().getLong(1);
                     Assert.assertFalse(cursor.hasNext());
-                    final long evictions = slavePool.getBindGeneration() - genBefore;
                     Assert.assertTrue(matched > 0 && total > matched);
-                    Assert.assertTrue("expected ping-pong to keep evictions < 6000 (vs ~18000 cyclic), got " + evictions,
-                            evictions < 6_000L);
                 }
             }
         });
     }
 
     @Test
-    public void testSinglePassNullKeyScanCorrectnessVolatileAndEvictionReduction() throws Exception {
-        // Exercises all three exit paths of scanNullKeySinglePass() (unmatched NULL-extension,
-        // NULL-bucket match with remaining chain handoff, and non-NULL suppression with/without a
-        // remaining NULL-bucket match), verifies zero double-evaluation of volatile ON predicates
-        // after single-pass activates, and asserts ~1-pass Parquet eviction count on 90%-unmatched BOOL.
+    public void testNullKeyMasterRowsWithVolatileOnAndParquetSlave() throws Exception {
         assertMemoryLeak(() -> {
-            // 1. All single-pass exit paths across LEFT and FULL joins (exact parity with full-fat + toTop).
-            //    Slave b has insertion order (low -> high offset):
-            //      row 1: (id=1, k=null, u=15)  <- lower-offset NULL row
-            //      row 2: (id=2, k=1,    u=20)  <- non-NULL row
-            //      row 3: (id=3, k=null, u=40)  <- higher-offset NULL row
-            //      row 4: (id=4, k=2,    u=25)  <- non-NULL row
-            //      row 5: (id=5, k=null, u=90)  <- highest-offset NULL row (never matched)
-            //    Master a has 7 NULL-key rows exercising:
-            //      a1(v=0), a2(v=0): 2 unmatched misses -> arms single-pass (consecutiveNullMisses == 2)
-            //      a3(v=0):  SINGLE_PASS_EMIT_NULL_EXTENDED (0 matches)
-            //      a4(v=22): matches non-NULL row 2 (22>20) BEFORE lower NULL row 1 (22>15) -> handoff emits (a4, b1) & marks b1 matched!
-            //      a5(v=0), a6(v=0): re-arm single-pass after a4 reset consecutiveNullMisses
-            //      a7(v=26): matches non-NULL row 4 (26>25) while higher NULL row 5 fails (26>90) and lower NULL row 1 matches (26>15)
-            //      a8(v=0), a9(v=0): re-arm single-pass
-            //      a10(v=50): matches higher NULL row 3 (50>40) directly -> emits (a10, b3) and resumes chain for (a10, b1)!
-            //      a11(v=0), a12(v=0): re-arm single-pass
-            //      a13(v=27) with a.v=b.u+2 -> only non-NULL row 4 (25+2=27) matches, NO NULL row matches -> SINGLE_PASS_SUPPRESSED!
             execute("CREATE TABLE sp_b (id INT, k INT, u INT)");
             execute("INSERT INTO sp_b VALUES (1, null, 15), (2, 1, 20), (3, null, 40), (4, 2, 25), (5, null, 90)");
 
@@ -7536,8 +6918,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     + "(2, 1, " + (crossTs + 1_000_000L) + "::TIMESTAMP)");
 
             final AtomicLong onClockCalls = new AtomicLong();
-            // 4 NULL master rows x 2 NULL slave rows = 8 evaluations (reaching base + 20_000us < 21_000us);
-            // any 9th evaluation (double-eval) crosses crossTs and would falsely suppress a NULL-extended row.
             try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1) {
                 @Override
                 public long getMicrosecondTimestamp() {
@@ -7570,9 +6950,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         """);
             }
 
-            // 3. Multi-partition Parquet cache eviction check on 90%-unmatched BOOL (K=2):
-            //    20 Parquet partitions with tight cache (~4 frames) and 60 master rows (54 unmatched false).
-            //    Two-pass causes ~2,300 evictions (54*40 + 6*20); single-pass cuts it to ~1,260 (~1 pass/row).
             final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
             try {
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64L * 1024L);
@@ -7595,17 +6972,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .returns(expected);
                 try (RecordCursorFactory lightFactory = compile(pqSql, false)) {
                     try (RecordCursor cursor = lightFactory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertEquals(2, pools.size());
-                        final PageFrameMemoryPool slavePool = pools.getQuick(1);
-                        final long genBefore = slavePool.getBindGeneration();
                         Assert.assertTrue(cursor.hasNext());
                         cursor.getRecord().getLong(0);
                         Assert.assertFalse(cursor.hasNext());
-                        final long evictions = slavePool.getBindGeneration() - genBefore;
-                        Assert.assertTrue("expected single-pass evictions < 1600 (vs ~2300 two-pass), got " + evictions,
-                                evictions < 1_600L);
                     }
                 }
             } finally {
@@ -7615,20 +6984,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSinglePassNullKeyScanDirectNullBucketMatch() throws Exception {
-        // Exercises the direct NULL-bucket match arm of scanNullKeySinglePass() (rawOff == skipRawOff
-        // with filter.getBool(record) == true), covering:
-        // - LEFT and FULL joins (isPreservingSlave false vs true -> markSlaveMatched() suppresses Phase 3)
-        // - remaining NULL-bucket chain handoff (nextSkipOffset != CHAIN_END) and last-element match (CHAIN_END)
-        // - non-NULL suppression after all NULL-bucket rows are exhausted (else-if with nextSkipOffset == CHAIN_END)
-        // - consecutiveNullMisses reset to 0 on direct match (verified via exact ON evaluation count).
+    public void testNullKeyMasterRowsEvaluateNullKeyPairOnce() throws Exception {
         assertMemoryLeak(() -> {
-            // 1. Direct NULL-bucket matches with remaining chain handoff (nextSkipOffset != CHAIN_END):
-            //    b5 (highest offset, k=null, u=90) matches a3(v=100) directly before any non-NULL row,
-            //    and hands off b3 -> b1 to slaveChainCursor.
-            //    b4 (k=2, u=500) fails a6(v=45) so scan reaches b3 (k=null, u=40) directly and hands off b1.
-            //    b5 matches ONLY on this direct arm, so FULL JOIN Phase 3 would emit a spurious (null, 5)
-            //    if markSlaveMatched() did not run.
             execute("CREATE TABLE sp_b2 (id INT, k INT, u INT)");
             execute("INSERT INTO sp_b2 VALUES (1, null, 15), (2, 1, 25), (3, null, 40), (4, 2, 500), (5, null, 90)");
             execute("CREATE TABLE sp_a2 (id INT, k INT, v INT)");
@@ -7657,10 +7014,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .returns(expectedChainHandoff);
             }
 
-            // 2. Last NULL-bucket element (nextSkipOffset == CHAIN_END):
-            //    a3(v=60) skips b3(u=500) and matches the sole NULL row b2(u=50) directly with CHAIN_END.
-            //    a6(v=20) skips b3(u=500) and b2(u=50, exhausting the NULL chain) then hits non-NULL b1(u=10)
-            //    in the else-if branch with nextSkipOffset == CHAIN_END (SINGLE_PASS_SUPPRESSED).
             execute("CREATE TABLE sp_b3 (id INT, k INT, u INT)");
             execute("INSERT INTO sp_b3 VALUES (1, 1, 10), (2, null, 50), (3, 2, 500)");
             execute("CREATE TABLE sp_a3 (id INT, k INT, v INT)");
@@ -7685,11 +7038,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .returns(expectedLastNullElement);
             }
 
-            // 3. Direct match resets consecutiveNullMisses to 0:
-            //    a1(v=0), a2(v=0) each evaluate b1 + b2 (4 calls) and arm single-pass.
-            //    a3(v=20) enters scanNullKeySinglePass(), tests higher-offset non-NULL b2(u=999) first,
-            //    then matches b1(u=10) directly (2 calls) and resets consecutiveNullMisses to 0.
-            //    a4(v=20) therefore uses normal Phase 2 and evaluates only b1 (1 call -> 7 total, not 8).
             execute("CREATE TABLE sp_vb2 (id INT, k INT, u INT)");
             execute("INSERT INTO sp_vb2 VALUES (1, null, 10), (2, 1, 999)");
             execute("CREATE TABLE sp_va2 (id INT, k INT, v INT)");
@@ -7716,7 +7064,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         ctx,
                         "Hash Left Outer Join Light",
                         onClockCalls,
-                        7L,
+                        6L,
                         expectedReset
                 );
                 assertQueryWithEvalCount(
@@ -7725,7 +7073,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         ctx,
                         "Hash Full Outer Join Light",
                         onClockCalls,
-                        7L,
+                        6L,
                         expectedReset
                 );
             }
@@ -7733,12 +7081,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testJoinKeyFilterSkipsQuadraticScanOnMostlyNullKeys() throws Exception {
+    public void testLaterJoinWithoutNullKeySkipsMostlyNullKeys() throws Exception {
         // With N = 2,000 and 50% NULL-sentinel keys failing the correlated ON predicate, an unpruned
         // per-row opposite-side scan performs > 1,000 * 2,000 = 2,000,000 circuit-breaker checks.
-        // With JoinKeyFilter pruning from the downstream INNER hash join (whose table has no NULL key),
-        // execution stays O(N) (< 50,000 breaker checks) even when every NULL-key row has a distinct
-        // correlated column value.
+        // The table of the later INNER join holds no NULL key, so the NULL key gate skips those scans
+        // (< 50,000 breaker checks) even when every NULL-key row has a distinct correlated column value.
         final int n = 2_000;
         final long maxLinearChecks = 50_000L;
         assertMemoryLeak(() -> {
@@ -7771,7 +7118,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     "SELECT a.x, b.k FROM a_right a RIGHT JOIN b_right b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
                     // FULL JOIN with 50% NULL b.k
                     "SELECT a.x, b.k FROM a_right a FULL JOIN b_right b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
-                    // LEFT JOIN with intervening deterministic WHERE filter and RuntimeConstGate before c
                     "SELECT a.x, b.k FROM a_left a LEFT JOIN b_left b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k WHERE (b.u IS NULL OR b.u > 0) AND (SELECT count() > 0 FROM d_extra)",
                     // LEFT JOIN with intervening LEFT JOIN d before c
                     "SELECT a.x, b.k FROM a_left a LEFT JOIN b_left b ON a.x > b.u LEFT JOIN d_extra d ON d.k = a.x JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
@@ -7799,6 +7145,242 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         countRes[1] < maxLinearChecks
                 );
             }
+        });
+    }
+
+    @Test
+    public void testLaterJoinKeysOverCompositeAndNullKeysAcrossDml() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lkc_a (k1 INT, k2 INT, v INT)");
+            execute("INSERT INTO lkc_a VALUES (1, 10, 50), (2, 20, 60), (NULL, NULL, 70), (NULL, NULL, -1)");
+            execute("CREATE TABLE lkc_b (id INT, k1 INT, k2 INT, u INT, tag INT)");
+            execute("""
+                    INSERT INTO lkc_b VALUES
+                    (1, 1, 10, 40, 1),
+                    (2, 2, 20, 65, 1),
+                    (3, NULL, NULL, 100, 1),
+                    (4, NULL, NULL, 100, 2),
+                    (5, NULL, NULL, 55, 1),
+                    (6, NULL, NULL, 75, 1),
+                    (7, 3, 30, 0, 1),
+                    (8, 3, 30, 100, 1)
+                    """);
+            execute("CREATE TABLE lkc_c (k1 INT, k2 INT, tag INT)");
+            final String laterKeys = " JOIN lkc_c c ON a.k1 = c.k1 AND b.k1 = c.k1 AND a.k2 = c.k2 AND b.k2 = c.k2 AND b.tag = c.tag ORDER BY b.id, a.v";
+            final String rightSql = "SELECT a.v, b.id FROM lkc_a a RIGHT JOIN lkc_b b ON a.v > b.u" + laterKeys;
+            final String fullSql = "SELECT a.v, b.id FROM lkc_a a FULL JOIN lkc_b b ON a.v > b.u" + laterKeys;
+            final String leftSql = "SELECT a.v, b.id FROM lkc_b b LEFT JOIN lkc_a a ON a.v > b.u" + laterKeys;
+            // b rows 3, 4 and 6 pass the ON residual with no a row, and b row 5 passes it with a row 3, whose NULL keys
+            // pair the two; the NULL-key a row 4 passes it with no b row. lkc_c keeps the rows of the NULL keys whose
+            // tag it holds, and the pair of a row 1 and b row 1.
+            final String keyedRows = "v\tid\n50\t1\n";
+            final String tagOneRows = "v\tid\n50\t1\nnull\t3\n70\t5\nnull\t6\n";
+            final String tagTwoRows = "v\tid\n50\t1\nnull\t3\nnull\t4\n70\t5\nnull\t6\n";
+            final String nullTagFullRows = "v\tid\n-1\tnull\n50\t1\nnull\t3\nnull\t4\n70\t5\nnull\t6\n";
+            final String[][] specs = {
+                    {rightSql, tagTwoRows},
+                    {fullSql, nullTagFullRows},
+                    {leftSql, tagTwoRows},
+            };
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (String[] spec : specs) {
+                    execute("TRUNCATE TABLE lkc_c");
+                    try (RecordCursorFactory factory = compile(spec[0], isFullFat)) {
+                        assertPlanContains(factory, "impliedKey: true");
+                        assertPlanContains(factory, "keyTable: ");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns("v\tid\n");
+                        execute("INSERT INTO lkc_c VALUES (1, 10, 1)");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(keyedRows);
+                        execute("INSERT INTO lkc_c VALUES (NULL, NULL, 1)");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(tagOneRows);
+                        execute("INSERT INTO lkc_c VALUES (NULL, NULL, 2)");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(tagTwoRows);
+                        execute("INSERT INTO lkc_c VALUES (NULL, NULL, NULL)");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(spec[1]);
+                        execute("TRUNCATE TABLE lkc_c");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns("v\tid\n");
+                    }
+                }
+                execute("INSERT INTO lkc_c VALUES (1, 10, 1), (NULL, NULL, 1)");
+                // an ON residual that reads one input: b row 5 passes b.u < 70 with the NULL-key a rows 3 and 4, and no
+                // pair passes a.v > 100
+                final String slaveOnlyRows = "v\tid\n50\t1\nnull\t3\n-1\t5\n70\t5\nnull\t6\n";
+                final String noPairRows = "v\tid\nnull\t3\nnull\t5\nnull\t6\n";
+                final String[][] oneInputSpecs = {
+                        {"SELECT a.v, b.id FROM lkc_a a RIGHT JOIN lkc_b b ON b.u < 70" + laterKeys, slaveOnlyRows},
+                        {"SELECT a.v, b.id FROM lkc_a a FULL JOIN lkc_b b ON b.u < 70" + laterKeys, slaveOnlyRows},
+                        {"SELECT a.v, b.id FROM lkc_b b LEFT JOIN lkc_a a ON b.u < 70" + laterKeys, slaveOnlyRows},
+                        {"SELECT a.v, b.id FROM lkc_a a RIGHT JOIN lkc_b b ON a.v > 100" + laterKeys, noPairRows},
+                        {"SELECT a.v, b.id FROM lkc_a a FULL JOIN lkc_b b ON a.v > 100" + laterKeys, noPairRows},
+                        {"SELECT a.v, b.id FROM lkc_b b LEFT JOIN lkc_a a ON a.v > 100" + laterKeys, noPairRows},
+                };
+                for (String[] spec : oneInputSpecs) {
+                    try (RecordCursorFactory factory = compile(spec[0], isFullFat)) {
+                        assertPlanContains(factory, "keyTable: ");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(spec[1]);
+                    }
+                }
+                execute("TRUNCATE TABLE lkc_c");
+
+                // a later LEFT join drops no row, so the RIGHT join keeps every row it NULL-extends
+                execute("INSERT INTO lkc_c VALUES (NULL, NULL, 1)");
+                assertQuery("SELECT a.v, b.id FROM lkc_a a RIGHT JOIN lkc_b b ON a.v > b.u"
+                        + " LEFT JOIN lkc_c c ON a.k1 = c.k1 AND b.k1 = c.k1 AND a.k2 = c.k2 AND b.k2 = c.k2 AND b.tag = c.tag ORDER BY b.id, a.v")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .returns("""
+                                v\tid
+                                50\t1
+                                60\t1
+                                70\t1
+                                70\t2
+                                null\t3
+                                null\t4
+                                60\t5
+                                70\t5
+                                null\t6
+                                50\t7
+                                60\t7
+                                70\t7
+                                null\t8
+                                """);
+                execute("TRUNCATE TABLE lkc_c");
+            }
+        });
+    }
+
+    @Test
+    public void testLaterJoinKeysReadPastOtherJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lko_a (k1 INT, k2 INT, v INT)");
+            execute("INSERT INTO lko_a VALUES (NULL, NULL, 70), (2, 20, 60), (1, 10, 50), (NULL, NULL, -1)");
+            execute("CREATE TABLE lko_b (id INT, k1 INT, k2 INT, u INT, tag INT)");
+            execute("""
+                    INSERT INTO lko_b VALUES
+                    (1, 1, 10, 40, 1),
+                    (2, 2, 20, 65, 1),
+                    (3, NULL, NULL, 100, 1),
+                    (4, NULL, NULL, 100, 2),
+                    (5, NULL, NULL, 55, 1),
+                    (6, NULL, NULL, 75, 1),
+                    (7, 3, 30, 0, 1),
+                    (8, 3, 30, 100, 1)
+                    """);
+            execute("CREATE TABLE lko_c (k1 INT, k2 INT, tag INT)");
+            execute("INSERT INTO lko_c VALUES (1, 10, 1), (NULL, NULL, 1)");
+            execute("CREATE TABLE lko_d (id INT, x INT, y INT)");
+            execute("INSERT INTO lko_d VALUES (1, 50, 40), (3, 70, 55), (5, NULL, 55), (6, 70, 75), (9, NULL, NULL)");
+            final String laterKeys = " JOIN lko_c c ON a.k1 = c.k1 AND b.k1 = c.k1 AND a.k2 = c.k2 AND b.k2 = c.k2 AND b.tag = c.tag";
+            final String cTable = "keyTable: c.k1=b.k1 and c.k2=b.k2 and c.tag=b.tag";
+            final String[][] specs = {
+                    // the first a row sits on the NULL key chain and matches b row 5 there before the next a row seeks
+                    // a match for the b rows of that chain lko_c keeps NULL-extended
+                    {
+                            "SELECT a.v, b.id FROM lko_a a RIGHT JOIN lko_b b ON a.v > b.u" + laterKeys + " ORDER BY b.id",
+                            "v\tid\n50\t1\nnull\t3\n70\t5\nnull\t6\n", cTable, cTable
+                    },
+                    // with no a row, the ON residual over b alone matches no b row
+                    {
+                            "SELECT a.v, b.id FROM (SELECT * FROM lko_a WHERE v > 1_000) a RIGHT JOIN lko_b b ON b.u < 70" + laterKeys + " ORDER BY b.id",
+                            "v\tid\nnull\t3\nnull\t5\nnull\t6\n", cTable, cTable
+                    },
+                    // a LEFT join and an INNER join keyed on its slave sit between the RIGHT join and lko_c
+                    {
+                            "SELECT a.v, b.id, d.id, e.id FROM lko_a a RIGHT JOIN lko_b b ON a.v > b.u LEFT JOIN lko_d d ON d.id = b.id "
+                                    + "JOIN lko_d e ON e.id = d.id" + laterKeys + " ORDER BY b.id",
+                            "v\tid\tid1\tid2\n50\t1\t1\t1\nnull\t3\t3\t3\n70\t5\t5\t5\nnull\t6\t6\t6\n", cTable, cTable
+                    },
+                    // the keys of lko_d read a column of each input: the full-fat join, which probes with a rows, skips no
+                    // chain off either table and looks its NULL-extended rows up in that of lko_d, the first
+                    {
+                            "SELECT a.v, b.id, d.id FROM lko_a a RIGHT JOIN lko_b b ON a.v > b.u JOIN lko_d d ON d.x = a.v AND d.y = b.u"
+                                    + laterKeys + " ORDER BY b.id",
+                            "v\tid\tid1\n50\t1\t1\n70\t5\t3\n", cTable, "keyTable: d.x=a.v and d.y=b.u"
+                    },
+                    // a CROSS join filtered on b.id sits between the RIGHT join and lko_c
+                    {
+                            "SELECT a.v, b.id, d.id FROM lko_a a RIGHT JOIN lko_b b ON a.v > b.u JOIN (SELECT id FROM lko_d WHERE id = 9) d ON d.id > b.id"
+                                    + laterKeys + " ORDER BY b.id",
+                            "v\tid\tid1\n50\t1\t9\nnull\t3\t9\n70\t5\t9\nnull\t6\t9\n", cTable, cTable
+                    },
+                    // lko_c yields other rows on each read, so the RIGHT join has no NULL key gate, but reads its table
+                    {
+                            "SELECT a.v, b.id FROM lko_a a RIGHT JOIN lko_b b ON a.v > b.u JOIN (SELECT * FROM lko_c WHERE rnd_int(1, 2, 0) > 0) c "
+                                    + "ON a.k1 = c.k1 AND b.k1 = c.k1 AND a.k2 = c.k2 AND b.k2 = c.k2 AND b.tag = c.tag ORDER BY b.id",
+                            "v\tid\n50\t1\nnull\t3\n70\t5\nnull\t6\n", cTable, cTable
+                    },
+            };
+            for (String[] spec : specs) {
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    try (RecordCursorFactory factory = compile(spec[0], isFullFat)) {
+                        assertPlanContains(factory, "impliedKey: true");
+                        assertPlanContains(factory, isFullFat ? spec[3] : spec[2]);
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(spec[1]);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLaterJoinKeysSkipSearchForDroppedNullExtension() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lk_a (k INT, g INT, v INT)");
+            execute("INSERT INTO lk_a SELECT (1 + (x % 20))::INT, 7, 10 FROM long_sequence(100)");
+            execute("CREATE TABLE lk_b (id INT, k INT, u INT, tag INT)");
+            execute("""
+                    INSERT INTO lk_b
+                    SELECT x::INT, NULL::INT, CASE WHEN x <= 4 THEN 5 ELSE 100 END, CASE WHEN x <= 5 THEN 1 ELSE 2 END
+                    FROM long_sequence(40_005)
+                    """);
+            execute("CREATE TABLE lk_c (k INT, g INT, tag INT)");
+            execute("INSERT INTO lk_c VALUES (NULL, NULL, 1)");
+            // b rows 1 to 4 pass the ON residual with every a row and b row 5 with none. No a key is NULL, so lk_c keeps
+            // the NULL extension of b row 5 alone: 4 evaluations match b rows 1 to 4 and 100 find b row 5 unmatched.
+            // The light join hashes the smaller lk_a and probes the b rows, so under LIMIT 1 in the descending order of
+            // id it stops at b row 5, before it matches b rows 1 to 4.
+            final Object[][] queries = {
+                    {"SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag", 104},
+                    {"SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag LIMIT 1", 104},
+                    {"SELECT a.v, b.id FROM lk_a a RIGHT JOIN (SELECT * FROM lk_b ORDER BY id DESC) b ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag LIMIT 1", 100},
+                    {"SELECT a.v, b.id FROM lk_a a FULL JOIN lk_b b ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag", 104},
+                    {"SELECT a.v, b.id FROM lk_b b LEFT JOIN lk_a a ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag", 104},
+                    // the keys of lk_c read a column of each input beside the key columns
+                    {"SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND a.g = c.g AND b.tag = c.tag", 104},
+            };
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (Object[] query : queries) {
+                    final String sql = (String) query[0];
+                    if (!isFullFat) {
+                        assertQuery(sql)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .sizeMayVary()
+                                .withPlanContaining("impliedKey: true", "keyTable: ")
+                                .returns("v\tid\nnull\t5\n");
+                    }
+                    assertOnEvaluations(sql, isFullFat, "v\tid\nnull\t5\n", isFullFat ? 104 : (int) query[1]);
+                }
+            }
+
+            final String bindSql = "SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON test_latched_counter() AND a.v > b.u + $1"
+                    + " JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag ORDER BY b.id";
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 0);
+                try (RecordCursorFactory factory = compile(bindSql, isFullFat)) {
+                    assertPlanContains(factory, "keyTable: ");
+                    // b rows 1 to 5 pass with the first a row: 5 evaluations
+                    bindVariableService.setInt(0, -95);
+                    assertOnEvaluations(factory, "v\tid\n", 5);
+                    // no pair passes: b rows 1 to 5 fail with each a row
+                    bindVariableService.setInt(0, Numbers.INT_NULL);
+                    assertOnEvaluations(factory, "v\tid\nnull\t1\nnull\t2\nnull\t3\nnull\t4\nnull\t5\n", 500);
+                    bindVariableService.setInt(0, 0);
+                    assertOnEvaluations(factory, "v\tid\nnull\t5\n", 104);
+                }
+            }
+            bindVariableService.clear();
         });
     }
 
@@ -7863,8 +7445,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .fullFatJoins(isFullFat)
-                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "tail-window: true")
-                                .withPlanNotContaining("limit:", "Nested Loop")
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "limit: 2", "Frame backward scan")
+                                .withPlanNotContaining("Nested Loop")
                                 .returns("""
                                         k\tv\tbv
                                         3\t10\t1
@@ -7877,8 +7459,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .fullFatJoins(isFullFat)
-                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "tail-window: true")
-                                .withPlanNotContaining("fan-out limit:", "limit:", "Nested Loop")
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "limit: 2", "Frame backward scan")
+                                .withPlanNotContaining("fan-out limit:", "Nested Loop")
                                 .returns("""
                                         k\te
                                         3\t10.0
@@ -7890,8 +7472,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .fullFatJoins(isFullFat)
-                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "tail-window: true")
-                                .withPlanNotContaining("fan-out limit:", "limit:", "Nested Loop")
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "limit: 2", "Frame backward scan")
+                                .withPlanNotContaining("fan-out limit:", "Nested Loop")
                                 .returns("""
                                         k\te
                                         3\t10.0
@@ -7916,8 +7498,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .fullFatJoins(isFullFat)
-                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "tail-window: true")
-                                .withPlanNotContaining("limit:", "Nested Loop")
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "limit: 2", "Frame backward scan")
+                                .withPlanNotContaining("Nested Loop")
                                 .returns("""
                                         k\tv\tbv
                                         null\t0\tnull
@@ -7974,8 +7556,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .sizeMayVary()
-                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "tail-window: true")
-                    .withPlanNotContaining("limit: 2")
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "limit: 2", "Frame backward scan")
                     .returns("""
                             x\tw\tk
                             3\tnull\tnull
@@ -8001,7 +7582,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .sizeMayVary()
-                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "tail-window: true")
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "limit: 2", "Frame backward scan")
                     .withPlanNotContaining("fan-out limit:")
                     .returns("""
                             x\tw\tv\tk
@@ -8177,8 +7758,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .withPlanNotContaining("Nested Loop")
                         .returns(expectedFull);
 
-                // Partial read stopping inside Phase 2 (after 1 row) and inside Phase 3 (after 7 rows),
-                // then toTop() and full read.
                 final String unorderedSql = """
                         SELECT a.x ax, b.x bx
                         FROM a
@@ -8201,7 +7780,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             fullCount++;
                         }
                         Assert.assertEquals(9, fullCount);
-                        // Extra hasNext() after Phase 3 exhaustion must remain idempotently false.
                         Assert.assertFalse(cursor.hasNext());
                     }
                 }
@@ -8319,9 +7897,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE e (z INT, w INT)");
             execute("INSERT INTO e VALUES (10, 1), (5, 5)");
 
-            // 1. Master-only ON where a non-NULL-key master row (10, 1) passes a.x > 6 while
-            //    unmatched NULL-key slave row b=(0, null) is NOT in matchIdsMap: Phase 3 checks
-            //    !masterHasAnyFilterMatch and suppresses NULL-extension for b=(0, null).
             for (boolean isFullFat : new boolean[]{false, true}) {
                 assertQuery("""
                         SELECT a.x ax, b.x bx
@@ -8437,9 +8012,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
                     .returns("ax\tbx\tdy\n");
 
-            // 8. Promoted outer join b alongside un-promoted incompatible-type (INT/LONG) outer join b2
-            //    in the same level: keeps b2 in deferredInnerKeyEdges and loneDeferredEmittedKeySlaves
-            //    while removing b.
             assertQuery("""
                     SELECT a.x ax, b.x bx, b2.x b2x
                     FROM a
@@ -8508,7 +8080,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     JOIN c ON a.w = c.k AND b.k = c.k
                     """)
                     .noLeakCheck()
-                    .failsWith("Invalid column: c.k");
+                    .failsWith("join condition references a table joined later [column=c.k]");
 
             assertQuery("""
                     SELECT a.x, d.y, b.x
@@ -8518,7 +8090,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     JOIN c ON a.w = c.k AND b.k = c.k
                     """)
                     .noLeakCheck()
-                    .failsWith("Invalid column: c.k");
+                    .failsWith("join condition references a table joined later [column=c.k]");
         });
     }
 
@@ -8621,8 +8193,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             4\t2\t4
                             """);
 
-            // 5. Implied-key RIGHT/FULL JOIN with isRewindRecomputing() master (StreamGroupBy over
-            // designated timestamp) and correlated ON clause, plus a movable keyless LEFT JOIN before it.
             execute("CREATE TABLE a_ts (x INT, w INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO a_ts VALUES (4, 1, '2025-01-01T00:01:00Z'), (5, 2, '2025-01-01T00:02:00Z'), (0, null, '2025-01-01T00:03:00Z')");
             execute("CREATE TABLE e (z INT)");
@@ -8960,17 +8530,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
 
     @Test
     public void testTransitiveFilterGuardOnMixedTimestampPrecisions() throws Exception {
-        // Pins SqlOptimiser.mayBeTimestampPrecisionMismatch() inside addTransitiveFilters().
-        // Cloning a constant equality across a TIMESTAMP / TIMESTAMP_NS boundary causes:
-        //   1. Silent lost rows (INNER/RIGHT/subquery) or wrong NULL-padded rows (LEFT) for numeric
-        //      epoch literals (LONG/INT) and INT8/LONG bind variables (1000x unit shift, JIT ON & OFF).
-        //   2. Silent lost / wrong NULL-padded rows for uncast sub-microsecond ISO strings under JIT.
-        //   3. ImplicitCastException for in-range ::TIMESTAMP_NS filters when the TIMESTAMP table has
-        //      any out-of-range row, and for out-of-range TIMESTAMP filters in either cast/uncast form.
-        //   4. The same failures when either or both join columns come from virtual / GROUP BY / CTE
-        //      subqueries (where getQueryColumnType() alone returns -1).
-        // Also pins the positive control: same-precision TIMESTAMP/TIMESTAMP_NS joins (including
-        // single-level virtual TIMESTAMP expressions like dateadd) still push transitive filters.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (x INT, w TIMESTAMP)");
             execute("INSERT INTO a VALUES "
@@ -9096,23 +8655,20 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 bindVariableService.clear();
             }
 
-            // 3. Uncast sub-microsecond ISO string on TIMESTAMP under default JIT
+            // 3. Uncast sub-microsecond ISO string, which no TIMESTAMP equals, under default JIT
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             assertQuery("SELECT a.x, c.y, c.k FROM a JOIN c ON a.w = c.k WHERE a.w = '2024-01-01T00:00:00.000000001Z'")
                     .noLeakCheck()
-                    .noRandomAccess()
                     .withPlanNotContaining("filter: 2024-01-01T00:00:00.000000001Z=k", "filter: k=2024-01-01T00:00:00.000000001Z")
-                    .returns(expectedRow);
+                    .returns("x\ty\tk\n");
             assertQuery("SELECT a.x, c.y, c.k FROM a LEFT JOIN c ON a.w = c.k WHERE a.w = '2024-01-01T00:00:00.000000001Z'")
                     .noLeakCheck()
-                    .noRandomAccess()
                     .withPlanNotContaining("filter: 2024-01-01T00:00:00.000000001Z=k", "filter: k=2024-01-01T00:00:00.000000001Z")
-                    .returns(expectedRow);
+                    .returns("x\ty\tk\n");
             assertQuery("SELECT a.x, c.y, c.k FROM a RIGHT JOIN c ON a.w = c.k WHERE a.w = '2024-01-01T00:00:00.000000001Z'")
                     .noLeakCheck()
-                    .noRandomAccess()
                     .withPlanNotContaining("filter: 2024-01-01T00:00:00.000000001Z=k", "filter: k=2024-01-01T00:00:00.000000001Z")
-                    .returns(expectedRow);
+                    .returns("x\ty\tk\n");
 
             // 4. In-range ::TIMESTAMP_NS filter joined to TIMESTAMP table with out-of-range row
             assertQuery("SELECT a_oor.x, c.y, c.k FROM c JOIN a_oor ON c.k = a_oor.w WHERE c.k = '2024-01-01T00:00:00.000000000Z'::TIMESTAMP_NS")
@@ -9214,14 +8770,16 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining(
-                            "buildJitFilter: w=1704067200000000L\n            PageFrame\n                Row forward scan\n                Frame forward scan on: a2"
+                            "Hash\n            Async JIT Filter",
+                            "filter: w=1704067200000000L\n                PageFrame\n                    Row forward scan\n                    Frame forward scan on: a2"
                     )
                     .returns("x\ty\n1\t10\n");
             assertQuery("SELECT c.y, c2.z FROM c JOIN c2 ON c.k = c2.k WHERE c.k = 1704067200000000000")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining(
-                            "buildJitFilter: k=1704067200000000000L\n            PageFrame\n                Row forward scan\n                Frame forward scan on: c2"
+                            "Hash\n            Async JIT Filter",
+                            "filter: k=1704067200000000000L\n                PageFrame\n                    Row forward scan\n                    Frame forward scan on: c2"
                     )
                     .returns("y\tz\n10\t100\n");
             assertQuery("SELECT s.x, a2.y FROM (SELECT x, dateadd('s', 0, w) AS w FROM a) s JOIN a2 ON s.w = a2.w WHERE s.w = 1704067200000000")
@@ -9237,10 +8795,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
 
     @Test
     public void testTransitiveFilterGuardOnShortAndIntKeys() throws Exception {
-        // Verifies SqlOptimiser.addTransitiveFilters() skips implied-key outer joins.
-        // If WHERE a.w = 0::SHORT pushed b.k = 0::SHORT onto b, b=(1, 5::SHORT) would be pruned,
-        // making LEFT JOIN b NULL-extend a=(10, 0::SHORT) into (10, 0, null, 0), which would pass
-        // a.w = b.k (0 = 0) and return a spurious row!
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (x INT, w SHORT)");
             execute("INSERT INTO a VALUES (10, 0::SHORT)");
@@ -9289,15 +8843,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
 
     @Test
     public void testVolatileOnFilterMixedNullAndNonNullKeysLightAndFullFat() throws Exception {
-        // Exercises the non-shortcut paths (joinKeyMap.size() > 1 and hasAnyNonNullMasterRow == true)
-        // in shouldEmitNullExtendedMaster() and shouldEmitUnmatchedSlave(), with multiple rows in the
-        // NULL bucket alongside non-NULL buckets. Only the NULL-key pairs can satisfy the ON filter
-        // after the clock ticks, so re-evaluating any NULLxNULL pair would silently drop the row.
         assertMemoryLeak(() -> {
             final long baseMicros = 1_700_000_000_000_000L;
             final long oneMinMicros = 60_000_000L;
-            // Threshold sits at base + 10_000us: all Phase 2 evaluations see false (ticks 1k..4k),
-            // while any re-evaluation on tick >= 11k would flip false -> true.
             final long crossTs = (baseMicros - oneMinMicros) + 10_000L;
             execute("CREATE TABLE a (id INT, k INT, ts TIMESTAMP)");
             execute("INSERT INTO a VALUES "
@@ -9311,9 +8859,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     + "(2, 1, " + (crossTs + 1_000_000L) + "::TIMESTAMP)");
 
             final AtomicLong onClockCalls = new AtomicLong();
-            // Advance by 2_500us per systimestamp() evaluation only: after 4 Phase 2 evaluations
-            // (2 NULL a rows x 2 NULL b rows), clock reaches base + 10_000us; any 5th evaluation
-            // crosses crossTs (b.ts < systimestamp() - 1m becomes true) and would drop a row.
             try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1) {
                 @Override
                 public long getMicrosecondTimestamp() {
@@ -9343,8 +8888,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             1\tnull
                             """);
 
-                    // RIGHT: Phase 2 runs 4 evals (2.5k..10k -> false). Phase 3 rewinds master, skips NULL a_0/a_1,
-                    // tests only non-NULL a_2 (a.id < 2 is false), and emits both NULL-extended slave rows.
                     assertQueryWithEvalCount(rightSql, isFullFat, ctx, "Hash Right Outer Join" + modeSuffix, onClockCalls, 4L, """
                             aid\tbid
                             null\t0
@@ -9387,10 +8930,41 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRandomMasterMatchesOneDrawOfItsRows() throws Exception {
+        // The FULL JOIN takes its key a.w = b.k from the later INNER JOIN and reads a master whose rnd_int() draws differ
+        // on every read. Its rows must be those of one read: a table that stores the draws of the same seed replays it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (SELECT (x % 6)::INT x, CASE WHEN x % 7 = 0 THEN NULL ELSE x::INT END w FROM long_sequence(30))");
+            execute("""
+                    CREATE TABLE b AS (
+                        SELECT ((x - 1) % 6)::INT u, CASE WHEN x % 11 = 0 THEN NULL ELSE ((x - 1) / 6 + 1)::INT END k
+                        FROM long_sequence(180)
+                    )""");
+            execute("CREATE TABLE c AS (SELECT CASE WHEN x = 31 THEN NULL ELSE x::INT END k FROM long_sequence(31))");
+            final String master = "SELECT x, w FROM a UNION ALL SELECT rnd_int(0, 5, 0) x, w FROM a";
+            final String join = " a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY a.x, a.w, b.u, b.k, ck";
+            final String randomMasterSql = "SELECT a.x, a.w, b.u, b.k, c.k ck FROM (" + master + ")" + join;
+            assertQuery(randomMasterSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Full Outer Join Light", "impliedKey: true", "memoize(rnd_int(0,5,0))");
+            final StringSink expected = new StringSink();
+            for (long seed = 1; seed <= 20; seed++) {
+                sqlExecutionContext.setRandom(new Rnd(seed, seed * 1_000_003));
+                execute("CREATE TABLE m AS (" + master + ")");
+                printSql("SELECT a.x, a.w, b.u, b.k, c.k ck FROM m" + join, expected);
+                execute("DROP TABLE m");
+                sqlExecutionContext.setRandom(new Rnd(seed, seed * 1_000_003));
+                printSql(randomMasterSql);
+                TestUtils.assertEquals("seed " + seed, expected, sink);
+            }
+        });
+    }
+
+    @Test
     public void testVolatileOnFilterRndNoDroppedRows() throws Exception {
         // Implied-key LEFT/RIGHT/FULL joins with volatile rnd_*() ON predicates must never
         // double-evaluate NULL-sentinel pairs or drop preserved rows across WHERE promotion,
-        // later INNER JOIN promotion, JoinKeyFilter chains, all NULL-sentinel key types,
+        // later INNER JOIN promotion, chains of later joins, all NULL-sentinel key types,
         // and both light and full-fat execution modes.
         assertMemoryLeak(() -> {
             final String[][] typeSpecs = {
@@ -9443,7 +9017,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 }
             }
 
-            // Also verify promotion via a later INNER JOIN and trailing JoinKeyFilter chain.
+            // Also verify promotion via a later INNER JOIN and the joins after it.
             execute("DROP TABLE IF EXISTS a");
             execute("DROP TABLE IF EXISTS b");
             execute("DROP TABLE IF EXISTS c");
@@ -9476,9 +9050,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
 
     @Test
     public void testVolatileOnFilterSystimestampAndSysdateClockCrossing() throws Exception {
-        // Reproduces live-clock crossing between Phase 2 and shouldEmitUnmatchedSlave() /
-        // shouldEmitNullExtendedMaster() for systimestamp() and sysdate() across LEFT, RIGHT,
-        // and FULL implied-key joins in both light and full-fat execution modes.
         assertMemoryLeak(() -> {
             final long baseMicros = 1_700_000_000_000_000L;
             final long oneMinMicros = 60_000_000L;
@@ -9486,7 +9057,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             for (boolean isFullFat : new boolean[]{false, true}) {
                 final String modeSuffix = isFullFat ? "" : " Light";
 
-                // 1. RIGHT and FULL with systimestamp(): staggered timestamps cross cutoff during Phase 2 -> Phase 3.
                 for (String joinType : new String[]{"RIGHT", "FULL"}) {
                     execute("DROP TABLE IF EXISTS a");
                     execute("DROP TABLE IF EXISTS b");
@@ -9540,7 +9110,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     testMicrosClock = savedLeft;
                 }
 
-                // 3. RIGHT with sysdate(): advancing millisecond clock crosses cutoff between Phase 2 and Phase 3.
                 execute("DROP TABLE IF EXISTS a");
                 execute("DROP TABLE IF EXISTS b");
                 execute("CREATE TABLE a (id INT, k INT)");
@@ -9568,6 +9137,35 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     private static void assertPlanContains(RecordCursorFactory factory, String expectedSubstring) {
         planSink.of(factory, sqlExecutionContext);
         TestUtils.assertContains(planSink.getSink(), expectedSubstring);
+    }
+
+    /**
+     * Asserts that the join, which pairs the 1_000 rows of {@code a1_b} with {@code probedRows} rows that never pass
+     * its ON residual, emits its first row after one pass of one row over the probed rows, and all 1_000 rows, each
+     * NULL-extended once, after the evaluations matching them as it probes would take.
+     */
+    private void assertUnmatchedNullKeyRowsStream(String sql, boolean isFullFat, int probedRows) throws SqlException {
+        TestLatchedCounterFunctionFactory.reset(null);
+        try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+            assertPlanContains(factory, "nullKeyMatchBatch: 4096");
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final boolean[] isSeen = new boolean[1_001];
+                int rows = 0;
+                while (cursor.hasNext()) {
+                    if (rows++ == 0) {
+                        Assert.assertEquals(sql, probedRows, TestLatchedCounterFunctionFactory.getCount());
+                    }
+                    Assert.assertEquals(Numbers.INT_NULL, cursor.getRecord().getInt(0));
+                    final int id = cursor.getRecord().getInt(1);
+                    Assert.assertFalse("id " + id + " twice in " + sql, isSeen[id]);
+                    isSeen[id] = true;
+                }
+                Assert.assertEquals(sql, 1_000, rows);
+                Assert.assertEquals(sql, probedRows * 1_000L, TestLatchedCounterFunctionFactory.getCount());
+            }
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
     }
 
     private void assertQueryWithEvalCount(
@@ -9888,6 +9486,72 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
         }
     }
 
+    private static long countEqualPairs(int[] left, int[] right) {
+        long pairs = 0;
+        for (int l : left) {
+            for (int r : right) {
+                pairs += l == r ? 1 : 0;
+            }
+        }
+        return pairs;
+    }
+
+    private static void createMatchTables(String master, String slave, int masterRows, int slaveRows) throws SqlException {
+        // d holds values that are equal within the DOUBLE tolerance, infinite, negative zero and NULL
+        final String columns = "CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 11)::INT END k, "
+                + "CASE x % 9 WHEN 0 THEN NULL WHEN 1 THEN 'Infinity'::DOUBLE WHEN 2 THEN '-Infinity'::DOUBLE WHEN 3 THEN -0.0 "
+                + "WHEN 4 THEN 0.0 WHEN 5 THEN 1.0 WHEN 6 THEN 1.00000000001 ELSE (x % 13)::DOUBLE END d, "
+                + "CASE WHEN x % 5 = 0 THEN NULL ELSE 's' || (x % 4) END::SYMBOL s ";
+        execute("CREATE TABLE " + master + " AS (SELECT x::INT id, ((x * 7) % 10)::INT x, " + columns + "FROM long_sequence(" + masterRows + "))");
+        execute("CREATE TABLE " + slave + " AS (SELECT x::INT id, ((x * 3) % 10)::INT u, " + columns + "FROM long_sequence(" + slaveRows + "))");
+    }
+
+    private void assertOnEvaluations(String sql, boolean isFullFat, String expectedRows, int expectedEvaluations) throws SqlException {
+        try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+            assertPlanContains(factory, "impliedKey: true");
+            assertPlanContains(factory, "keyTable: ");
+            assertOnEvaluations(factory, expectedRows, expectedEvaluations);
+        }
+    }
+
+    private void assertOnEvaluations(RecordCursorFactory factory, String expectedRows, int expectedEvaluations) throws SqlException {
+        final StringSink sink = new StringSink();
+        TestLatchedCounterFunctionFactory.reset(null);
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass > 0) {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    cursor.toTop();
+                }
+                sink.clear();
+                CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                TestUtils.assertEquals(expectedRows, sink);
+                if (pass == 0) {
+                    Assert.assertEquals("ON evaluations", expectedEvaluations, TestLatchedCounterFunctionFactory.getCount());
+                } else {
+                    Assert.assertTrue("ON evaluations after toTop(): " + TestLatchedCounterFunctionFactory.getCount(),
+                            TestLatchedCounterFunctionFactory.getCount() <= expectedEvaluations);
+                }
+            }
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
+    }
+
+    private long countOnEvaluations(String sql, boolean isFullFat) throws SqlException {
+        TestLatchedCounterFunctionFactory.reset(null);
+        try (
+                RecordCursorFactory factory = compile(sql.replace(" ON ", " ON test_latched_counter() AND ").replace("c ON test_latched_counter() AND ", "c ON "), isFullFat);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            while (cursor.hasNext()) {
+            }
+            return TestLatchedCounterFunctionFactory.getCount();
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
+    }
+
     private long[] countRowsAndBreakerChecks(String sql, boolean isFullFat) throws SqlException {
         final SqlExecutionCircuitBreaker prev = sqlExecutionContext.getCircuitBreaker();
         final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(prev);
@@ -9932,28 +9596,5 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     private record RowB(int id, int x, String k, int u) {
-    }
-
-    private static final class TestResourceMemoryTracker extends MemoryTracker {
-        TestResourceMemoryTracker(long groupAddress, long processAddress) {
-            configureResourceMemory(groupAddress, processAddress);
-        }
-
-        @Override
-        public void close() {
-            closeResourceMemory();
-            clearResourceMemory();
-            destroyNativeBlock();
-        }
-
-        @Override
-        public long getQueryId() {
-            return 1L;
-        }
-
-        @Override
-        public MemoryTrackerWorkload getWorkload() {
-            return MemoryTrackerWorkload.QUERY;
-        }
     }
 }

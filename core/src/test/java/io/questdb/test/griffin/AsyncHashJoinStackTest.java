@@ -44,6 +44,7 @@ import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactor
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinSpec;
@@ -644,7 +645,7 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
                 metadata.setTimestampIndex(spec.getMetadata().getTimestampIndex());
                 spec.addStage(
                         new HashJoinStageSpec(
-                                new HashJoinInput(d2, identity(d2Metadata.getColumnCount()), new AsyncFilterContext(configuration, null, null, null, null, null, null, 1, 0, 0, 0)),
+                                new HashJoinInput(d2, identity(d2Metadata.getColumnCount()), new AsyncFilterContext(configuration, new AsyncFilterResources(null, null, null, null, null, null, null), 1, 0, 0, 0)),
                                 keyLayout,
                                 true,
                                 "d2.lk=t.lk",

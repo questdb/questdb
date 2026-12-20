@@ -140,6 +140,7 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
             assertQuery("SELECT o.id, l.__qdb_lateral_bind__, l.__qdb_lateral_bind__x, l.__qdb_lateral_bind__99, l.__qdb_lateral_bin_long_name"
                     + " FROM o JOIN LATERAL (SELECT * FROM tn n JOIN tb b ON b.x = n.x WHERE n.x = o.k AND b.id > o.k + 50) l ORDER BY 1")
                     .noLeakCheck()
+                    .expectSize()
                     .returns("""
                             id\t__qdb_lateral_bind__\t__qdb_lateral_bind__x\t__qdb_lateral_bind__99\t__qdb_lateral_bin_long_name
                             1\t7\t8\t9\t10
@@ -294,6 +295,7 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
             final String body = "(SELECT a.* FROM wa a JOIN wb b ON b.x = a.x WHERE a.x = o.k AND b.id > o.k) l";
             assertQuery("SELECT o.id, l.id FROM wo o JOIN LATERAL " + body + " ORDER BY 1, 2")
                     .noLeakCheck()
+                    .expectSize()
                     .returns("""
                             id\tid1
                             1\t1
@@ -302,6 +304,7 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT o.id oid, l.* FROM wo o JOIN LATERAL " + body + " ORDER BY 1, 2")
                     .noLeakCheck()
+                    .expectSize()
                     .returns("""
                             oid\tid\tx
                             1\t1\t1
@@ -313,29 +316,25 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
 
     @Test
     public void testSingleTableBodyPlansKeepTableScan() throws Exception {
-        // the projection of the body passes the columns of the conditions on under their own names, so the
-        // build side of the hash join reads the table without a projection of its own
+        // the projection of the body only adds the key column, which the build side of the hash join reads
+        // without copying the rows
         assertMemoryLeak(() -> {
             execute("CREATE TABLE po (id INT, sym SYMBOL, ts TIMESTAMP, lim DOUBLE)");
             execute("CREATE TABLE pt (sym SYMBOL, px DOUBLE, qty LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             final String plan = """
                     SelectedRecord
-                        Async Hash Join workers: 1
-                          stages: 1
-                            Probe
+                        Filter filter: o.ts<l.ts
+                            Hash Join Light
+                              condition: l.__qdb_outer_ref__0_sym=o.sym
+                              symbolKeyJoin: true
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: po
-                            Build
-                              joinType: inner
-                              condition: l.sym=o.sym
-                              inputSwap: when the left input is smaller
-                              symbolKeyJoin: true
-                              buildPayload: copied when the probe is large enough
-                              postJoinFilter: o.ts<l.ts
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: pt
+                                Hash
+                                    SelectedRecord
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pt
                     """;
             assertQuery("SELECT o.id, l.* FROM po o JOIN LATERAL (SELECT * FROM pt t WHERE t.sym = o.sym AND t.ts > o.ts) l")
                     .noLeakCheck()
@@ -351,11 +350,34 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
         // the condition reads b.id, which the wildcard of the body names id1, while id is a.id
         assertMemoryLeak(() -> {
             createClaimTables();
-            // b.id > o.k holds for every joined row
+            // b.id > o.k holds for every joined row, and a.x = o.k carries it to wb as b.x < b.id
             assertQuery("SELECT o.id oid, l.* FROM wo o JOIN LATERAL"
                     + " (SELECT * FROM wa a JOIN wb b ON b.x = a.x WHERE a.x = o.k AND b.id > o.k) l ORDER BY 1, 2")
                     .noLeakCheck()
-                    .withPlanContaining("Filter filter: o.k<l.id1")
+                    .withPlan("""
+                            Encode sort
+                              keys: [oid, id]
+                                SelectedRecord
+                                    Hash Join
+                                      condition: l.__qdb_outer_ref__0_k=o.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: wo
+                                        Hash
+                                            SelectedRecord
+                                                Hash Join Light
+                                                  condition: b.x=a.x
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: wa
+                                                    Hash
+                                                        Async JIT Filter workers: 1
+                                                          filter: x<id
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: wb
+                            """)
+                    .expectSize()
                     .returns("""
                             oid\tid\tx\tid1\tx1
                             1\t1\t1\t50\t1
@@ -366,6 +388,7 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
             assertQuery("SELECT o.id oid, l.* FROM wo o JOIN LATERAL"
                     + " (SELECT * FROM wa a JOIN wb b ON b.x = a.x WHERE a.x = o.k AND b.id > o.k + 49) l ORDER BY 1, 2")
                     .noLeakCheck()
+                    .expectSize()
                     .returns("""
                             oid\tid\tx\tid1\tx1
                             2\t2\t2\t60\t2

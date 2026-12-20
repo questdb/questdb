@@ -32,8 +32,10 @@ import io.questdb.test.griffin.fuzz.clauses.GroupingSetsClause;
 import io.questdb.test.griffin.fuzz.clauses.HashJoinGroupByClause;
 import io.questdb.test.griffin.fuzz.clauses.HorizonJoinClause;
 import io.questdb.test.griffin.fuzz.clauses.LatestOnClause;
+import io.questdb.test.griffin.fuzz.clauses.OuterJoinClause;
 import io.questdb.test.griffin.fuzz.clauses.PostingClause;
 import io.questdb.test.griffin.fuzz.clauses.SampleByClause;
+import io.questdb.test.griffin.fuzz.clauses.SetOperationClause;
 import io.questdb.test.griffin.fuzz.clauses.SimpleClause;
 import io.questdb.test.griffin.fuzz.clauses.TemporalJoinClause;
 import io.questdb.test.griffin.fuzz.clauses.WindowClause;
@@ -45,12 +47,12 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
  * <p>
  * Shape distribution is roughly: temporal JOIN 15% (when two or more
  * tables exist), posting-index read 15% (when the table has a
- * posting-indexed symbol), SAMPLE BY 20%, GROUP BY 15%, equi-join GROUP BY
- * 5% (when two or more tables exist), and the remaining ~30% split between
- * SIMPLE, LATEST ON and WINDOW. The join, posting and equi-join GROUP BY
- * bands fall through to the generic single-table shapes when their
- * precondition is not met; SAMPLE BY, LATEST ON and WINDOW downgrade to
- * SIMPLE on sources without a designated timestamp.
+ * posting-indexed symbol), SAMPLE BY 15%, set operation 5%, GROUP BY 15%,
+ * equi-join GROUP BY 5% (when two or more tables exist), and the remaining
+ * ~30% split between SIMPLE, LATEST ON and WINDOW. The join, posting and
+ * equi-join GROUP BY bands fall through to the generic single-table shapes
+ * when their precondition is not met; SAMPLE BY, LATEST ON and WINDOW
+ * downgrade to SIMPLE on sources without a designated timestamp.
  * <p>
  * When window fuzzing is enabled ({@code windowEnabled}, on by default), a
  * WINDOW band is carved out of the top of the SIMPLE range ([85, 100)); when
@@ -61,14 +63,21 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
  * distribution. When equi-join GROUP BY fuzzing is enabled
  * ({@code hashJoinEnabled}, on by default), its band is carved out of the top
  * of the GROUP BY range ([65, 70)), since the shape is a GROUP BY over a join;
- * disabling it gives the band back to GROUP BY without an extra rnd draw. When
- * grouping sets fuzzing is enabled ({@code groupingSetsEnabled}, on by default),
- * ROLLUP, CUBE and GROUPING SETS queries take the band [60, 65) of the GROUP BY
- * range in the same way. When row-producing equi-join fuzzing is enabled
- * ({@code equiJoinEnabled}, on by default), INNER and LEFT joins on the shared key
- * columns, alone or as stars of several joins over the run's tables, take the band
- * [70, 75) of the SIMPLE range, the shape the parallel hash join runs; disabling it
- * gives the band back to SIMPLE without an extra rnd draw.
+ * disabling it gives the band back to GROUP BY without an extra rnd draw.
+ * When set-operation fuzzing is enabled ({@code setOperationEnabled}, on by
+ * default), its band is carved out of the top of the SAMPLE BY range
+ * ([45, 50)); disabling it gives the band back to SAMPLE BY without an extra
+ * rnd draw.
+ * When outer join fuzzing is enabled ({@code FuzzConfig#isOuterJoinEnabled}, on by default)
+ * and two or more tables exist, outer joins take the band [40, 45) of the SAMPLE BY range,
+ * see {@link OuterJoinClause}.
+ * When grouping sets fuzzing is enabled ({@code groupingSetsEnabled}, on by
+ * default), ROLLUP, CUBE and GROUPING SETS queries take the band [60, 65) of
+ * the GROUP BY range in the same way.
+ * When row-producing equi-join fuzzing is enabled ({@code equiJoinEnabled}, on by default),
+ * INNER and LEFT joins on the shared key columns, alone or as stars of several joins over the
+ * run's tables, take the band [70, 75) of the SIMPLE range, the shape the parallel hash join
+ * runs; disabling it gives the band back to SIMPLE without an extra rnd draw.
  * <p>
  * Under {@link FuzzConfig#isEquiJoinFocusEnabled()} the pick comes from the equi-join
  * bands that are on, [65, 75) with both, so every query is an equi-join GROUP BY or a
@@ -103,6 +112,7 @@ public final class QueryGenerator {
             boolean horizonJoinEnabled,
             boolean windowJoinEnabled,
             boolean hashJoinEnabled,
+            boolean setOperationEnabled,
             boolean groupingSetsEnabled,
             boolean equiJoinEnabled,
             FuzzConfig config
@@ -153,6 +163,20 @@ public final class QueryGenerator {
             FuzzTable other = pickOtherTable(rnd, tables, t);
             return EquiJoinClause.generate(rnd, t, other, tables, ctx, injectFaultFn, config.isEquiJoinSwapFocusEnabled())
                     .withShape(QueryShape.EQUI_JOIN);
+        }
+
+        // Set operation: the band [45, 50) of the SAMPLE BY range. Its branches read direct, real
+        // tables of their own draw, so the check comes before pickSource and draws nothing with the
+        // knob off.
+        if (setOperationEnabled && pick >= 45 && pick < 50) {
+            return SetOperationClause.generate(rnd, tables, ctx, injectFaultFn).withShape(QueryShape.SET_OPERATION);
+        }
+
+        // Outer join: the band [40, 45) of the SAMPLE BY range, over direct, real tables of its
+        // own draw. The check draws nothing from rnd, so with the knob off, or with a single
+        // table, the query falls through to SAMPLE BY exactly as before the band existed.
+        if (config.isOuterJoinEnabled() && pick >= 40 && pick < 45 && tables.size() >= 2) {
+            return OuterJoinClause.generate(rnd, tables, t, ctx, injectFaultFn, config).withShape(QueryShape.OUTER_JOIN);
         }
 
         FuzzSource source = pickSource(rnd, t);

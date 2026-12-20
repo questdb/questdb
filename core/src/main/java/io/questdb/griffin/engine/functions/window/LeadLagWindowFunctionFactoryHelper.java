@@ -49,6 +49,9 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -56,12 +59,58 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.advanceRingIndex;
+
 public class LeadLagWindowFunctionFactoryHelper {
 
     public static final ArrayColumnTypes LAG_COLUMN_TYPES;
     public static final ArrayColumnTypes LAG_COLUMN_TYPES_LV;
     public static final String LAG_NAME = "lag";
     public static final String LEAD_NAME = "lead";
+
+    // Validates shared lead/lag window context, arity, offset, and default-value window check,
+    // returning the validated non-negative offset.
+    static long validateBindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext
+    ) throws SqlException {
+        if (windowContext.isEmpty()) {
+            throw SqlException.emptyWindowContext(position);
+        }
+
+        if (args.size() > 3) {
+            throw SqlException.$(argPositions.getQuick(3), "too many arguments");
+        }
+
+        long offset = 1;
+        if (args.size() >= 2) {
+            final BoundExpression offsetArg = args.getQuick(1);
+            if (!offsetArg.isConstant()) {
+                throw SqlException.$(argPositions.getQuick(1), "offset must be a constant");
+            }
+
+            offset = switch (ColumnType.tagOf(offsetArg.getDataType())) {
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.NULL,
+                     ColumnType.CHAR, ColumnType.STRING, ColumnType.VARCHAR ->
+                        ((ConstantExpression) offsetArg).getLong();
+                default -> throw SqlException.$(argPositions.getQuick(1), "offset must be a positive integer");
+            };
+            if (offset < 0) {
+                throw SqlException.$(argPositions.getQuick(1), "offset must be a positive integer");
+            }
+        }
+
+        if (args.size() == 3) {
+            final BoundExpression defaultValue = args.getQuick(2);
+            if (defaultValue instanceof FunctionExpression call && call.getOverload().getFactory().isWindow()) {
+                throw SqlException.$(argPositions.getQuick(2), "default value can not be a window function");
+            }
+        }
+
+        return offset;
+    }
 
     static Function newInstance(int position,
                                 ObjList<Function> args,
@@ -89,7 +138,11 @@ public class LeadLagWindowFunctionFactoryHelper {
                 throw SqlException.$(argPositions.getQuick(1), "offset must be a constant");
             }
 
-            offset = offsetFunc.getLong(null);
+            offset = switch (ColumnType.tagOf(offsetFunc.getType())) {
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.NULL,
+                     ColumnType.CHAR, ColumnType.STRING, ColumnType.VARCHAR -> offsetFunc.getLong(null);
+                default -> throw SqlException.$(argPositions.getQuick(1), "offset must be a positive integer");
+            };
             if (offset < 0) {
                 throw SqlException.$(argPositions.getQuick(1), "offset must be a positive integer");
             }
@@ -106,14 +159,17 @@ public class LeadLagWindowFunctionFactoryHelper {
         }
 
         if (offset == 0) {
+            if (defaultValue != null) {
+                args.setQuick(2, null);
+                Misc.free(defaultValue);
+            }
             final Function result = lagCurrentRowConstructor.newFunction(windowContext.getPartitionByRecord(), args.get(0),
                     LeadLagWindowFunctionFactoryHelper.LAG_NAME, windowContext.isIgnoreNulls());
             Misc.free(offsetFunc);
-            Misc.free(defaultValue);
             return result;
         }
 
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             final boolean liveView = windowContext.isLiveView();
             final ColumnTypes partitionByKeyTypes = windowContext.getPartitionByKeyTypes();
             Map map = null;
@@ -219,7 +275,7 @@ public class LeadLagWindowFunctionFactoryHelper {
         @Override
         public void computeNext(Record record) {
             if (computeNext0(record)) {
-                loIdx = (int) ((loIdx + 1) % offset);
+                loIdx = (int) advanceRingIndex(loIdx, offset);
                 count++;
             }
         }
@@ -393,11 +449,11 @@ public class LeadLagWindowFunctionFactoryHelper {
             }
 
             if (computeNext0(count, offset, startOffset, firstIdx, record)) {
-                firstIdx++;
+                firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
             mapValue.putLong(0, startOffset);
-            mapValue.putLong(1, firstIdx % offset);
+            mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
 
@@ -680,7 +736,7 @@ public class LeadLagWindowFunctionFactoryHelper {
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             if (doPass1(record, recordOffset, spi)) {
-                loIdx = (int) ((loIdx + 1) % offset);
+                loIdx = (int) advanceRingIndex(loIdx, offset);
                 count++;
             }
         }
@@ -847,12 +903,12 @@ public class LeadLagWindowFunctionFactoryHelper {
             }
 
             if (doPass1(count, offset, startOffset, firstIdx, record, recordOffset, spi)) {
-                firstIdx++;
+                firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
 
             mapValue.putLong(0, startOffset);
-            mapValue.putLong(1, firstIdx % offset);
+            mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
 

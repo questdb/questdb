@@ -34,7 +34,6 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
-import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.HashJoinGroupByKeys;
 import io.questdb.griffin.HashJoinKeyLayout;
 import io.questdb.griffin.PlanSink;
@@ -42,7 +41,9 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
+import io.questdb.griffin.engine.table.AbstractAsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinSpec;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
@@ -1393,30 +1394,31 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
     // An input over a scan that runs the given filter, which it owns from here on.
     private static HashJoinInput newInput(RecordCursorFactory scan, Function filter) {
         return new HashJoinInput(scan, identity(scan.getMetadata().getColumnCount()),
-                new AsyncFilterContext(configuration, null, null, null, filter, null, null, 1, 0, 0, 0));
+                new AsyncFilterContext(configuration, new AsyncFilterResources(null, null, null, null, filter, null, null), 1, 0, 0, 0));
     }
 
     private static HashJoinInput newInput(RecordCursorFactory query, ObjList<CountingCompiledFilter> compiledFilters) {
         final RecordCursorFactory factory = query.getBaseFactory();
         if (factory.supportsPageFrameCursor()) {
             return new HashJoinInput(factory, identity(factory.getMetadata().getColumnCount()),
-                    new AsyncFilterContext(configuration, null, null, null, null, null, null, 1, 0, 0, 0));
+                    new AsyncFilterContext(configuration, new AsyncFilterResources(), 1, 0, 0, 0));
         }
-        Assert.assertTrue(factory.supportsFilterStealing());
+        Assert.assertTrue(factory instanceof AbstractAsyncFilteredRecordCursorFactory<?>);
         final RecordCursorFactory base = factory.getBaseFactory();
-        final Function filter = factory.getFilter();
+        final AsyncFilterResources stolen = ((AbstractAsyncFilteredRecordCursorFactory<?>) factory).stealFilterForTesting();
+        final Function filter = stolen.getFilter();
+        Assert.assertNotNull(filter);
         Assert.assertTrue(filter.isThreadSafe());
-        CompiledFilter compiledFilter = factory.getCompiledFilter();
+        CompiledFilter compiledFilter = stolen.takeCompiledFilter();
         if (compiledFilter != null) {
             final CountingCompiledFilter counting = new CountingCompiledFilter(compiledFilter);
             compiledFilters.add(counting);
             compiledFilter = counting;
         }
-        final MemoryCARW bindVarMemory = factory.getBindVarMemory();
-        final ObjList<Function> bindVarFunctions = factory.getBindVarFunctions();
-        factory.halfClose();
-        return new HashJoinInput(base, identity(base.getMetadata().getColumnCount()),
-                new AsyncFilterContext(configuration, compiledFilter, bindVarMemory, bindVarFunctions, filter, null, null, 1, 0, 0, 0));
+        final AsyncFilterResources resources = new AsyncFilterResources(compiledFilter, stolen.takeCompiledCountOnlyFilter(),
+                stolen.takeBindVarMemory(), stolen.takeBindVarFunctions(), stolen.takeFilter(), null, stolen.takePerWorkerFilters(),
+                stolen.takeResidualFilter(), stolen.takePerWorkerResidualFilters());
+        return new HashJoinInput(base, identity(base.getMetadata().getColumnCount()), new AsyncFilterContext(configuration, resources, 1, 0, 0, 0));
     }
 
     // Up to the given number of the cursor's next rows, as CursorPrinter prints them.

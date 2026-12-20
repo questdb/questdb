@@ -28,24 +28,10 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.cairo.CairoTestConfiguration;
 import org.junit.Assert;
-import org.junit.BeforeClass;
 import org.junit.Test;
 
 public class LateralSetOpWildcardTest extends AbstractCairoTest {
-    private static boolean isDistinctRewriteEnabled = true;
-
-    @BeforeClass
-    public static void setUpStatic() throws Exception {
-        configurationFactory = (root, telemetry, overrides) -> new CairoTestConfiguration(root, telemetry, overrides) {
-            @Override
-            public boolean isSqlDistinctGroupByRewriteEnabled() {
-                return isDistinctRewriteEnabled;
-            }
-        };
-        AbstractCairoTest.setUpStatic();
-    }
 
     @Test
     public void testBareStarMixedTypesPreventTypeMismatchAndWidening() throws Exception {
@@ -450,11 +436,9 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                     3\t91\t910\t2\t20
                     """;
 
-            // Default: sql.distinct.group.by.rewrite.enabled = true
             assertQuery(distinctSetOp).noLeakCheck().expectSize().returns(expectedSetOp);
 
-            // Non-set-op SELECT DISTINCT * with non-equality predicate (Pass 3 does not run,
-            // so rewriteDistinct() must move outerRefWildcardExcluded to wrapperModel)
+            // Non-set-op SELECT DISTINCT * with non-equality predicate
             assertQuery("""
                     SELECT o.ok, s.*
                     FROM o
@@ -469,14 +453,6 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                     2\t3\t30
                     3\t3\t30
                     """);
-
-            // Distinct-to-group-by rewrite disabled
-            isDistinctRewriteEnabled = false;
-            try {
-                assertQuery(distinctSetOp).noLeakCheck().expectSize().returns(expectedSetOp);
-            } finally {
-                isDistinctRewriteEnabled = true;
-            }
         });
     }
 
@@ -751,18 +727,9 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                                     SelectedRecord
                                         Hash Join Light
                                           condition: u.uid=t.tval
-                                            Hash Join Light
-                                              condition: __qdb_outer_ref__0_ok=t.tk
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t
-                                                Hash
-                                                    GroupBy vectorized: true workers: 1
-                                                      keys: [ok]
-                                                      values: [count(*)]
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: o
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
                                             Hash
                                                 PageFrame
                                                     Row forward scan
@@ -770,28 +737,21 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                                     SelectedRecord
                                         Cross Join
                                             SelectedRecord
-                                                (Shared)
-                                                    GroupBy vectorized: true workers: 1
-                                                      keys: [ok]
-                                                      values: [count(*)]
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: o
-                                            SelectedRecord
-                                                Async Hash Join workers: 1
-                                                  stages: 1
-                                                    Probe
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: t2
-                                                    Build
-                                                      joinType: inner
-                                                      condition: u2.uid=t2.tval
-                                                      inputSwap: when the left input is smaller
-                                                      buildPayload: copied when the probe is large enough
+                                                Hash Join Light
+                                                  condition: u2.uid=t2.tval
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t2
+                                                    Hash
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: u2
+                                            GroupBy vectorized: true workers: 1
+                                              keys: [ok]
+                                              values: [count(*)]
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: o
                     """);
 
             // Single-table bare * elides the normalization wrapper completely (entity == true)
@@ -814,7 +774,7 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                                 Union All
                                     SelectedRecord
                                         Hash Join Light
-                                          condition: __qdb_outer_ref__0_ok=t.tk
+                                          condition: __qdb_outer_ref__0_ok=tk
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: t
@@ -827,6 +787,9 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                                                         Frame forward scan on: o
                                     SelectedRecord
                                         Cross Join
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
                                             SelectedRecord
                                                 (Shared)
                                                     GroupBy vectorized: true workers: 1
@@ -835,9 +798,6 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: o
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
                     """);
         });
     }

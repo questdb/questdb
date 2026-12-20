@@ -28,7 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.RecordSink;
-import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -119,8 +119,7 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
             CairoEngine engine,
             RecordCursorFactory buildFactory,
             AsyncFilterContext buildFilterContext,
-            Function buildOnFilter,
-            @Nullable ObjList<Function> workerBuildOnFilters,
+            ClonedFunction buildOnFilter,
             @Nullable IntHashSet buildOnFilterColumns,
             HashJoinGroupByMetadata metadata,
             HashJoinGroupByFunctions functions,
@@ -144,7 +143,6 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                     buildFactory,
                     buildFilterContext,
                     buildOnFilter,
-                    workerBuildOnFilters,
                     buildOnFilterColumns,
                     metadata.getKeyLayout(),
                     metadata.getBuildColumns(),
@@ -165,7 +163,7 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
             final IntList payloadBuildColumns = new IntList();
             payloadBuildColumns.addAll(metadata.getBuildColumns());
             for (int i = -1; i < workerCount; i++) {
-                Slot slot = new Slot(metadata.newRecord(), metadata.getProbeColumnCount(), payloadBuildColumns);
+                Slot slot = new Slot(metadata.newRecord(), metadata.getProbeColumnCount(), payloadBuildColumns, isOuter);
                 // The slot's staged probe key reads its probe record.
                 stage.getSlot(i).ofKeySource(slot.probeRecord);
                 if (!functions.isKeyed()) {
@@ -202,19 +200,19 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
             try {
                 slots.getQuick(i).clear(functions.getUpdater(i - 1));
             } catch (Throwable th) {
-                failure = addFailure(failure, th);
+                failure = Misc.foldCleanupFailure(failure, th);
             }
         }
         try {
             filterContext.clear();
         } catch (Throwable th) {
-            failure = addFailure(failure, th);
+            failure = Misc.foldCleanupFailure(failure, th);
         }
         if (shardingContext != null) {
             try {
                 shardingContext.clear();
             } catch (Throwable th) {
-                failure = addFailure(failure, th);
+                failure = Misc.foldCleanupFailure(failure, th);
             }
         }
         isCountedByKey = false;
@@ -243,6 +241,14 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
     }
 
     /**
+     * The filter context of the build scan's WHERE filter.
+     */
+    @TestOnly
+    public AsyncFilterContext getBuildFilterContext() {
+        return stage.getBuildFilterContext();
+    }
+
+    /**
      * Page frames of the open cursor's build input, zero until the cursor builds.
      */
     @TestOnly
@@ -257,6 +263,14 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
     @TestOnly
     public long getBuildKeyStagerSizeInBytes() {
         return stage.getBuildKeyStagerSizeInBytes();
+    }
+
+    /**
+     * The build ON filter and its worker copies.
+     */
+    @TestOnly
+    public ClonedFunction getBuildOnFilter() {
+        return stage.getBuildOnFilter();
     }
 
     /**
@@ -439,16 +453,6 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
     @Override
     public void release(int slot) {
         perWorkerLocks.releaseSlot(slot);
-    }
-
-    private static Throwable addFailure(Throwable failure, Throwable th) {
-        if (failure == null) {
-            return th;
-        }
-        if (failure != th) {
-            failure.addSuppressed(th);
-        }
-        return failure;
     }
 
     /**
@@ -657,6 +661,8 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
         // The table of each build payload column that a function of this slot resolved, by payload
         // column; a slot's functions and its probe's reader each read through tables of their own.
         private final ObjList<SymbolTable> buildSymbolTables = new ObjList<>();
+        // Outer joins synthesize NULL for unmatched build rows, so build symbol tables include NULL.
+        private final boolean isOuter;
         // Build scan column of each payload column, in payload order; shared by every slot.
         private final IntList payloadBuildColumns;
         // Columns of the joined record that belong to the probe input; payload columns follow them.
@@ -665,10 +671,11 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
         // The open cursor's build scan, which serves this slot's build symbol tables; null otherwise.
         private SymbolTableSource buildSymbols;
 
-        Slot(HashJoinGroupByRecord joinedRecord, int probeColumnCount, IntList payloadBuildColumns) {
+        Slot(HashJoinGroupByRecord joinedRecord, int probeColumnCount, IntList payloadBuildColumns, boolean isOuter) {
             this.joinedRecord = joinedRecord;
             this.probeColumnCount = probeColumnCount;
             this.payloadBuildColumns = payloadBuildColumns;
+            this.isOuter = isOuter;
         }
 
         @Override
@@ -695,6 +702,9 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
             SymbolTable symbolTable = buildSymbolTables.getQuiet(payloadColumn);
             if (symbolTable == null) {
                 symbolTable = buildSymbols.newSymbolTable(payloadBuildColumns.getQuick(payloadColumn));
+                if (isOuter) {
+                    symbolTable = NullIncludingSymbolTable.wrapOwned(symbolTable);
+                }
                 buildSymbolTables.extendAndSet(payloadColumn, symbolTable);
             }
             return symbolTable;
@@ -702,9 +712,11 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
 
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
-            return columnIndex < probeColumnCount
-                    ? probeRecord.newSymbolTable(columnIndex)
-                    : buildSymbols.newSymbolTable(payloadBuildColumns.getQuick(columnIndex - probeColumnCount));
+            if (columnIndex < probeColumnCount) {
+                return probeRecord.newSymbolTable(columnIndex);
+            }
+            final SymbolTable symbolTable = buildSymbols.newSymbolTable(payloadBuildColumns.getQuick(columnIndex - probeColumnCount));
+            return isOuter ? NullIncludingSymbolTable.wrapOwned(symbolTable) : symbolTable;
         }
 
         /**

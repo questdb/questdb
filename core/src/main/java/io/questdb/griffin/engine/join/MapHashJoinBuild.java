@@ -32,6 +32,7 @@ import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.SingleColumnType;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
+import io.questdb.cairo.map.MapMemory;
 import io.questdb.cairo.map.MapProbeView;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
@@ -53,7 +54,6 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rows;
 import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
-import io.questdb.std.bytes.Bytes;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -621,7 +621,7 @@ public final class MapHashJoinBuild implements Closeable {
     public long getSizeInBytes() {
         long size = heap.getSizeInBytes() + partitions.getSizeInBytes() + bucketOffsets.capacity;
         for (int i = 0, n = maps.size(); i < n; i++) {
-            size += mapSizeInBytes(maps.getQuick(i));
+            size += MapMemory.allocatedBytes(maps.getQuick(i));
         }
         return size;
     }
@@ -868,20 +868,6 @@ public final class MapHashJoinBuild implements Closeable {
 
     private long getOffsetStride() {
         return (long) Long.BYTES * (partitions.getBucketCount() + 1);
-    }
-
-    private long mapSizeInBytes(Map target) {
-        if (!target.isOpen()) {
-            // A closed map keeps its last capacity, so ask it nothing until it reopens.
-            return 0;
-        }
-        if (unordered8Map != null) {
-            // Entries are inline and eight-byte aligned, with one extra entry for the zero key.
-            final long entrySize = Bytes.align8b(Long.BYTES + Integer.BYTES);
-            return entrySize * ((long) target.getKeyCapacity() + 1);
-        }
-        // The key heap, plus the offset table: one eight-byte {offset, hash} slot per capacity.
-        return ((OrderedMap) target).getHeapSize() + ((long) target.getKeyCapacity() << 3);
     }
 
     // A map of the build's key layout that allocates nothing until it reopens.

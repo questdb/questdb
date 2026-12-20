@@ -209,7 +209,7 @@ public class GroupByFunctionCaseTest extends AbstractCairoTest {
                     .assertsPlan("""
                             VirtualRecord
                               functions: [candle_st,venue,num_ticks,quote_volume,quote_volume/SUM]
-                                Async Stream Group By workers: 1
+                                Async JIT Stream Group By workers: 1
                                   segmentKey: timestamp_floor_utc('1h',trade_timestamp)
                                   keys: [candle_st,venue]
                                   keyFunctions: [timestamp_floor_utc('1h',trade_timestamp)]

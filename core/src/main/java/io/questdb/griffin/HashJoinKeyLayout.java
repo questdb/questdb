@@ -69,7 +69,8 @@ public final class HashJoinKeyLayout {
     private final BitSet buildKeyTimestampAsNanos = new BitSet();
     private final String condition;
     private final boolean hasStaticSymbolTables;
-    private final HashJoinGroupByKeys keys;
+    private final boolean isKeyStaged;
+    private final boolean isSymbolKey;
     private final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
     private final RecordMetadata probeInputMetadata;
     private final IntList probeKeyColumns = new IntList();
@@ -88,7 +89,7 @@ public final class HashJoinKeyLayout {
 
     /**
      * @param keys             the reconciled keys, whose column indexes address the columns the two
-     *                         mappings name; borrowed for the layout's lifetime
+     *                         mappings name; read by the constructor alone
      * @param probeAlias       the probe input's alias, which the condition text names
      * @param probeMetadata    the compiled probe input's metadata, borrowed for the key sinks
      * @param probeBaseColumns per compiled probe-record index, the column that index holds
@@ -106,12 +107,14 @@ public final class HashJoinKeyLayout {
             CharSequence buildAlias,
             RecordMetadata buildMetadata,
             IntList buildBaseColumns
-    ) throws SqlException {
+    ) {
         if (probeBaseColumns.size() != probeMetadata.getColumnCount()
                 || buildBaseColumns.size() != buildMetadata.getColumnCount()) {
-            throw SqlException.$(0, "hash join input mapping size mismatch");
+            throw new IllegalStateException("hash join input mapping size mismatch");
         }
-        this.keys = keys;
+        // The planner may reuse the keys once the layout compiled them, so the layout keeps what it reads of them.
+        this.isKeyStaged = !keys.isIntKeyed();
+        this.isSymbolKey = keys.isSymbolKey();
         // Symbol keys translate through the inputs' static tables.
         boolean hasStaticSymbolTables = true;
         StringSink conditionSink = Misc.getThreadLocalSink();
@@ -121,7 +124,7 @@ public final class HashJoinKeyLayout {
             // The inputs compiled after the analysis, so they carry the analysed types or nothing.
             if (probeMetadata.getColumnType(probeColumn) != keys.getProbeType(i)
                     || buildMetadata.getColumnType(buildColumn) != keys.getBuildType(i)) {
-                throw SqlException.$(0, "hash join input key type mismatch");
+                throw new IllegalStateException("hash join input key type mismatch");
             }
             if (ColumnType.isSymbol(keys.getProbeType(i)) && !probeMetadata.isSymbolTableStatic(probeColumn)) {
                 hasStaticSymbolTables = false;
@@ -145,7 +148,7 @@ public final class HashJoinKeyLayout {
         condition = conditionSink.toString();
         probeInputMetadata = probeMetadata;
         buildInputMetadata = buildMetadata;
-        if (keys.isIntKeyed()) {
+        if (!isKeyStaged) {
             // The INT layout reads its key straight off the probe record, translating it when the
             // key is a SYMBOL pair, so it stages nothing and needs no sink.
             probeKeySinkClass = null;
@@ -255,14 +258,14 @@ public final class HashJoinKeyLayout {
      * True when the key reaches its map through the two key sinks rather than the INT layout.
      */
     public boolean isKeyStaged() {
-        return !keys.isIntKeyed();
+        return isKeyStaged;
     }
 
     /**
      * The INT layout's lone SYMBOL pair, whose probe keys translate into the build's domain.
      */
     public boolean isSymbolKey() {
-        return keys.isSymbolKey();
+        return isSymbolKey;
     }
 
     /**
@@ -286,10 +289,10 @@ public final class HashJoinKeyLayout {
     /**
      * The compiled-record index whose mapping entry is {@code baseColumn}.
      */
-    static int requireColumn(IntList columns, int baseColumn) throws SqlException {
+    static int requireColumn(IntList columns, int baseColumn) {
         int index = columns.indexOf(baseColumn, 0, columns.size());
         if (index < 0) {
-            throw SqlException.$(0, "missing hash join input column: ").put(baseColumn);
+            throw new IllegalStateException("missing hash join input column");
         }
         return index;
     }

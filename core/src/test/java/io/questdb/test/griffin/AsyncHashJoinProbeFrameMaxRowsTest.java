@@ -109,7 +109,7 @@ public class AsyncHashJoinProbeFrameMaxRowsTest extends AbstractCairoTest {
     @Test
     public void testExtraNullColumnProbeRespectsFrameMaxRows() throws Exception {
         // A WINDOW JOIN with constant-false ON collapses to ExtraNullColumnCursorFactory over the
-        // master scan. Probing it in a parallel hash join must still honor setPageFrameMaxRows()
+        // master scan. Probing it in a parallel hash join must still honor capPageFrameRows()
         // for both cairo.sql.parallel.hash.join.page.frame.max.rows and fan-out caps.
         assertMemoryLeak(() -> {
             createTables();

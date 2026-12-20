@@ -46,7 +46,6 @@ import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.griffin.engine.join.FrozenHashJoinBuild;
 import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.griffin.engine.join.SymbolKeyTranslator;
-import io.questdb.jit.CompiledFilter;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.Misc;
@@ -323,8 +322,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                     configuration,
                     buildInput.getFactory(),
                     buildInput.getFilterContext(),
-                    stageSpec.getBuildOnFilter(),
-                    stageSpec.getWorkerBuildOnFilters(),
+                    stageSpec.getBuildOnFilterWithCopies(),
                     stageSpec.getBuildOnFilterColumns(),
                     stageSpec.isBuildOnFilterSized(),
                     keyLayout,
@@ -765,10 +763,12 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
      * Builds every stage and binds every slot to the builds. The cursor calls it once per execution,
      * on first demand for a row, on the thread that then dispatches the probes and before it
      * dispatches any; nothing here runs when the cursor merely opens. Returns false when the build of
-     * any INNER join has no row, so that the join returns no row and needs no probe task. Every stage
-     * builds even then, as every serial join of a stack builds its map before it reads its master, so
-     * that a build that fails fails in both plans. On failure the caller closes the cursor, whose
-     * clear() closes the builds.
+     * any INNER join has no row, so that the join returns no row and needs no probe task. A build scan
+     * that holds no row at all ends the builds before any stage builds, as the serial join over an
+     * empty slave reads no row of its master; a build whose filter keeps no row is found once every
+     * stage built, as every serial join of a stack builds its map before it reads its master, so that
+     * a build that fails fails in both plans. On failure the caller closes the cursor, whose clear()
+     * closes the builds.
      * <p>
      * Every stage first loads its build's frames, which tells a large build, one that runs in rounds
      * of its own, see {@link HashJoinBuildStage#prepareBuild()}, from a small one: a large build
@@ -802,6 +802,13 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
             assert stage.isConcurrentBuildCapable();
             if (!stage.prepareBuild()) {
                 smallCount++;
+            }
+        }
+        // An INNER join whose build scan holds no row returns none, so no stage needs to build, as the serial joins,
+        // which hash their slaves before they read their masters, read no row of the other inputs either.
+        for (int k = 0; k < stageCount; k++) {
+            if (!specs.getQuick(k).isOuter() && executionStages.getQuick(k).isBuildInputEmpty()) {
+                return false;
             }
         }
         // A round of one task would only add the dispatch's cost to a build on the owner.
@@ -1275,7 +1282,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
      * frame's continuation reads them again after the slot has moved on to other frames. The
      * compiled filter writes up to a row per frame row into the list it is given, which this list
      * holds room for, and reads raw column addresses, so column tops and Parquet type casts, which
-     * the record resolves per row, fall back to the interpreted filter.
+     * the record resolves per row, fall back to the interpreted filter; see {@link AsyncFilterContext}.
      */
     private void filterProbeFrame(
             int slotId,
@@ -1285,23 +1292,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
             DirectLongList rows,
             long rowCount
     ) {
-        rows.clear();
-        final CompiledFilter compiledFilter = probeFilterContext.getCompiledFilter();
-        if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
-            AsyncFilterUtils.applyFilter(probeFilterContext.getFilter(slotId), rows, probeRecord, rowCount);
-        } else {
-            AsyncFilterUtils.applyCompiledFilter(
-                    compiledFilter,
-                    probeFilterContext.getBindVarMemory(),
-                    probeFilterContext.getBindVarFunctions(),
-                    frameMemory,
-                    task.getFrameSequence().getPageFrameAddressCache(),
-                    probeFilterContext.getDataAddresses(slotId),
-                    probeFilterContext.getAuxAddresses(slotId),
-                    rows,
-                    rowCount
-            );
-        }
+        probeFilterContext.filterFrame(slotId, frameMemory, probeRecord, task.getFrameSequence().getPageFrameAddressCache(), rows, rowCount);
     }
 
     /**

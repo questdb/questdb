@@ -914,12 +914,11 @@ public class LiveViewCheckpointRepairPlanTest {
     }
 
     @Test
-    public void testDependencyFloorOfAZonedAnchorIsNotMonotoneAcrossATransition() {
-        // ANCHOR DAILY '02:30' Europe/Berlin around the 2025 transitions. The half hour the
-        // fall-back repeats, 02:30 CEST on 10-26, carries an anchor value no instant below it
-        // carries, and the half hour after it floors back to 10-25's: its segment has no start of
-        // its own, so the floor drops to the view's start between two finite starts. So does the
-        // spring-forward day, whose run starts half an hour below its own anchor value.
+    public void testDependencyFloorOfAZonedAnchorFollowsTheDaysOfATransition() {
+        // ANCHOR DAILY '02:30' Europe/Berlin around the 2025 transitions. The zone floor never
+        // decreases, so every segment has a start of its own: the hour the fall-back repeats from
+        // 01:00Z on 10-26 stays in the day that opened at the first 02:30, 00:30Z, and the
+        // spring-forward day, whose 02:30 never happens, starts at the transition, 01:00Z.
         final LiveViewCheckpointAnchorPlan berlin = LiveViewCheckpointAnchorPlan.ofTimeZone(
                 'd',
                 1,
@@ -929,27 +928,26 @@ public class LiveViewCheckpointRepairPlanTest {
         );
         Assert.assertNotNull(berlin);
         final long previousDayStart = MicrosTimestampDriver.floor("2025-10-25T00:30:00.000000Z");
+        final long fallBackDayStart = MicrosTimestampDriver.floor("2025-10-26T00:30:00.000000Z");
         Assert.assertEquals(previousDayStart, dependencyFloorOf(berlin, "2025-10-26T00:25:00.000000Z", BEGINNING));
-        Assert.assertEquals(BEGINNING, dependencyFloorOf(berlin, "2025-10-26T00:30:00.000000Z", BEGINNING));
-        Assert.assertEquals(BEGINNING, dependencyFloorOf(berlin, "2025-10-26T00:45:00.000000Z", BEGINNING));
-        Assert.assertEquals(previousDayStart, dependencyFloorOf(berlin, "2025-10-26T01:10:00.000000Z", BEGINNING));
-        Assert.assertEquals(
-                MicrosTimestampDriver.floor("2025-10-26T01:30:00.000000Z"),
-                dependencyFloorOf(berlin, "2025-10-26T02:00:00.000000Z", BEGINNING)
-        );
-        Assert.assertEquals(BEGINNING, dependencyFloorOf(berlin, "2025-03-30T12:00:00.000000Z", BEGINNING));
+        Assert.assertEquals(fallBackDayStart, dependencyFloorOf(berlin, "2025-10-26T00:30:00.000000Z", BEGINNING));
+        Assert.assertEquals(fallBackDayStart, dependencyFloorOf(berlin, "2025-10-26T00:45:00.000000Z", BEGINNING));
+        Assert.assertEquals(fallBackDayStart, dependencyFloorOf(berlin, "2025-10-26T01:10:00.000000Z", BEGINNING));
+        Assert.assertEquals(fallBackDayStart, dependencyFloorOf(berlin, "2025-10-26T02:00:00.000000Z", BEGINNING));
+        final long springForwardDayStart = MicrosTimestampDriver.floor("2025-03-30T01:00:00.000000Z");
+        Assert.assertEquals(springForwardDayStart, dependencyFloorOf(berlin, "2025-03-30T01:00:00.000000Z", BEGINNING));
+        Assert.assertEquals(springForwardDayStart, dependencyFloorOf(berlin, "2025-03-30T12:00:00.000000Z", BEGINNING));
         Assert.assertEquals(
                 MicrosTimestampDriver.floor("2025-03-29T01:30:00.000000Z"),
                 dependencyFloorOf(berlin, "2025-03-30T00:50:00.000000Z", BEGINNING)
         );
-        // A finite view start clamps the open-below floor, below and above the previous day's
-        // start alike.
+        // A finite view start clamps the floor from below.
         final long startBelow = MicrosTimestampDriver.floor("2025-10-24T00:00:00.000000Z");
         final long startAbove = MicrosTimestampDriver.floor("2025-10-26T00:21:00.000000Z");
         Assert.assertEquals(previousDayStart, dependencyFloorOf(berlin, "2025-10-26T00:25:00.000000Z", startBelow));
-        Assert.assertEquals(startBelow, dependencyFloorOf(berlin, "2025-10-26T00:45:00.000000Z", startBelow));
+        Assert.assertEquals(fallBackDayStart, dependencyFloorOf(berlin, "2025-10-26T00:45:00.000000Z", startBelow));
         Assert.assertEquals(startAbove, dependencyFloorOf(berlin, "2025-10-26T00:25:00.000000Z", startAbove));
-        Assert.assertEquals(startAbove, dependencyFloorOf(berlin, "2025-10-26T00:45:00.000000Z", startAbove));
+        Assert.assertEquals(fallBackDayStart, dependencyFloorOf(berlin, "2025-10-26T00:45:00.000000Z", startAbove));
     }
 
     @Test

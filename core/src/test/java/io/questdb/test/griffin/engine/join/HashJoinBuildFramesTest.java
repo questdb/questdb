@@ -59,6 +59,7 @@ import io.questdb.griffin.engine.join.IntHashJoinBuild;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.join.MapHashJoinBuild;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinSpec;
 import io.questdb.griffin.engine.table.HashJoinBuildFrames;
@@ -1723,7 +1724,7 @@ public class HashJoinBuildFramesTest extends AbstractCairoTest {
             joinMeta.copyColumnMetadataFrom("t_left", leftMeta);
             joinMeta.copyColumnMetadataFrom("t_right", rightMeta);
             final HashJoinStageSpec stage = new HashJoinStageSpec(
-                    new HashJoinInput(right, rightCols, new AsyncFilterContext(configuration, null, null, null, null, null, null, 1, 0, 0, 0)),
+                    new HashJoinInput(right, rightCols, new AsyncFilterContext(configuration, new AsyncFilterResources(null, null, null, null, null, null, null), 1, 0, 0, 0)),
                     keyLayout,
                     true,
                     "t_left.k=t_right.k",
@@ -1733,7 +1734,7 @@ public class HashJoinBuildFramesTest extends AbstractCairoTest {
             );
             // Unrecorded ON residual columns -> newStageProbeColumns returns null.
             final AsyncHashJoinSpec spec = new AsyncHashJoinSpec(
-                    new HashJoinInput(left, leftCols, new AsyncFilterContext(configuration, null, null, null, null, null, null, 1, 0, 0, 0)),
+                    new HashJoinInput(left, leftCols, new AsyncFilterContext(configuration, new AsyncFilterResources(null, null, null, null, null, null, null), 1, 0, 0, 0)),
                     stage,
                     joinMeta,
                     left.followedOrderByAdvice(),
@@ -2753,8 +2754,8 @@ public class HashJoinBuildFramesTest extends AbstractCairoTest {
         }
 
         @Override
-        public void setPageFrameMaxRows(long maxRows) {
-            delegate.setPageFrameMaxRows(maxRows);
+        public void capPageFrameRows(long maxRows) {
+            delegate.capPageFrameRows(maxRows);
         }
 
         @Override

@@ -54,6 +54,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.lv.LiveViewPageFrameCursor;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.std.Chars;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -603,13 +604,13 @@ public class LiveViewPageFrameCursorTest extends AbstractCairoTest {
                 try (LiveViewPageFrameCursor cursor = new LiveViewPageFrameCursor()) {
                     cursor.of(context, ascBase, false, tier, slotIdx, tier.getSlot(slotIdx), tier.getSymbolCache(), identityTierColumns());
                     // Cap above pageFrameMaxRows leaves original 12-row slot and 8-row lead intact.
-                    cursor.setPageFrameMaxRows(32);
+                    cursor.capPageFrameRows(32);
                     Assert.assertEquals(32, ascBase.lastPageFrameMaxRows);
                     Assert.assertEquals("[4,12]", leadFrameRanges(cursor));
                     cursor.toTop();
 
                     // Cap of 3 delegates to base and splits both slot and lead frames to at most 3 rows.
-                    cursor.setPageFrameMaxRows(3);
+                    cursor.capPageFrameRows(3);
                     Assert.assertEquals(3, ascBase.lastPageFrameMaxRows);
                     Assert.assertEquals("[4,7,7,10,10,12]", leadFrameRanges(cursor));
                     cursor.toTop();
@@ -634,7 +635,7 @@ public class LiveViewPageFrameCursorTest extends AbstractCairoTest {
                 final TestDiskPageFrameCursor descBase = bwdDiskCursor(disk, identityTierColumns(), 8, 12);
                 try (LiveViewPageFrameCursor cursor = new LiveViewPageFrameCursor()) {
                     cursor.of(context, descBase, true, tier, descSlotIdx, tier.getSlot(descSlotIdx), tier.getSymbolCache(), identityTierColumns());
-                    cursor.setPageFrameMaxRows(3);
+                    cursor.capPageFrameRows(3);
                     Assert.assertEquals(3, descBase.lastPageFrameMaxRows);
                     final StringBuilder leadDescRanges = new StringBuilder();
                     for (int i = 0; i < 3; i++) {
@@ -1261,6 +1262,16 @@ public class LiveViewPageFrameCursorTest extends AbstractCairoTest {
         }
 
         @Override
+        public void copySortedKeysTo(DirectIntList keys) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void copySortedKeysTo(IntList keys) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
         public int getSymbolCapacity() {
             throw new UnsupportedOperationException();
         }
@@ -1467,7 +1478,7 @@ public class LiveViewPageFrameCursorTest extends AbstractCairoTest {
         }
 
         @Override
-        public void setPageFrameMaxRows(long maxRows) {
+        public void capPageFrameRows(long maxRows) {
             lastPageFrameMaxRows = maxRows;
         }
 

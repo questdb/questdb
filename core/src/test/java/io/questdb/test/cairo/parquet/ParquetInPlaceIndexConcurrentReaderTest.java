@@ -415,7 +415,16 @@ public class ParquetInPlaceIndexConcurrentReaderTest extends AbstractCairoTest {
                 started.await();
                 long nextV = 10_000;
                 final int rounds = 100 + rnd.nextInt(50);
-                for (int round = 0; round < rounds && error.get() == null; round++) {
+                // A scan counts as paused across an in-place commit only if it opened between two pq commits, read a
+                // row and drew a pause: about one in four of the scans that open there. The pq commits take most of
+                // the loop, so a slow parquet decoder, such as the Rust library a coverage run instruments, leaves the
+                // readers few such scans. Past its rounds, the loop commits until one has paused, so that a run fails
+                // only when no scan pauses across an in-place commit for the whole timeout.
+                final long pausedScanDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                for (int round = 0; error.get() == null; round++) {
+                    if (round >= rounds && (midScanAcrossInPlaceCommit.get() > 0 || System.nanoTime() >= pausedScanDeadline)) {
+                        break;
+                    }
                     // the first commit after an attached start goes into the attached partition
                     final boolean isAttachedFirstCommit = round == 0 && attachedStart != AttachedStart.NONE;
                     // 0: O3 insert into a parquet day, 1: replace within a parquet day,

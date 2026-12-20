@@ -31,7 +31,6 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemory;
-import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
@@ -41,84 +40,76 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.cairo.sql.TailWindowCursor;
-import io.questdb.cairo.sql.TailWindowSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.AbstractPageFrameRecordCursor;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
+import io.questdb.griffin.engine.table.MasterSuffixRows;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
     private final RecordCursorFactory base;
+    private final LimitBounds bounds;
     private final LimitRecordCursor cursor;
     private final @Nullable ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins;
-    private final @Nullable TailWindowDriver tailWindowDriver;
     private ReverseLimitPageFrameRecordCursor reverseCursor;
 
+    /**
+     * {@code masterSuffixRows}: the last master rows of the join the base runs, which the base factory owns. When the
+     * join emits fewer rows than a negative LIMIT selects over the last master rows, the cursor rewinds
+     * the join, which keeps its slave side, over older master rows only, until the join emits as many rows as the
+     * LIMIT selects or reads all master rows. The rows of each master row come out together and in master order, so
+     * the last rows of the join are those of the master rows it emitted them for, and the cursor rewinds the join over
+     * just those master rows to return them.
+     */
     public LimitRecordCursorFactory(
             RecordCursorFactory base,
-            Function loFunction,
-            @Nullable Function hiFunction,
-            int argPos
+            LimitBounds bounds,
+            @Nullable MasterSuffixRows masterSuffixRows
     ) {
-        this(base, loFunction, hiFunction, argPos, null, null, 0);
-    }
-
-    public LimitRecordCursorFactory(
-            RecordCursorFactory base,
-            Function loFunction,
-            @Nullable Function hiFunction,
-            int argPos,
-            @Nullable ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins,
-            @Nullable TailWindowSource tailWindowSource,
-            int maxNegativeLimit
-    ) {
-        super(base.getMetadata());
-        // SqlCodeGenerator.generateLimit() looks for both in the base. collectRowBoundedJoins() reaches a
-        // parallel hash join through projections, runtime-constant filters, ASOF and LT masters and UNION ALL
-        // branches, and findTailWindowSource() follows such a path no further than its first UNION ALL or
-        // parallel hash join. So getCursor() hands the LIMIT to the joins only on its branch that reads no tail.
-        assert tailWindowSource == null || limitBoundJoins == null;
-        this.base = base;
-        this.cursor = new LimitRecordCursor(loFunction, hiFunction, argPos);
-        this.limitBoundJoins = limitBoundJoins;
-        this.tailWindowDriver = tailWindowSource != null && maxNegativeLimit > 0
-                ? new TailWindowDriver(tailWindowSource, maxNegativeLimit)
-                : null;
+        this(base, bounds, masterSuffixRows, null);
     }
 
     /**
-     * True for a LIMIT whose rows {@link TailWindowDriver} finds by reading the tail of the base alone.
-     *
-     * @param hi               the upper bound, 0 for a LIMIT without one
-     * @param maxNegativeLimit the most rows that the driver collects
+     * {@code limitBoundJoins}: the parallel hash joins whose rows bound the rows of the base, one for one, which
+     * {@link #getCursor} hands the rows the LIMIT reads before it opens the base, so that each join dispatches no
+     * more page frames than they need; see {@link AsyncHashJoinRecordCursorFactory#setLimitRows(long)}. The base
+     * factory owns them.
      */
-    public static boolean isTailWindowLimit(long lo, long hi, long maxNegativeLimit) {
-        return lo < 0
-                && lo != Numbers.LONG_NULL
-                && hi <= 0
-                && lo < hi
-                && -lo <= maxNegativeLimit;
+    public LimitRecordCursorFactory(
+            RecordCursorFactory base,
+            LimitBounds bounds,
+            @Nullable MasterSuffixRows masterSuffixRows,
+            @Nullable ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins
+    ) {
+        super(base.getMetadata());
+        // A LIMIT that reads the last master rows of a join reads them from a serial join, see MasterSuffixRows.
+        assert masterSuffixRows == null || limitBoundJoins == null;
+        this.base = base;
+        this.bounds = bounds;
+        this.cursor = new LimitRecordCursor(bounds, masterSuffixRows);
+        this.limitBoundJoins = limitBoundJoins;
     }
 
-    public static long resolveLo(long lo, long hi, int position) throws SqlException {
-        if (lo == Numbers.LONG_NULL && hi != Numbers.LONG_NULL) {
-            return 0;
-        }
-        if (lo < 0 && hi > 0) {
-            throw SqlException.$(position, "LIMIT <negative>, <positive> is not allowed");
-        }
-        return lo;
+    /**
+     * The rows of its base that a LIMIT with the given bounds reads first, as a parallel hash join under it counts
+     * them: the larger bound where both are non-negative and one is positive, else {@link Long#MAX_VALUE}, as for a
+     * negative or a NULL bound, which reads every row.
+     */
+    public static long boundRows(LimitBounds.Values values) {
+        final long limitRows = values.isFirstN() ? Math.max(values.getLo(), values.getHi()) : -1;
+        return limitRows > 0 ? limitRows : Long.MAX_VALUE;
     }
 
     @Override
@@ -126,70 +117,65 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         return base;
     }
 
+    @TestOnly
+    public long getWalkedRowCount() {
+        return cursor.walkedRowCount;
+    }
+
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        final boolean supportsReverseScan = base.supportsReversePageFrameScan() && executionContext.getCairoEngine() != null;
-        final boolean hasLimitBoundJoins = limitBoundJoins != null;
-        if (tailWindowDriver == null) {
-            if (hasLimitBoundJoins) {
-                // Evaluate the LIMIT expressions once before opening base so every reachable
-                // parallel hash join receives the bound without re-parsing or re-evaluating the AST.
-                cursor.initLimitFunctions(null, executionContext);
-                final long boundRows = cursor.getBoundRows();
-                for (int i = 0, n = limitBoundJoins.size(); i < n; i++) {
-                    limitBoundJoins.getQuick(i).setLimitRows(boundRows);
-                }
-            }
-            final RecordCursor baseCursor = base.getCursor(executionContext);
-            try {
-                if (hasLimitBoundJoins) {
-                    cursor.ofResolved(baseCursor, executionContext, null, supportsReverseScan);
-                } else {
-                    cursor.of(baseCursor, executionContext, supportsReverseScan);
-                }
-                return maybeUseReverseScan(executionContext, supportsReverseScan);
-            } catch (Throwable th) {
-                cursor.close();
-                throw th;
+        if (limitBoundJoins != null) {
+            // Evaluate the LIMIT once, before the base opens, so that every parallel hash join it reaches takes the
+            // rows it reads without evaluating the LIMIT again.
+            bounds.init(null, executionContext);
+            final long boundRows = boundRows(bounds.getValues());
+            for (int i = 0, n = limitBoundJoins.size(); i < n; i++) {
+                limitBoundJoins.getQuick(i).setLimitRows(boundRows);
             }
         }
-
-        // LIMIT expressions are parsed against EmptyRecordMetadata, so evaluate them before
-        // opening base to decide whether to arm the underlying TailWindowSource.
-        cursor.initLimitFunctions(null, executionContext);
-        final boolean useTailWindow = tailWindowDriver.shouldUseTailWindow(cursor.lo, cursor.hi);
-        final long need = useTailWindow ? -cursor.lo : 0;
-
-        RecordCursor baseCursor = null;
-        boolean adopted = false;
+        final RecordCursor baseCursor = base.getCursor(executionContext);
         try {
-            TailWindowCursor anchorCursor = null;
-            if (useTailWindow) {
-                tailWindowDriver.armSource(need);
-                try {
-                    baseCursor = base.getCursor(executionContext);
-                } finally {
-                    tailWindowDriver.disarmSource();
-                }
-                anchorCursor = tailWindowDriver.consumeOpenedAnchor();
-                if (anchorCursor == null) {
-                    // A false gate above the anchor returned an empty cursor without opening it,
-                    // or HashJoinLight swapped sides and cancelled tail-windowing.
-                    tailWindowDriver.reset();
-                }
+            final boolean supportsReverseScan = base.supportsReversePageFrameScan() && executionContext.getCairoEngine() != null;
+            if (limitBoundJoins != null) {
+                cursor.ofResolvedBounds(baseCursor, executionContext, supportsReverseScan);
             } else {
-                baseCursor = base.getCursor(executionContext);
+                cursor.of(baseCursor, executionContext, supportsReverseScan);
             }
-            adopted = true;
-            cursor.ofResolved(baseCursor, executionContext, anchorCursor != null ? tailWindowDriver : null, supportsReverseScan);
-            return maybeUseReverseScan(executionContext, supportsReverseScan);
+            if (cursor.canUseReversePageFrameScan(supportsReverseScan)) {
+                final LimitBounds.Values values = bounds.getValues();
+                final long tailSkip = -values.getHi();
+                final long take = values.getHi() - values.getLo();
+                final boolean baseDescending = base.getScanDirection() == SCAN_DIRECTION_BACKWARD;
+                final int reverseOrder = baseDescending
+                        ? PartitionFrameCursorFactory.ORDER_ASC
+                        : PartitionFrameCursorFactory.ORDER_DESC;
+                cursor.close();
+                final PageFrameCursor reverseFrameCursor = base.getPageFrameCursor(executionContext, reverseOrder);
+                if (reverseFrameCursor != null) {
+                    try {
+                        if (reverseCursor == null) {
+                            reverseCursor = new ReverseLimitPageFrameRecordCursor(
+                                    executionContext.getCairoEngine().getConfiguration(),
+                                    getMetadata()
+                            );
+                        }
+                        reverseCursor.of(reverseFrameCursor, executionContext, tailSkip, take, baseDescending);
+                        return reverseCursor;
+                    } catch (Throwable th) {
+                        if (reverseCursor != null && reverseCursor.getPageFrameCursor() == reverseFrameCursor) {
+                            reverseCursor.close();
+                        } else {
+                            Misc.free(reverseFrameCursor);
+                        }
+                        throw th;
+                    }
+                }
+                final RecordCursor reopenedBase = base.getCursor(executionContext);
+                cursor.ofResolvedBounds(reopenedBase, executionContext, false);
+            }
+            return cursor;
         } catch (Throwable th) {
-            if (adopted) {
-                Misc.free(cursor, th);
-            } else {
-                Misc.free(baseCursor, th);
-                tailWindowDriver.reset();
-            }
+            cursor.close();
             throw th;
         }
     }
@@ -212,35 +198,20 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
     // Stable iff the limit expressions (which may be arbitrary functions) and the base are stable.
     @Override
     public boolean isNonDeterministic() {
-        final Function leftFunc = cursor.leftFunction;
-        if (leftFunc != null && leftFunc.isNonDeterministic()) {
-            return true;
-        }
-        final Function rightFunc = cursor.rightFunction;
-        if (rightFunc != null && rightFunc.isNonDeterministic()) {
-            return true;
-        }
-        return base.isNonDeterministic();
+        return bounds.isNonDeterministic() || base.isNonDeterministic();
     }
 
     @Override
-    public boolean isStableAcrossRewinds() {
-        return RecordCursorFactory.isFunctionStableWithinExecution(cursor.leftFunction)
-                && RecordCursorFactory.isFunctionStableWithinExecution(cursor.rightFunction)
-                && base.isStableAcrossRewinds();
-    }
-
-    @Override
-    public boolean isStableWithinExecution() {
-        final Function leftFunc = cursor.leftFunction;
+    public boolean isLegacyStableWithinExecution() {
+        final Function leftFunc = bounds.getLoFunction();
         if (leftFunc != null && !leftFunc.isStableWithinExecution()) {
             return false;
         }
-        final Function rightFunc = cursor.rightFunction;
+        final Function rightFunc = bounds.getHiFunction();
         if (rightFunc != null && !rightFunc.isStableWithinExecution()) {
             return false;
         }
-        return base.isStableWithinExecution();
+        return base.isLegacyStableWithinExecution();
     }
 
     @Override
@@ -251,24 +222,24 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
     @Override
     public void toPlan(PlanSink sink) {
         sink.type("Limit");
-        Function leftFunc = cursor.leftFunction;
-        Function rightFunc = cursor.rightFunction;
-        boolean isCursorOpen = cursor.base != null || (reverseCursor != null && reverseCursor.isOpen());
+        final Function leftFunc = bounds.getLoFunction();
+        final Function rightFunc = bounds.getHiFunction();
+        final boolean isCursorOpen = cursor.base != null || (reverseCursor != null && reverseCursor.isOpen());
         if (leftFunc != null) {
             sink.meta(rightFunc != null ? "left" : "value");
             sink.val(leftFunc);
             if (leftFunc.isRuntimeConstant() && isCursorOpen) {
-                sink.val('[').val(cursor.leftArg).val(']');
+                sink.val('[').val(bounds.getLoArg()).val(']');
             }
         }
         if (rightFunc != null) {
             sink.meta("right").val(rightFunc);
             if (rightFunc.isRuntimeConstant() && isCursorOpen) {
-                sink.val('[').val(cursor.rightArg).val(']');
+                sink.val('[').val(bounds.getHiArg()).val(']');
             }
         }
 
-        if (isCursorOpen && leftFunc != null && cursor.leftArg != Numbers.LONG_NULL) {
+        if (isCursorOpen && leftFunc != null && bounds.getLoArg() != Numbers.LONG_NULL) {
             if (cursor.isBaseSizeKnown()) {
                 sink.meta("skip-rows").val(cursor.baseRowsToSkip);
                 sink.meta("take-rows").val(cursor.baseRowsToTake);
@@ -276,15 +247,11 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 sink.meta("skip-rows-max").val(cursor.baseRowsToSkip);
                 sink.meta("take-rows-max").val(cursor.baseRowsToTake);
             } else {
-                long lo = cursor.lo;
-                long hi = cursor.hi;
+                final long lo = bounds.getValues().getLo();
+                final long hi = bounds.getValues().getHi();
                 if (lo < 0) {
                     sink.meta("skip-rows").val("baseRows").val(lo);
-                    // if lo < 0, hi should always be <= 0, but guard it just in case.
-                    // We don't want any exceptions in toPlan(), so just silently skip unexpected value.
-                    if (hi <= 0) {
-                        sink.meta("take-rows-max").val(hi - lo);
-                    }
+                    sink.meta("take-rows-max").val(hi - lo);
                 } else {
                     // lo >= 0
                     // If both lo and hi were >= 0, bounds would already have been resolved in cursor.of().
@@ -293,9 +260,6 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                     sink.meta("take-rows").val("baseRows").val(hi - lo);
                 }
             }
-        }
-        if (isCursorOpen && cursor.isTailWindowActive()) {
-            sink.attr("tail-window").val(true);
         }
         sink.child(base);
     }
@@ -310,78 +274,50 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         return base.usesIndex();
     }
 
-    private RecordCursor maybeUseReverseScan(SqlExecutionContext executionContext, boolean supportsReverseScan) throws SqlException {
-        if (cursor.canUseReversePageFrameScan(supportsReverseScan)) {
-            final long tailSkip = -cursor.hi;
-            final long take = cursor.hi - cursor.lo;
-            final boolean baseDescending = base.getScanDirection() == SCAN_DIRECTION_BACKWARD;
-            final int reverseOrder = baseDescending
-                    ? PartitionFrameCursorFactory.ORDER_ASC
-                    : PartitionFrameCursorFactory.ORDER_DESC;
-            cursor.close();
-            final PageFrameCursor reverseFrameCursor = base.getPageFrameCursor(executionContext, reverseOrder);
-            if (reverseFrameCursor != null) {
-                try {
-                    if (reverseCursor == null) {
-                        reverseCursor = new ReverseLimitPageFrameRecordCursor(
-                                executionContext.getCairoEngine().getConfiguration(),
-                                getMetadata()
-                        );
-                    }
-                    reverseCursor.of(reverseFrameCursor, executionContext, tailSkip, take, baseDescending);
-                    return reverseCursor;
-                } catch (Throwable th) {
-                    if (reverseCursor != null && reverseCursor.getPageFrameCursor() == reverseFrameCursor) {
-                        reverseCursor.close();
-                    } else {
-                        Misc.free(reverseFrameCursor);
-                    }
-                    throw th;
-                }
-            }
-            final RecordCursor reopenedBase = base.getCursor(executionContext);
-            cursor.ofResolved(reopenedBase, executionContext, null, false);
-        }
-        return cursor;
-    }
-
     @Override
     protected void _close() {
-        // The factory adopts the LIMIT functions, see SqlCodeGenerator.generateLimit(), and a LIMIT
-        // expression can own native memory, as an ARRAY constant does.
         final ReverseLimitPageFrameRecordCursor reverse = this.reverseCursor;
         this.reverseCursor = null;
         Throwable failure = Misc.freeBestEffort(null, reverse);
         failure = Misc.freeBestEffort(failure, base);
-        failure = Misc.freeBestEffort(failure, tailWindowDriver);
-        failure = Misc.freeBestEffort(failure, cursor.leftFunction);
-        failure = Misc.freeBestEffort(failure, cursor.rightFunction);
+        failure = bounds.close(failure);
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    private static class LimitRecordCursor implements RecordCursor {
-        private final int argPos;
+    /**
+     * Applies a LIMIT over a base cursor; a negative LIMIT counts the base rows first, then skips to the last ones.
+     */
+    public static class LimitRecordCursor implements RecordCursor {
+        private final LimitBounds bounds;
         private final RecordCursor.Counter counter = new Counter();
-        private final Function leftFunction;
-        private final Function rightFunction;
-        private @Nullable TailWindowDriver activeTailWindowDriver;
+        // The trailing master rows of one read of the master scan whose joined rows cover the rows the LIMIT still
+        // misses, as a ring of (row id, joined row count) pairs; null, as masterRows, without masterSuffixRows.
+        private final DirectLongList masterRowRing;
+        // The master rows whose joined rows the LIMIT returns, newest first.
+        private final DirectLongList masterRows;
+        private final MasterSuffixRows masterSuffixRows;
         private RecordCursor base;
         private long baseRowsToSkip;
         private long baseRowsToTake;
         private long baseSize;
         private SqlExecutionCircuitBreaker circuitBreaker;
-        private long hi;
-        // leftArg and rightArg hold the values of the limit functions in the current execution
-        private long leftArg;
-        private long lo;
+        // The base sits at the first row the LIMIT returns, where toTop() left it.
+        private boolean isBaseAtFirstRow;
         private long remaining;
-        private long rightArg;
+        private long ringCapacity;
+        private long ringHead;
+        private long ringRowCount;
+        private long ringSize;
+        private long ringTail;
         private long size;
+        // The joined rows the last read of older master rows walked one by one, see remainingMasterRowCount().
+        private long walkedRowCount;
 
-        public LimitRecordCursor(Function leftFunction, Function rightFunction, int argPos) {
-            this.leftFunction = leftFunction;
-            this.rightFunction = rightFunction;
-            this.argPos = argPos;
+        public LimitRecordCursor(LimitBounds bounds, @Nullable MasterSuffixRows masterSuffixRows) {
+            this.bounds = bounds;
+            this.masterSuffixRows = masterSuffixRows;
+            this.masterRowRing = masterSuffixRows == null ? null : new DirectLongList(16, MemoryTag.NATIVE_DEFAULT, true);
+            this.masterRows = masterSuffixRows == null ? null : new DirectLongList(16, MemoryTag.NATIVE_DEFAULT, true);
         }
 
         @Override
@@ -393,6 +329,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 counter.set(remaining);
                 // No further reads after the skip -- max=0 lets the base
                 // skip the landing-frame decode altogether.
+                isBaseAtFirstRow = false;
                 base.skipRows(counter, 0);
                 sizeCounter.add(remaining - counter.get());
                 counter.clear();
@@ -402,24 +339,9 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
-            final RecordCursor baseToClose = this.base;
-            this.base = null;
-            final TailWindowDriver driver = this.activeTailWindowDriver;
-            this.activeTailWindowDriver = null;
-            try {
-                Misc.free(baseToClose);
-            } finally {
-                if (driver != null) {
-                    driver.reset();
-                }
-            }
-        }
-
-        @Override
-        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
-            if (base != null) {
-                base.collectFrameMemoryPools(out);
-            }
+            Misc.free(masterRowRing);
+            Misc.free(masterRows);
+            base = Misc.free(base);
         }
 
         @Override
@@ -444,6 +366,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             if (remaining <= 0) {
                 return false;
             }
+            isBaseAtFirstRow = false;
             if (base.hasNext()) {
                 remaining--;
                 return true;
@@ -464,11 +387,6 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public void recordAt(Record record, long atRowId) {
             base.recordAt(record, atRowId);
-        }
-
-        @Override
-        public long resolveBaseRowId(long rowId) {
-            return base != null ? base.resolveBaseRowId(rowId) : rowId;
         }
 
         @Override
@@ -494,11 +412,15 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public void skipRows(Counter skipCounter, long maxRowsAfterSkip) {
             ensureReadyToConsume();
+            if (baseSize == 0) {
+                return;
+            }
             long rowsToSkip = skipCounter.get();
             long excessCount = Math.max(0, rowsToSkip - remaining);
             rowsToSkip -= excessCount;
             skipCounter.dec(excessCount);
             final long baseMax = Math.min(maxRowsAfterSkip, remaining - rowsToSkip);
+            isBaseAtFirstRow = false;
             base.skipRows(skipCounter, baseMax);
             long counterAfterSkip = skipCounter.get();
             if (counterAfterSkip > 0) {
@@ -518,29 +440,43 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public void toTop() {
             ensureBoundsResolved();
-            base.toTop();
-            counter.set(baseRowsToSkip);
-            // Unconditional call: even with baseRowsToSkip == 0, this pushes
-            // baseRowsToTake as the post-skip cap so the base can clamp
-            // decoding of the first frames.
-            base.skipRows(counter, baseRowsToTake);
+            // An empty base has no row to rewind to, and stays unread when the LIMIT did not need to read it.
+            if (!isBaseAtFirstRow && baseSize != 0) {
+                base.toTop();
+                counter.set(baseRowsToSkip);
+                // Unconditional call: even with baseRowsToSkip == 0, this pushes
+                // baseRowsToTake as the post-skip cap so the base can clamp
+                // decoding of the first frames.
+                base.skipRows(counter, baseRowsToTake);
+                counter.clear();
+                isBaseAtFirstRow = true;
+            }
             remaining = baseRowsToTake;
-            counter.clear();
         }
 
         private boolean areBoundsResolved() {
             return baseRowsToTake != -1;
         }
 
+        private void calculateBaseSize() {
+            isBaseAtFirstRow = false;
+            base.toTop();
+            base.calculateSize(circuitBreaker, counter);
+            baseSize = counter.get();
+            counter.clear();
+        }
+
         private boolean canUseReversePageFrameScan(boolean supportsReverseScan) {
             return supportsReverseScan
-                    && activeTailWindowDriver == null
+                    && masterSuffixRows == null
                     && !isBaseSizeKnown()
                     && !areBoundsResolved()
                     && hasReverseScanBounds();
         }
 
         private boolean hasReverseScanBounds() {
+            final long lo = bounds.getValues().getLo();
+            final long hi = bounds.getValues().getHi();
             if (lo >= 0 || hi > 0 || lo >= hi || lo == Numbers.LONG_NULL || hi == Numbers.LONG_NULL) {
                 return false;
             }
@@ -549,15 +485,23 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
         private void ensureBoundsResolved() {
             if (!areBoundsResolved()) {
-                if (activeTailWindowDriver != null) {
-                    baseSize = activeTailWindowDriver.discoverTail(base, circuitBreaker);
+                final long lastRowCount = bounds.getValues().getLastRowCount();
+                if (masterSuffixRows == null && lastRowCount > -1) {
+                    base.expectLastRows(lastRowCount);
+                }
+                if (masterSuffixRows != null && (base.isKnownEmpty() || !masterSuffixRows.hasRows())) {
+                    // Each row of the join belongs to a master row, so the join is left unread, its slave included,
+                    // when its master holds no row.
+                    baseSize = 0;
                 } else {
                     // If baseSize was cheap to get, bounds would already have been sorted out in of().
                     // Now it's time to use the heavy-handed approach to getting baseSize.
-                    base.toTop();
-                    base.calculateSize(circuitBreaker, counter);
-                    baseSize = counter.get();
-                    counter.clear();
+                    calculateBaseSize();
+                    assert masterSuffixRows == null || baseSize == 0 || baseSize >= lastRowCount || !masterSuffixRows.isFanOutCountReached()
+                            : "the join returned fewer rows than the fan-out count of its last master rows";
+                    if (masterSuffixRows != null && baseSize < lastRowCount && masterSuffixRows.hasOlderRows(lastRowCount)) {
+                        readOlderMasterRows();
+                    }
                 }
                 // If both LIMIT args were non-negative, we would have resolved the bounds without
                 // needing to know baseSize. Since we're here, one of the args must be negative.
@@ -577,7 +521,94 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             return baseSize >= 0;
         }
 
+        /**
+         * The join emitted fewer rows than the LIMIT selects over the last master rows the scan returns, so it goes
+         * on over older master rows until it emits the {@code -lo} rows the LIMIT selects or runs out of master rows.
+         * Each read of the scan returns master rows the join has not read. The join emits the rows of a master row
+         * while its master cursor stands on that row, so the scan's cursor names the master row of each joined row,
+         * and the cursor keeps the master rows whose joined rows are among the last {@code -lo}, starting with those
+         * of the last master rows. The scan then returns just those master rows, and the join emits their rows,
+         * which the bounds trim to the last {@code -lo}.
+         */
+        private void readOlderMasterRows() {
+            final long rowCount = -bounds.getValues().getLo();
+            final long ringCapacity = rowCount + 1;
+            masterRows.setCapacity(rowCount);
+            masterRowRing.setCapacity(2 * ringCapacity);
+            this.ringCapacity = ringCapacity;
+            walkedRowCount = 0;
+            long keptRowCount = 0;
+            long missingRowCount = rowCount;
+            boolean hasRows = baseSize > 0 || masterSuffixRows.readOlderRows();
+            while (hasRows) {
+                isBaseAtFirstRow = false;
+                base.toTop();
+                ringHead = 0;
+                ringTail = ringCapacity - 1;
+                ringSize = 0;
+                ringRowCount = 0;
+                long rowId = -1;
+                long rowIdCount = 0;
+                boolean hasNext;
+                do {
+                    hasNext = base.hasNext();
+                    final long nextRowId = hasNext ? masterSuffixRows.getRowId() : -1;
+                    if (nextRowId != rowId) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                        keepMasterRow(rowId, rowIdCount, missingRowCount);
+                        rowId = nextRowId;
+                        rowIdCount = 0;
+                    }
+                    if (hasNext) {
+                        walkedRowCount++;
+                        rowIdCount++;
+                        final long rowsLeft = base.remainingMasterRowCount();
+                        if (rowsLeft > 0) {
+                            counter.set(rowsLeft);
+                            base.skipRows(counter, UNBOUNDED_ROW_COUNT);
+                            rowIdCount += rowsLeft - counter.get();
+                            counter.clear();
+                        }
+                    }
+                } while (hasNext);
+                for (long i = ringSize - 1; i > -1; i--) {
+                    masterRows.add(masterRowRing.get(2 * ((ringHead + i) % ringCapacity)));
+                }
+                keptRowCount += ringRowCount;
+                if (ringRowCount >= missingRowCount) {
+                    break;
+                }
+                missingRowCount -= ringRowCount;
+                hasRows = masterSuffixRows.readOlderRows();
+            }
+            Misc.free(masterRowRing);
+            masterSuffixRows.readRows(masterRows);
+            baseSize = keptRowCount;
+        }
+
+        /**
+         * Adds the master row and the count of its joined rows to the ring, then drops the oldest master rows while
+         * the newer ones alone cover the missing rows.
+         */
+        private void keepMasterRow(long rowId, long rowIdCount, long missingRowCount) {
+            if (rowIdCount == 0) {
+                return;
+            }
+            ringTail = (ringTail + 1) % ringCapacity;
+            masterRowRing.set(2 * ringTail, rowId);
+            masterRowRing.set(2 * ringTail + 1, rowIdCount);
+            ringSize++;
+            ringRowCount += rowIdCount;
+            while (ringRowCount - masterRowRing.get(2 * ringHead + 1) >= missingRowCount) {
+                ringRowCount -= masterRowRing.get(2 * ringHead + 1);
+                ringHead = (ringHead + 1) % ringCapacity;
+                ringSize--;
+            }
+        }
+
         private void resolveBoundsCheap(boolean supportsReverseScan) {
+            final long lo = bounds.getValues().getLo();
+            final long hi = bounds.getValues().getHi();
             if (lo == hi) {
                 // There's either a single zero argument (LIMIT 0) or two equal arguments (LIMIT n, n).
                 // In both cases the result is an empty cursor.
@@ -603,16 +634,12 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
         private void resolveBoundsFromNegativeArgs() {
             assert baseSize >= 0 : "baseSize < 0";
+            final long lo = bounds.getValues().getLo();
+            final long hi = bounds.getValues().getHi();
             long startInclusive, endExclusive;
             if (lo < 0) {
                 startInclusive = baseSize + lo;
-                if (hi <= 0) {
-                    endExclusive = baseSize + hi;
-                } else {
-                    // "LIMIT <negative>, <positive> is validated against in of() because it's confusing.
-                    // We handle it here anyway, in case this decision changes.
-                    endExclusive = hi;
-                }
+                endExclusive = baseSize + hi;
             } else {
                 // This method is called only when lo < 0 || hi < 0.
                 // In this branch, we know that lo >= 0, therefore hi < 0.
@@ -638,82 +665,41 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             }
         }
 
-        void initLimitFunctions(@Nullable SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            // initLimitFunctions() reads the limit functions once per execution and keeps their values, so it
-            // releases their cursor state as soon as it has the values.
-            try {
-                leftFunction.init(symbolTableSource, executionContext);
-                if (rightFunction != null) {
-                    rightFunction.init(symbolTableSource, executionContext);
-                }
-                leftArg = leftFunction.getLong(null);
-                rightArg = rightFunction != null ? rightFunction.getLong(null) : 0;
-            } finally {
-                leftFunction.cursorClosed();
-                if (rightFunction != null) {
-                    rightFunction.cursorClosed();
-                }
-            }
-            if (rightFunction == null) {
-                if (leftArg >= 0) {
-                    lo = 0;
-                    hi = leftArg;
-                } else {
-                    lo = leftArg;
-                    hi = 0;
-                }
-            } else {
-                hi = rightArg;
-                lo = resolveLo(leftArg, hi, argPos);
-                if (lo > hi && Numbers.sameSign(lo, hi)) {
-                    final long l = hi;
-                    hi = lo;
-                    lo = l;
-                }
-            }
+        public void of(RecordCursor base, SqlExecutionContext executionContext) throws SqlException {
+            of(base, executionContext, false);
         }
 
-        long getBoundRows() {
-            final long limitRows = rightFunction != null
-                    ? (leftArg < 0 || rightArg < 0 ? -1 : Math.max(leftArg, rightArg))
-                    : leftArg;
-            return limitRows > 0 ? limitRows : Long.MAX_VALUE;
-        }
-
-        boolean isTailWindowActive() {
-            return activeTailWindowDriver != null;
+        /**
+         * Opens the cursor over {@code base} at the bounds their owner resolved last, see {@link LimitBounds#init}.
+         */
+        public void ofResolvedBounds(RecordCursor base, SqlExecutionContext executionContext) {
+            ofResolvedBounds(base, executionContext, false);
         }
 
         void of(RecordCursor base, SqlExecutionContext executionContext, boolean supportsReverseScan) throws SqlException {
             this.base = base;
-            initLimitFunctions(base, executionContext);
-            ofResolved(base, executionContext, null, supportsReverseScan);
+            bounds.init(base, executionContext);
+            ofResolvedBounds(base, executionContext, supportsReverseScan);
         }
 
-        void ofResolved(
-                RecordCursor base,
-                SqlExecutionContext executionContext,
-                @Nullable TailWindowDriver activeTailWindowDriver,
-                boolean supportsReverseScan
-        ) {
+        void ofResolvedBounds(RecordCursor base, SqlExecutionContext executionContext, boolean supportsReverseScan) {
             this.base = base;
             this.circuitBreaker = executionContext.getCircuitBreaker();
-            this.activeTailWindowDriver = activeTailWindowDriver;
+
             baseSize = -1;
             size = -1;
             baseRowsToSkip = -1;
             baseRowsToTake = -1;
             remaining = -1;
+            isBaseAtFirstRow = false;
             counter.clear();
-            if (activeTailWindowDriver == null) {
+            final long lo = bounds.getValues().getLo();
+            // A negative LIMIT over a master suffix resolves its bounds once the join runs.
+            if (masterSuffixRows == null || lo >= 0) {
                 resolveBoundsCheap(supportsReverseScan);
-                // A LIMIT that reads the first rows of the base lets the parallel cursors below, such as
-                // the async filter that a join reads its master through, size the page frame tasks that
-                // they dispatch ahead of the reader to the rows it reads: toTop() announces them with
-                // skipRows(). A negative bound reads the base to its end, and LIMIT 0 reads nothing.
-                if (lo >= 0 && hi > lo) {
-                    base.expectLimitedIteration();
-                }
+            }
+            if (lo >= 0 && bounds.getValues().getHi() > lo) {
+                base.expectLimitedIteration();
             }
         }
     }

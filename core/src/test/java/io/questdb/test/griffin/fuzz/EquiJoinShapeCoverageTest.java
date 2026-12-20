@@ -86,8 +86,8 @@ public class EquiJoinShapeCoverageTest {
             final long s1 = rnd.nextLong();
             final Rnd on = new Rnd(s0, s1);
             final Rnd off = new Rnd(s0, s1);
-            final GeneratedQuery withBand = QueryGenerator.generate(on, tables, null, false, true, true, true, true, true, true, true, config);
-            final GeneratedQuery withoutBand = QueryGenerator.generate(off, tables, null, false, true, true, true, true, true, true, false, config);
+            final GeneratedQuery withBand = QueryGenerator.generate(on, tables, null, false, true, true, true, true, true, false, true, true, config);
+            final GeneratedQuery withoutBand = QueryGenerator.generate(off, tables, null, false, true, true, true, true, true, false, true, false, config);
             Assert.assertNotEquals(QueryShape.EQUI_JOIN, withoutBand.shape());
             if (withBand.shape() == QueryShape.EQUI_JOIN) {
                 equiJoins++;
@@ -107,7 +107,7 @@ public class EquiJoinShapeCoverageTest {
         final ObjList<FuzzTable> single = new ObjList<>();
         single.add(table("t0"));
         for (int i = 0; i < GENERATOR_DRAWS; i++) {
-            Assert.assertNotEquals(QueryShape.EQUI_JOIN, QueryGenerator.generate(rnd, single, null, false, true, true, true, true, true, true, true, config).shape());
+            Assert.assertNotEquals(QueryShape.EQUI_JOIN, QueryGenerator.generate(rnd, single, null, false, true, true, true, true, true, false, true, true, config).shape());
         }
     }
 
@@ -122,7 +122,7 @@ public class EquiJoinShapeCoverageTest {
         int equiJoins = 0;
         int hashJoinGroupBys = 0;
         for (int i = 0; i < GENERATOR_DRAWS; i++) {
-            final GeneratedQuery query = QueryGenerator.generate(rnd, tables, null, i % 50 == 0, true, true, true, true, true, true, true, config);
+            final GeneratedQuery query = QueryGenerator.generate(rnd, tables, null, i % 50 == 0, true, true, true, true, true, false, true, true, config);
             if (query.shape() == QueryShape.EQUI_JOIN) {
                 equiJoins++;
             } else {
@@ -135,8 +135,8 @@ public class EquiJoinShapeCoverageTest {
         Assert.assertTrue(counts, equiJoins > GENERATOR_DRAWS * 45 / 100 && equiJoins < GENERATOR_DRAWS * 55 / 100);
         // With one band off, the other one takes every query.
         for (int i = 0; i < GENERATOR_DRAWS; i++) {
-            Assert.assertEquals(QueryShape.EQUI_JOIN, QueryGenerator.generate(rnd, tables, null, false, true, true, true, true, false, true, true, config).shape());
-            Assert.assertEquals(QueryShape.HASH_JOIN_GROUP_BY, QueryGenerator.generate(rnd, tables, null, false, true, true, true, true, true, true, false, config).shape());
+            Assert.assertEquals(QueryShape.EQUI_JOIN, QueryGenerator.generate(rnd, tables, null, false, true, true, true, true, false, false, true, true, config).shape());
+            Assert.assertEquals(QueryShape.HASH_JOIN_GROUP_BY, QueryGenerator.generate(rnd, tables, null, false, true, true, true, true, true, false, true, false, config).shape());
         }
     }
 

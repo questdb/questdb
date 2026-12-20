@@ -39,6 +39,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinSpec;
@@ -778,7 +779,7 @@ public class AsyncHashJoinStackSwapTest extends AbstractCairoTest {
     // An input over the scan that a compiled query wraps, unfiltered, whose compiled columns are the
     // given frame columns; the factory takes the scan, and the wrapper closes it again, a no-op.
     private static HashJoinInput newInput(RecordCursorFactory query, IntList columnMap) {
-        return new HashJoinInput(query.getBaseFactory(), columnMap, new AsyncFilterContext(configuration, null, null, null, null, null, null, 1, 0, 0, 0));
+        return new HashJoinInput(query.getBaseFactory(), columnMap, new AsyncFilterContext(configuration, new AsyncFilterResources(null, null, null, null, null, null, null), 1, 0, 0, 0));
     }
 
     // Keys of one frame column of the probe and one of the build, each read with its frame type.

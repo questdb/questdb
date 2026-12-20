@@ -61,14 +61,11 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinRecordCursorFactory {
     private final FilteredAsOfJoinKeyedFastRecordCursor cursor;
-    // Write the master columns at the key positions that share a slave column, see
-    // SqlCodeGenerator.createSharedKeyCopier(). Both are null when no slave key column repeats.
-    private final @Nullable RecordSink earliestSharedKeySink;
-    private final @Nullable RecordSink laterSharedKeySink;
     private final RecordSink masterKeySink;
     private final SelectedRecordCursorFactory.SelectedTimeFrameCursor selectedTimeFrameCursor;
     private final RecordSink slaveKeySink;
     private final long toleranceInterval;
+    private @Nullable Function keyCheck;
     private boolean origHasSlave;
     private Function slaveRecordFilter;
     private @Nullable SymbolTranslatingRecord symbolTranslatingRecord;
@@ -87,6 +84,8 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
      * @param slaveNullRecord       null record to be used when the slave record is not found, projection is NOT applied on this record
      * @param slaveColumnCrossIndex optional crossindex for projecting the slave records, can be null
      * @param slaveTimestampIndex   timestamp column index in slave table after projection
+     * @param keyCheck              the predicate over the master row that a slave row can match it, which the
+     *                              factory owns, or null when the join looks up every key
      */
     public FilteredAsOfJoinFastRecordCursorFactory(
             @NotNull CairoConfiguration configuration,
@@ -103,59 +102,42 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
             long toleranceInterval,
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices,
-            @Nullable RecordSink earliestSharedKeySink,
-            @Nullable RecordSink laterSharedKeySink
+            @Nullable Function keyCheck
     ) {
         super(metadata, null, masterFactory, slaveFactory);
         assert slaveFactory.supportsTimeFrameCursor();
+        this.keyCheck = keyCheck;
         this.slaveRecordFilter = slaveRecordFilter;
         this.masterKeySink = masterKeySink;
-        this.earliestSharedKeySink = earliestSharedKeySink;
-        this.laterSharedKeySink = laterSharedKeySink;
         this.slaveKeySink = slaveKeySink;
-        long maxSinkTargetHeapSize = (long) configuration.getSqlHashJoinValuePageSize() * configuration.getSqlHashJoinValueMaxPages();
-        final SingleRecordSink masterSinkTarget = new SingleRecordSink(maxSinkTargetHeapSize, MemoryTag.NATIVE_RECORD_CHAIN, SingleRecordSink.OWNER_ASOF_JOIN,
-                SingleRecordSink.CONFIG_KEYS_ASOF_JOIN);
-        final SingleRecordSink slaveSinkTarget = new SingleRecordSink(maxSinkTargetHeapSize, MemoryTag.NATIVE_RECORD_CHAIN, SingleRecordSink.OWNER_ASOF_JOIN,
-                SingleRecordSink.CONFIG_KEYS_ASOF_JOIN);
-        // Only a join whose keys share a slave column gets the cursor that checks the master key
-        // before it moves the slave cursor, so every other join keeps the plain cursor.
-        if (earliestSharedKeySink == null) {
+        try {
+            long maxSinkTargetHeapSize = (long) configuration.getSqlHashJoinValuePageSize() * configuration.getSqlHashJoinValueMaxPages();
             this.cursor = new FilteredAsOfJoinKeyedFastRecordCursor(
                     columnSplit,
                     slaveNullRecord,
                     masterFactory.getMetadata().getTimestampIndex(),
-                    masterSinkTarget,
+                    new SingleRecordSink(maxSinkTargetHeapSize, MemoryTag.NATIVE_RECORD_CHAIN, SingleRecordSink.OWNER_ASOF_JOIN,
+                            SingleRecordSink.CONFIG_KEYS_ASOF_JOIN),
                     slaveTimestampIndex,
-                    slaveSinkTarget,
+                    new SingleRecordSink(maxSinkTargetHeapSize, MemoryTag.NATIVE_RECORD_CHAIN, SingleRecordSink.OWNER_ASOF_JOIN,
+                            SingleRecordSink.CONFIG_KEYS_ASOF_JOIN),
                     masterFactory.getMetadata().getTimestampType(),
                     slaveFactory.getMetadata().getTimestampType(),
                     configuration.getSqlAsOfJoinLookAhead()
             );
-        } else {
-            this.cursor = new FilteredAsOfJoinKeyedFastCheckedRecordCursor(
-                    columnSplit,
-                    slaveNullRecord,
-                    masterFactory.getMetadata().getTimestampIndex(),
-                    masterSinkTarget,
-                    slaveTimestampIndex,
-                    slaveSinkTarget,
-                    masterFactory.getMetadata().getTimestampType(),
-                    slaveFactory.getMetadata().getTimestampType(),
-                    configuration.getSqlAsOfJoinLookAhead(),
-                    earliestSharedKeySink,
-                    laterSharedKeySink
-            );
+            if (slaveColumnCrossIndex != null && SelectedRecordCursorFactory.isCrossedIndex(slaveColumnCrossIndex)) {
+                this.selectedTimeFrameCursor = new SelectedRecordCursorFactory.SelectedTimeFrameCursor(slaveColumnCrossIndex, slaveFactory.recordCursorSupportsRandomAccess(), slaveTimestampIndex);
+            } else {
+                this.selectedTimeFrameCursor = null;
+            }
+            this.toleranceInterval = toleranceInterval;
+            this.symbolTranslatingRecord = masterSymbolKeyColumnIndices != null
+                    ? new SymbolTranslatingRecord(configuration, masterFactory.getMetadata().getColumnCount(), masterSymbolKeyColumnIndices, slaveSymbolKeyColumnIndices)
+                    : null;
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
         }
-        if (slaveColumnCrossIndex != null && SelectedRecordCursorFactory.isCrossedIndex(slaveColumnCrossIndex)) {
-            this.selectedTimeFrameCursor = new SelectedRecordCursorFactory.SelectedTimeFrameCursor(slaveColumnCrossIndex, slaveFactory.recordCursorSupportsRandomAccess(), slaveTimestampIndex);
-        } else {
-            this.selectedTimeFrameCursor = null;
-        }
-        this.toleranceInterval = toleranceInterval;
-        this.symbolTranslatingRecord = masterSymbolKeyColumnIndices != null
-                ? new SymbolTranslatingRecord(configuration, masterFactory.getMetadata().getColumnCount(), masterSymbolKeyColumnIndices, slaveSymbolKeyColumnIndices)
-                : null;
     }
 
     @Override
@@ -166,11 +148,15 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         RecordCursor masterCursor = masterFactory.getCursor(executionContext);
+        TimeFrameCursor baseTimeFrameCursor = null;
         TimeFrameCursor slaveCursor = null;
         try {
-            TimeFrameCursor baseTimeFrameCursor = slaveFactory.getTimeFrameCursor(executionContext);
+            baseTimeFrameCursor = slaveFactory.getTimeFrameCursor(executionContext);
             Record filterRecord = baseTimeFrameCursor.getRecordB();
             slaveRecordFilter.init(baseTimeFrameCursor, executionContext);
+            if (keyCheck != null) {
+                keyCheck.init(masterCursor, executionContext);
+            }
             slaveCursor = selectedTimeFrameCursor == null ? baseTimeFrameCursor : selectedTimeFrameCursor.of(baseTimeFrameCursor);
             // Bind the per-query tracker before of(); the cursor's of()
             // reopens its SingleRecordSinks, so the first malloc lands
@@ -180,7 +166,7 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
             cursor.of(masterCursor, slaveCursor, filterRecord, executionContext.getCircuitBreaker());
             return cursor;
         } catch (Throwable e) {
-            Misc.free(slaveCursor);
+            Misc.free(slaveCursor != null ? slaveCursor : baseTimeFrameCursor);
             Misc.free(masterCursor);
             // of() reopens the sinks and caches before adopting the cursors, so close() here frees
             // only the partial heap.
@@ -195,16 +181,6 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
     }
 
     @Override
-    public @Nullable RecordCursorFactory getTailWindowBase() {
-        return slaveRecordFilter.isStableWithinExecution() ? masterFactory : null;
-    }
-
-    @Override
-    public boolean isStableAcrossRewinds() {
-        return super.isStableAcrossRewinds() && slaveRecordFilter.isStableWithinExecution();
-    }
-
-    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }
@@ -213,11 +189,9 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
     public void toPlan(PlanSink sink) {
         sink.type("Filtered AsOf Join Fast");
         sink.attr("filter").val(slaveRecordFilter, slaveFactory);
+        sink.optAttr("keyCheck", keyCheck, masterFactory);
         if (symbolTranslatingRecord != null) {
             sink.attr("symbolKeyJoin").val(true);
-        }
-        if (earliestSharedKeySink != null) {
-            sink.attr("sharedKeyCheck").val(true);
         }
         sink.child(masterFactory);
         sink.child(slaveFactory);
@@ -227,81 +201,33 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
     protected void _close() {
         final Function slaveRecordFilter = this.slaveRecordFilter;
         this.slaveRecordFilter = null;
+        final Function keyCheck = this.keyCheck;
+        this.keyCheck = null;
         final SymbolTranslatingRecord symbolTranslatingRecord = this.symbolTranslatingRecord;
         this.symbolTranslatingRecord = null;
         Throwable failure = closeJoinOwnersBestEffort();
         failure = Misc.freeBestEffort(failure, slaveRecordFilter);
         failure = Misc.freeBestEffort(failure, symbolTranslatingRecord);
+        failure = Misc.freeBestEffort(failure, keyCheck);
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    // The cursor calls this from close() to release what slaveRecordFilter.init() built. _close()
-    // nulls the filter before it closes the cursor.
+    // The cursor calls this from close() to release what slaveRecordFilter.init() and
+    // keyCheck.init() built. _close() nulls them before freeing them.
     private void filterCursorClosed() {
-        CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, slaveRecordFilter));
-    }
-
-    private class FilteredAsOfJoinKeyedFastCheckedRecordCursor extends FilteredAsOfJoinKeyedFastRecordCursor {
-        private final RecordSink earliestSharedKeySink;
-        private final RecordSink laterSharedKeySink;
-
-        public FilteredAsOfJoinKeyedFastCheckedRecordCursor(
-                int columnSplit,
-                Record nullRecord,
-                int masterTimestampIndex,
-                SingleRecordSink masterSinkTarget,
-                int slaveTimestampIndex,
-                SingleRecordSink slaveSinkTarget,
-                int masterTimestampType,
-                int slaveTimestampType,
-                int lookahead,
-                RecordSink earliestSharedKeySink,
-                RecordSink laterSharedKeySink
-        ) {
-            super(columnSplit, nullRecord, masterTimestampIndex, masterSinkTarget, slaveTimestampIndex, slaveSinkTarget, masterTimestampType, slaveTimestampType, lookahead);
-            this.earliestSharedKeySink = earliestSharedKeySink;
-            this.laterSharedKeySink = laterSharedKeySink;
-        }
-
-        @Override
-        public boolean hasNext() {
-            if (!masterCursor.hasNext()) {
-                return false;
-            }
-            if (!isMasterKeyMatchable()) {
-                // No slave row matches master values that differ at key positions sharing a slave
-                // column, so skip moving the slave cursor and scanning it.
-                record.hasSlave(false);
-                return true;
-            }
-            return findSlaveRecord();
-        }
-
-        // A slave row writes one value at all key positions that share its column, so it matches only
-        // a master row whose values at those positions encode the same. The method writes the shared
-        // master columns into both sinks, and the key matching writes both sinks again before it
-        // reads them. A shared SYMBOL value that does not occur in the slave table matches no row.
-        private boolean isMasterKeyMatchable() {
-            if (symbolTranslatingRecord != null) {
-                symbolTranslatingRecord.resetNonExistentKeyFlag();
-            }
-            masterSinkTarget.clear();
-            earliestSharedKeySink.copy(masterKeyRecord, masterSinkTarget);
-            slaveSinkTarget.clear();
-            laterSharedKeySink.copy(masterKeyRecord, slaveSinkTarget);
-            return masterSinkTarget.memeq(slaveSinkTarget)
-                    && (symbolTranslatingRecord == null || !symbolTranslatingRecord.hadNonExistentKey());
-        }
+        Throwable failure = Function.cursorClosedBestEffort(null, slaveRecordFilter);
+        failure = Function.cursorClosedBestEffort(failure, keyCheck);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     private class FilteredAsOfJoinKeyedFastRecordCursor extends AbstractAsOfJoinFastRecordCursor {
-        protected final SingleRecordSink masterSinkTarget;
-        protected final SingleRecordSink slaveSinkTarget;
+        private final SingleRecordSink masterSinkTarget;
+        private final SingleRecordSink slaveSinkTarget;
+        private Record filterRecord;
         // Record used for master key serialization. Set once in of() to either
         // masterRecord or SymbolTranslatingRecord wrapping it, so that getInt()
         // on symbol key columns returns slave symbol IDs.
-        protected Record masterKeyRecord;
-        private Record filterRecord;
+        private Record masterKeyRecord;
         private int unfilteredCursorFrameIndex = -1;
         private long unfilteredRecordRowId = -1;
 
@@ -323,11 +249,14 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
 
         @Override
         public void close() {
-            super.close();
             masterSinkTarget.close();
             slaveSinkTarget.close();
             Misc.free(symbolTranslatingRecord);
-            filterCursorClosed();
+            try {
+                super.close();
+            } finally {
+                filterCursorClosed();
+            }
         }
 
         @Override
@@ -335,53 +264,7 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
             if (!masterCursor.hasNext()) {
                 return false;
             }
-            return findSlaveRecord();
-        }
 
-        public void of(RecordCursor masterCursor, TimeFrameCursor slaveCursor, Record filterRecord, SqlExecutionCircuitBreaker circuitBreaker) {
-            // Reopen the sinks and the translation caches before super.of() adopts the cursors
-            // so an open-time breach frees each exactly once.
-            masterSinkTarget.reopen();
-            slaveSinkTarget.reopen();
-            if (symbolTranslatingRecord != null) {
-                symbolTranslatingRecord.initSources(masterCursor, slaveCursor);
-            }
-            super.of(masterCursor, slaveCursor, circuitBreaker);
-            this.filterRecord = filterRecord;
-            this.masterKeyRecord = masterRecord;
-            if (symbolTranslatingRecord != null) {
-                symbolTranslatingRecord.of(masterRecord);
-                masterKeyRecord = symbolTranslatingRecord;
-            }
-        }
-
-        @Override
-        public long preComputedStateSize() {
-            return 0;
-        }
-
-        @Override
-        public void setMemoryTracker(@Nullable MemoryTracker tracker) {
-            masterSinkTarget.setMemoryTracker(tracker);
-            slaveSinkTarget.setMemoryTracker(tracker);
-            if (symbolTranslatingRecord != null) {
-                symbolTranslatingRecord.setMemoryTracker(tracker);
-            }
-        }
-
-        @Override
-        public void toTop() {
-            super.toTop();
-            slaveRecordFilter.toTop();
-            unfilteredRecordRowId = -1;
-            unfilteredCursorFrameIndex = -1;
-            origHasSlave = false;
-        }
-
-        // Finds the slave record of the current master record. A subclass whose hasNext() skips this
-        // call for some master records leaves the slave state consistent, because the next call
-        // restores the slave cursor position and nextSlave() only moves forward in time.
-        protected final boolean findSlaveRecord() {
             final long masterTimestamp = scaleTimestamp(masterRecord.getTimestamp(masterTimestampIndex), masterTimestampScale);
             TimeFrame timeFrame = slaveTimeFrameCursor.getTimeFrame();
             record.hasSlave(origHasSlave);
@@ -409,6 +292,10 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
 
             // ok, the non-keyed matcher found a record with a matching timestamp.
             // we have to make sure the JOIN keys match as well.
+            if (keyCheck != null && !keyCheck.getBool(masterRecord)) {
+                record.hasSlave(false);
+                return true;
+            }
             if (symbolTranslatingRecord != null) {
                 symbolTranslatingRecord.resetNonExistentKeyFlag();
             }
@@ -473,6 +360,49 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
             }
 
             return true;
+        }
+
+        public void of(RecordCursor masterCursor, TimeFrameCursor slaveCursor, Record filterRecord, SqlExecutionCircuitBreaker circuitBreaker) {
+            // Reopen the sinks and the translation caches before super.of() adopts the cursors
+            // so an open-time breach frees each exactly once.
+            masterSinkTarget.reopen();
+            slaveSinkTarget.reopen();
+            if (symbolTranslatingRecord != null) {
+                symbolTranslatingRecord.initSources(masterCursor, slaveCursor);
+            }
+            super.of(masterCursor, slaveCursor, circuitBreaker);
+            this.filterRecord = filterRecord;
+            this.masterKeyRecord = masterRecord;
+            if (symbolTranslatingRecord != null) {
+                symbolTranslatingRecord.of(masterRecord);
+                masterKeyRecord = symbolTranslatingRecord;
+            }
+        }
+
+        @Override
+        public long preComputedStateSize() {
+            return 0;
+        }
+
+        @Override
+        public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+            masterSinkTarget.setMemoryTracker(tracker);
+            slaveSinkTarget.setMemoryTracker(tracker);
+            if (symbolTranslatingRecord != null) {
+                symbolTranslatingRecord.setMemoryTracker(tracker);
+            }
+        }
+
+        @Override
+        public void toTop() {
+            super.toTop();
+            slaveRecordFilter.toTop();
+            if (keyCheck != null) {
+                keyCheck.toTop();
+            }
+            unfilteredRecordRowId = -1;
+            unfilteredCursorFrameIndex = -1;
+            origHasSlave = false;
         }
     }
 }

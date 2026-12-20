@@ -40,11 +40,13 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
+import io.questdb.griffin.engine.table.AbstractAsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.jit.JitUtil;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -381,8 +383,8 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
                     );
                 }
 
-                // Backward LIMIT -10 (AsyncTailWindowRecordCursor) calls 1-arg rampUpFrameSizes() without
-                // Parquet prefix capping: pq5 keeps 5 uncut row groups (not 6) and dispatches all 5 in Wave 1.
+                // Backward LIMIT -10 reads regular frames: pq5 keeps 5 uncut row groups (not 6) and dispatches
+                // all 5 in Wave 1.
                 multiWorkerCtx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
                 Assert.assertEquals(
                         5,
@@ -447,7 +449,7 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
                     }
                     ctx.setJitMode(jitMode);
                     try (RecordCursorFactory factory = select(sql, ctx)) {
-                        final RecordCursorFactory filter = findAsyncFilterInPlan(factory, ctx);
+                        final AbstractAsyncFilteredRecordCursorFactory<?> filter = TestUtils.findAsyncFilter(factory, ctx);
                         try (RecordCursor cursor = factory.getCursor(ctx)) {
                             int count = 0;
                             while (cursor.hasNext()) {
@@ -456,25 +458,13 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
                             }
                             Assert.assertEquals(expectedIds.length, count);
 
-                            final int frameCount;
-                            final int dispatched;
-                            final int dispatchLimit;
+                            final PageFrameSequence<?> frameSequence = filter.getFrameSequence();
+                            final int frameCount = frameSequence.getFrameCount();
+                            final int dispatched = frameSequence.getDispatchedTaskCount();
+                            final int dispatchLimit = filter.getDispatchLimit();
                             long dispatchedRows = 0;
-                            if (filter instanceof AsyncJitFilteredRecordCursorFactory jit) {
-                                frameCount = jit.getFrameCount();
-                                dispatched = jit.getDispatchedTaskCount();
-                                dispatchLimit = jit.getDispatchLimit();
-                                for (int i = 0; i < dispatched; i++) {
-                                    dispatchedRows += jit.getFrameRowCount(i);
-                                }
-                            } else {
-                                final AsyncFilteredRecordCursorFactory java = (AsyncFilteredRecordCursorFactory) filter;
-                                frameCount = java.getFrameCount();
-                                dispatched = java.getDispatchedTaskCount();
-                                dispatchLimit = java.getDispatchLimit();
-                                for (int i = 0; i < dispatched; i++) {
-                                    dispatchedRows += java.getFrameRowCount(i);
-                                }
+                            for (int i = 0; i < dispatched; i++) {
+                                dispatchedRows += frameSequence.getFrameRowCount(i);
                             }
 
                             // Capped divisor (16) keeps total frames well below uncapped W=32 (~210 frames).
@@ -526,6 +516,8 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
 
     @Test
     public void testSingleTailFrameDispatchesInFirstWave() throws Exception {
+        // the workers take the first frame too, see testParquetLocalPrefixSingleTailTaskAndTailWindowDispatch
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 0);
         assertMemoryLeak(() -> {
             // 2, 5 (= INITIAL_LIMIT + 1), and 6 (= INITIAL_LIMIT + 2) hourly frames of 1_000 rows each
             execute("CREATE TABLE t2 AS (SELECT x, x % 1_000 v, timestamp_sequence(0, 3_600_000) ts FROM long_sequence(2_000)) TIMESTAMP(ts) PARTITION BY HOUR");
@@ -600,7 +592,8 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
                         FROM long_sequence(100_000)
                     ) TIMESTAMP(ts) PARTITION BY HOUR
                     """);
-            execute("CREATE TABLE sparse_s AS (SELECT x, x y FROM long_sequence(100_000))");
+            // smaller than the rows the planner expects from the filter of sparse_t, so the join hashes sparse_s
+            execute("CREATE TABLE sparse_s AS (SELECT x + 15_000 x, x y FROM long_sequence(1_000))");
 
             // 1 empty leading frame -> dense hit at frame 1 on LIMIT 100:
             // dispatch limit ramps smoothly (4 + 2 = 6 after frames 0..1) and published tasks
@@ -756,7 +749,8 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select("SELECT t.x, u.e FROM ta t, UNNEST(t.arr) u(e) WHERE t.v >= 0 LIMIT -10")) {
                 final IntSupplier limit = negativeLimitDispatchLimitOf(factory);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertEquals(INITIAL_LIMIT, limit.getAsInt());
+                    // the last frame alone tells first whether the read needs older ones
+                    Assert.assertEquals(1, limit.getAsInt());
                     Assert.assertFalse(cursor.hasNext());
                     Assert.assertEquals(100, reducedFrameCount.get());
                     // 10 rows at 1 row, as none was found, per 100 frames, capped at 4 + 100 = 104
@@ -778,10 +772,7 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
         final TextPlanSink sink = new TextPlanSink() {
             @Override
             public PlanSink child(Plannable p) {
-                if (p instanceof AsyncJitFilteredRecordCursorFactory jitFilter) {
-                    Assert.assertNull("one parallel cursor", found[0]);
-                    found[0] = jitFilter::getDispatchLimit;
-                } else if (p instanceof AsyncFilteredRecordCursorFactory filter) {
+                if (p instanceof AbstractAsyncFilteredRecordCursorFactory<?> filter) {
                     Assert.assertNull("one parallel cursor", found[0]);
                     found[0] = filter::getDispatchLimit;
                 } else if (p instanceof AsyncHorizonJoinProjectionRecordCursorFactory horizon) {
@@ -798,10 +789,7 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
 
     private static IntSupplier dispatchLimitOf(RecordCursorFactory factory) {
         for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
-            if (f instanceof AsyncJitFilteredRecordCursorFactory jitFilter) {
-                return jitFilter::getDispatchLimit;
-            }
-            if (f instanceof AsyncFilteredRecordCursorFactory filter) {
+            if (f instanceof AbstractAsyncFilteredRecordCursorFactory<?> filter) {
                 return filter::getDispatchLimit;
             }
             if (f instanceof AsyncHorizonJoinProjectionRecordCursorFactory horizon) {
@@ -812,68 +800,21 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
     }
 
     private static IntSupplier dispatchedTaskCountInPlan(RecordCursorFactory factory) {
-        final IntSupplier[] found = new IntSupplier[1];
-        final TextPlanSink sink = new TextPlanSink() {
-            @Override
-            public PlanSink child(Plannable p) {
-                if (p instanceof AsyncJitFilteredRecordCursorFactory jitFilter) {
-                    Assert.assertNull("one parallel cursor", found[0]);
-                    found[0] = jitFilter::getDispatchedTaskCount;
-                } else if (p instanceof AsyncFilteredRecordCursorFactory filter) {
-                    Assert.assertNull("one parallel cursor", found[0]);
-                    found[0] = filter::getDispatchedTaskCount;
-                }
-                return super.child(p);
-            }
-        };
-        sink.of(factory, sqlExecutionContext);
-        Assert.assertNotNull("no parallel cursor under " + factory.getClass().getName(), found[0]);
-        return found[0];
+        return TestUtils.findAsyncFilter(factory, sqlExecutionContext).getFrameSequence()::getDispatchedTaskCount;
     }
 
     private static IntSupplier dispatchedTaskCountOf(RecordCursorFactory factory) {
         for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
-            if (f instanceof AsyncJitFilteredRecordCursorFactory jitFilter) {
-                return jitFilter::getDispatchedTaskCount;
-            }
-            if (f instanceof AsyncFilteredRecordCursorFactory filter) {
-                return filter::getDispatchedTaskCount;
+            if (f instanceof AbstractAsyncFilteredRecordCursorFactory<?> filter) {
+                return filter.getFrameSequence()::getDispatchedTaskCount;
             }
         }
         throw new AssertionError("no parallel cursor under " + factory.getClass().getName());
     }
 
-    private static RecordCursorFactory findAsyncFilterInPlan(RecordCursorFactory factory, SqlExecutionContext ctx) {
-        final RecordCursorFactory[] found = new RecordCursorFactory[1];
-        final TextPlanSink sink = new TextPlanSink() {
-            @Override
-            public PlanSink child(Plannable p) {
-                if (p instanceof AsyncJitFilteredRecordCursorFactory || p instanceof AsyncFilteredRecordCursorFactory) {
-                    Assert.assertNull("one parallel filter", found[0]);
-                    found[0] = (RecordCursorFactory) p;
-                }
-                return super.child(p);
-            }
-        };
-        sink.of(factory, ctx);
-        Assert.assertNotNull("no parallel filter under " + factory.getClass().getName(), found[0]);
-        return found[0];
-    }
-
     // the dispatch limit of the negative LIMIT cursor of the filter under UNNEST
     private static IntSupplier negativeLimitDispatchLimitOf(RecordCursorFactory factory) {
-        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
-            if (f instanceof UnnestRecordCursorFactory unnest) {
-                final RecordCursorFactory base = unnest.getUnnestBaseFactory();
-                if (base instanceof AsyncJitFilteredRecordCursorFactory jitFilter) {
-                    return jitFilter::getNegativeLimitDispatchLimit;
-                }
-                if (base instanceof AsyncFilteredRecordCursorFactory filter) {
-                    return filter::getNegativeLimitDispatchLimit;
-                }
-            }
-        }
-        throw new AssertionError("no parallel filter under UNNEST in " + factory.getClass().getName());
+        return TestUtils.findAsyncFilter(factory, sqlExecutionContext)::getNegativeLimitDispatchLimit;
     }
 
     private static void findFactory(RecordCursorFactory factory, Class<? extends RecordCursorFactory> factoryClass) {
@@ -958,18 +899,15 @@ public class LimitedReadDispatchTest extends AbstractCairoTest {
         });
         try (RecordCursorFactory factory = select(sql, ctx);
              RecordCursor cursor = factory.getCursor(ctx)) {
-            final RecordCursorFactory filter = findAsyncFilterInPlan(factory, ctx);
+            final AbstractAsyncFilteredRecordCursorFactory<?> filter = TestUtils.findAsyncFilter(factory, ctx);
             int rowCount = 0;
             while (cursor.hasNext()) {
                 rowCount++;
             }
             if (isExpectEmpty) {
                 Assert.assertEquals(0, rowCount);
-                // AsyncTailWindowRecordCursor keeps Parquet RGs uncut (5 frames, not 6).
-                final int frameCount = filter instanceof AsyncJitFilteredRecordCursorFactory jit
-                        ? jit.getFrameCount()
-                        : ((AsyncFilteredRecordCursorFactory) filter).getFrameCount();
-                Assert.assertEquals(5, frameCount);
+                // the read from the last row keeps Parquet RGs uncut (5 frames, not 6)
+                Assert.assertEquals(5, filter.getFrameSequence().getFrameCount());
             } else {
                 Assert.assertEquals(2, rowCount);
             }

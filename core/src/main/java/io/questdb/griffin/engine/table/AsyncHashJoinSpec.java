@@ -28,6 +28,8 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.HashJoinKeyLayout;
+import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.BuildSideRule;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -41,16 +43,16 @@ import org.jetbrains.annotations.TestOnly;
  * stages, one per join, and the joined rows' metadata, which lists the left input's columns and
  * then every stage's build columns, as the serial joins' metadata does.
  * <p>
- * The spec also records how the left input as compiled answered the two questions a parent asks a
- * join about its order, {@code followedOrderByAdvice()} and {@code getScanDirection()}: the join
- * answers them as the serial join does, by asking its left input, and the left input it keeps is
- * the frame scan the planner peeled from what the query compiled.
+ * The spec also records the answers to the two questions a parent asks a join about its order,
+ * {@code followedOrderByAdvice()} and {@code getScanDirection()}, as the plan derives them for the
+ * serial joins the operator replaces, see {@code PhysicalProperties}: the left input it keeps is the
+ * frame scan the planner peeled from what the query compiled, which cannot answer for the joins.
  * <p>
- * An INNER first join may swap its inputs at execution, as the serial hash join does: when no parent
- * has fixed the join's order and its left input is the smaller one, it hashes its left input and
- * streams its right one, the first stage's build input. The spec of such a join, a swap candidate,
- * holds the joined rows' column map in that orientation too, and records whether a parent fixed the
- * order, which rules the swap out; see {@link #markOrderDetermined(boolean)}.
+ * An INNER first join may swap its inputs at execution, as the serial hash join does: when operator
+ * planning left the input it hashes to the inputs' sizes or row counts, see
+ * {@link #setBuildSide(BuildSide, BuildSideRule)}, the join applies the same rule, and when it picks
+ * the left input, it hashes that input and streams its right one, the first stage's build input. The
+ * spec of such a join, a swap candidate, holds the joined rows' column map in that orientation too.
  * <p>
  * A later join of the query whose keys read the left input's columns alone, a star join, joins the
  * rows of the joins before it, which no page frame holds: the planner absorbs it into the same
@@ -94,6 +96,11 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
     // The joined rows' metadata of each join before the last, which that join's stage borrows.
     private final ObjList<RecordMetadata> previousMetadata = new ObjList<>();
     private final ObjList<HashJoinStageSpec> stages = new ObjList<>();
+    // The input a swap candidate's first join hashes, as operator planning recorded it, and the rule
+    // that picks it again at each cursor open; see setBuildSide().
+    private BuildSide buildSide = BuildSide.SLAVE;
+    @Nullable
+    private BuildSideRule buildSideRule;
     // True once a parent asked the join about its order and the answer constrained it.
     private boolean isOrderDetermined;
     private RecordMetadata metadata;
@@ -104,8 +111,10 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
      * @param leftInput                   the input the join streams
      * @param stage                       the first join
      * @param metadata                    the joined rows' metadata
-     * @param isLeftOrderByAdviceFollowed the compiled left input's {@code followedOrderByAdvice()}
-     * @param leftScanDirection           the compiled left input's {@code getScanDirection()}
+     * @param isLeftOrderByAdviceFollowed the join's {@code followedOrderByAdvice()}, as the plan derives
+     *                                    it for the serial joins
+     * @param leftScanDirection           the join's {@code getScanDirection()}, as the plan derives it
+     *                                    for the serial joins
      */
     public AsyncHashJoinSpec(
             HashJoinInput leftInput,
@@ -218,7 +227,23 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
     }
 
     /**
-     * The compiled left input's {@code getScanDirection()}, which the join returns as its own.
+     * The input the first join of a swap candidate hashes, see {@link #setBuildSide(BuildSide, BuildSideRule)}.
+     */
+    public BuildSide getBuildSide() {
+        return buildSide;
+    }
+
+    /**
+     * The rule that picks the input the first join of a swap candidate hashes from the row counts of
+     * the tables that bound its inputs, at each cursor open; null when none does.
+     */
+    @Nullable
+    public BuildSideRule getBuildSideRule() {
+        return buildSideRule;
+    }
+
+    /**
+     * The join's {@code getScanDirection()}, as the plan derives it for the serial joins.
      */
     public int getLeftScanDirection() {
         return leftScanDirection;
@@ -258,7 +283,7 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
     }
 
     /**
-     * The compiled left input's {@code followedOrderByAdvice()}, which the join returns as its own.
+     * The join's {@code followedOrderByAdvice()}, as the plan derives it for the serial joins.
      */
     public boolean isLeftOrderByAdviceFollowed() {
         return isLeftOrderByAdviceFollowed;
@@ -275,9 +300,9 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
 
     /**
      * True when the first join may swap its inputs, as the serial hash join swaps them: an INNER join
-     * whose left input offers random access, over two unfiltered table scans that report their
-     * sizes, possibly under projections, whose keys the planner compiled in both orientations, and
-     * so did every later join's.
+     * whose left input offers random access, and that operator planning let pick the input it hashes
+     * at execution, see {@link #setBuildSide(BuildSide, BuildSideRule)}, whose keys the planner
+     * compiled in both orientations, and so did every later join's.
      */
     public boolean isSwapCandidate() {
         return isSwapCandidate;
@@ -290,6 +315,18 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
      * parent depends on the left input's order from then on. Only a parent asks; the join, its cursor
      * and the planner read the recorded answers instead.
      */
+    /**
+     * Records the input the first join of a swap candidate hashes, as operator planning recorded it
+     * for the serial light hash join, and the rule that picks it again at each cursor open, see
+     * {@link BuildSideRule#chooseAtExecution()}; {@link BuildSide#SMALLER} leaves the pick to the
+     * sizes the inputs report.
+     */
+    public void setBuildSide(BuildSide buildSide, @Nullable BuildSideRule buildSideRule) {
+        assert isSwapCandidate;
+        this.buildSide = buildSide;
+        this.buildSideRule = buildSideRule;
+    }
+
     public void markOrderDetermined(boolean isDetermined) {
         this.isOrderDetermined |= isDetermined;
         // The first stage's plan names the swap while it is possible.

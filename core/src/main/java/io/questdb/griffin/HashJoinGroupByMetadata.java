@@ -34,24 +34,25 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.engine.join.HashJoinGroupByRecord;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
-import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.QueryColumn;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.HashJoinAggregation;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.BytecodeAssembler;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 
 /**
- * Compiles base-table references into the actual probe projection and pruned build
+ * Resolves bound column ids into the actual probe projection and pruned build
  * payload. Joined columns are the physical probe columns followed by payload fields;
  * expressions retain their logical aliases even when RIGHT becomes LEFT OUTER.
- * Input mappings are compiled-record index -> base-table index, not writer indexes.
+ * Input mappings pair compiled-record indexes with logical column ids.
  * Build SYMBOL payloads keep the build input's symbol keys and its static symbol tables.
- * Construct before the candidate's borrowed models are mutated or the compiler reused.
+ * Construct before the compiler releases the bound plans of the {@link HashJoinAggregation}.
  * <p>
  * The keys compile through a {@link HashJoinKeyLayout}, which this class composes and whose key
  * columns, sinks and condition it publishes. The layout borrows both input metadatas for the key
@@ -59,132 +60,65 @@ import java.io.Closeable;
  */
 public final class HashJoinGroupByMetadata implements Closeable {
     private final IntList buildColumns = new IntList();
-    private final ExpressionNode buildOnFilter;
-    private final ObjList<QueryColumn> columns = new ObjList<>();
-    private final boolean hasStaticSymbolTables;
+    private final OutputSchema input = new OutputSchema();
     private final boolean isKeyCapacityPresized;
     private final JoinRecordMetadata joinedMetadata;
     private final HashJoinKeyLayout keyLayout;
     private final GenericRecordMetadata payloadMetadata = new GenericRecordMetadata();
     private final int probeColumnCount;
-    private ExpressionNode postJoinFilter;
 
     public HashJoinGroupByMetadata(
             CairoConfiguration configuration,
             BytecodeAssembler asm,
-            HashJoinGroupByCandidate candidate,
+            HashJoinAggregation hashJoin,
             RecordMetadata probeMetadata,
             IntList probeBaseColumns,
             RecordMetadata buildMetadata,
             IntList buildBaseColumns
-    ) throws SqlException {
-        this(configuration, asm, candidate, probeMetadata, probeBaseColumns, buildMetadata, buildBaseColumns, null);
-    }
-
-    public HashJoinGroupByMetadata(
-            CairoConfiguration configuration,
-            BytecodeAssembler asm,
-            HashJoinGroupByCandidate candidate,
-            RecordMetadata probeMetadata,
-            IntList probeBaseColumns,
-            RecordMetadata buildMetadata,
-            IntList buildBaseColumns,
-            @Nullable IntHashSet elidedPostJoinOriginIds
-    ) throws SqlException {
-        keyLayout = new HashJoinKeyLayout(configuration, asm, candidate.getKeys(),
-                candidate.getProbeModel().getName(), probeMetadata, probeBaseColumns,
-                candidate.getBuildModel().getName(), buildMetadata, buildBaseColumns);
+    ) {
+        if (probeBaseColumns.size() != probeMetadata.getColumnCount()
+                || buildBaseColumns.size() != buildMetadata.getColumnCount()) {
+            throw new IllegalStateException("hash join input mapping size mismatch");
+        }
+        keyLayout = new HashJoinKeyLayout(configuration, asm, hashJoin.getKeys(), hashJoin.getProbeAlias(), probeMetadata,
+                probeBaseColumns, hashJoin.getBuildAlias(), buildMetadata, buildBaseColumns);
         probeColumnCount = probeMetadata.getColumnCount();
-        isKeyCapacityPresized = candidate.isKeyCapacityPresized();
-        // Symbol keys translate through, and payload symbols resolve with, the inputs' static tables.
-        boolean hasStaticSymbolTables = keyLayout.hasStaticSymbolTables();
-        final ObjList<ExpressionNode> candidatePostJoinFilters = candidate.getResolvedPostJoinFilters();
-        final ObjList<ExpressionNode> activePostJoinFilters;
-        if (elidedPostJoinOriginIds != null && candidatePostJoinFilters.size() > 0) {
-            activePostJoinFilters = new ObjList<>(candidatePostJoinFilters.size());
-            for (int i = 0, n = candidatePostJoinFilters.size(); i < n; i++) {
-                final ExpressionNode f = candidatePostJoinFilters.getQuick(i);
-                if (f.scanFilterOriginId > 0 && elidedPostJoinOriginIds.contains(f.scanFilterOriginId)) {
-                    continue;
-                }
-                activePostJoinFilters.add(f);
-            }
-        } else {
-            activePostJoinFilters = candidatePostJoinFilters;
-        }
-        final RecordMetadata resolved = candidate.getResolvedMetadata();
-        final IntList required;
-        if (activePostJoinFilters.size() < candidatePostJoinFilters.size()) {
-            final IntHashSet usedBuildBaseColumns = new IntHashSet();
-            for (int i = 0, n = candidate.getResolvedColumns().size(); i < n; i++) {
-                collectReferencedBuildColumns(candidate.getResolvedColumns().getQuick(i).getAst(), candidate, resolved, usedBuildBaseColumns);
-            }
-            for (int i = 0, n = activePostJoinFilters.size(); i < n; i++) {
-                collectReferencedBuildColumns(activePostJoinFilters.getQuick(i), candidate, resolved, usedBuildBaseColumns);
-            }
-            final IntList candidateRequired = candidate.getRequiredBuildColumns();
-            required = new IntList(usedBuildBaseColumns.size());
-            for (int i = 0, n = candidateRequired.size(); i < n; i++) {
-                final int baseCol = candidateRequired.getQuick(i);
-                if (usedBuildBaseColumns.contains(baseCol)) {
-                    required.add(baseCol);
-                }
-            }
-        } else {
-            required = candidate.getRequiredBuildColumns();
-        }
-        joinedMetadata = new JoinRecordMetadata(configuration, probeColumnCount + required.size());
+        isKeyCapacityPresized = hashJoin.isKeyCapacityPresized();
+        joinedMetadata = new JoinRecordMetadata(configuration,
+                probeColumnCount + hashJoin.getRequiredBuildColumns().size());
         try {
+            final OutputSchema probeOutput = hashJoin.getProbeOutput();
             for (int i = 0; i < probeColumnCount; i++) {
-                joinedMetadata.add(candidate.getProbeModel().getName(), copyColumn(probeMetadata, i, probeMetadata.isSymbolTableStatic(i)));
+                joinedMetadata.add(hashJoin.getProbeAlias(), copyColumn(probeMetadata, i, probeMetadata.isSymbolTableStatic(i)));
+                int sourceIndex = probeOutput.getColumnIndexById(probeBaseColumns.getQuick(i));
+                if (sourceIndex >= 0) {
+                    if (probeOutput.getColumnType(sourceIndex) != probeMetadata.getColumnType(i)) {
+                        throw new IllegalStateException("hash join input mapping type mismatch");
+                    }
+                    input.addColumnFrom(probeOutput, sourceIndex);
+                } else {
+                    input.addColumnFrom(probeMetadata, i, probeBaseColumns.getQuick(i));
+                }
             }
+            final OutputSchema buildOutput = hashJoin.getBuildOutput();
+            final IntList required = hashJoin.getRequiredBuildColumns();
             for (int i = 0; i < required.size(); i++) {
-                int column = HashJoinKeyLayout.requireColumn(buildBaseColumns, required.getQuick(i));
+                int column = requireColumn(buildBaseColumns, required.getQuick(i));
                 buildColumns.add(column);
                 // The payload stores the input's symbol keys, and probes resolve them through
                 // the open build cursor's tables, so the input's capability carries over.
-                boolean isSymbolTableStatic = buildMetadata.isSymbolTableStatic(column);
-                if (ColumnType.isSymbol(buildMetadata.getColumnType(column)) && !isSymbolTableStatic) {
-                    hasStaticSymbolTables = false;
-                }
-                TableColumnMetadata metadata = copyColumn(buildMetadata, column, isSymbolTableStatic);
+                TableColumnMetadata metadata = copyColumn(buildMetadata, column, buildMetadata.isSymbolTableStatic(column));
                 payloadMetadata.add(metadata);
-                joinedMetadata.add(candidate.getBuildModel().getName(), metadata);
-            }
-            IntList resolvedToJoined = new IntList();
-            for (int i = 0; i < resolved.getColumnCount(); i++) {
-                int baseColumn = candidate.getBaseColumnIndex(i);
-                boolean isBuildColumn = candidate.isBuildColumn(i);
-                int column = indexOf(isBuildColumn ? buildBaseColumns : probeBaseColumns, baseColumn);
-                if (column >= 0 && (isBuildColumn ? buildMetadata : probeMetadata).getColumnType(column) != resolved.getColumnType(i)) {
-                    throw SqlException.$(0, "hash join input mapping type mismatch [column=").put(baseColumn).put(']');
+                joinedMetadata.add(hashJoin.getBuildAlias(), metadata);
+                final int sourceIndex = buildOutput.getColumnIndexById(required.getQuick(i));
+                if (buildOutput.getColumnType(sourceIndex) != buildMetadata.getColumnType(column)) {
+                    throw new IllegalStateException("hash join input mapping type mismatch");
                 }
-                int payload = isBuildColumn ? indexOf(required, baseColumn) : -1;
-                resolvedToJoined.add(isBuildColumn ? (payload < 0 ? -1 : probeColumnCount + payload) : column);
+                input.addColumnFrom(buildOutput, sourceIndex);
             }
-            IntList resolvedToBuild = new IntList();
-            for (int i = 0; i < resolved.getColumnCount(); i++) {
-                resolvedToBuild.add(candidate.isBuildColumn(i) ? indexOf(buildBaseColumns, candidate.getBaseColumnIndex(i)) : -1);
+            if (!hasInputs(hashJoin, input)) {
+                throw new IllegalStateException("hash join input mapping misses a column");
             }
-            buildOnFilter = remap(candidate.getResolvedBuildOnFilter(), resolved, resolvedToBuild, buildMetadata);
-            for (int i = 0; i < candidate.getResolvedColumns().size(); i++) {
-                QueryColumn column = candidate.getResolvedColumns().getQuick(i);
-                columns.add(QueryColumn.FACTORY.newInstance().of(column.getAlias(),
-                        remap(column.getAst(), resolved, resolvedToJoined, joinedMetadata)));
-            }
-            for (int i = 0; i < activePostJoinFilters.size(); i++) {
-                ExpressionNode filter = remap(activePostJoinFilters.getQuick(i), resolved, resolvedToJoined, joinedMetadata);
-                if (postJoinFilter == null) {
-                    postJoinFilter = filter;
-                } else {
-                    ExpressionNode and = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.OPERATION, "and", 0, filter.position);
-                    and.paramCount = 2;
-                    and.lhs = postJoinFilter;
-                    and.rhs = filter;
-                    postJoinFilter = and;
-                }
-            }
-            this.hasStaticSymbolTables = hasStaticSymbolTables;
         } catch (Throwable th) {
             Misc.free(joinedMetadata, th);
             throw th;
@@ -285,16 +219,6 @@ public final class HashJoinGroupByMetadata implements Closeable {
     }
 
     /**
-     * False when a SYMBOL key column of either input, or a build SYMBOL payload column, lacks a
-     * static symbol table. Base-table columns always have one; the planner keeps the ordinary
-     * plan otherwise. Both sides of a SYMBOL key need one: the probe resolves its key's text and
-     * the build answers {@code keyOf()} for it, whichever layout carries the key.
-     */
-    public boolean hasStaticSymbolTables() {
-        return hasStaticSymbolTables;
-    }
-
-    /**
      * The INT layout's lone SYMBOL pair, whose probe keys translate into the build's domain.
      */
     public boolean isSymbolKey() {
@@ -303,7 +227,7 @@ public final class HashJoinGroupByMetadata implements Closeable {
 
     /**
      * True when the build may size its key table by its row count; see
-     * {@link HashJoinGroupByCandidate#isKeyCapacityPresized()}.
+     * {@link HashJoinAggregation#isKeyCapacityPresized()}.
      */
     public boolean isKeyCapacityPresized() {
         return isKeyCapacityPresized;
@@ -336,38 +260,63 @@ public final class HashJoinGroupByMetadata implements Closeable {
         return new HashJoinGroupByRecord(probeColumnCount, payloadMetadata);
     }
 
-    ExpressionNode getBuildOnFilter() {
-        return buildOnFilter;
+    public OutputSchema getInput() {
+        return input;
     }
 
-    ObjList<QueryColumn> getColumns() {
-        return columns;
+    /**
+     * Build payload types: the row heap copies a build column, so only a build column answers to
+     * this set. A probe column reaches the joined record straight off its page frame and takes no
+     * type check at all, and a key column and a grouping expression answer to
+     * {@link HashJoinGroupByKeys#isSupportedKeyType(int)} instead. A build column that only the
+     * build's filters read, its scan's WHERE filter and an outer join's ON condition on the build
+     * alone, takes no type check either: the build runs them over its page frames, before the row
+     * heap copies a row.
+     */
+    public static boolean isSupportedValueType(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR,
+                 ColumnType.INT, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP,
+                 ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.SYMBOL, ColumnType.IPv4,
+                 ColumnType.UUID, ColumnType.LONG256, ColumnType.GEOBYTE, ColumnType.GEOSHORT,
+                 ColumnType.GEOINT, ColumnType.GEOLONG, ColumnType.DECIMAL8, ColumnType.DECIMAL16,
+                 ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128,
+                 ColumnType.DECIMAL256 -> true;
+            // STRING, VARCHAR, BINARY and ARRAY are variable-size, so the row heap cannot copy
+            // them. INTERVAL is not persisted, so no base-table column carries one.
+            default -> false;
+        };
     }
 
-    ExpressionNode getPostJoinFilter() {
-        return postJoinFilter;
-    }
-
-    private static void collectReferencedBuildColumns(
-            @Nullable ExpressionNode node,
-            HashJoinGroupByCandidate candidate,
-            RecordMetadata resolved,
-            IntHashSet out
-    ) {
-        if (node == null) {
-            return;
-        }
-        if (node.type == ExpressionNode.LITERAL) {
-            final int index = resolved.getColumnIndexQuiet(node.token);
-            if (index >= 0 && candidate.isBuildColumn(index)) {
-                out.add(candidate.getBaseColumnIndex(index));
+    private static boolean hasInputs(HashJoinAggregation hashJoin, OutputSchema input) {
+        final ObjList<BoundExpression> keys = hashJoin.getAggregate().getGroupingExpressions();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            if (!hasInputs(keys.getQuick(i), input)) {
+                return false;
             }
         }
-        collectReferencedBuildColumns(node.lhs, candidate, resolved, out);
-        collectReferencedBuildColumns(node.rhs, candidate, resolved, out);
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            collectReferencedBuildColumns(node.args.getQuick(i), candidate, resolved, out);
+        final ObjList<FunctionExpression> aggregates = hashJoin.getAggregate().getAggregates();
+        for (int i = 0, n = aggregates.size(); i < n; i++) {
+            if (!hasInputs(aggregates.getQuick(i), input)) {
+                return false;
+            }
         }
+        return hashJoin.getPostJoinFilter() == null || hasInputs(hashJoin.getPostJoinFilter(), input);
+    }
+
+    private static boolean hasInputs(BoundExpression expression, OutputSchema input) {
+        if (expression instanceof ColumnExpression column) {
+            final int index = input.getColumnIndexById(column.getColumnId());
+            return index >= 0 && input.getColumnType(index) == column.getDataType();
+        }
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!hasInputs(call.argumentAt(i), input)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static TableColumnMetadata copyColumn(RecordMetadata metadata, int column, boolean isSymbolTableStatic) {
@@ -382,26 +331,11 @@ public final class HashJoinGroupByMetadata implements Closeable {
         return columns.indexOf(value, 0, columns.size());
     }
 
-    private static ExpressionNode remap(ExpressionNode node, RecordMetadata resolved, IntList indexes, RecordMetadata target) throws SqlException {
-        if (node == null) {
-            return null;
+    private static int requireColumn(IntList columns, int baseColumn) {
+        int index = indexOf(columns, baseColumn);
+        if (index < 0) {
+            throw new IllegalStateException("missing hash join input column");
         }
-        CharSequence token = node.token;
-        if (node.type == ExpressionNode.LITERAL) {
-            int index = indexes.getQuick(resolved.getColumnIndex(node.token));
-            if (index < 0) {
-                throw SqlException.$(node.position, "missing hash join input column: ").put(node.token);
-            }
-            token = target.getColumnName(index);
-        }
-        ExpressionNode copy = ExpressionNode.FACTORY.newInstance().of(node.type, token, node.precedence, node.position);
-        copy.paramCount = node.paramCount;
-        copy.isJoinKeyEquality = node.isJoinKeyEquality;
-        copy.lhs = remap(node.lhs, resolved, indexes, target);
-        copy.rhs = remap(node.rhs, resolved, indexes, target);
-        for (int i = 0; i < node.args.size(); i++) {
-            copy.args.add(remap(node.args.getQuick(i), resolved, indexes, target));
-        }
-        return copy;
+        return index;
     }
 }

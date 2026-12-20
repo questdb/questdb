@@ -37,8 +37,6 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.cairo.sql.TailWindowCursor;
-import io.questdb.cairo.sql.TailWindowSource;
 import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -50,16 +48,16 @@ import io.questdb.std.Transient;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.*;
 
-public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorFactory implements TailWindowSource {
+public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorFactory {
     private final CairoConfiguration configuration;
     private final boolean followsOrderByAdvice;
     private final boolean framingSupported;
     private final int[] fwdIndexedCursorFactoriesIdx = new int[]{0};
     private final ObjList<SymbolIndexRowCursorFactory> fwdIndexedRowCursorFactories = new ObjList<>();
+    private final boolean isTimeFrameSupported;
     private final boolean singleRowFactory;
     private final boolean supportsRandomAccess;
     protected FwdTableReaderPageFrameCursor fwdPageFrameCursor;
@@ -73,10 +71,7 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
     private int fwdIndexedColumnIndex = -1;
     private HeapRowCursorFactory fwdIndexedHeapRowCursorFactory;
     private PageFrameRecordCursor fwdIndexedRecordCursor;
-    private boolean isTailWindowArmed;
-    private PageFrameTailWindowRecordCursor openedTailWindowCursor;
     private RowCursorFactory rowCursorFactory;
-    private PageFrameTailWindowRecordCursor tailWindowCursor;
     private TimeFrameCursorImpl timeFrameCursor;
 
     public PageFrameRecordCursorFactory(
@@ -91,70 +86,59 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
             @NotNull IntList columnIndexes,
             @NotNull IntList columnSizeShifts,
             boolean supportsRandomAccess,
+            boolean isTimeFrameSupported,
             boolean singleRowFactory
     ) {
         super(metadata, partitionFrameCursorFactory, columnIndexes, columnSizeShifts);
 
         this.configuration = configuration;
         this.rowCursorFactory = rowCursorFactory;
-        this.cursor = new PageFrameRecordCursorImpl(
-                configuration,
-                metadata,
-                rowCursorFactory,
-                rowCursorFactory.isEntity(),
-                filter
-        );
-        this.followsOrderByAdvice = followsOrderByAdvice;
         this.filter = filter;
+        try {
+            this.cursor = new PageFrameRecordCursorImpl(
+                    configuration,
+                    metadata,
+                    rowCursorFactory,
+                    rowCursorFactory.isEntity(),
+                    filter
+            );
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
+        this.followsOrderByAdvice = followsOrderByAdvice;
         this.framingSupported = framingSupported;
         this.supportsRandomAccess = supportsRandomAccess;
+        this.isTimeFrameSupported = isTimeFrameSupported;
         this.singleRowFactory = singleRowFactory;
     }
 
-    @Override
-    public void armTailWindow(long need) {
-        this.isTailWindowArmed = true;
-        this.openedTailWindowCursor = null;
-    }
-
-    @Override
-    public @Nullable TailWindowCursor consumeOpenedTailWindowCursor() {
-        final TailWindowCursor opened = this.openedTailWindowCursor;
-        this.openedTailWindowCursor = null;
-        return opened;
-    }
-
-    @Override
-    public void disarmTailWindow() {
-        this.isTailWindowArmed = false;
+    /**
+     * Whether a factory over these inputs scans time frames: a full forward scan of the table, with no filter, that
+     * reads the table's designated timestamp as its own.
+     */
+    public static boolean isTimeFrameScan(
+            RecordMetadata metadata,
+            PartitionFrameCursorFactory partitionFrameCursorFactory,
+            RowCursorFactory rowCursorFactory,
+            boolean framingSupported,
+            IntList columnIndexes,
+            boolean supportsRandomAccess,
+            @Nullable Function filter
+    ) {
+        final int timestampIndex = metadata.getTimestampIndex();
+        final int tableTimestampIndex = partitionFrameCursorFactory.getTableDescriptor().getTimestampIndex();
+        return framingSupported && supportsRandomAccess
+                && rowCursorFactory.isEntity() && !rowCursorFactory.isUsingIndex()
+                && timestampIndex != -1
+                && (tableTimestampIndex == -1 || columnIndexes.getQuick(timestampIndex) == tableTimestampIndex)
+                && partitionFrameCursorFactory.getOrder() == ORDER_ASC
+                && filter == null;
     }
 
     @Override
     public boolean followedOrderByAdvice() {
         return followsOrderByAdvice;
-    }
-
-    @Override
-    public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (isTailWindowArmed) {
-            final PageFrameTailWindowRecordCursor twCursor = getTailWindowCursor();
-            final int baseOrder = getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
-            final PageFrameCursor frameCursor = getPageFrameCursor(executionContext, reverse(baseOrder));
-            try {
-                twCursor.of(frameCursor, executionContext);
-                openedTailWindowCursor = twCursor;
-                return twCursor;
-            } catch (Throwable th) {
-                twCursor.close();
-                throw th;
-            }
-        }
-        return super.getCursor(executionContext);
-    }
-
-    @TestOnly
-    public int getTailWindowFrameCount() {
-        return tailWindowCursor != null ? tailWindowCursor.frameCount : 0;
     }
 
     // Provably deterministic only for a plain (entity, non-indexed) scan of a deterministic frame
@@ -173,22 +157,24 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         return partitionFrameCursorFactory.isNonDeterministic();
     }
 
-    // Compose the weaker within-execution property from every value source. The row-cursor factory
-    // is the single authority on its own selecting values (index key(s) plus any inner filter): a
-    // plain entity scan reports stable, index cursors report stable only when their key/filter
-    // functions are (fixed literals and bind variables are, rnd_* is not). Unknown shapes keep the
-    // fail-safe default (unstable). This lets a provably-stable indexed symbol lookup used as a
-    // scalar sub-query timestamp bound prune to an interval scan instead of a full outer scan.
     @Override
-    public boolean isStableWithinExecution() {
-        if (!rowCursorFactory.isStableWithinExecution()) {
+    public boolean isLegacyStableWithinExecution() {
+        if (!rowCursorFactory.isLegacyStableWithinExecution()) {
             return false;
         }
         final Function filter = this.filter;
         if (filter != null && !filter.isStableWithinExecution()) {
             return false;
         }
-        return partitionFrameCursorFactory.isStableWithinExecution();
+        return partitionFrameCursorFactory.isLegacyStableWithinExecution();
+    }
+
+    // The cursor computes its partition frames when it opens, and a rewind replays them, so only the row cursor and
+    // the filter can select other rows on another pass.
+    @Override
+    public boolean isStableAcrossRewinds() {
+        final Function filter = this.filter;
+        return rowCursorFactory.isStableAcrossRewinds() && (filter == null || filter.isStableWithinExecution());
     }
 
     @Override
@@ -300,9 +286,6 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         final PageFrameCursor frameCursor = initBwdPageFrameCursor(partitionFrameCursor, executionContext);
         try {
             bwdRecordCursor.of(frameCursor, executionContext);
-            if (filter != null) {
-                filter.init(bwdRecordCursor, executionContext);
-            }
             return bwdRecordCursor;
         } catch (Throwable th) {
             frameCursor.close();
@@ -383,9 +366,6 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         final PageFrameCursor frameCursor = initBwdPageFrameCursor(partitionFrameCursor, executionContext);
         try {
             bwdIndexedRecordCursor.of(frameCursor, executionContext);
-            if (filter != null) {
-                filter.init(bwdIndexedRecordCursor, executionContext);
-            }
             return bwdIndexedRecordCursor;
         } catch (Throwable th) {
             frameCursor.close();
@@ -488,9 +468,6 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         final PageFrameCursor frameCursor = initFwdPageFrameCursor(partitionFrameCursor, executionContext);
         try {
             fwdIndexedRecordCursor.of(frameCursor, executionContext);
-            if (filter != null) {
-                filter.init(fwdIndexedRecordCursor, executionContext);
-            }
             return fwdIndexedRecordCursor;
         } catch (Throwable th) {
             frameCursor.close();
@@ -570,7 +547,7 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
     }
 
     public boolean isAscendingTimestamp(int columnIndex) {
-        final int timestampIndex = partitionFrameCursorFactory.getMetadata().getTimestampIndex();
+        final int timestampIndex = partitionFrameCursorFactory.getTableDescriptor().getTimestampIndex();
         return timestampIndex >= 0 && columnIndexes.getQuick(columnIndex) == timestampIndex
                 && partitionFrameCursorFactory.getOrder() == ORDER_ASC
                 && rowCursorFactory.isEntity() && !rowCursorFactory.isUsingIndex();
@@ -639,15 +616,11 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         return framingSupported;
     }
 
-    @Override
-    public boolean supportsReversePageFrameCursor() {
-        return framingSupported
-                && !singleRowFactory
-                && rowCursorFactory.isEntity()
-                && !rowCursorFactory.isUsingIndex()
-                && filter == null;
-    }
-
+    /**
+     * Whether the cursor serves time frames, as the constructor was told: only a full forward table scan with random
+     * access and no filter that designates the table's own timestamp, or any timestamp of a table that has none, does,
+     * as the frames follow the table's partitions, and a table without a designated timestamp has one.
+     */
     @Override
     public boolean supportsReversePageFrameScan() {
         final int order = partitionFrameCursorFactory.getOrder();
@@ -661,18 +634,9 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
     }
 
     @Override
-    public boolean supportsTailWindow() {
-        return supportsReversePageFrameCursor();
-    }
-
-    @Override
     public boolean supportsTimeFrameCursor() {
-        // Time frames are supported only for full table scan cursors, i.e. "x" queries.
-        return framingSupported && supportsRandomAccess
-                && rowCursorFactory.isEntity() && !rowCursorFactory.isUsingIndex()
-                && getMetadata().getTimestampIndex() != -1
-                && partitionFrameCursorFactory.getOrder() == ORDER_ASC
-                && filter == null;
+        assert isTimeFrameSupported == isTimeFrameScan() : "time-frame support differs from the scan";
+        return isTimeFrameSupported;
     }
 
     @Override
@@ -717,9 +681,6 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         this.fwdPageFrameCursor = null;
         final RowCursorFactory rowCursorFactory = this.rowCursorFactory;
         this.rowCursorFactory = null;
-        final PageFrameTailWindowRecordCursor tailWindowCursor = this.tailWindowCursor;
-        this.tailWindowCursor = null;
-        this.openedTailWindowCursor = null;
         final TimeFrameCursorImpl timeFrameCursor = this.timeFrameCursor;
         this.timeFrameCursor = null;
 
@@ -733,7 +694,6 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         failure = Misc.freeBestEffort(failure, bwdIndexedRowCursorFactory);
         failure = Misc.freeBestEffort(failure, bwdRecordCursor);
         failure = Misc.freeBestEffort(failure, cursor);
-        failure = Misc.freeBestEffort(failure, tailWindowCursor);
         failure = Misc.freeBestEffort(failure, fwdIndexedRecordCursor);
         // the cursors release the filter's cursor state on close, so they close before the filter
         failure = Misc.freeBestEffort(failure, filter);
@@ -759,18 +719,6 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         failure = Misc.freeBestEffort(failure, timeFrameCursor);
         failure = Misc.freeBestEffort(failure, rowCursorFactory);
         CairoException.rethrowCleanupFailure(failure);
-    }
-
-    void cancelOpenedTailWindow() {
-        this.isTailWindowArmed = false;
-        this.openedTailWindowCursor = null;
-    }
-
-    private PageFrameTailWindowRecordCursor getTailWindowCursor() {
-        if (tailWindowCursor == null) {
-            tailWindowCursor = new PageFrameTailWindowRecordCursor(configuration, getMetadata(), getScanDirection(), this);
-        }
-        return tailWindowCursor;
     }
 
     protected PageFrameCursor initBwdPageFrameCursor(
@@ -809,14 +757,15 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
             SqlExecutionContext executionContext
     ) throws SqlException {
         cursor.of(frameCursor, executionContext);
-        if (filter != null) {
-            filter.init(cursor, executionContext);
-        }
         return cursor;
     }
 
     protected void toPlanInner(PlanSink sink) {
         sink.child(rowCursorFactory);
         sink.child(partitionFrameCursorFactory);
+    }
+
+    private boolean isTimeFrameScan() {
+        return isTimeFrameScan(getMetadata(), partitionFrameCursorFactory, rowCursorFactory, framingSupported, columnIndexes, supportsRandomAccess, filter);
     }
 }

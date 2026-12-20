@@ -46,6 +46,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinSpec;
@@ -1880,7 +1881,7 @@ public class AsyncHashJoinLateMaterializationTest extends AbstractCairoTest {
         metadata.copyColumnMetadataFrom("t", probeMetadata);
         metadata.copyColumnMetadataFrom("d", buildMetadata);
         final HashJoinStageSpec stage = new HashJoinStageSpec(
-                new HashJoinInput(build, buildColumns, new AsyncFilterContext(configuration, null, null, null, null, null, null, 1, 0, 0, 0)),
+                new HashJoinInput(build, buildColumns, new AsyncFilterContext(configuration, new AsyncFilterResources(null, null, null, null, null, null, null), 1, 0, 0, 0)),
                 keyLayout,
                 true,
                 "t.k=d.k",
@@ -1889,7 +1890,7 @@ public class AsyncHashJoinLateMaterializationTest extends AbstractCairoTest {
                 null
         );
         return new AsyncHashJoinSpec(
-                new HashJoinInput(probe, probeColumns, new AsyncFilterContext(configuration, null, null, null, probeFilter, probeFilterColumns, null, 1, 0, 0, 0)),
+                new HashJoinInput(probe, probeColumns, new AsyncFilterContext(configuration, new AsyncFilterResources(null, null, null, null, probeFilter, probeFilterColumns, null), 1, 0, 0, 0)),
                 stage,
                 metadata,
                 probe.followedOrderByAdvice(),

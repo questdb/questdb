@@ -34,7 +34,6 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursor;
-import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
@@ -43,7 +42,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRandomRecordCursor;
-import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.engine.EmptyTableRecordCursor;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
 
@@ -65,14 +64,6 @@ import org.jetbrains.annotations.Nullable;
  * The gate owns both the base factory and the filter and frees each exactly once on close,
  * including on the record-cursor false path where the base cursor was never opened.
  * <p>
- * A base that holds the place that reads the cursor of a shared primary, see
- * {@link io.questdb.griffin.engine.join.SharedPrimary}, has to open in every execution when a place
- * outside the base reads the state of the primary: the cursor of the primary opens and closes that
- * state, see {@link RecordCursorFactory#getSharedCursor(SqlExecutionContext, int)}. Over such a base
- * the false record-cursor path opens the base cursor, without reading a row of it, and closes it
- * with the empty cursor that it returns. A base that holds every place of its primaries opens
- * nothing while false, as nothing reads their state then.
- * <p>
  * The gate also preserves the base's page-frame capability: {@link #supportsPageFrameCursor()}
  * reports the base's value, so a parent parallel/vectorized operator (count/sum aggregation,
  * parallel GROUP BY, horizon join, TopK) keeps its page-frame path instead of falling back to
@@ -90,45 +81,25 @@ import org.jetbrains.annotations.Nullable;
  * {@link PageFrameCursor} - gets a plain wrapper, so the gate never advertises a table contract
  * it cannot honor.
  * <p>
- * The gate is "nothing but a filter" over a base with identical metadata, so it also advertises
- * {@link #supportsFilterStealing()} (when the base supports page frames and the original filter
- * expression was retained). This matters for consumers that cannot use the gate's page frames:
- * the ASOF/LT join fast paths need a TIME-frame cursor on the slave, which the gate does not
- * provide, so they unwrap the gate via stealing and run the filtered fast join over the base -
- * without it a runtime-const slave WHERE would fall back to scanning and hashing the whole slave
- * prefix. Consumers that can ride the gate's page frames directly (parallel GROUP BY, TopK,
- * window/horizon join masters) must prefer them over stealing: the passthrough evaluates the
- * filter zero times per row and yields zero frames when false, both of which stealing would
- * forfeit.
+ * The gate is "nothing but a filter" over a base with identical metadata. This matters for
+ * consumers that cannot use the gate's page frames: the ASOF/LT join fast paths need a TIME-frame
+ * cursor on the slave, which the gate does not provide, so they unwrap the gate and run the
+ * filtered fast join over the base - without it a runtime-const slave WHERE would fall back to
+ * scanning and hashing the whole slave prefix. Consumers that can ride the gate's page frames
+ * directly (parallel GROUP BY, TopK, window/horizon join masters) must prefer them over
+ * unwrapping: the passthrough evaluates the filter zero times per row and yields zero frames when
+ * false, both of which unwrapping would forfeit.
  */
 public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFactory {
     private RecordCursorFactory base;
     private EmptyPageFrameCursor emptyPageFrameCursor;
-    private EmptyRecordCursor emptyRecordCursor;
     private EmptyTablePageFrameCursor emptyTablePageFrameCursor;
     private Function filter;
-    private final ExpressionNode filterExpr;
-    private boolean isBaseOpenRequired;
 
-    public RuntimeConstGateRecordCursorFactory(RecordCursorFactory base, Function filter, @Nullable ExpressionNode filterExpr) {
-        this(base, filter, filterExpr, false);
-    }
-
-    /**
-     * @param isBaseOpenRequired whether the false record-cursor path opens the base, because the
-     *                           base holds a place that reads a shared primary, see the class comment
-     */
-    public RuntimeConstGateRecordCursorFactory(
-            RecordCursorFactory base,
-            Function filter,
-            @Nullable ExpressionNode filterExpr,
-            boolean isBaseOpenRequired
-    ) {
+    public RuntimeConstGateRecordCursorFactory(RecordCursorFactory base, Function filter) {
         super(base.getMetadata());
         this.base = base;
         this.filter = filter;
-        this.filterExpr = filterExpr;
-        this.isBaseOpenRequired = isBaseOpenRequired;
     }
 
     @Override
@@ -146,14 +117,7 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
         // The empty result never iterates and never consults the circuit breaker on its own.
         // Honor cancellation once at open, so a gated-out query still observes a tripped breaker.
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-        if (!isBaseOpenRequired) {
-            return EmptyTableRandomRecordCursor.INSTANCE;
-        }
-        final RecordCursor baseCursor = base.getCursor(executionContext);
-        if (emptyRecordCursor == null) {
-            emptyRecordCursor = new EmptyRecordCursor();
-        }
-        return emptyRecordCursor.of(baseCursor);
+        return base.recordCursorSupportsRandomAccess() ? EmptyTableRandomRecordCursor.INSTANCE : EmptyTableRecordCursor.INSTANCE;
     }
 
     @Override
@@ -205,33 +169,9 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
         return base.getScanDirection();
     }
 
-    // Contract: non-null whenever supportsFilterStealing() is true; steal consumers pass it to
-    // collectColumnIndexes/compileWorkerFiltersConditionally without a null check.
-    @Override
-    public ExpressionNode getStealFilterExpr() {
-        return filterExpr;
-    }
-
-    // Closes everything but base factory and filter (interface contract): the steal consumer
-    // adopts base and filter, so only the gate's own wrappers are released here. base/filter
-    // stay referenced so a pre-adoption failure that closes this shell still frees them exactly
-    // once; after successful adoption the shell is abandoned unclosed, like the async filter
-    // factories after their halfClose().
-    @Override
-    public void halfClose() {
-        emptyPageFrameCursor = Misc.free(emptyPageFrameCursor);
-        emptyRecordCursor = Misc.free(emptyRecordCursor);
-        emptyTablePageFrameCursor = Misc.free(emptyTablePageFrameCursor);
-    }
-
     @Override
     public TableToken getTableToken() {
         return base.getTableToken();
-    }
-
-    @Override
-    public @Nullable RecordCursorFactory getTailWindowBase() {
-        return base;
     }
 
     @Override
@@ -251,38 +191,8 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
     }
 
     @Override
-    public boolean isStableAcrossRewinds() {
-        return filter.isStableWithinExecution() && base.isStableAcrossRewinds();
-    }
-
-    @Override
-    public boolean isStableWithinExecution() {
-        return filter.isStableWithinExecution() && base.isStableWithinExecution();
-    }
-
-    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return base.recordCursorSupportsRandomAccess();
-    }
-
-    /**
-     * Sets whether the false record-cursor path opens the base, see the class comment. The code
-     * generator decides it once it has built the whole tree, which may read the state of a shared
-     * primary in the base through places that it builds after the gate.
-     */
-    public void setBaseOpenRequired(boolean isBaseOpenRequired) {
-        this.isBaseOpenRequired = isBaseOpenRequired;
-    }
-
-    // The gate is a pure filter over a base with identical metadata, so parents may steal the
-    // filter and use the base directly - the ASOF/LT join fast paths depend on this because they
-    // need the base's time-frame cursor, which the gate does not forward. Guarded on the base's
-    // page-frame support because steal consumers assert it on the unwrapped base (parallel GROUP
-    // BY), and on the retained expression because getStealFilterExpr() must honor its non-null
-    // contract. Never a bare true.
-    @Override
-    public boolean supportsFilterStealing() {
-        return filterExpr != null && base != null && base.supportsPageFrameCursor();
     }
 
     // The gate keeps the base's page-frame capability: TRUE delegates to the base cursor (full
@@ -292,11 +202,6 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
     @Override
     public boolean supportsPageFrameCursor() {
         return base.supportsPageFrameCursor();
-    }
-
-    @Override
-    public boolean supportsReversePageFrameCursor() {
-        return base.supportsReversePageFrameCursor();
     }
 
     @Override
@@ -325,8 +230,6 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
     protected void _close() {
         final EmptyPageFrameCursor emptyPageFrameCursor = this.emptyPageFrameCursor;
         this.emptyPageFrameCursor = null;
-        final EmptyRecordCursor emptyRecordCursor = this.emptyRecordCursor;
-        this.emptyRecordCursor = null;
         final EmptyTablePageFrameCursor emptyTablePageFrameCursor = this.emptyTablePageFrameCursor;
         this.emptyTablePageFrameCursor = null;
         final RecordCursorFactory base = this.base;
@@ -335,7 +238,6 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
         this.filter = null;
 
         Throwable failure = Misc.freeBestEffort(null, emptyPageFrameCursor);
-        failure = Misc.freeBestEffort(failure, emptyRecordCursor);
         failure = Misc.freeBestEffort(failure, emptyTablePageFrameCursor);
         failure = Misc.freeBestEffort(failure, base);
         failure = Misc.freeBestEffort(failure, filter);
@@ -438,74 +340,6 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
         }
 
         private EmptyPageFrameCursor of(PageFrameCursor baseCursor) {
-            this.baseCursor = baseCursor;
-            return this;
-        }
-    }
-
-    /**
-     * The gate's false record cursor over a base that has to open in every execution, see the class
-     * comment. It holds the open base cursor, reads none of its rows, and closes it on close. Every
-     * other method acts as {@link EmptyTableRandomRecordCursor} does, which the gate returns over
-     * any other base.
-     */
-    private static final class EmptyRecordCursor implements RecordCursor {
-        private RecordCursor baseCursor;
-
-        @Override
-        public void close() {
-            baseCursor = Misc.free(baseCursor);
-        }
-
-        @Override
-        public Record getRecord() {
-            return EmptyTableRandomRecordCursor.INSTANCE.getRecord();
-        }
-
-        @Override
-        public Record getRecordB() {
-            return EmptyTableRandomRecordCursor.INSTANCE.getRecordB();
-        }
-
-        @Override
-        public SymbolTable getSymbolTable(int columnIndex) {
-            return EmptyTableRandomRecordCursor.INSTANCE.getSymbolTable(columnIndex);
-        }
-
-        @Override
-        public boolean hasNext() {
-            return false;
-        }
-
-        @Override
-        public boolean isKnownEmpty() {
-            return true;
-        }
-
-        @Override
-        public SymbolTable newSymbolTable(int columnIndex) {
-            return EmptyTableRandomRecordCursor.INSTANCE.newSymbolTable(columnIndex);
-        }
-
-        @Override
-        public long preComputedStateSize() {
-            return 0;
-        }
-
-        @Override
-        public void recordAt(Record record, long atRowId) {
-        }
-
-        @Override
-        public long size() {
-            return 0;
-        }
-
-        @Override
-        public void toTop() {
-        }
-
-        private EmptyRecordCursor of(RecordCursor baseCursor) {
             this.baseCursor = baseCursor;
             return this;
         }

@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.functions.lt;
 
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
 
 /**
  * Implements {@code double > (sub-query)} where the right-hand operand is a cursor
@@ -37,7 +38,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
  * QuestDB's sentinel-null convention: the strict comparison matches no rows, while its negated
  * inclusive form matches rows whose left operand is also null (null equals null).
  */
-public class GtDoubleCursorFunctionFactory extends AbstractDoubleCursorFunctionFactory {
+public class GtDoubleCursorFunctionFactory extends AbstractDoubleCursorFunctionFactory implements OrderingFunctionFactory {
 
     @Override
     public String getSignature() {

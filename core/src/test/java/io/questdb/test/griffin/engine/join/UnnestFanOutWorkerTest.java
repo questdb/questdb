@@ -41,11 +41,8 @@ import io.questdb.cairo.sql.async.WorkStealingStrategyFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
-import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilterAtom;
 import io.questdb.griffin.engine.table.AsyncFilterFanOut;
-import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
-import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Numbers;
@@ -477,20 +474,21 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
 
     @Test
     public void testCopyFailsToCompile() throws Exception {
-        // The code generator compiles the UNNEST expression for UNNEST itself and once more for each worker. A
-        // copy that fails to compile fails the query, and the copies compiled before it free their functions.
+        // The code generator compiles the UNNEST expression once for the query thread and once for each worker to
+        // count with, and once more for UNNEST itself. A copy that fails to compile fails the query, and the copies
+        // compiled before it free their functions.
         withPool(context -> {
             createJsonTable();
             final String sql = "SELECT t.id, u.v FROM tw t, UNNEST(CASE WHEN test_fault() THEN t.j END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3";
             TestFaultFunctionFactory.armCloseFailures();
             TestFaultFunctionFactory.disarm();
             try (RecordCursorFactory ignored = select(sql, context)) {
-                Assert.assertEquals(1 + WORKER_COUNT, TestFaultFunctionFactory.created());
+                Assert.assertEquals(2 + WORKER_COUNT, TestFaultFunctionFactory.created());
             }
-            for (int failingCopy = 0; failingCopy < WORKER_COUNT; failingCopy++) {
+            for (int failingCopy = 0; failingCopy < 2 + WORKER_COUNT; failingCopy++) {
                 TestFaultFunctionFactory.armCloseFailures();
                 TestFaultFunctionFactory.disarm();
-                TestFaultFunctionFactory.armToFailAfterCompiles(1 + failingCopy);
+                TestFaultFunctionFactory.armToFailAfterCompiles(failingCopy);
                 try {
                     select(sql, context).close();
                     Assert.fail("expected the copy " + failingCopy + " to fail");
@@ -500,9 +498,9 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                 } finally {
                     TestFaultFunctionFactory.disarm();
                 }
-                // the function of UNNEST and of every copy compiled before the failure are closed
-                Assert.assertEquals(1 + failingCopy, TestFaultFunctionFactory.created());
-                Assert.assertEquals(1 + failingCopy, TestFaultFunctionFactory.closeCalls());
+                // every copy compiled before the failure is closed
+                Assert.assertEquals(failingCopy, TestFaultFunctionFactory.created());
+                Assert.assertEquals(failingCopy, TestFaultFunctionFactory.closeCalls());
             }
             TestFaultFunctionFactory.disarm();
             assertGatedRows(context, sql, JSON_HEADER + "3\t3\n4\t4\n5\t5\n");
@@ -542,13 +540,13 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
 
     @Test
     public void testCopyFailsToInit() throws Exception {
-        // The read initializes the copies ahead of the function of UNNEST. A copy that fails to initialize fails
-        // the read, and the factory reads again once it does not.
+        // The read initializes the copies of the filter, then the function of UNNEST. A copy that fails to
+        // initialize fails the read, and the factory reads again once it does not.
         withPool(context -> {
             createJsonTable();
             final String sql = "SELECT t.id, u.v FROM tw t, UNNEST(CASE WHEN test_fault() THEN t.j END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3";
             try (RecordCursorFactory factory = select(sql, context)) {
-                for (int failingCopy = 0; failingCopy < WORKER_COUNT; failingCopy++) {
+                for (int failingCopy = 0; failingCopy < 2 + WORKER_COUNT; failingCopy++) {
                     TestFaultFunctionFactory.armToFailAfterInits(failingCopy);
                     try (RecordCursor ignored = factory.getCursor(context)) {
                         Assert.fail("expected the copy " + failingCopy + " to fail to initialize");
@@ -1226,7 +1224,7 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
             }
 
             final String parallelEqSql = "SELECT t.x, u.e FROM t_rt_eq t CROSS JOIN UNNEST(CASE WHEN t.v = json_extract($1, '$.a') THEN ARRAY[10.0] ELSE ARRAY[20.0] END) AS u(e) WHERE t.x > 0 LIMIT -12";
-            final String ownerSeqNeqSql = "SELECT t.x, u.v FROM t_rt_eq t CROSS JOIN UNNEST(CASE WHEN (SELECT max(x) FROM t_rt_eq) > 0 AND t.v != json_extract($1, '$.a') THEN '[1]'::VARCHAR ELSE '[2]'::VARCHAR END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -1";
+            final String subQueryNeqSql = "SELECT t.x, u.v FROM t_rt_eq t CROSS JOIN UNNEST(CASE WHEN (SELECT max(x) FROM t_rt_eq) > 0 AND t.v != json_extract($1, '$.a') THEN '[1]'::VARCHAR ELSE '[2]'::VARCHAR END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -1";
             final String exactBoundaryJson = makeJsonObjectWithStringValue("foo", 65_473);
             final String emptyValJson = makeJsonObjectWithStringValue("", 70 * 1024);
             final String utf8ValJson = makeJsonObjectWithStringValue("日本語🚀", 70 * 1024);
@@ -1352,9 +1350,9 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                     }
                 }
 
-                // Owner-sequential path (subquery forces workerFanOut == null) with != on 1 row.
+                // UNNEST itself evaluates the != of an expression with a subquery, which takes no fan-out copies.
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L * 1024 * 1024);
-                try (RecordCursorFactory factory = select(ownerSeqNeqSql, context)) {
+                try (RecordCursorFactory factory = select(subQueryNeqSql, context)) {
                     Assert.assertNull(findScanAtom(factory).getFanOut());
                     bindVariableService.clear();
                     bindVariableService.setVarchar(0, new Utf8String(exactBoundaryJson));
@@ -1372,8 +1370,8 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
     @Test
     public void testJsonExtractWrappedAndOwnerSequentialDeflatesOversizedBuffersBetweenFrames() throws Exception {
         // Composite wrappers (Unary/Binary/Ternary/MultiArg) must forward per-frame oversized buffer
-        // deflation to nested json_extract() calls, and sequential owner counting (when a subquery
-        // disables per-worker fan-out copies) must deflate ownerFanOut between frames as well.
+        // deflation to nested json_extract() calls. A subquery disables the fan-out copies: UNNEST itself reads
+        // the last rows then, and holds the buffers of one document, as it does without a LIMIT.
         withPool(context -> {
             createNativeAndParquetBigJsonTable(
                     "t_json_wrap_deflate",
@@ -1393,7 +1391,7 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                     "SELECT t.x, u.v, length(t.pad) pad_len FROM t_json_wrap_deflate t CROSS JOIN UNNEST(replace(json_extract(t.doc, '$.a'), '30', '30')::VARCHAR COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2",
                     "SELECT t.x, u.v, length(t.pad) pad_len FROM t_json_wrap_deflate t CROSS JOIN UNNEST(trim(json_extract(t.doc, '$.a')) COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2"
             };
-            final String ownerSequentialSql = "SELECT t.x, u.v, length(t.pad) pad_len FROM t_json_wrap_deflate t CROSS JOIN UNNEST(CASE WHEN (SELECT max(x) FROM t_json_wrap_deflate) > 0 THEN json_extract(t.doc, '$.a') ELSE '[]' END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2";
+            final String subQuerySql = "SELECT t.x, u.v, length(t.pad) pad_len FROM t_json_wrap_deflate t CROSS JOIN UNNEST(CASE WHEN (SELECT max(x) FROM t_json_wrap_deflate) > 0 THEN json_extract(t.doc, '$.a') ELSE '[]' END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2";
 
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 28L * 1024 * 1024);
             try {
@@ -1403,8 +1401,9 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                         assertGatedFactoryRows(factory, context, expected);
                     }
                 }
-                // Subquery forces owner-only sequential collectFanOutRows() (workerFanOut == null).
-                try (RecordCursorFactory factory = select(ownerSequentialSql, context)) {
+                // two documents of 24 MiB of buffers each do not fit, one and the 12 MiB of the Parquet frame do
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 40L * 1024 * 1024);
+                try (RecordCursorFactory factory = select(subQuerySql, context)) {
                     Assert.assertNull(findScanAtom(factory).getFanOut());
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         assertCursorTwoPass(expected, cursor, factory.getMetadata());
@@ -1414,9 +1413,8 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
             }
 
-            // Owner counting of empty-array 4 MiB frames must deflate buffers above the active cap
-            // before cursor close: > 2 MiB (parser + 4 MiB jsonSink) under default limit = 0, and
-            // > 179.2 KiB (including 1 MiB destUtf8Sink) under a 28 MiB query memory limit (4 workers).
+            // A read that counted 4 MiB documents of empty arrays returns no row, and holds no buffers of the copies
+            // while its cursor is still open.
             final long baseDay = 1_704_067_200_000_000L;
             final long dayMicros = 86_400_000_000L;
             execute("CREATE TABLE t_json_empty_big (x INT, doc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1430,32 +1428,21 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                 }
                 writer.commit();
             }
-            final String emptyOwnerSql = "SELECT t.x, u.v FROM t_json_empty_big t CROSS JOIN UNNEST(CASE WHEN (SELECT max(x) FROM t_json_empty_big) > 0 THEN json_extract(t.doc, '$.a') ELSE '[]' END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2";
+            final String emptySql = "SELECT t.x, u.v FROM t_json_empty_big t CROSS JOIN UNNEST(CASE WHEN t.x > 0 THEN json_extract(t.doc, '$.a') ELSE '[]' END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2";
             final long openBefore = SimdJsonParser.getOpenCount();
             final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
-            try (RecordCursorFactory factory = select(emptyOwnerSql, context)) {
-                Assert.assertNull(findScanAtom(factory).getFanOut());
-
-                // Default limit = 0 (2 MiB cap): 20 MiB parser and 4 MiB jsonSink deflate; 1 MiB destUtf8Sink stays within cap.
-                try (RecordCursor cursor = factory.getCursor(context)) {
-                    Assert.assertFalse(cursor.hasNext());
-                    Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
-                    final long sinkDelta = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore;
-                    Assert.assertTrue(
-                            "expected 4 MiB jsonSink deflated and 1 MiB destUtf8Sink warm under limit=0, delta=" + sinkDelta,
-                            sinkDelta >= 1024 * 1024L && sinkDelta <= 1024 * 1024L + 4096L
-                    );
-                }
-
-                // Active 28 MiB limit (~179.2 KiB cap at 4 workers): 1 MiB destUtf8Sink also deflates while cursor is open.
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 28L * 1024 * 1024);
-                try (RecordCursor cursor = factory.getCursor(context)) {
-                    Assert.assertFalse(cursor.hasNext());
-                    Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
-                    final long sinkDelta = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore;
-                    Assert.assertTrue("expected all oversized sinks deflated under limit, delta=" + sinkDelta, sinkDelta < 4096L);
-                } finally {
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+            try (RecordCursorFactory factory = select(emptySql, context)) {
+                Assert.assertNotNull(findScanAtom(factory).getFanOut());
+                for (long memoryLimit : new long[]{0, 28L * 1024 * 1024}) {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, memoryLimit);
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+                        final long sinkDelta = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore;
+                        Assert.assertTrue("expected the sinks of the copies released, delta=" + sinkDelta, sinkDelta < 4096L);
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                    }
                 }
             }
             Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
@@ -2432,10 +2419,10 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSubQueryCountsOnQueryThread() throws Exception {
+    public void testSubQueryReadsLastRowsWithoutCopies() throws Exception {
         // A copy of an UNNEST expression with a sub-query would run the sub-query once more, so the scan holds no
-        // copies, and the query thread counts the rows of the frames that it collects; the sub-query sits on
-        // either side of an operator, and among the arguments of a function
+        // copies: the filter returns its last rows, and UNNEST asks for older ones until it has the LIMIT rows;
+        // the sub-query sits on either side of an operator, and among the arguments of a function
         withPool(context -> {
             createJsonTable();
             final String[] expressions = {
@@ -2454,7 +2441,8 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .sizeMayVary()
-                        .withPlanContaining("fan-out limit: 3")
+                        .withPlanContaining(" limit: 3")
+                        .withPlanNotContaining("fan-out limit:")
                         .returns(JSON_HEADER + "3\t3\n4\t4\n5\t5\n");
             }
         });
@@ -2753,33 +2741,13 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
         execute("ALTER TABLE " + tableName + " CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-02' AND ts < '2024-01-03'");
     }
 
-    // the filter of the scan of the first table of the level, below the joins and UNNEST
     private static int findDispatchedTaskCount(RecordCursorFactory factory) {
-        RecordCursorFactory current = factory;
-        while (current != null) {
-            if (current instanceof AsyncFilteredRecordCursorFactory filter) {
-                return filter.getDispatchedTaskCount();
-            }
-            if (current instanceof AsyncJitFilteredRecordCursorFactory filter) {
-                return filter.getDispatchedTaskCount();
-            }
-            current = current instanceof UnnestRecordCursorFactory unnest ? unnest.getUnnestBaseFactory() : current.getBaseFactory();
-        }
-        throw new AssertionError("no parallel filter");
+        return TestUtils.findAsyncFilter(factory, sqlExecutionContext).getFrameSequence().getDispatchedTaskCount();
     }
 
+    // the filter of the scan of the first table of the level, below the joins and UNNEST
     private static AsyncFilterAtom findScanAtom(RecordCursorFactory factory) {
-        RecordCursorFactory current = factory;
-        while (current != null) {
-            if (current instanceof AsyncFilteredRecordCursorFactory filter) {
-                return filter.getAtom();
-            }
-            if (current instanceof AsyncJitFilteredRecordCursorFactory filter) {
-                return filter.getAtom();
-            }
-            current = current instanceof UnnestRecordCursorFactory unnest ? unnest.getUnnestBaseFactory() : current.getBaseFactory();
-        }
-        throw new AssertionError("no parallel filter");
+        return TestUtils.findAsyncFilter(factory, sqlExecutionContext).getAtom();
     }
 
     private static Utf8String makeAsciiVarchar(int totalBytes) {

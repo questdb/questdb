@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -137,6 +138,48 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1);
         assertExecutionModes();
+    }
+
+    @Test
+    public void testFanOutCountAtLimitBoundsAcrossFrames() throws Exception {
+        // Rows 8 down to 1 unnest into 3, 1, 2, 0 (NULL), 3, 0 (empty), 1 and 2 rows, over page frames of two rows and
+        // two partitions, so the counts from the last row are 3, 4, 6, 6, 9, 9, 10 and 12. LIMIT -1 to -13 stops exactly
+        // at the rows of a master row (3, 4, 6, 9, 10, 12), one below (2, 5, 8, 11) and one above (7, 13) such a bound,
+        // and within the rows of a master row split across two frames.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 2);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tb (id INT, x INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tb VALUES
+                    (1, 1, ARRAY[1.0, 1.5], '2024-01-05T01:00:00.000000Z'),
+                    (2, 2, ARRAY[2.0], '2024-01-05T02:00:00.000000Z'),
+                    (3, 3, ARRAY[]::DOUBLE[], '2024-01-05T03:00:00.000000Z'),
+                    (4, 4, ARRAY[4.0, 4.25, 4.5], '2024-01-05T04:00:00.000000Z'),
+                    (5, 5, NULL, '2024-01-06T01:00:00.000000Z'),
+                    (6, 6, ARRAY[6.0, 6.5], '2024-01-06T02:00:00.000000Z'),
+                    (7, 7, ARRAY[7.0], '2024-01-06T03:00:00.000000Z'),
+                    (8, 8, ARRAY[8.0, 8.25, 8.5], '2024-01-06T04:00:00.000000Z')
+                    """);
+            final String sql = "SELECT t.id, u.val FROM tb t, UNNEST(t.arr) u(val) WHERE t.x > 0";
+            final String[] queryRows = queryText(sql).split("\n");
+            Assert.assertEquals(13, queryRows.length);
+            try (RecordCursorFactory factory = select(sql + " LIMIT $1")) {
+                bindVariableService.clear();
+                bindVariableService.setLong(0, 1_000_000);
+                Assert.assertEquals(String.join("\n", queryRows) + "\n", printFactory(factory));
+                for (int n = 1; n <= 13; n++) {
+                    final StringBuilder expected = new StringBuilder(queryRows[0]).append('\n');
+                    for (int i = Math.max(1, queryRows.length - n); i < queryRows.length; i++) {
+                        expected.append(queryRows[i]).append('\n');
+                    }
+                    assertFanOutLimit(sql + " LIMIT -" + n, expected.toString());
+                    bindVariableService.setLong(0, -n);
+                    Assert.assertEquals("LIMIT -" + n, expected.toString(), printFactory(factory));
+                    Assert.assertEquals("LIMIT -" + n, expected.toString(), printFactory(factory));
+                }
+            }
+        });
     }
 
     @Test
@@ -469,25 +512,25 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                             )
                             .returns(expectedNeg3);
 
-                    // A json_extract predicate in WHERE disables JIT compilation and runs on the async Java filter
-                    // while still keeping the negative-LIMIT fan-out plan.
+                    // The JIT compiles 0<x alone and the async Java filter re-checks json_extract() on the rows it
+                    // keeps, and the filter still keeps the negative-LIMIT fan-out plan.
                     assertQuery(jsonWhereSql + " LIMIT -3")
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
                             .sizeMayVary()
-                            .withPlan("""
-                                    Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
-                                        SelectedRecord
-                                            Unnest
-                                              columns: [v]
-                                                Async Filter workers: 1
-                                                  fan-out limit: 3
-                                                  filter: (0<x and json_extract()='hit')
-                                                    PageFrame
-                                                        Row backward scan
-                                                        Frame backward scan on: tj
-                                    """)
+                            .withPlan(
+                                    "Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3\n"
+                                            + "    SelectedRecord\n"
+                                            + "        Unnest\n"
+                                            + "          columns: [v]\n"
+                                            + "            " + filterName + " workers: 1\n"
+                                            + "              fan-out limit: 3\n"
+                                            + "              filter: (0<x and json_extract()='hit')\n"
+                                            + "                PageFrame\n"
+                                            + "                    Row backward scan\n"
+                                            + "                    Frame backward scan on: tj\n"
+                            )
                             .returns(expectedNeg3);
                 }
             } finally {
@@ -608,19 +651,20 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
 
     @Test
     public void testShapesWithoutFanOutLimit() throws Exception {
-        // A filter after UNNEST, an INNER join or a second UNNEST drop rows that the scan cannot count, and a
-        // random array may change between two reads of a row. The filter of t takes no LIMIT then.
+        // A filter after UNNEST, an INNER join or a second UNNEST drop rows that the scan cannot count, so the LIMIT
+        // starts with the last rows of the filter of t and goes on to older ones. A RIGHT join and a random array,
+        // which may change between two reads of a row, have the filter return every row.
         assertMemoryLeak(() -> {
             createTable();
             createZipTable();
             execute("CREATE TABLE w (k INT)");
             execute("INSERT INTO w VALUES (5)");
-            assertNoScanLimit(
+            assertLastRows(
                     SQL + " AND u.val > 5.6 LIMIT -2",
                     HEADER + "7\t7.5\n8\t8.0\n"
             );
             // the last rows of ta unnest into the LIMIT rows, but only row 5 matches w
-            assertNoScanLimit(
+            assertLastRows(
                     "SELECT t.id, u.val FROM ta t, UNNEST(t.arr) u(val) JOIN w ON w.k = t.id WHERE t.x > 1 LIMIT -2",
                     HEADER + "5\t5.5\n5\t5.75\n"
             );
@@ -630,7 +674,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                     HEADER
             );
             // only row 1 of tz holds elements in both arrays, and each array holds elements in a later row
-            assertNoScanLimit(
+            assertLastRows(
                     "SELECT t.id, u.a, v.b FROM tz t, UNNEST(t.a) u(a), UNNEST(t.b) v(b) WHERE t.x > 1 LIMIT -1",
                     "id\ta\tb\n1\t1.0\t1.75\n"
             );
@@ -671,20 +715,18 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
     @Test
     public void testUnnestOfJoinedColumns() throws Exception {
         // The scan counts the rows of UNNEST on its own rows, ahead of the joins between the two. So it takes no
-        // fan-out limit when UNNEST reads a column that a join adds, or an expression whose columns the code
-        // generator does not follow, such as an array slice. With no join in between, UNNEST reads the rows of
-        // the scan, whatever its expression.
+        // fan-out limit when UNNEST reads a column that a join adds.
         assertMemoryLeak(() -> {
             createTable();
             execute("CREATE TABLE w (k INT, warr DOUBLE[])");
             execute("INSERT INTO w VALUES (7, ARRAY[70.0, 70.5]), (8, ARRAY[]::DOUBLE[])");
             // rows 7 and 8 match w, and only the array of row 7 holds elements
-            assertNoScanLimit(
+            assertLastRows(
                     "SELECT t.id, u.val FROM ta t LEFT JOIN w ON w.k = t.id CROSS JOIN UNNEST(w.warr) u(val) WHERE t.x > 1 LIMIT -1",
                     HEADER + "7\t70.5\n"
             );
             // the slice keeps the first two elements of each array
-            assertNoScanLimit(
+            assertFanOutLimit(
                     "SELECT t.id, u.val FROM ta t LEFT JOIN w ON w.k = t.id CROSS JOIN UNNEST(t.arr[1:3]) u(val) WHERE t.x > 1 LIMIT -3",
                     HEADER + "7\t7.0\n7\t7.5\n8\t8.0\n"
             );
@@ -702,9 +744,9 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
 
     @Test
     public void testUnnestExpressionsBehindJoin() throws Exception {
-        // The code generator follows functions, operators, constants and bind variables to the columns that
-        // an UNNEST expression behind a join reads. w holds one row per key, so the LEFT join keeps the rows
-        // of ta one for one.
+        // The planner follows functions, operators, constants and bind variables to the columns that an UNNEST
+        // expression behind a join reads. w holds one row per key, so the LEFT join keeps the rows of ta one for
+        // one.
         assertMemoryLeak(() -> {
             createTable();
             execute("CREATE TABLE w (k INT, warr DOUBLE[])");
@@ -735,16 +777,16 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                     "SELECT t.id, u.val " + from + "UNNEST(CASE WHEN t.x > 9 THEN t.arr ELSE t.arr * 10.0 END) u(val) WHERE t.x > 1 LIMIT -4",
                     HEADER + "5\t57.5\n7\t7.0\n7\t7.5\n8\t8.0\n"
             );
-            assertNoScanLimit(
+            assertLastRows(
                     "SELECT t.id, u.val " + from + "UNNEST(w.warr * 2.0) u(val) WHERE t.x > 1 LIMIT -1",
                     HEADER + "7\t141.0\n"
             );
             // the joined array of row 7 runs to 140.5, and that of row 8 is empty
-            assertNoScanLimit(
+            assertLastRows(
                     "SELECT t.id, u.val " + from + "UNNEST(array_cum_sum(w.warr)) u(val) WHERE t.x > 1 LIMIT -1",
                     HEADER + "7\t140.5\n"
             );
-            assertNoScanLimit(
+            assertLastRows(
                     "SELECT t.id, u.val " + from + "UNNEST(CASE WHEN t.x > 9 THEN w.warr ELSE t.arr END) u(val) WHERE t.x > 1 LIMIT -2",
                     HEADER + "7\t70.0\n7\t70.5\n"
             );
@@ -868,11 +910,15 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                     .returns("id\n9\n10\n");
                             assertQuery(SQL.replace("t.x > 1", "t.x > 1 AND t.s ~ '^n'") + " LIMIT -2")
                                     .noLeakCheck()
-                                    .assertsPlanContaining("Async Filter", "fan-out limit: 2", "Row backward scan");
+                                    .assertsPlanContaining(filter, "fan-out limit: 2", "Row backward scan");
                         } else {
                             assertQuery(SQL + " LIMIT -2")
                                     .noLeakCheck()
-                                    .assertsPlanNotContaining("limit:");
+                                    .assertsPlanContaining("""
+                                            Filter filter: 1<x
+                                                            Last Rows
+                                                              limit: 2
+                                            """);
                         }
                     }
                 }
@@ -902,6 +948,18 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
         assertFanOutLimit(sql + " LIMIT -3", header + "1\t1\n1\t2\n3\t3\n");
         assertFanOutLimit(sql + " LIMIT -4", header + "1\t1\n1\t2\n3\t3\n");
         assertRowsWithHeader(sql + " LIMIT 2", header + "1\t1\n1\t2\n");
+    }
+
+    // the filter of t counts its own rows for the LIMIT, scanning backward, and the query returns the expected rows
+    private void assertLastRows(String sql, String expected) throws Exception {
+        assertQuery(sql)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .sizeMayVary()
+                .withPlanContaining(" limit: ", "Row backward scan")
+                .withPlanNotContaining("fan-out limit:")
+                .returns(expected);
     }
 
     private void assertLimits(String sql) throws Exception {
@@ -938,6 +996,12 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                 .expectSize()
                 .sizeMayVary()
                 .returns(expected);
+    }
+
+    private static String queryText(String sql) throws SqlException {
+        final StringSink sink = new StringSink();
+        printSql(sql, sink);
+        return sink.toString();
     }
 
     private void createTable() throws Exception {

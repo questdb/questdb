@@ -340,7 +340,7 @@ public class HashJoinGroupByBuildStageTest extends AbstractCairoTest {
                         result(factory, context);
                         Assert.fail("expected a recompile request");
                     } catch (TableReferenceOutOfDateException e) {
-                        TestUtils.assertContains(e.getFlyweightMessage(), "table schema has changed [table=u]");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "table row count has changed [table=u]");
                     }
                     // A context that tolerates the change keeps the compile-time choice and runs
                     // to the same result.

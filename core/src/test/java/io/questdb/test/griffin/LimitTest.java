@@ -30,14 +30,20 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.std.Chars;
+import io.questdb.griffin.engine.LimitRecordCursorFactory;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.groupby.DistinctRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.EncodedSortLimitedLightRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.LimitedSizeSortedLightRecordCursorFactory;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -45,9 +51,10 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
-import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TripAtCheckCircuitBreaker;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 public class LimitTest extends AbstractCairoTest {
@@ -91,6 +98,15 @@ public class LimitTest extends AbstractCairoTest {
             " rnd_bin(10, 20, 2) m," +
             " rnd_str(5,16,2) n" +
             " from long_sequence(30))";
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testBottomRange() throws Exception {
@@ -316,7 +332,7 @@ public class LimitTest extends AbstractCairoTest {
 
     @Test
     public void testInvalidLoTypeFreesParsedFunction() throws Exception {
-        // toLimitFunction() parses the LIMIT expression before validating it, so a rejected
+        // OrderBinder.bindLimit() parses the LIMIT expression before validating it, so a rejected
         // expression that owns native memory leaked it: an ARRAY constant holds a DirectArray, and
         // neither the type coercion nor the explicit type check freed the parsed function. The
         // callers cannot free it either - they never receive it.
@@ -395,12 +411,130 @@ public class LimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInvalidNegativePositiveArgsOnEveryPath() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ti (s SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ti VALUES
+                        ('b', 1, '2024-01-01T00:00:00.000000Z'),
+                        ('a', 2, '2024-01-01T01:00:00.000000Z'),
+                        ('c', 3, '2024-01-01T02:00:00.000000Z'),
+                        ('e', 4, '2024-01-01T03:00:00.000000Z'),
+                        ('d', 5, '2024-01-01T04:00:00.000000Z'),
+                        ('a', 6, '2024-01-02T00:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE tn (s SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tn SELECT * FROM ti");
+            final String[] sources = {"SELECT * FROM ti", "SELECT /*+ no_index(ti) */ * FROM ti", "SELECT * FROM tn"};
+            final String[] orders = {"", " ORDER BY s", " ORDER BY s DESC"};
+            final String[] lastThree = {
+                    """
+                    s\tv\tts
+                    c\t3\t2024-01-01T02:00:00.000000Z
+                    e\t4\t2024-01-01T03:00:00.000000Z
+                    d\t5\t2024-01-01T04:00:00.000000Z
+                    """,
+                    """
+                    s\tv\tts
+                    c\t3\t2024-01-01T02:00:00.000000Z
+                    d\t5\t2024-01-01T04:00:00.000000Z
+                    e\t4\t2024-01-01T03:00:00.000000Z
+                    """,
+                    """
+                    s\tv\tts
+                    c\t3\t2024-01-01T02:00:00.000000Z
+                    b\t1\t2024-01-01T00:00:00.000000Z
+                    a\t2\t2024-01-01T01:00:00.000000Z
+                    """
+            };
+            final String[] lastThreeButOne = {
+                    """
+                    s\tv\tts
+                    c\t3\t2024-01-01T02:00:00.000000Z
+                    e\t4\t2024-01-01T03:00:00.000000Z
+                    """,
+                    """
+                    s\tv\tts
+                    c\t3\t2024-01-01T02:00:00.000000Z
+                    d\t5\t2024-01-01T04:00:00.000000Z
+                    """,
+                    """
+                    s\tv\tts
+                    c\t3\t2024-01-01T02:00:00.000000Z
+                    b\t1\t2024-01-01T00:00:00.000000Z
+                    """
+            };
+            for (boolean isEncoded : new boolean[]{true, false}) {
+                node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, isEncoded);
+                for (String source : sources) {
+                    for (int i = 0; i < orders.length; i++) {
+                        final String query = source + " WHERE ts IN '2024-01-01'" + orders[i] + " LIMIT ";
+                        assertQuery(query + "-1, 4").noLeakCheck().fails(query.length(), "LIMIT <negative>, <positive> is not allowed");
+                        assertQuery(query + "-2, 3").noLeakCheck().fails(query.length(), "LIMIT <negative>, <positive> is not allowed");
+                        bindVariableService.clear();
+                        bindVariableService.setLong(0, -1);
+                        bindVariableService.setLong(1, 4);
+                        assertQuery(query + "$1, $2").noLeakCheck().fails(query.length(), "LIMIT <negative>, <positive> is not allowed");
+                        bindVariableService.clear();
+                        final String timestamp = orders[i].isEmpty() ? "ts" : null;
+                        final String path = orders[i].isEmpty() ? "PageFrame" : source.equals(sources[0]) ? "SortedSymbolIndex"
+                                                                                : isEncoded ? "Encode sort light" : "Sort light";
+                        assertQuery(query + "-3").noLeakCheck().timestamp(timestamp).inferRandomAccess().sizeMayVary().withPlanContaining(path)
+                                .returns(lastThree[i]);
+                        assertQuery(query + "-3, -1").noLeakCheck().timestamp(timestamp).inferRandomAccess().sizeMayVary().returns(lastThreeButOne[i]);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testInvertedTopRange() throws Exception {
         String expected = """
                 i\tsym2\tprice\ttimestamp\tb\tc\td\te\tf\tg\tik\tj\tk\tl\tm\tn
                 6\tmsft\t0.297\t2018-01-01T00:12:00.000000Z\tfalse\tY\t0.2672120489216767\t0.13264287\t215\t\t\t-8534688874718947140\t1970-01-01T01:23:20.000000Z\t34\t00000000 1c 0b 20 a2 86 89 37 11 2c 14\tUSZMZVQE
                 """;
         testLimit(expected, expected, "select * from y limit 6,5");
+    }
+
+    @Test
+    public void testKnownEmptyJoinLeavesGroupingSetsUnread() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE a AS (SELECT x::INT k FROM long_sequence(10))");
+            execute("CREATE TABLE s AS (SELECT x::INT k, x v FROM long_sequence(100))");
+            execute("CREATE TABLE s2 AS (SELECT x::INT k, x v FROM long_sequence(10))");
+            execute("CREATE TABLE z (x INT)");
+            execute("CREATE TABLE e (x INT)");
+            // a GROUP BY of grouping sets over a UNION ALL runs serially and computes its rows to tell their count; a
+            // join that knows it has no rows, from a master filter that keeps none or from an empty table, reads none of
+            // them, and the filter counts the rows of s the GROUP BY reads
+            for (String groupingSets : new String[]{"ROLLUP(k)", "CUBE(k)", "GROUPING SETS ((k), ())"}) {
+                final String d = "(SELECT k, sum(v) sv FROM (SELECT k, v FROM s WHERE test_latched_counter() UNION ALL SELECT k, v FROM s2) GROUP BY "
+                        + groupingSets + ") d";
+                final String j = "(SELECT a.k FROM a JOIN " + d + " ON a.k = d.k) j";
+                final String[] queries = {
+                        "SELECT m.i, d.k FROM m JOIN " + d + " ON m.i = d.k WHERE m.i > 500 LIMIT -3",
+                        "SELECT j.k, z.x FROM " + j + " JOIN z ON j.k = z.x",
+                        "SELECT * FROM e CROSS JOIN " + j,
+                };
+                final String[] noRows = {"i\tk\n", "k\tx\n", "x\tk\n"};
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    for (int i = 0; i < queries.length; i++) {
+                        assertQuery(queries[i]).noLeakCheck().noRandomAccess().fullFatJoins(isFullFat).returns(noRows[i]);
+                        assertReadsNoCountedRows(queries[i], isFullFat);
+                    }
+                }
+                // a row of z that joins makes the GROUP BY read s once
+                execute("INSERT INTO z VALUES (5)");
+                assertSlaveRowReads(queries[1], 100);
+                assertQuery(queries[1]).noLeakCheck().noRandomAccess().returns("""
+                        k\tx
+                        5\t5
+                        """);
+                execute("TRUNCATE TABLE z");
+            }
+        });
     }
 
     @Test
@@ -439,6 +573,175 @@ public class LimitTest extends AbstractCairoTest {
             testLimitDefinesBindVariables0("select * from y limit $1, $2", 2);
             testLimitDefinesBindVariables0("select * from y order by timestamp limit $1, $2", 2);
             testLimitDefinesBindVariables0("select * from y order by timestamp desc limit $1, $2", 2);
+        });
+    }
+
+    @Test
+    public void testLimitDoesNotReachInnerJoinMaster() throws Exception {
+        // a LIMIT caps the page frames the master's filter dispatches ahead of the join
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+        assertMemoryLeak(() -> {
+            createJoinLimitTables();
+            // of the first three filtered master rows, the third does not match the slave
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT 3")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .withPlan("""
+                            Limit value: 3 skip-rows-max: 0 take-rows-max: 3
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          filter: 5<i
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:06.000000Z\t1\t102
+                            1970-01-01T00:00:07.000000Z\t2\t103
+                            1970-01-01T00:00:10.000000Z\t0\t101
+                            """);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT 4")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:06.000000Z\t1\t102
+                            1970-01-01T00:00:07.000000Z\t2\t103
+                            1970-01-01T00:00:10.000000Z\t0\t101
+                            1970-01-01T00:00:10.000000Z\t0\t100
+                            """);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT 50")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:06.000000Z\t1\t102
+                            1970-01-01T00:00:07.000000Z\t2\t103
+                            1970-01-01T00:00:10.000000Z\t0\t101
+                            1970-01-01T00:00:10.000000Z\t0\t100
+                            1970-01-01T00:00:11.000000Z\t1\t102
+                            1970-01-01T00:00:12.000000Z\t2\t103
+                            1970-01-01T00:00:15.000000Z\t0\t101
+                            1970-01-01T00:00:15.000000Z\t0\t100
+                            1970-01-01T00:00:16.000000Z\t1\t102
+                            1970-01-01T00:00:17.000000Z\t2\t103
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            1970-01-01T00:00:20.000000Z\t0\t100
+                            """);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 100 LIMIT 3")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .returns("ts\tl\tv\n");
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT 0")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("ts\tl\tv\n");
+        });
+    }
+
+    @Test
+    public void testLimitDoesNotReachJoinMasterUnderSlaveFilter() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+        assertMemoryLeak(() -> {
+            createJoinLimitTables();
+            // the slave filter rejects the master row 6, and keeps the rows the LEFT join NULL-extends
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 104) > 102 LIMIT 2")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlan("""
+                            Limit value: 2 skip-rows-max: 0 take-rows-max: 2
+                                SelectedRecord
+                                    Filter filter: 102<coalesce(b.v,104)
+                                        Hash Left Outer Join Light
+                                          condition: b.l=a.l
+                                            Async JIT Filter workers: 1
+                                              filter: 5<i
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:07.000000Z\t2\t103
+                            1970-01-01T00:00:08.000000Z\t3\tnull
+                            """);
+            // a slave filter that rejects the rows the LEFT join NULL-extends makes it an INNER join, which hashes
+            // the smaller input and so designates no timestamp
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 0) > 102 LIMIT 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            Limit value: 2 skip-rows-max: 0 take-rows-max: 2
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          filter: 5<i
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                        Hash
+                                            Async Filter workers: 1
+                                              filter: 102<coalesce(v,0)
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:07.000000Z\t2\t103
+                            1970-01-01T00:00:12.000000Z\t2\t103
+                            """);
+            // the slave filter rejects the master row 8
+            final String asOfRows = """
+                    ts\tl\tv
+                    1970-01-01T00:00:06.000000Z\t1\t102
+                    1970-01-01T00:00:07.000000Z\t2\t103
+                    1970-01-01T00:00:11.000000Z\t1\t102
+                    """;
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a ASOF JOIN sp b ON (l) WHERE a.i > 5 AND b.v > 101 LIMIT 3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlan("""
+                            Limit value: 3 skip-rows-max: 0 take-rows-max: 3
+                                SelectedRecord
+                                    Filter filter: 101<b.v
+                                        AsOf Join Fast
+                                          condition: b.l=a.l
+                                            Async JIT Filter workers: 1
+                                              filter: 5<i
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: sp
+                            """)
+                    .returns(asOfRows);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LT JOIN sp b ON (l) WHERE a.i > 5 AND b.v > 101 LIMIT 3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(asOfRows);
         });
     }
 
@@ -519,6 +822,28 @@ public class LimitTest extends AbstractCairoTest {
                             1970-01-01T00:00:00.000002Z\tAAPL\tNYSE\t21.3\t20.3\t11.6\t10.5
                             1970-01-01T00:00:00.000003Z\tAAPL\tNYSE\t21.4\t20.4\t11.2\t10.2
                             """);
+        });
+    }
+
+    @Test
+    public void testLimitSkipsInsideHashJoinGroups() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i FROM long_sequence(6))");
+            execute("CREATE TABLE s (k INT, v INT)");
+            execute("INSERT INTO s VALUES (2, 1), (2, 2), (2, 3), (4, 4), (5, 5), (5, 6)");
+            // the skip lands before, inside and past the slave rows each master row joins
+            final String join = "SELECT m.i, s.v FROM m JOIN s ON m.i = s.k";
+            printSql(join);
+            final String all = sink.toString();
+            for (int lo = 0; lo < 7; lo++) {
+                for (int hi = lo; hi < 8; hi++) {
+                    final String query = join + " LIMIT " + lo + ", " + hi;
+                    assertQuery(query).noLeakCheck().noRandomAccess().returns(rowRange(all, lo, hi));
+                }
+                if (lo > 0) {
+                    assertQuery(join + " LIMIT -" + lo).noLeakCheck().noRandomAccess().expectSize().returns(lastRows(all, lo));
+                }
+            }
         });
     }
 
@@ -811,6 +1136,409 @@ public class LimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLimitReachesAsOfJoinMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createJoinLimitTables();
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a ASOF JOIN sp b ON (l) WHERE a.i > 5 LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                SelectedRecord
+                                    AsOf Join Fast
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          limit: 3
+                                          filter: 5<i
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:18.000000Z\t3\tnull
+                            1970-01-01T00:00:19.000000Z\t4\tnull
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            """);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a ASOF JOIN sp b ON (l) WHERE a.i > 5 LIMIT 3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlan("""
+                            Limit value: 3 skip-rows-max: 0 take-rows-max: 3
+                                SelectedRecord
+                                    AsOf Join Fast
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          limit: 3
+                                          filter: 5<i
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:06.000000Z\t1\t102
+                            1970-01-01T00:00:07.000000Z\t2\t103
+                            1970-01-01T00:00:08.000000Z\t3\tnull
+                            """);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a ASOF JOIN sp b ON (l) LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -3 skip-rows: 17 take-rows: 3
+                                SelectedRecord
+                                    AsOf Join Fast
+                                      condition: b.l=a.l
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:18.000000Z\t3\tnull
+                            1970-01-01T00:00:19.000000Z\t4\tnull
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            """);
+        });
+    }
+
+    @Test
+    public void testLimitReachesLeftJoinMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createJoinLimitTables();
+            // the last master row matches two slave rows
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                SelectedRecord
+                                    Hash Left Outer Join Light
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          limit: 3
+                                          filter: 5<i
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:19.000000Z\t4\tnull
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            1970-01-01T00:00:20.000000Z\t0\t100
+                            """);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT 3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlan("""
+                            Limit value: 3 skip-rows-max: 0 take-rows-max: 3
+                                SelectedRecord
+                                    Hash Left Outer Join Light
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          limit: 3
+                                          filter: 5<i
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:06.000000Z\t1\t102
+                            1970-01-01T00:00:07.000000Z\t2\t103
+                            1970-01-01T00:00:08.000000Z\t3\tnull
+                            """);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                SelectedRecord
+                                    Hash Left Outer Join Light
+                                      condition: b.l=a.l
+                                        Last Rows
+                                          limit: 3
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:19.000000Z\t4\tnull
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            1970-01-01T00:00:20.000000Z\t0\t100
+                            """);
+        });
+    }
+
+    @Test
+    public void testLimitReachesLtJoinMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createJoinLimitTables();
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LT JOIN sp b ON (l) WHERE a.i > 5 LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                SelectedRecord
+                                    Lt Join Light
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          limit: 3
+                                          filter: 5<i
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:18.000000Z\t3\tnull
+                            1970-01-01T00:00:19.000000Z\t4\tnull
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            """);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LT JOIN sp b ON (l) WHERE a.i > 5 LIMIT 3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlan("""
+                            Limit value: 3 skip-rows-max: 0 take-rows-max: 3
+                                SelectedRecord
+                                    Lt Join Light
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          limit: 3
+                                          filter: 5<i
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:06.000000Z\t1\t102
+                            1970-01-01T00:00:07.000000Z\t2\t103
+                            1970-01-01T00:00:08.000000Z\t3\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testLimitReachesTrailingCrossJoinInput() throws Exception {
+        assertLimitReachesTrailingCrossJoinInput();
+    }
+
+    @Test
+    public void testLimitReachesTrailingCrossJoinInputPastJoinBudget() throws Exception {
+        // a join budget below one row of a makes each copy of a stream a again, so every rewind of the CROSS JOIN reads
+        // the filtered a, and its pushed LIMIT, again
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 4);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
+        assertLimitReachesTrailingCrossJoinInput();
+    }
+
+    @Test
+    public void testNegativeLimitBindVariableMultipleOrderTerms() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:00.000000Z', 5),
+                        ('2024-01-01T00:00:00.000000Z', NULL),
+                        ('2024-01-01T00:00:01.000000Z', 3),
+                        ('2024-01-01T00:00:02.000000Z', 7),
+                        ('2024-01-01T00:00:02.000000Z', NULL),
+                        ('2024-01-01T00:00:02.000000Z', 1),
+                        ('2024-01-01T00:00:03.000000Z', 4),
+                        ('2024-01-01T00:00:03.000000Z', NULL)
+                    """);
+            final String query = "SELECT ts, v FROM t ORDER BY ts, v LIMIT -$1";
+            final String lastThree = """
+                    ts\tv
+                    2024-01-01T00:00:02.000000Z\t7
+                    2024-01-01T00:00:03.000000Z\tnull
+                    2024-01-01T00:00:03.000000Z\t4
+                    """;
+            final String firstThree = """
+                    ts\tv
+                    2024-01-01T00:00:00.000000Z\tnull
+                    2024-01-01T00:00:00.000000Z\t5
+                    2024-01-01T00:00:01.000000Z\t3
+                    """;
+            final String none = "ts\tv\n";
+            final String all = """
+                    ts\tv
+                    2024-01-01T00:00:00.000000Z\tnull
+                    2024-01-01T00:00:00.000000Z\t5
+                    2024-01-01T00:00:01.000000Z\t3
+                    2024-01-01T00:00:02.000000Z\tnull
+                    2024-01-01T00:00:02.000000Z\t1
+                    2024-01-01T00:00:02.000000Z\t7
+                    2024-01-01T00:00:03.000000Z\tnull
+                    2024-01-01T00:00:03.000000Z\t4
+                    """;
+
+            assertQuery("SELECT ts, v FROM t ORDER BY ts, v LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort light
+                              keys: [ts, v]
+                                Encode sort light lo: 3 partiallySorted: true
+                                  keys: [ts desc, v desc]
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: t
+                            """)
+                    .returns(lastThree);
+            assertQuery("SELECT ts, v FROM t ORDER BY ts, v LIMIT 3").noLeakCheck().timestamp("ts").expectSize().returns(firstThree);
+            assertQuery("SELECT ts, v FROM t ORDER BY ts, v LIMIT 0").noLeakCheck().timestamp("ts").expectSize().returns(none);
+            assertQuery("SELECT ts, v FROM t ORDER BY ts, v LIMIT NULL::LONG")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort light lo: nullL partiallySorted: true
+                              keys: [ts, v]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t
+                            """)
+                    .returns(all);
+            assertQuery("SELECT ts, v FROM t ORDER BY ts, v LIMIT NULL::INT")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort light lo: null partiallySorted: true
+                              keys: [ts, v]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t
+                            """)
+                    .returns(all);
+
+            final int[] types = {ColumnType.LONG, ColumnType.INT, ColumnType.SHORT, ColumnType.BYTE};
+            final long[] minValues = {Numbers.LONG_NULL, Numbers.INT_NULL, Short.MIN_VALUE, Byte.MIN_VALUE};
+            for (int i = 0; i < types.length; i++) {
+                bindVariableService.clear();
+                setLimitBindVariable(types[i], 3);
+                assertQuery(query)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .withPlan("""
+                                Encode sort light
+                                  keys: [ts, v]
+                                    Encode sort light lo: $0::%s partiallySorted: true
+                                      keys: [ts desc, v desc]
+                                        PageFrame
+                                            Row backward scan
+                                            Frame backward scan on: t
+                                """.formatted(ColumnType.nameOf(types[i]).toLowerCase()))
+                        .returns(lastThree);
+                try (RecordCursorFactory factory = select(query)) {
+                    assertFactory(factory).withContext(sqlExecutionContext).timestamp("ts").expectSize().returns(lastThree);
+                    setLimitBindVariable(types[i], -3);
+                    assertFactory(factory).withContext(sqlExecutionContext).timestamp("ts").expectSize().returns(firstThree);
+                    setLimitBindVariable(types[i], 0);
+                    assertFactory(factory).withContext(sqlExecutionContext).timestamp("ts").expectSize().returns(none);
+                    setLimitBindVariable(types[i], minValues[i]);
+                    assertFactory(factory).withContext(sqlExecutionContext).timestamp("ts").expectSize().returns(all);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitBindVariablePastMaxNegativeLimit() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 4);
+        assertMemoryLeak(() -> {
+            createJoinLimitTables();
+            // a filter learns a bind variable's value only once it runs, and past the most rows it holds it reads all
+            // of them forward and keeps the last ones
+            bindVariableService.clear();
+            bindVariableService.setLong(0, -5);
+            assertQuery("SELECT i FROM t WHERE i > 5 LIMIT $1")
+                    .noLeakCheck()
+                    .assertsPlanContaining("limit: -5", "Row forward scan");
+            final String[] filters = {
+                    "SELECT i FROM t WHERE i > 5",
+                    "SELECT * FROM (SELECT i FROM t WHERE i > 5)",
+                    "WITH a AS (SELECT i FROM t WHERE i > 5) SELECT * FROM a",
+            };
+            for (String query : filters) {
+                printSql(query);
+                final String all = sink.toString();
+                try (RecordCursorFactory factory = select(query + " LIMIT $1")) {
+                    for (long n : new long[]{-5, -3, -7}) {
+                        bindVariableService.setLong(0, n);
+                        assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns(lastRows(all, (int) -n));
+                    }
+                }
+            }
+            final String[] joins = {
+                    "SELECT a.ts, a.i, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5",
+                    "SELECT a.ts, a.i, b.v FROM (SELECT * FROM t WHERE i > 5) a LEFT JOIN sp b ON a.l = b.l",
+                    "SELECT a.ts, a.i, b.v FROM t a ASOF JOIN sp b ON (l) WHERE a.i > 5",
+                    "SELECT a.ts, a.i, b.v FROM (SELECT * FROM t WHERE i > 5) a ASOF JOIN sp b ON (l)",
+                    "SELECT a.ts, a.i, b.v FROM (SELECT * FROM t WHERE i > 5) a LT JOIN sp b ON (l)",
+            };
+            for (String query : joins) {
+                printSql(query);
+                final String all = sink.toString();
+                bindVariableService.setLong(0, -5);
+                try (RecordCursorFactory factory = select(query + " LIMIT $1")) {
+                    for (long n : new long[]{-5, -3, -7}) {
+                        bindVariableService.setLong(0, n);
+                        assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().noRandomAccess().expectSize()
+                                .returns(lastRows(all, (int) -n));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testNegativeLimitEmptyTable() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table y (sym symbol, ts timestamp) timestamp(ts) partition by day");
@@ -819,6 +1547,73 @@ public class LimitTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .timestamp("ts")
                     .returns("sym\tts\n");
+        });
+    }
+
+    @Test
+    public void testNegativeLimitMultipleOrderTermsHiddenKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:00.000000Z', 5),
+                        ('2024-01-01T00:00:00.000000Z', NULL),
+                        ('2024-01-01T00:00:01.000000Z', 3),
+                        ('2024-01-01T00:00:02.000000Z', 7),
+                        ('2024-01-01T00:00:02.000000Z', NULL),
+                        ('2024-01-01T00:00:02.000000Z', 1),
+                        ('2024-01-01T00:00:03.000000Z', 4),
+                        ('2024-01-01T00:00:03.000000Z', NULL)
+                    """);
+            assertQuery("SELECT v FROM t ORDER BY ts, v LIMIT -3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            SelectedRecord
+                                Encode sort light
+                                  keys: [ts, v]
+                                    Encode sort light lo: 3 partiallySorted: true
+                                      keys: [ts desc, v desc]
+                                        PageFrame
+                                            Row backward scan
+                                            Frame backward scan on: t
+                            """)
+                    .returns("""
+                            v
+                            7
+                            null
+                            4
+                            """);
+            assertQuery("SELECT ts FROM t ORDER BY ts, v LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlan("""
+                            SelectedRecord
+                                Encode sort light
+                                  keys: [ts, v]
+                                    Encode sort light lo: 3 partiallySorted: true
+                                      keys: [ts desc, v desc]
+                                        PageFrame
+                                            Row backward scan
+                                            Frame backward scan on: t
+                            """)
+                    .returns("""
+                            ts
+                            2024-01-01T00:00:02.000000Z
+                            2024-01-01T00:00:03.000000Z
+                            2024-01-01T00:00:03.000000Z
+                            """);
+            assertQuery("SELECT v + 1 x, ts FROM t ORDER BY ts, v LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tts
+                            8\t2024-01-01T00:00:02.000000Z
+                            null\t2024-01-01T00:00:03.000000Z
+                            5\t2024-01-01T00:00:03.000000Z
+                            """);
         });
     }
 
@@ -1148,6 +1943,1120 @@ public class LimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNegativeLimitOverIntervalJoinKeepsMasterRowCount() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT x::INT k FROM long_sequence(100))");
+            final String query = "SELECT m.i, s.k FROM m JOIN s ON m.i = s.k WHERE m.ts IN '1970-01-02' LIMIT -2";
+            final String lastRows = """
+                    i\tk
+                    46\t46
+                    47\t47
+                    """;
+            try (RecordCursorFactory factory = select(query)) {
+                // the join hashes s while m holds at least 250 rows, half its 500: dropping the days past 1970-01-11
+                // leaves m 263 rows, and dropping 1970-01-11 too leaves it 239
+                execute("ALTER TABLE m DROP PARTITION WHERE ts >= '1970-01-12'");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor(lastRows, cursor, factory.getMetadata(), true);
+                }
+                execute("ALTER TABLE m DROP PARTITION WHERE ts >= '1970-01-11'");
+                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                    Assert.fail("expected the row count of m to outdate the plan");
+                } catch (TableReferenceOutOfDateException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "table row count has changed [table=m]");
+                }
+            }
+            assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(lastRows);
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverIntervalJoinKeepsSlaveHashedWhileSmaller() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT x::INT k FROM long_sequence(100))");
+            final String query = "SELECT m.i, s.k FROM m JOIN s ON m.i = s.k WHERE m.ts IN '1970-01-02' LIMIT -2";
+            final String lastRows = """
+                    i\tk
+                    46\t46
+                    47\t47
+                    """;
+            // the scan of the interval tells the join no row count, so the join hashes s, which holds fewer rows than the
+            // table of m, and the LIMIT reads the last rows of the interval first
+            assertQuery(query).noLeakCheck().noRandomAccess().expectSize().withPlan("""
+                    Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
+                        SelectedRecord
+                            Hash Join Light
+                              condition: s.k=m.i
+                                Last Rows
+                                  limit: 2
+                                    PageFrame
+                                        Row backward scan
+                                        Interval backward scan on: m
+                                          intervals: [("1970-01-02T00:00:00.000000Z","1970-01-02T23:59:59.999999Z")]
+                                Hash
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: s
+                    """).returns(lastRows);
+            try (RecordCursorFactory factory = select(query)) {
+                // the choice holds while s holds at most 500 rows, twice the 250 rows m keeps at least
+                execute("INSERT INTO s SELECT (x + 100)::INT FROM long_sequence(400)");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor(lastRows, cursor, factory.getMetadata(), true);
+                }
+                execute("INSERT INTO s VALUES (1_000)");
+                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                    Assert.fail("expected the row count of s to outdate the plan");
+                } catch (TableReferenceOutOfDateException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "table row count has changed [table=s]");
+                }
+            }
+            // compiled again, the join hashes the interval of m, as the table of m holds fewer rows than s
+            assertQuery(query).noLeakCheck().noRandomAccess().expectSize().withPlan("""
+                    Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
+                        SelectedRecord
+                            Hash Join Light
+                              condition: s.k=m.i
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: s
+                                Hash
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: m
+                                          intervals: [("1970-01-02T00:00:00.000000Z","1970-01-02T23:59:59.999999Z")]
+                    """).returns(lastRows);
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverIntervalJoinOfRuntimeLimitedSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, ((x - 1) * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE e (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT x::INT k FROM long_sequence(201))");
+            // The LIMIT of s, whose count only execution reads, bounds no row of m, so the join never hashes m, whatever
+            // the row counts of the tables: it hashes s, which holds more than twice the rows of m, and keeps no row
+            // count, and so it does over e, which holds none.
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 50);
+            bindVariableService.setLong(1, 3);
+            final String join = "SELECT m.i, s.k FROM m JOIN (SELECT k FROM s LIMIT $1) s ON m.i = s.k WHERE m.ts IN '1970-01-01'";
+            final String lastRows = """
+                    i\tk
+                    23\t23
+                    24\t24
+                    """;
+            assertQuery(join + " LIMIT -2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval backward scan on: m")
+                    .returns(lastRows);
+            assertQuery(join + " LIMIT $2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            i\tk
+                            1\t1
+                            2\t2
+                            3\t3
+                            """);
+            assertQuery("SELECT e.i, s.k FROM e JOIN (SELECT k FROM s LIMIT $1) s ON e.i = s.k WHERE e.ts IN '1970-01-01' LIMIT -2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval backward scan on: e")
+                    .returns("i\tk\n");
+            try (RecordCursorFactory factory = select(join + " LIMIT -2")) {
+                execute("INSERT INTO s SELECT (x + 201)::INT FROM long_sequence(800)");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor(lastRows, cursor, factory.getMetadata(), true);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinAfterFoldedFalseStep() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s1 AS (SELECT x::INT k FROM long_sequence(10))");
+            execute("CREATE TABLE s2 AS (SELECT x::INT k FROM long_sequence(10))");
+            // The WHERE clause rejects the rows the LEFT JOIN of s1 extends with NULL, so the join keeps none, as its ON
+            // clause folds to false, and the join of s2 reads a master that holds no rows, over a scan of the whole of m
+            // and over a scan of an interval of it.
+            for (String key : new String[]{"m.i", "s1.k"}) {
+                for (String filter : new String[]{"", " WHERE m.ts IN '1970-01-01'"}) {
+                    assertQuery("SELECT * FROM (SELECT m.ts, s1.k k1, s2.k k2 FROM m LEFT JOIN s1 ON m.i = s1.k AND false JOIN s2 ON "
+                            + key + " = s2.k" + filter + ") WHERE k1 IS NOT NULL LIMIT -2")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("ts\tk1\tk2\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinBuildsSlaveOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT (100 + x)::INT k FROM long_sequence(3))");
+            execute("CREATE TABLE sn AS (SELECT (2_000 + x)::INT k FROM long_sequence(3))");
+            // the slave filter counts the slave rows each build of the hash table reads; the master filter returns
+            // older rows under the open join until the join emits two rows
+            final String query = "SELECT m.i, s.k FROM m JOIN (SELECT k FROM s WHERE test_latched_counter()) s ON m.i = s.k WHERE m.i > 0 LIMIT -2";
+            assertSlaveRowReads(query, 3);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: s.k=m.i
+                                        Async JIT Filter workers: 1
+                                          limit: 2
+                                          filter: 0<i
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: m
+                                        Hash
+                                            Async Filter workers: 1
+                                              filter: test_latched_counter()
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: s
+                            """)
+                    .returns("""
+                            i\tk
+                            102\t102
+                            103\t103
+                            """);
+            final String noMatch = "SELECT m.i, s.k FROM m JOIN (SELECT k FROM sn WHERE test_latched_counter()) s ON m.i = s.k WHERE m.i > 0 LIMIT -1";
+            assertSlaveRowReads(noMatch, 3);
+            assertQuery(noMatch)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("i\tk\n");
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinFilterFailsOnOlderFrames() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 4);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT (2_000 + x)::INT k FROM long_sequence(3))");
+            // no master row joins, so the master filter reads every master row: the last ones, the longer suffix it
+            // reads again, and the older page frames; it fails on whichever of them holds the faulting row
+            final int[] failingCall = new int[1];
+            final boolean[] isDisconnecting = new boolean[1];
+            final TestLatchedCounterFunctionFactory.Callback callback = new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    if (count == failingCall[0]) {
+                        throw isDisconnecting[0] ? CairoException.queryDisconnected(-1) : CairoException.nonCritical().put("injected filter failure");
+                    }
+                    return true;
+                }
+            };
+            TestLatchedCounterFunctionFactory.reset(callback);
+            final String query = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE i > 0 AND test_latched_counter()) m JOIN s ON m.i = s.k LIMIT -1";
+            assertQuery(query).noLeakCheck().assertsPlanContaining("limit: 1");
+            try (RecordCursorFactory factory = select(query)) {
+                for (int call : new int[]{1, 11, 41, 301, 500}) {
+                    for (boolean isDisconnect : new boolean[]{false, true}) {
+                        failingCall[0] = call;
+                        isDisconnecting[0] = isDisconnect;
+                        TestLatchedCounterFunctionFactory.reset(callback);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            cursor.hasNext();
+                            Assert.fail();
+                        } catch (CairoException e) {
+                            if (isDisconnect) {
+                                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_BROKEN_CONNECTION, e.getInterruptionReason());
+                                TestUtils.assertContains(e.getFlyweightMessage(), "remote disconnected, query aborted");
+                            } else {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "injected filter failure");
+                            }
+                        }
+                    }
+                }
+                failingCall[0] = 0;
+                assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("i\tk\n");
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinOfEmptyIntervalReadsNoSlaveRows() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT x::INT k FROM long_sequence(100))");
+            // the slave filters count the slave rows the joins read: an interval that holds no master row, after the
+            // last one, before the first one or between two of them, leaves the slaves unread, as a master filter that
+            // keeps no row does
+            final String s = "(SELECT k FROM s WHERE test_latched_counter()) s";
+            final String[] joins = {
+                    "SELECT m.i, s.k FROM m JOIN " + s + " ON m.i = s.k",
+                    "SELECT m.i, s2.k FROM m JOIN " + s + " ON m.i = s.k JOIN (SELECT k FROM s WHERE test_latched_counter()) s2 ON m.i = s2.k",
+            };
+            final String[] intervals = {
+                    "m.ts IN '2100'",
+                    "m.ts > '2100-01-01'",
+                    "m.ts < '1969-01-01'",
+                    "m.ts BETWEEN '1970-01-02T00:10' AND '1970-01-02T00:50'",
+            };
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (String join : joins) {
+                    for (String interval : intervals) {
+                        for (String limit : new String[]{" LIMIT -3", " LIMIT -5, -2"}) {
+                            final String query = join + " WHERE " + interval + limit;
+                            assertQuery(query).noLeakCheck().noRandomAccess().expectSize().fullFatJoins(isFullFat).returns("i\tk\n");
+                            assertReadsNoCountedRows(query, isFullFat);
+                        }
+                    }
+                }
+                // an interval that holds master rows hashes each slave once and returns the last rows it joins
+                for (String join : joins) {
+                    final String query = join + " WHERE m.ts BETWEEN '1970-01-01' AND '1970-01-04T23:00' LIMIT -3";
+                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize().fullFatJoins(isFullFat).returns("""
+                            i\tk
+                            93\t93
+                            94\t94
+                            95\t95
+                            """);
+                }
+            }
+            for (int i = 0; i < joins.length; i++) {
+                assertSlaveRowReads(joins[i] + " WHERE m.ts BETWEEN '1970-01-01' AND '1970-01-04T23:00' LIMIT -3", 100 * (i + 1));
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinOfEmptyMasterReadsNoSlaveRows() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE s AS (SELECT (500 + x)::INT k FROM long_sequence(100))");
+            // the slave filter counts the slave rows the join reads: no master row passes the master filter, so
+            // nothing reads one; once the oldest partition holds a master row, the same queries read the slave once
+            final String s = "(SELECT k FROM s WHERE test_latched_counter()) s";
+            final String[] joins = {
+                    "SELECT m.i, s.k FROM m JOIN " + s + " ON m.i = s.k WHERE m.i > 500 LIMIT -3",
+                    "SELECT m.i, s.k FROM m JOIN " + s + " ON m.i = s.k WHERE m.i > 500 LIMIT -3, -1",
+            };
+            final String[] joinedRows = {
+                    """
+                    i\tk
+                    550\t550
+                    """,
+                    "i\tk\n",
+            };
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+                final RecordCursorFactory[] factories = new RecordCursorFactory[joins.length];
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    for (int i = 0; i < joins.length; i++) {
+                        assertQuery(joins[i]).noLeakCheck().noRandomAccess().expectSize().fullFatJoins(isFullFat).returns("i\tk\n");
+                        assertReadsNoCountedRows(joins[i], isFullFat);
+                        factories[i] = compileWithFullFatJoins(compiler, joins[i], isFullFat);
+                        assertSlaveRowReads(factories[i], 0, "i\tk\n");
+                    }
+                    execute("INSERT INTO m VALUES (550, '1970-01-01T00:30')");
+                    for (int i = 0; i < joins.length; i++) {
+                        assertSlaveRowReads(factories[i], 100, joinedRows[i]);
+                        assertQuery(joins[i]).noLeakCheck().noRandomAccess().expectSize().fullFatJoins(isFullFat).returns(joinedRows[i]);
+                    }
+                } finally {
+                    Misc.free(factories);
+                }
+                execute("DROP TABLE m");
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinOfEmptyTableReadsNoMasterRows() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s (k INT)");
+            execute("CREATE TABLE c AS (SELECT x::INT c FROM long_sequence(500))");
+            // the master filter counts the master rows it reads: no master row joins an empty table, so nothing reads
+            // one; once the table holds a row, the same queries read back to the master row that joins it
+            final String m = "(SELECT * FROM m WHERE i > 0 AND test_latched_counter()) m";
+            final String[] joins = {
+                    "SELECT m.i, s.k FROM " + m + " JOIN s ON m.i = s.k",
+                    "SELECT m.i, s.k FROM " + m + " JOIN s ON m.i = s.k JOIN c ON m.i = c.c",
+                    "SELECT m.i, s.k FROM " + m + " JOIN c ON m.i = c.c JOIN s ON m.i = s.k",
+            };
+            final String crossJoin = "SELECT m.i, s.k FROM " + m + " CROSS JOIN s LIMIT -1";
+            final String noRows = "i\tk\n";
+            final String joinedRow = """
+                    i\tk
+                    10\t10
+                    """;
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (String join : joins) {
+                    final String lastRow = join + " LIMIT -1";
+                    assertQuery(lastRow).noLeakCheck().noRandomAccess().expectSize().fullFatJoins(isFullFat).returns(noRows);
+                    assertReadsNoCountedRows(lastRow, isFullFat);
+                    assertReadsNoCountedRows(join, isFullFat);
+                    assertReadsNoCountedRows(join + " LIMIT 1, 3", isFullFat);
+                }
+                assertQuery(crossJoin).noLeakCheck().noRandomAccess().expectSize().returns(noRows);
+                assertReadsNoCountedRows(crossJoin, isFullFat);
+
+                try (
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        RecordCursorFactory factory = compileWithFullFatJoins(compiler, joins[0] + " LIMIT -1", isFullFat)
+                ) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                    execute("INSERT INTO s VALUES (10)");
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(10, cursor.getRecord().getInt(0));
+                        Assert.assertEquals(10, cursor.getRecord().getInt(1));
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                }
+                for (String join : joins) {
+                    assertQuery(join + " LIMIT -1").noLeakCheck().noRandomAccess().expectSize().fullFatJoins(isFullFat).returns(joinedRow);
+                }
+                assertQuery(crossJoin).noLeakCheck().noRandomAccess().expectSize().returns("""
+                        i\tk
+                        500\t10
+                        """);
+                execute("TRUNCATE TABLE s");
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinPastMaxNegativeLimitBuildsSlaveOnce() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 100);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT (100 + x)::INT k FROM long_sequence(3))");
+            // the last 100 filtered master rows, the most the master filter holds, join no slave row, so the master
+            // filter goes on to older page frames under the same hash table
+            final String query = "SELECT m.i, s.k FROM m JOIN (SELECT k FROM s WHERE test_latched_counter()) s ON m.i = s.k WHERE m.i > 0 LIMIT -2";
+            assertSlaveRowReads(query, 3);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            i\tk
+                            102\t102
+                            103\t103
+                            """);
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinReadsOlderFrames() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 4);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, x % 7 l, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT (x * 37)::INT k, x % 7 l, x v, (x * 133_200_000_000 + 500_000)::TIMESTAMP ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE c AS (SELECT x::INT c FROM long_sequence(2))");
+            // past the last four filtered master rows, the most the master filter holds, the LIMIT reads ranges of
+            // older page frames under the open join, the first of them cut at the oldest master row read before; the
+            // keyed LT join, which scans its slave from the first row on each rewind, runs once over every master row
+            final String[] joins = {
+                    "SELECT m.i, s.v FROM m JOIN s ON m.i = s.k WHERE m.l > 0",
+                    "SELECT m.i, s.v FROM m JOIN s ON m.i = s.k AND m.l = s.l WHERE m.l > 0 AND s.v > 2",
+                    "SELECT m.i, s.v FROM m LEFT JOIN s ON m.i = s.k WHERE m.l > 0 AND s.v > 2",
+                    "SELECT m.i, s.v FROM m ASOF JOIN s ON (l) WHERE m.l > 0 AND s.v > 8",
+                    "SELECT m.i, s.v FROM m LT JOIN s ON (l) WHERE m.l > 0 AND s.v > 8",
+                    "SELECT m.i, s.v FROM m CROSS JOIN s WHERE m.l > 0 AND m.i = s.k + 1",
+                    "SELECT m.i, s.v FROM m JOIN s ON m.i > s.k AND m.i < s.k + 3 WHERE m.l > 0",
+                    "SELECT m.i, s.v, c.c FROM m JOIN s ON m.i = s.k CROSS JOIN c WHERE m.l > 0",
+            };
+            for (String join : joins) {
+                printSql(join);
+                final String all = sink.toString();
+                for (int n = 1; n < 5; n++) {
+                    final String query = join + " LIMIT -" + n;
+                    if (join.contains(" LT JOIN ")) {
+                        assertQuery(query).noLeakCheck().assertsPlanNotContaining("limit: ");
+                    } else {
+                        assertQuery(query).noLeakCheck().assertsPlanContaining("limit: " + n);
+                    }
+                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(lastRows(all, n));
+                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(lastRows(all, n));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinReadsOlderFramesBuildsSlaveOnce() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 4);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE sn AS (SELECT (2_000 + x)::INT k FROM long_sequence(3))");
+            execute("CREATE TABLE sf AS (SELECT CASE WHEN x = 2 THEN 5 ELSE 2_000 + x END::INT k FROM long_sequence(3))");
+            execute("CREATE TABLE st AS (SELECT CASE WHEN x = 2 THEN 498 ELSE 2_000 + x END::INT k FROM long_sequence(3))");
+            // the slave filter counts the slave rows each build of the hash table reads: one build serves the last
+            // master rows, the longer suffix and every range of older page frames
+            final String[] slaves = {"sn", "sf", "st"};
+            final String[] expected = {"i\tk\n", "i\tk\n5\t5\n", "i\tk\n498\t498\n"};
+            for (int i = 0; i < slaves.length; i++) {
+                final String query = "SELECT m.i, s.k FROM m JOIN (SELECT k FROM " + slaves[i] + " WHERE test_latched_counter()) s ON m.i = s.k WHERE m.i > 0 LIMIT -1";
+                assertSlaveRowReads(query, 3);
+                assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(expected[i]);
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinReturnsLastRowsOfOldMasterRows() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 4);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s (k INT, v INT)");
+            execute("INSERT INTO s VALUES (5, 1), (5, 2), (5, 3), (7, 4), (7, 5), (300, 6), (499, 7)");
+            // one of the last four master rows joins, then master rows 300, 7 and 5, which join several slave rows
+            // each, so the last rows start inside the rows of the oldest master row the LIMIT keeps
+            final String join = "SELECT m.i, s.v FROM m JOIN s ON m.i = s.k WHERE m.i > 0";
+            assertQuery(join)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            i\tv
+                            5\t3
+                            5\t2
+                            5\t1
+                            7\t5
+                            7\t4
+                            300\t6
+                            499\t7
+                            """);
+            assertQuery(join + " LIMIT -4")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            i\tv
+                            7\t5
+                            7\t4
+                            300\t6
+                            499\t7
+                            """);
+            printSql(join, false);
+            final String all = sink.toString();
+            printSql(join, true);
+            final String allFullFat = sink.toString();
+            for (int n = 1; n < 5; n++) {
+                assertQuery(join + " LIMIT -" + n).noLeakCheck().noRandomAccess().expectSize().returns(lastRows(all, n));
+                assertQuery(join + " LIMIT -" + n).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(lastRows(allFullFat, n));
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinKeepsSmallerMasterDriving() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 4);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT 5 k, x::INT v FROM long_sequence(1_000))");
+            // the master holds fewer rows than the slave, but its filter returns the last master rows, which the LIMIT
+            // reads in master order, so the master drives the join
+            assertQuery("SELECT m.i, s.v FROM m JOIN s ON m.i = s.k WHERE m.i > 0 LIMIT -2")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: s.k=m.i
+                                        Async JIT Filter workers: 1
+                                          limit: 2
+                                          filter: 0<i
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: m
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: s
+                            """)
+                    .returns("""
+                            i\tv
+                            5\t2
+                            5\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinSkipsRowsOfOldMasterRow() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 4);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(2_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT 5 k, x::INT v FROM long_sequence(1_000))");
+            execute("CREATE TABLE c AS (SELECT x::INT c FROM long_sequence(3))");
+            // only master row 5 joins, to 1_000 slave rows; the LIMIT reads the first of them and skips the others by
+            // their count, through a hash join and through a cross join over it. The master holds more rows than the
+            // slave, so the join without the LIMIT hashes the slave too and returns the rows in the same order.
+            final String[] joins = {
+                    "SELECT m.i, s.v FROM m JOIN s ON m.i = s.k WHERE m.i > 0",
+                    "SELECT m.i, s.v, c.c FROM m JOIN s ON m.i = s.k CROSS JOIN c WHERE m.i > 0",
+            };
+            for (String join : joins) {
+                printSql(join);
+                final String all = sink.toString();
+                for (int n = 1; n < 5; n++) {
+                    final String query = join + " LIMIT -" + n;
+                    try (RecordCursorFactory factory = select(query)) {
+                        assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns(lastRows(all, n));
+                        RecordCursorFactory limit = factory;
+                        while (!(limit instanceof LimitRecordCursorFactory)) {
+                            limit = limit.getBaseFactory();
+                        }
+                        Assert.assertEquals(1, ((LimitRecordCursorFactory) limit).getWalkedRowCount());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinsReturnsLastJoinedRows() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 100);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, x % 7 l, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT (x * 37)::INT k, x % 7 l, x v, (x * 37_000_000 + 500_000)::TIMESTAMP ts FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY DAY");
+            // each join emits rows for some master rows only, so a LIMIT reads a growing suffix of the master rows under
+            // the open join, and past the 100 rows the master filter holds, all of them; the keyed LT join, which scans
+            // its slave from the first row on each rewind, runs once over every master row
+            final String[] joins = {
+                    "SELECT m.i, s.v FROM m JOIN s ON m.i = s.k WHERE m.l > 0",
+                    "SELECT m.i, s.v FROM m JOIN s ON m.i = s.k AND m.l = s.l WHERE m.l > 0 AND s.v > 2",
+                    "SELECT m.i, s.v FROM m LEFT JOIN s ON m.i = s.k WHERE m.l > 0 AND s.v > 2",
+                    "SELECT m.i, s.v FROM m ASOF JOIN s ON (l) WHERE m.l > 0 AND s.v > 18",
+                    "SELECT m.i, s.v FROM m LT JOIN s ON (l) WHERE m.l > 0 AND s.v > 18",
+                    "SELECT m.i, s.v FROM m CROSS JOIN s WHERE m.l > 0 AND m.i = s.k + 1",
+                    "SELECT m.i, s.v FROM m JOIN s ON m.i > s.k AND m.i < s.k + 3 WHERE m.l > 0",
+            };
+            for (String join : joins) {
+                printSql(join);
+                final String all = sink.toString();
+                for (int n : new int[]{1, 3, 64, 100}) {
+                    final String query = join + " LIMIT -" + n;
+                    if (join.contains(" LT JOIN ")) {
+                        assertQuery(query).noLeakCheck().assertsPlanNotContaining("limit: ");
+                    } else {
+                        assertQuery(query).noLeakCheck().assertsPlanContaining("limit: " + n);
+                    }
+                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(lastRows(all, n));
+                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(lastRows(all, n));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitPastMaxNegativeLimitOverFilteredInputs() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 4);
+        assertMemoryLeak(() -> {
+            createJoinLimitTables();
+            execute("CREATE TABLE c AS (SELECT x::INT c FROM long_sequence(2))");
+            // no filter can hold the last five rows, so each LIMIT reads all rows of its input
+            final String lastFive = """
+                    i
+                    16
+                    17
+                    18
+                    19
+                    20
+                    """;
+            assertQuery("SELECT * FROM (SELECT i FROM t WHERE i > 5) LIMIT -5")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(lastFive);
+            assertQuery("SELECT i FROM t WHERE i > 5 LIMIT -5")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(lastFive);
+            final String innerLastFive = """
+                    ts\tl\tv
+                    1970-01-01T00:00:15.000000Z\t0\t100
+                    1970-01-01T00:00:16.000000Z\t1\t102
+                    1970-01-01T00:00:17.000000Z\t2\t103
+                    1970-01-01T00:00:20.000000Z\t0\t101
+                    1970-01-01T00:00:20.000000Z\t0\t100
+                    """;
+            assertQuery("SELECT a.ts, a.l, b.v FROM (SELECT * FROM t WHERE i > 5) a JOIN sp b ON a.l = b.l LIMIT -5")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(innerLastFive);
+            assertQuery("WITH a AS (SELECT * FROM t WHERE i > 5) SELECT a.ts, a.l, b.v FROM a JOIN sp b ON a.l = b.l LIMIT -5")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(innerLastFive);
+            assertQuery("SELECT a.i, b.v FROM (SELECT * FROM t WHERE i > 5) a LEFT JOIN sp b ON a.l = b.l LIMIT -5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            i\tv
+                            17\t103
+                            18\tnull
+                            19\tnull
+                            20\t101
+                            20\t100
+                            """);
+            assertQuery("SELECT a.i, c.c FROM (SELECT * FROM t WHERE i > 5) a CROSS JOIN c LIMIT -5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            i\tc
+                            18\t2
+                            19\t1
+                            19\t2
+                            20\t1
+                            20\t2
+                            """);
+            assertQuery("SELECT a.i, b.v, c.c FROM (SELECT * FROM t WHERE i > 5) a JOIN sp b ON a.l = b.l CROSS JOIN c LIMIT -5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            i\tv\tc
+                            17\t103\t2
+                            20\t101\t1
+                            20\t101\t2
+                            20\t100\t1
+                            20\t100\t2
+                            """);
+
+            // a filter learns a bind variable's value only once it runs, and reads all rows past the most it holds
+            bindVariableService.clear();
+            bindVariableService.setLong(0, -5);
+            assertQuery("SELECT a.ts, a.l, b.v FROM (SELECT * FROM t WHERE i > 5) a JOIN sp b ON a.l = b.l LIMIT $1")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(innerLastFive);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT $1")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(innerLastFive);
+            assertQuery("SELECT a.i, c.c FROM (SELECT * FROM t WHERE i > 5) a CROSS JOIN c LIMIT $1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            i\tc
+                            18\t2
+                            19\t1
+                            19\t2
+                            20\t1
+                            20\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testNegativeLimitReachesAsOfJoinMasterUnderSlaveFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createJoinLimitTables();
+            // the slave filter rejects the master rows 18 and 19
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a ASOF JOIN sp b ON (l) WHERE a.i > 5 AND b.v > 100 LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                SelectedRecord
+                                    Filter filter: 100<b.v
+                                        AsOf Join Fast
+                                          condition: b.l=a.l
+                                            Async JIT Filter workers: 1
+                                              limit: 3
+                                              filter: 5<i
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: t
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:16.000000Z\t1\t102
+                            1970-01-01T00:00:17.000000Z\t2\t103
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            """);
+            // the keyed LT join scans its slave from the first row, which a rewind over older master rows would read
+            // again, so the LIMIT runs the join once over every master row
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LT JOIN sp b ON (l) WHERE a.i > 5 AND b.v > 100 LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                SelectedRecord
+                                    Filter filter: 100<b.v
+                                        Lt Join Light
+                                          condition: b.l=a.l
+                                            Async JIT Filter workers: 1
+                                              filter: 5<i
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:16.000000Z\t1\t102
+                            1970-01-01T00:00:17.000000Z\t2\t103
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            """);
+        });
+    }
+
+    @Test
+    public void testNegativeLimitReachesInnerJoinMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createJoinLimitTables();
+            // of the last three filtered master rows, only the last one matches the slave, twice
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT -3")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          limit: 3
+                                          filter: 5<i
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:17.000000Z\t2\t103
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            1970-01-01T00:00:20.000000Z\t0\t100
+                            """);
+            // the first of the last five rows is the last row the master row 15 joins
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT -5")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:15.000000Z\t0\t100
+                            1970-01-01T00:00:16.000000Z\t1\t102
+                            1970-01-01T00:00:17.000000Z\t2\t103
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            1970-01-01T00:00:20.000000Z\t0\t100
+                            """);
+            // the join emits 12 rows from all 15 filtered master rows
+            final String all = """
+                    ts\tl\tv
+                    1970-01-01T00:00:06.000000Z\t1\t102
+                    1970-01-01T00:00:07.000000Z\t2\t103
+                    1970-01-01T00:00:10.000000Z\t0\t101
+                    1970-01-01T00:00:10.000000Z\t0\t100
+                    1970-01-01T00:00:11.000000Z\t1\t102
+                    1970-01-01T00:00:12.000000Z\t2\t103
+                    1970-01-01T00:00:15.000000Z\t0\t101
+                    1970-01-01T00:00:15.000000Z\t0\t100
+                    1970-01-01T00:00:16.000000Z\t1\t102
+                    1970-01-01T00:00:17.000000Z\t2\t103
+                    1970-01-01T00:00:20.000000Z\t0\t101
+                    1970-01-01T00:00:20.000000Z\t0\t100
+                    """;
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT -12")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(all);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT -50")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(all);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 100 LIMIT -3")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("ts\tl\tv\n");
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT -10, -5")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:10.000000Z\t0\t101
+                            1970-01-01T00:00:10.000000Z\t0\t100
+                            1970-01-01T00:00:11.000000Z\t1\t102
+                            1970-01-01T00:00:12.000000Z\t2\t103
+                            1970-01-01T00:00:15.000000Z\t0\t101
+                            """);
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT 3")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:06.000000Z\t1\t102
+                            1970-01-01T00:00:07.000000Z\t2\t103
+                            1970-01-01T00:00:10.000000Z\t0\t101
+                            """);
+
+            bindVariableService.clear();
+            bindVariableService.setLong(0, -3);
+            final String query = "SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT $1";
+            try (RecordCursorFactory factory = select(query)) {
+                assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().noRandomAccess().expectSize().returns("""
+                        ts\tl\tv
+                        1970-01-01T00:00:17.000000Z\t2\t103
+                        1970-01-01T00:00:20.000000Z\t0\t101
+                        1970-01-01T00:00:20.000000Z\t0\t100
+                        """);
+                bindVariableService.setLong(0, 3);
+                assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().noRandomAccess().returns("""
+                        ts\tl\tv
+                        1970-01-01T00:00:06.000000Z\t1\t102
+                        1970-01-01T00:00:07.000000Z\t2\t103
+                        1970-01-01T00:00:10.000000Z\t0\t101
+                        """);
+                bindVariableService.setLong(0, -5);
+                assertFactory(factory).withContext(sqlExecutionContext).inferTimestamp().noRandomAccess().expectSize().returns("""
+                        ts\tl\tv
+                        1970-01-01T00:00:15.000000Z\t0\t100
+                        1970-01-01T00:00:16.000000Z\t1\t102
+                        1970-01-01T00:00:17.000000Z\t2\t103
+                        1970-01-01T00:00:20.000000Z\t0\t101
+                        1970-01-01T00:00:20.000000Z\t0\t100
+                        """);
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitReachesInnerJoinMasterOverManyRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE k AS (SELECT (2_000 + x)::INT ki, x v FROM long_sequence(3))");
+            // only the master rows 2001 to 2003 join, far from the last rows of the master
+            assertQuery("SELECT m.i, k.v FROM m JOIN k ON m.i = k.ki WHERE m.i > 0 LIMIT -2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: k.ki=m.i
+                                        Async JIT Filter workers: 1
+                                          limit: 2
+                                          filter: 0<i
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: m
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: k
+                            """)
+                    .returns("""
+                            i\tv
+                            2002\t2
+                            2003\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testNegativeLimitReachesInnerJoinMasterPastMaxNegativeLimit() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 4);
+        assertMemoryLeak(() -> {
+            createJoinLimitTables();
+            // the master scan cannot return the last six rows, so the join reads all of them
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT -3")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:17.000000Z\t2\t103
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            1970-01-01T00:00:20.000000Z\t0\t100
+                            """);
+            // the master filter cannot hold the last five rows, so the LIMIT reads all rows of the join
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a JOIN sp b ON a.l = b.l WHERE a.i > 5 LIMIT -5")
+                    .noLeakCheck()
+                    .inferTimestamp()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          filter: 5<i
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:15.000000Z\t0\t100
+                            1970-01-01T00:00:16.000000Z\t1\t102
+                            1970-01-01T00:00:17.000000Z\t2\t103
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            1970-01-01T00:00:20.000000Z\t0\t100
+                            """);
+        });
+    }
+
+    @Test
+    public void testNegativeLimitReachesLeftJoinMasterUnderSlaveFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createJoinLimitTables();
+            // coalesce(b.v, 101) > 100 keeps the rows the LEFT join NULL-extends, so the join stays
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 101) > 100 LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                SelectedRecord
+                                    Filter filter: 100<coalesce(b.v,101)
+                                        Hash Left Outer Join Light
+                                          condition: b.l=a.l
+                                            Async JIT Filter workers: 1
+                                              limit: 3
+                                              filter: 5<i
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: t
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:18.000000Z\t3\tnull
+                            1970-01-01T00:00:19.000000Z\t4\tnull
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            """);
+            // a filter that a NULL fails makes the join an INNER join, coalesce(b.v, 0) > 100 as b.v > 100 does
+            assertSqlCursors(
+                    "SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND b.v > 100 LIMIT -3",
+                    "SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 0) > 100 LIMIT -3"
+            );
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 0) > 100 LIMIT -3")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Join Light", "filter: 100<coalesce(v,0)");
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND b.v > 100 LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          limit: 3
+                                          filter: 5<i
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: 100<v
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:16.000000Z\t1\t102
+                            1970-01-01T00:00:17.000000Z\t2\t103
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            """);
+        });
+    }
+
+    @Test
+    public void testNullFirstBoundReadsZero() throws Exception {
+        assertMemoryLeak(() -> {
+            createNullFirstBoundTable();
+            assertNullFirstBoundReadsZero("SELECT id FROM t", "5\n3\n1\n", "Limit left: nullL right: 3");
+            assertNullFirstBoundReadsZero("SELECT id FROM t ORDER BY id", "1\n2\n3\n", "Encode sort light lo: nullL hi: 3");
+        });
+    }
+
+    @Test
+    public void testNullFirstBoundReadsZeroUnencodedSort() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, "false");
+        assertMemoryLeak(() -> {
+            createNullFirstBoundTable();
+            assertNullFirstBoundReadsZero("SELECT id FROM t ORDER BY id", "1\n2\n3\n", "Sort light lo: nullL hi: 3");
+        });
+    }
+
     public void testNegativeLoPositiveHiFailsOnEveryLimitPath() throws Exception {
         assertMemoryLeak(() -> assertEveryLimitPath((queryPrefix, planFragment, firstThreeRows) -> {
             final String error = "LIMIT <negative>, <positive> is not allowed";
@@ -1406,6 +3315,28 @@ public class LimitTest extends AbstractCairoTest {
                             599992\t2023-04-06T00:09:59.992000Z
                             599991\t2023-04-06T00:09:59.991000Z
                             """);
+        });
+    }
+
+    @Test
+    public void testSortAndDistinctUnderLimitReportDeterminismOfBoundsAndInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x v, x % 4 k, x::TIMESTAMP ts FROM long_sequence(10)) TIMESTAMP(ts)");
+            for (boolean isEncoded : new boolean[]{true, false}) {
+                node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, isEncoded);
+                final Class<? extends RecordCursorFactory> sortClass = isEncoded
+                        ? EncodedSortLimitedLightRecordCursorFactory.class
+                        : LimitedSizeSortedLightRecordCursorFactory.class;
+                assertNonDeterministic("SELECT * FROM t ORDER BY v DESC, ts LIMIT 2, 4", sortClass, false);
+                assertNonDeterministic("SELECT * FROM t ORDER BY v DESC, ts LIMIT now()::LONG % 3 + 1", sortClass, true);
+            }
+            sqlExecutionContext.setParallelGroupByEnabled(false);
+            try {
+                assertNonDeterministic("SELECT DISTINCT count() c FROM t GROUP BY k LIMIT 2", DistinctRecordCursorFactory.class, false);
+                assertNonDeterministic("SELECT DISTINCT count() c FROM t GROUP BY k LIMIT now()::LONG % 3 + 1", DistinctRecordCursorFactory.class, true);
+            } finally {
+                sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+            }
         });
     }
 
@@ -1679,8 +3610,8 @@ public class LimitTest extends AbstractCairoTest {
     public void testTopKDoesNotPeelExtraNullColumnSplice() throws Exception {
         // WINDOW JOIN with always-false ON wraps the master in an ExtraNullColumnCursorFactory
         // that splices in NULL columns for every aggregate from the (vacant) right side. The
-        // unified parallel top-K gate must not peel that wrapper; without canPeelForTopK guarding
-        // the splice, top-K iterates the master directly and silently drops the window aggregate.
+        // parallel top-K must not build itself under that wrapper; otherwise top-K iterates the
+        // master directly and silently drops the window aggregate.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE prices (ts TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1712,7 +3643,7 @@ public class LimitTest extends AbstractCairoTest {
     @Test
     public void testTopKDoesNotPeelExtraNullColumnSpliceOrderByNullColumn() throws Exception {
         // ORDER BY a column that exists only in the spliced layer. Pre-fix this hit
-        // AssertionError: index out of bounds, 3 >= 3 from buildAsyncTopKOverStolenFilter
+        // AssertionError: index out of bounds, 3 >= 3 from SortFactoryGenerator
         // because the gate translated the projected index against the unwrapped master metadata.
         // Post-fix the splice is the page-frame leaf, baseMetadata covers the null column, and
         // top-K runs to completion (all rows tie on NULL — comparator stability picks any 3).
@@ -1917,6 +3848,179 @@ public class LimitTest extends AbstractCairoTest {
         });
     }
 
+    private void assertLimitReachesTrailingCrossJoinInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (SELECT x aid, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b AS (SELECT x bid FROM long_sequence(3))");
+            execute("CREATE TABLE c AS (SELECT x cid FROM long_sequence(2))");
+            assertQuery("SELECT a.aid, b.bid FROM a CROSS JOIN b JOIN c ON b.bid = c.cid WHERE a.aid > 1 LIMIT -5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
+                                SelectedRecord
+                                    Cross Join
+                                        Hash Join Light
+                                          condition: c.cid=b.bid
+                                            Last Rows
+                                              limit: 5
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: b
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: c
+                                        Materialize
+                                            Async JIT Filter workers: 1
+                                              limit: 5
+                                              filter: 1<aid
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: a
+                            """)
+                    .returns("""
+                            aid\tbid
+                            16\t2
+                            17\t2
+                            18\t2
+                            19\t2
+                            20\t2
+                            """);
+            assertQuery("SELECT a.aid, b.bid FROM a CROSS JOIN b JOIN c ON b.bid = c.cid WHERE a.aid > 1 LIMIT 5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            Limit value: 5 skip-rows-max: 0 take-rows-max: 5
+                                SelectedRecord
+                                    Cross Join
+                                        Hash Join Light
+                                          condition: c.cid=b.bid
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: c
+                                        Materialize
+                                            Async JIT Filter workers: 1
+                                              limit: 5
+                                              filter: 1<aid
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                            """)
+                    .returns("""
+                            aid\tbid
+                            2\t1
+                            3\t1
+                            4\t1
+                            5\t1
+                            6\t1
+                            """);
+            assertQuery("SELECT b.bid, a.aid FROM b CROSS JOIN a WHERE a.aid > 1 LIMIT -5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
+                                SelectedRecord
+                                    Cross Join
+                                        Last Rows
+                                          limit: 5
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: b
+                                        Materialize
+                                            Async JIT Filter workers: 1
+                                              limit: 5
+                                              filter: 1<aid
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: a
+                            """)
+                    .returns("""
+                            bid\taid
+                            3\t16
+                            3\t17
+                            3\t18
+                            3\t19
+                            3\t20
+                            """);
+            // the filter of a returns no more rows from its end than the maximum negative LIMIT
+            assertQuery("SELECT count() FROM (SELECT b.bid, a.aid FROM b CROSS JOIN a WHERE a.aid > 1 LIMIT -10_001)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            57
+                            """);
+            // the filter reads both inputs, so it may reject the last rows of a
+            assertQuery("SELECT b.bid, a.aid FROM b CROSS JOIN a WHERE a.aid > b.bid * 6 LIMIT -5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
+                                SelectedRecord
+                                    Filter filter: b.bid*6<a.aid
+                                        Cross Join
+                                            Last Rows
+                                              limit: 5
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: b
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                            """)
+                    .returns("""
+                            bid\taid
+                            2\t18
+                            2\t19
+                            2\t20
+                            3\t19
+                            3\t20
+                            """);
+            // a is not the last input, so the last rows read more of a than the LIMIT
+            assertQuery("SELECT b.bid, a.aid, c.cid FROM b CROSS JOIN a CROSS JOIN c WHERE a.aid > 1 LIMIT -5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
+                                SelectedRecord
+                                    Cross Join
+                                        Cross Join
+                                            Last Rows
+                                              limit: 5
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: b
+                                            Materialize
+                                                Async JIT Filter workers: 1
+                                                  filter: 1<aid
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: c
+                            """)
+                    .returns("""
+                            bid\taid\tcid
+                            3\t18\t2
+                            3\t19\t1
+                            3\t19\t2
+                            3\t20\t1
+                            3\t20\t2
+                            """);
+        });
+    }
+
     private void assertMultiFrameReverseLimitMatchesFilteredOracle() throws Exception {
         final String[] whereClauses = {
                 "ts between '2024-01-01T00:10:00' and '2024-01-01T04:25:00'",
@@ -2041,7 +4145,7 @@ public class LimitTest extends AbstractCairoTest {
                     .returns(expected);
 
             // repeated execution must not leak filter, function, page-frame or
-            // comparator state across the steal/halfClose/transfer boundary.
+            // comparator state across the stolen filter's transfer to the top-K.
             for (int i = 0; i < 5; i++) {
                 assertQuery("select x + 1 as x_plus from tab where ts2 in '1970' order by ts2 desc limit 1")
                         .noLeakCheck()
@@ -2225,6 +4329,99 @@ public class LimitTest extends AbstractCairoTest {
         testLimit(expected, expected, query);
     }
 
+    private static void assertNonDeterministic(String query, Class<? extends RecordCursorFactory> factoryClass, boolean isNonDeterministic)
+            throws SqlException {
+        try (RecordCursorFactory factory = select(query)) {
+            RecordCursorFactory node = factory;
+            while (node.getClass() != factoryClass) {
+                node = node.getBaseFactory();
+            }
+            Assert.assertEquals(isNonDeterministic, node.isNonDeterministic());
+        }
+    }
+
+    private static void assertReadsNoCountedRows(String query, boolean isFullFat) throws SqlException {
+        TestLatchedCounterFunctionFactory.reset(null);
+        final RecordCursor.Counter counter = new RecordCursor.Counter();
+        try (
+                SqlCompiler compiler = engine.getSqlCompiler();
+                RecordCursorFactory factory = compileWithFullFatJoins(compiler, query, isFullFat);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            Assert.assertFalse(query, cursor.hasNext());
+            cursor.toTop();
+            cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+            Assert.assertEquals(query, 0, counter.get());
+            cursor.toTop();
+            counter.set(3);
+            cursor.skipRows(counter, RecordCursor.UNBOUNDED_ROW_COUNT);
+            Assert.assertEquals(query, 3, counter.get());
+            cursor.toTop();
+            final long size = cursor.size();
+            Assert.assertTrue(query, size == 0 || size == -1);
+        }
+        Assert.assertEquals(query, 0, TestLatchedCounterFunctionFactory.getCount());
+    }
+
+    private static void assertSlaveRowReads(String query, int expectedReads) throws SqlException {
+        TestLatchedCounterFunctionFactory.reset(null);
+        try (
+                RecordCursorFactory factory = select(query);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            while (cursor.hasNext()) {
+                cursor.getRecord();
+            }
+        }
+        Assert.assertEquals(expectedReads, TestLatchedCounterFunctionFactory.getCount());
+    }
+
+    private static void assertSlaveRowReads(RecordCursorFactory factory, int expectedReads, String expectedRows) throws SqlException {
+        TestLatchedCounterFunctionFactory.reset(null);
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            sink.clear();
+            CursorPrinter.println(cursor, factory.getMetadata(), sink);
+        }
+        TestUtils.assertEquals(expectedRows, sink);
+        Assert.assertEquals(expectedReads, TestLatchedCounterFunctionFactory.getCount());
+    }
+
+    private static RecordCursorFactory compileWithFullFatJoins(SqlCompiler compiler, String query, boolean isFullFat) throws SqlException {
+        compiler.setFullFatJoins(isFullFat);
+        return select(compiler, query, sqlExecutionContext);
+    }
+
+    private static String lastRows(String rows, int count) {
+        final int headerEnd = rows.indexOf('\n');
+        int start = rows.length() - 1;
+        for (int i = 0; i < count && start > headerEnd; i++) {
+            start = rows.lastIndexOf('\n', start - 1);
+        }
+        return rows.substring(0, headerEnd + 1) + rows.substring(start + 1);
+    }
+
+    private static String rowRange(String rows, int lo, int hi) {
+        final int headerEnd = rows.indexOf('\n');
+        int start = headerEnd + 1;
+        for (int i = 0; i < lo && start < rows.length(); i++) {
+            start = rows.indexOf('\n', start) + 1;
+        }
+        int end = start;
+        for (int i = lo; i < hi && end < rows.length(); i++) {
+            end = rows.indexOf('\n', end) + 1;
+        }
+        return rows.substring(0, headerEnd + 1) + rows.substring(start, end);
+    }
+
+    private static void setLimitBindVariable(int type, long value) throws SqlException {
+        switch (type) {
+            case ColumnType.LONG -> bindVariableService.setLong(0, value);
+            case ColumnType.INT -> bindVariableService.setInt(0, (int) value);
+            case ColumnType.SHORT -> bindVariableService.setShort(0, (short) value);
+            default -> bindVariableService.setByte(0, (byte) value);
+        }
+    }
+
     private static void testLimitDefinesBindVariables0(String sqlText, int bindVarCount) throws SqlException {
         // ensure clear test environment
         sqlExecutionContext.getBindVariableService().clear();
@@ -2251,18 +4448,8 @@ public class LimitTest extends AbstractCairoTest {
                     " from long_sequence(100)" +
                     ") timestamp(timestamp)");
 
-            String expectedMessage = "absolute LIMIT value is too large, maximum allowed value: " + maxLimit;
-            int expectedPosition = 34;
-
-            String query = "select * from y where i > 0 limit -" + (maxLimit + 1);
-            try (final RecordCursorFactory factory = select(query)) {
-                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                    Assert.fail();
-                }
-            } catch (SqlException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), expectedMessage);
-                Assert.assertEquals(Chars.toString(query), expectedPosition, e.getPosition());
-            }
+            // the filter cannot hold the last rows a constant past the maximum selects, so the LIMIT reads all rows
+            assertRowCount("select * from y where i > 0 limit -" + (maxLimit + 1), 100);
 
             // Numbers.LONG_NULL IS Long.MIN_VALUE, so that bit pattern is not a negative limit of
             // magnitude 2^63 - it is a NULL limit, which means "no limit". The unfiltered path has
@@ -2279,16 +4466,36 @@ public class LimitTest extends AbstractCairoTest {
             assertRowCount("select * from y where i > 0 limit null::long", 100);
             assertRowCount("select * from y limit null::long", 100);
 
-            // A genuinely over-large negative limit is still rejected.
-            String tooLarge = "select * from y where i > 0 limit -" + (maxLimit + 1);
-            try (final RecordCursorFactory factory = select(tooLarge)) {
-                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                    Assert.fail();
-                }
-            } catch (SqlException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), expectedMessage);
-            }
+            // past the maximum, a filter given a bind variable's value reads all rows and keeps the last ones
+            sqlExecutionContext.getBindVariableService().setLong("lim", -(maxLimit + 1));
+            assertRowCount("select * from y where i > 0 limit :lim", 100);
         });
+    }
+
+    private void assertNullFirstBoundReadsZero(String select, String expectedIds, String plan) throws Exception {
+        final String expected = "id\n" + expectedIds;
+        assertQuery(select + " LIMIT NULL::LONG, 3").noLeakCheck().expectSize().withPlanContaining(plan).returns(expected);
+        bindVariableService.clear();
+        bindVariableService.setLong(0, Numbers.LONG_NULL);
+        bindVariableService.setLong(1, 3);
+        assertQuery(select + " LIMIT $1, $2").noLeakCheck().expectSize().returns(expected);
+    }
+
+    private void createJoinLimitTables() throws SqlException {
+        execute("CREATE TABLE t AS (SELECT (x * 1_000_000)::TIMESTAMP ts, x % 5 l, x::INT i FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE sp (ts TIMESTAMP, l LONG, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO sp VALUES
+                    ('1970-01-01T00:00:00.500000Z', 0, 100),
+                    ('1970-01-01T00:00:01.500000Z', 0, 101),
+                    ('1970-01-01T00:00:02.500000Z', 1, 102),
+                    ('1970-01-01T00:00:03.500000Z', 2, 103)
+                """);
+    }
+
+    private void createNullFirstBoundTable() throws SqlException {
+        execute("CREATE TABLE t (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO t VALUES (5, 0), (3, 1), (1, 2), (4, 3), (2, 4)");
     }
 
     private void assertEveryLimitPath(LimitPathAssertion assertion) throws Exception {
@@ -2362,7 +4569,7 @@ public class LimitTest extends AbstractCairoTest {
         TestUtils.printSql(engine, sqlExecutionContext, query, expected);
 
         final SqlExecutionCircuitBreaker prev = sqlExecutionContext.getCircuitBreaker();
-        final TripOnCheckCircuitBreaker breaker = new TripOnCheckCircuitBreaker();
+        final TripAtCheckCircuitBreaker breaker = new TripAtCheckCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, Long.MAX_VALUE);
         try {
             ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
 
@@ -2468,64 +4675,5 @@ public class LimitTest extends AbstractCairoTest {
     @FunctionalInterface
     private interface LimitPathAssertion {
         void run(String queryPrefix, String planFragment, String firstThreeRows) throws Exception;
-    }
-
-    private static final class TripOnCheckCircuitBreaker extends CountingSqlExecutionCircuitBreaker {
-        private long checks;
-        private long tripAt;
-
-        private TripOnCheckCircuitBreaker() {
-            super(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
-        }
-
-        @Override
-        public boolean checkIfTripped() {
-            return shouldTrip();
-        }
-
-        @Override
-        public boolean checkIfTrippedNoThrottle() {
-            return shouldTrip();
-        }
-
-        @Override
-        public int getState() {
-            return shouldTrip() ? STATE_TIMEOUT : STATE_OK;
-        }
-
-        @Override
-        public int getState(long millis, long fd) {
-            return shouldTrip() ? STATE_TIMEOUT : STATE_OK;
-        }
-
-        @Override
-        public void statefulThrowExceptionIfTripped() {
-            if (shouldTrip()) {
-                throw CairoException.queryTimedOut(-1, 1, 0);
-            }
-        }
-
-        @Override
-        public void statefulThrowExceptionIfTrippedNoThrottle() {
-            if (shouldTrip()) {
-                throw CairoException.queryTimedOut(-1, 1, 0);
-            }
-        }
-
-        @Override
-        public void statefulThrowExceptionIfTrippedTimeThrottled() {
-            if (shouldTrip()) {
-                throw CairoException.queryTimedOut(-1, 1, 0);
-            }
-        }
-
-        private void arm(long tripAt) {
-            this.checks = 0;
-            this.tripAt = tripAt;
-        }
-
-        private boolean shouldTrip() {
-            return ++checks >= tripAt;
-        }
     }
 }

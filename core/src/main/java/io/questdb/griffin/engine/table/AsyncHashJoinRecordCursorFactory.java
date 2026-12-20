@@ -43,6 +43,8 @@ import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.BuildSideRule;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -190,22 +192,14 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
     }
 
     /**
-     * Answers as the left input as compiled answered, as the serial join asks its master, unless a
-     * stage runs a post-join filter: the serial plan's filter over a join answers false without
-     * asking the join, and so does this join once it absorbed such a filter. The WHERE conjuncts that
-     * the first stage runs as its right row filter answer nothing, as the serial plan's Hash Join
-     * Light that runs them answers as its master; the post-join filter holds the rest of the WHERE.
-     * An advice that the left input followed fixes the join's order, which rules the swap of its
-     * inputs out, as it does the serial join's.
+     * Answers as the plan derives the answer of the serial joins the operator replaces, see
+     * {@link AsyncHashJoinSpec#isLeftOrderByAdviceFollowed()}: as the left input answers, unless a
+     * join may emit its rows in another order or a stage runs a post-join filter, as the serial plan's
+     * filter over a join answers false.
      */
     @Override
     public boolean followedOrderByAdvice() {
-        if (spec.hasPostFilter()) {
-            return false;
-        }
-        final boolean isFollowed = spec.isLeftOrderByAdviceFollowed();
-        spec.markOrderDetermined(isFollowed);
-        return isFollowed;
+        return spec.isLeftOrderByAdviceFollowed();
     }
 
     @Override
@@ -280,10 +274,9 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
             } finally {
                 atom.ofInputCursors(leftCursor, rightCursor);
             }
-            // The serial join swaps its inputs by the sizes their record cursors report, once both
-            // cursors are open, unless a parent fixed its order.
-            final boolean isSwapped = spec.isInputSwapPossible()
-                    && isLeftInputSmaller(leftInput.getSerialSize(leftCursor), rightInput.getSerialSize(rightCursor));
+            // The serial join picks the input it hashes once both cursors are open, by the rule over the
+            // tables' row counts, or by the sizes their record cursors report.
+            final boolean isSwapped = spec.isInputSwapPossible() && isLeftInputBuilt(leftInput, leftCursor, rightInput, rightCursor);
             final HashJoinInput probeInput = isSwapped ? rightInput : leftInput;
             final PageFrameCursor probeCursor = atom.ofOrientation(isSwapped);
             final boolean isProbeKnownEmpty = probeCursor.isKnownEmpty();
@@ -354,15 +347,13 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
     }
 
     /**
-     * Answers as the left input as compiled answered, as the serial join asks its master. A scan
-     * direction other than {@code SCAN_DIRECTION_OTHER} fixes the join's order, which rules the swap
-     * of its inputs out, as it does the serial join's.
+     * Answers as the plan derives the answer of the serial joins the operator replaces, see
+     * {@link AsyncHashJoinSpec#getLeftScanDirection()}: the left input's direction, unless a join may
+     * emit its rows in another order.
      */
     @Override
     public int getScanDirection() {
-        final int scanDirection = spec.getLeftScanDirection();
-        spec.markOrderDetermined(scanDirection != SCAN_DIRECTION_OTHER);
-        return scanDirection;
+        return spec.getLeftScanDirection();
     }
 
     /**
@@ -388,7 +379,6 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
      * keeps the spec, which a caller took with {@link #stealSpec()} to build another join from:
      * one that absorbs a post-join filter into its last stage, or a later join as a stage of its own.
      */
-    @Override
     public void halfClose() {
         Throwable failure = Misc.freeBestEffort(null, cursor);
         cursor = null;
@@ -582,8 +572,19 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
      * The serial hash join's rule: it hashes its left input and streams its right one when both
      * report a size and the left one is the smaller.
      */
-    private static boolean isLeftInputSmaller(long leftSize, long rightSize) {
-        return leftSize > 0 && rightSize > 0 && leftSize < rightSize;
+    // The serial light hash join's pick of the input it hashes, see HashJoinLightRecordCursorFactory: the input the
+    // rule picks from the tables' row counts, or the one its planner recorded, or, for the smaller input, the left one
+    // when both inputs report their sizes and the left one is the smaller. A serial join whose left input alone reports
+    // its size hashes the right input, and switches to the left one should the right one outgrow it by far; this join
+    // keeps hashing the right input, whose rows then come in another order, which no consumer of such a join reads.
+    private boolean isLeftInputBuilt(HashJoinInput leftInput, PageFrameCursor leftCursor, HashJoinInput rightInput, PageFrameCursor rightCursor) {
+        final BuildSideRule rule = spec.getBuildSideRule();
+        return switch (rule != null ? rule.chooseAtExecution() : spec.getBuildSide()) {
+            case MASTER -> true;
+            case FIXED_MASTER, SLAVE -> false;
+            case SMALLER -> BuildSide.smaller(leftInput.getSerialSize(leftCursor), rightInput.getSerialSize(rightCursor), BuildSide.SLAVE)
+                    == BuildSide.MASTER;
+        };
     }
 
     private static void probeFrame(

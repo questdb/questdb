@@ -159,11 +159,10 @@ public class MatViewHashJoinGroupByTest extends AbstractCairoTest {
         });
     }
 
-    // The base table is the input before RIGHT JOIN, the one that the fused plan builds, and a
-    // refresh step narrows its scan, which only shrinks the build. The dimension, which the join
-    // preserves, holds at least as many rows as the base table, so the view takes the fused plan.
-    // The filter on the trade's timestamp, after the join, drops the plants that no trade of the
-    // step matches, which would carry no timestamp.
+    // The base table is the input before RIGHT JOIN. The filter on the trade's timestamp drops the
+    // plants that no trade of the step matches, which would carry no timestamp, so the join is INNER,
+    // and the fused plan builds the base table, which a refresh step narrows to fewer rows than the
+    // dimension.
     @Test
     public void testRightJoinBuildingBaseTableKeepsFusedPlan() throws Exception {
         assertMemoryLeak(() -> {
@@ -172,10 +171,8 @@ public class MatViewHashJoinGroupByTest extends AbstractCairoTest {
         });
     }
 
-    // As above, with the WHERE clause on an indexed SYMBOL of the base table. SqlOptimiser copies the
-    // conjunct into the scan of the base table, where it makes an index scan, which the fused plan
-    // cannot walk, so the fused plan builds the base table without the copy, over the refresh step's
-    // interval, and filters by the conjunct after the join.
+    // As above, with the WHERE clause on an indexed SYMBOL of the base table. The fused plan filters
+    // the page frames of the refresh step's interval in place of reading the rows from the index.
     @Test
     public void testRightJoinBuildingBaseTableWithIndexedSymbolKeepsFusedPlan() throws Exception {
         assertMemoryLeak(() -> {
@@ -597,7 +594,7 @@ public class MatViewHashJoinGroupByTest extends AbstractCairoTest {
                 2024-01-01T01:00:00.000000Z\tES\t30.0\t1\t0
                 2024-01-01T02:00:00.000000Z\tFR\t50.0\t1\t1
                 """);
-        Assert.assertEquals(isFused ? FUSED : ORDINARY, cachedFactory());
+        Assert.assertEquals(isFused ? PRIMARY : ORDINARY, cachedFactory());
         dropTables();
         return snapshot.toString();
     }
@@ -630,7 +627,7 @@ public class MatViewHashJoinGroupByTest extends AbstractCairoTest {
                 2024-01-01T01:00:00.000000Z\tES\t30.0\t1\t0
                 2024-01-01T02:00:00.000000Z\tFR\t50.0\t1\t1
                 """);
-        Assert.assertEquals(isFused ? FUSED : ORDINARY, cachedFactory());
+        Assert.assertEquals(isFused ? PRIMARY : ORDINARY, cachedFactory());
         dropTables();
         return snapshot.toString();
     }

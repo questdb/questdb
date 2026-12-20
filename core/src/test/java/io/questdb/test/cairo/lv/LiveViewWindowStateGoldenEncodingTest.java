@@ -39,6 +39,7 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.window.WindowAccumulatorDescriptor;
 import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
@@ -511,7 +512,7 @@ public class LiveViewWindowStateGoldenEncodingTest extends AbstractLiveViewTest 
      * live.
      */
     private static void assertPlan(String sql, PlanCheck check) throws Exception {
-        sqlExecutionContext.setLiveViewCompile(true);
+        sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
         try (SqlCompiler compiler = engine.getSqlCompiler();
              RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)) {
             RecordCursorFactory root = factory;
@@ -521,7 +522,7 @@ public class LiveViewWindowStateGoldenEncodingTest extends AbstractLiveViewTest 
             Assert.assertNotNull(sql, root);
             check.run(((WindowRecordCursorFactory) root).getCheckpointWindowStatePlan());
         } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         }
     }
 

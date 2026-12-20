@@ -244,19 +244,18 @@ public class MatViewBackfillApplySamplerTest extends AbstractCairoTest {
 
     @Test
     public void testWalApplyBucketSamplerReuseAcrossMidnightDstShifts() throws Exception {
-        // Africa/Cairo moves its clocks at local midnight, the day grid's own boundary, where the refresh's iterator
-        // folds the shift into the bucket below; Europe/Berlin's shifts never meet a day boundary. The local day
-        // 2023-04-28 starts in the gap of the spring-forward and ends at 2023-04-28T21:00Z. The fall-back repeats the
-        // hour before the midnight that starts 2023-10-27 and 2024-11-01, so a row of either day lands in the bucket
-        // of the day before, which ends at that midnight, 2023-10-26T22:00Z and 2024-10-31T22:00Z, where the plain
-        // local days would end at 2023-10-27T22:00Z and 2024-11-01T22:00Z. A sampler that kept the shifts of an
-        // earlier call would bucket a later row on them. The floor is the local midnight that starts 2024-12-29,
-        // 2024-12-28T22:00Z.
+        // Africa/Cairo moves its clocks at local midnight, the day grid's own boundary; Europe/Berlin's shifts never
+        // meet a day boundary. The local day 2023-04-28 starts in the gap of the spring-forward and ends at
+        // 2023-04-28T21:00Z. The fall-back repeats the last hour of the days before 2023-10-27 and 2024-11-01, and the
+        // local midnight that ends it occurs once, so those days start there, as timestamp_floor_utc buckets them, and
+        // the refresh's iterator joins no buckets: a row of either day lands in its own day, which ends at
+        // 2023-10-27T22:00Z and 2024-11-01T22:00Z. A sampler that kept the shifts of an earlier call would bucket a
+        // later row on them. The floor is the local midnight that starts 2024-12-29, 2024-12-28T22:00Z.
         assertMemoryLeak(() -> assertBucketSamplerReusedAcrossYears(
                 "SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Africa/Cairo'",
                 new BackfillPass("2023-04-28T21:00:00", "2023-04-30T21:00:00", "2023-04-28T12:00:00"),
-                new BackfillPass("2023-10-26T22:00:00", "2023-10-28T22:00:00", "2023-10-27T01:00:00"),
-                new BackfillPass("2024-10-31T22:00:00", "2024-11-02T22:00:00", "2024-11-01T01:00:00")
+                new BackfillPass("2023-10-27T22:00:00", "2023-10-29T22:00:00", "2023-10-27T01:00:00"),
+                new BackfillPass("2024-11-01T22:00:00", "2024-11-03T22:00:00", "2024-11-01T01:00:00")
         ));
     }
 

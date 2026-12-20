@@ -28,19 +28,13 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 
 public interface SymbolJoinKeyMapping extends SymbolShortCircuit {
 
     static StaticSymbolTable toStaticSymbolTable(SymbolTable symbolTable) {
-        if (symbolTable instanceof StaticSymbolTable sst) {
+        final StaticSymbolTable sst = symbolTable != null ? symbolTable.getStaticSymbolTable() : null;
+        if (sst != null) {
             return sst;
-        }
-        if (symbolTable instanceof SymbolFunction sf) {
-            StaticSymbolTable sst = sf.getStaticSymbolTable();
-            if (sst != null) {
-                return sst;
-            }
         }
         throw new AssertionError("Failed to get static symbol table from " + symbolTable);
     }

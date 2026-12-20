@@ -53,6 +53,7 @@ public final class FuzzConfig {
     public static final String HASH_JOIN_PROP = "questdb.fuzz.hashjoin";
     public static final String HORIZON_JOIN_PROP = "questdb.fuzz.horizonjoin";
     public static final String LATEST_ON_PROP = "questdb.fuzz.lateston";
+    public static final String OUTER_JOIN_PROP = "questdb.fuzz.outerjoin";
     public static final String PARALLEL_JOIN_CAP_PROP = "questdb.fuzz.parallel.join.cap";
     public static final String PARALLEL_JOIN_DISPATCH_PROP = "questdb.fuzz.parallel.join.dispatch";
     public static final String PARALLEL_JOIN_FRAMES_PROP = "questdb.fuzz.parallel.join.frames";
@@ -60,6 +61,7 @@ public final class FuzzConfig {
     public static final String PARALLEL_JOIN_RING_PROP = "questdb.fuzz.parallel.join.ring";
     public static final String PARQUET_ROW_GROUP_PROP = "questdb.fuzz.parquet.row.group";
     public static final String QUERIES_PROP = "questdb.fuzz.queries";
+    public static final String SET_OPERATION_PROP = "questdb.fuzz.setop";
     public static final String STORAGE_PROP = "questdb.fuzz.storage";
     public static final String VERIFY_CURSOR_PROP = "questdb.fuzz.verify.cursor";
     public static final String WINDOW_JOIN_PROP = "questdb.fuzz.windowjoin";
@@ -95,9 +97,11 @@ public final class FuzzConfig {
     private static final int DEFAULT_NUM_QUERIES = 1_000;
     private static final int MAX_SMALL_PAGE_FRAME_ROWS = 32;
     // A SAMPLE BY FILL over a join, keyed on a column from each side, emits one row per pair
-    // of joined rows and bucket. On forConcurrency's tables that reaches tens of millions of
-    // rows, more than the sort budget and QueryRunner's text copies of the result can take.
-    private static final long MAX_JOIN_FILL_ROWS = 3_000_000;
+    // of joined rows and bucket, and a LEFT JOIN after a join one per pair of joined rows and
+    // row of the third table that the ON keeps. On forConcurrency's tables either reaches tens
+    // of millions of rows, more than the sort budget and QueryRunner's copies of the result can
+    // take in the time a concurrent run gives a query.
+    static final long MAX_JOIN_ROWS = 3_000_000;
 
     private final boolean isDiffFusedEnabled;
     private final boolean isDiffJitEnabled;
@@ -113,7 +117,9 @@ public final class FuzzConfig {
     private final boolean isHashJoinEnabled;
     private final boolean isHorizonJoinEnabled;
     private final boolean isLatestOnEnabled;
+    private final boolean isOuterJoinEnabled;
     private final boolean isParallelFaultEnabled;
+    private final boolean isSetOperationEnabled;
     private final boolean isStorageAxesEnabled;
     private final boolean isVerifyCursorEnabled;
     private final boolean isWindowEnabled;
@@ -311,6 +317,14 @@ public final class FuzzConfig {
         // -Dquestdb.fuzz.lateston=false to drop them and give the band back to
         // SIMPLE.
         this.isLatestOnEnabled = Boolean.parseBoolean(System.getProperty(LATEST_ON_PROP, "true"));
+        // Outer joins that a WHERE reduces, and a key-less LEFT JOIN after a keyed join, carve a
+        // band out of the SAMPLE BY range (see QueryGenerator). On by default; pass
+        // -Dquestdb.fuzz.outerjoin=false to drop them and give the band back to SAMPLE BY.
+        this.isOuterJoinEnabled = Boolean.parseBoolean(System.getProperty(OUTER_JOIN_PROP, "true"));
+        // Set operations over branches of different column types carve a band out of the SAMPLE BY
+        // range (see QueryGenerator). On by default; pass -Dquestdb.fuzz.setop=false to drop them
+        // and give the band back to SAMPLE BY.
+        this.isSetOperationEnabled = Boolean.parseBoolean(System.getProperty(SET_OPERATION_PROP, "true"));
     }
 
     /**
@@ -485,23 +499,37 @@ public final class FuzzConfig {
 
     /**
      * Whether a SAMPLE BY FILL at this interval over a join of two of this config's tables,
-     * keyed on a column from each side, can emit more than {@link #MAX_JOIN_FILL_ROWS} rows.
-     * The join keys sym and vk draw 8 values plus NULL with equal probability, and NULL keys
-     * match, so about a ninth of all row pairs join; an eighth leaves margin.
+     * keyed on a column from each side, can emit more than {@link #MAX_JOIN_ROWS} rows.
      */
     public boolean isJoinFillTooLarge(long intervalMicros) {
-        final long joinedRows = (long) rowsPerTable * rowsPerTable / 8;
         // +2 for the partial buckets at both ends
-        final long buckets = (long) rowsPerTable * stepMicros / intervalMicros + 2;
-        return joinedRows * buckets > MAX_JOIN_FILL_ROWS;
+        return isJoinTooLarge((long) rowsPerTable * stepMicros / intervalMicros + 2);
+    }
+
+    /**
+     * Whether a join of two of this config's tables on a key column, each of whose rows pairs
+     * with {@code pairedRows} rows, can emit more than {@link #MAX_JOIN_ROWS} rows. The join keys
+     * sym and vk draw 8 values plus NULL with equal probability, and NULL keys match, so about a
+     * ninth of all row pairs join; an eighth leaves margin.
+     */
+    public boolean isJoinTooLarge(long pairedRows) {
+        return (long) rowsPerTable * rowsPerTable / 8 * pairedRows > MAX_JOIN_ROWS;
     }
 
     public boolean isLatestOnEnabled() {
         return isLatestOnEnabled;
     }
 
+    public boolean isOuterJoinEnabled() {
+        return isOuterJoinEnabled;
+    }
+
     public boolean isParallelFaultEnabled() {
         return isParallelFaultEnabled;
+    }
+
+    public boolean isSetOperationEnabled() {
+        return isSetOperationEnabled;
     }
 
     public boolean isStorageAxesEnabled() {

@@ -458,9 +458,9 @@ public class PGHashJoinGroupByTest extends BasePGTest {
         );
     }
 
-    // With an index on d.sym, the copy of d.sym = ? turns the scan of d into an index scan, which the
-    // fused plan cannot walk, so it compiles d without the copies, and its post-join filter applies
-    // both conjuncts on every rebind.
+    // With an index on d.sym, the ordinary plan reads the rows of d.sym = ? from it. d holds few
+    // symbols, so the fused plan filters the page frames of d, by both conjuncts on every rebind.
+    // d.w > 0 rejects NULL and makes the join INNER.
     @Test
     public void testNamedStatementRebindsIndexedSymbolInFusedRightJoin() throws Exception {
         assertNamedStatement(
@@ -867,10 +867,10 @@ public class PGHashJoinGroupByTest extends BasePGTest {
                             assertFused(plan, isFused && isFusedWhenEnabled);
                             Assert.assertEquals(plan, isFused && isBuildChoice, plan.contains("Hash Join Group By Build Choice"));
                             // A fused RIGHT join reports the logical join type that NULL-extends the
-                            // rows of f that no build row matches.
+                            // rows of f that no build row matches, unless its filter drops those rows.
                             Assert.assertEquals(
                                     plan,
-                                    isFused && isFusedWhenEnabled && sql.contains("RIGHT JOIN"),
+                                    isFused && isFusedWhenEnabled && sql.contains("RIGHT JOIN") && !sql.equals(INDEXED_RIGHT_SQL),
                                     plan.contains("logicalJoinType: right outer")
                             );
                         }

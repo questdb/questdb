@@ -47,6 +47,7 @@ import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactor
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinSpec;
@@ -1777,7 +1778,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
         metadata.copyColumnMetadataFrom("l", leftMetadata);
         metadata.copyColumnMetadataFrom("r", rightMetadata);
         metadata.setTimestampIndex(leftMetadata.getTimestampIndex());
-        final HashJoinInput rightInput = new HashJoinInput(right, rightColumns, new AsyncFilterContext(configuration, null, null, null, null, null, null, 1, 0, 0, 0));
+        final HashJoinInput rightInput = new HashJoinInput(right, rightColumns, new AsyncFilterContext(configuration, new AsyncFilterResources(null, null, null, null, null, null, null), 1, 0, 0, 0));
         final HashJoinStageSpec stage = isSwapCandidate
                 ? new HashJoinStageSpec(rightInput, keyLayout, swapKeyLayout, false, "r.k=l.k", metadata, null, null)
                 : new HashJoinStageSpec(rightInput, keyLayout, false, "r.k=l.k", metadata, null, null);
@@ -1785,7 +1786,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             stage.ofPostFilter(postFilter, null);
         }
         final AsyncHashJoinSpec spec = new AsyncHashJoinSpec(
-                new HashJoinInput(left, leftColumns, new AsyncFilterContext(configuration, null, null, null, null, null, null, 1, 0, 0, 0)),
+                new HashJoinInput(left, leftColumns, new AsyncFilterContext(configuration, new AsyncFilterResources(null, null, null, null, null, null, null), 1, 0, 0, 0)),
                 stage,
                 metadata,
                 left.followedOrderByAdvice(),

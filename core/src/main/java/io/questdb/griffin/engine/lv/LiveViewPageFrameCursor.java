@@ -545,9 +545,9 @@ public class LiveViewPageFrameCursor implements TablePageFrameCursor {
     }
 
     @Override
-    public void setPageFrameMaxRows(long maxRows) {
+    public void capPageFrameRows(long maxRows) {
         assert maxRows > 0;
-        base.setPageFrameMaxRows(maxRows);
+        base.capPageFrameRows(maxRows);
         slotRowLimit = FwdTableReaderPageFrameCursor.calculatePageFrameRowLimit(
                 0,
                 slotBandRowCount,

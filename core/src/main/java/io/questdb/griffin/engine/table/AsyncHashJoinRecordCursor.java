@@ -444,7 +444,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
                 // The builds tell how many matches a probe row meets, which the frames' rows follow,
                 // within the join's own maximum of a probe frame's rows.
                 final long fanOutFrameRowCap = atom.getProbeFrameRowCap();
-                frameSequence.setPageFrameMaxRows(Math.min(fanOutFrameRowCap, atom.getProbeFrameMaxRows()));
+                frameSequence.capPageFrameRows(Math.min(fanOutFrameRowCap, atom.getProbeFrameMaxRows()));
                 frameSequence.prepareForDispatch();
                 frameLimit = frameSequence.getFrameCount() - 1;
                 long probeRows = 0;

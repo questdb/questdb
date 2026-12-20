@@ -92,6 +92,33 @@ public class ReplaceVarcharFunctionFactoryTest extends AbstractFunctionFactoryTe
     }
 
     @Test
+    public void testReplaceWithNullChar() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab AS (SELECT 'abc'::VARCHAR v FROM long_sequence(2))");
+
+            assertQuery("""
+                    SELECT
+                        replace(NULL::CHAR, v, 'x'::VARCHAR) r1,
+                        replace(NULL::CHAR, v, 'x'::VARCHAR) IS NULL r1_null,
+                        typeof(replace(NULL::CHAR, v, 'x'::VARCHAR)) r1_type,
+                        replace(v, 'a'::VARCHAR, NULL::CHAR) r2,
+                        replace(v, 'a'::VARCHAR, NULL::CHAR) IS NULL r2_null,
+                        typeof(replace(v, 'a'::VARCHAR, NULL::CHAR)) r2_type,
+                        replace(NULL::VARCHAR, v, 'x'::VARCHAR) r3,
+                        typeof(replace(NULL::VARCHAR, v, 'x'::VARCHAR)) r3_type
+                    FROM tab
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            r1\tr1_null\tr1_type\tr2\tr2_null\tr2_type\tr3\tr3_type
+                            \ttrue\tSTRING\t\ttrue\tSTRING\t\tVARCHAR
+                            \ttrue\tSTRING\t\ttrue\tSTRING\t\tVARCHAR
+                            """);
+        });
+    }
+
+    @Test
     public void testReplaceWithSymbols() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table tab as (select 'sym'::symbol sym from long_sequence(1))");

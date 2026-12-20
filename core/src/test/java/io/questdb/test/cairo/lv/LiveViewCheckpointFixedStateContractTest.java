@@ -54,6 +54,7 @@ import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.window.BaseWindowFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -426,14 +427,14 @@ public class LiveViewCheckpointFixedStateContractTest extends AbstractLiveViewTe
     }
 
     /**
-     * Compiles {@code sql} the way a live view compiles it and returns its single
+     * Compiles {@code sql} the way a live view's refresh compiles it and returns its single
      * window function, so a case reads the declaration off the implementation the
      * view would actually run.
      */
     private static WindowFunction compiledFunction(String sql) throws Exception {
-        sqlExecutionContext.setLiveViewCompile(true);
-        try (SqlCompiler compiler = engine.getSqlCompiler();
-             RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)) {
+        try (SqlExecutionContext context = new UncheckedLiveViewCompileContext();
+             SqlCompiler compiler = engine.getSqlCompiler();
+             RecordCursorFactory factory = select(compiler, sql, context)) {
             RecordCursorFactory root = factory;
             while (root instanceof QueryProgress) {
                 root = root.getBaseFactory();
@@ -442,8 +443,6 @@ public class LiveViewCheckpointFixedStateContractTest extends AbstractLiveViewTe
             final ObjList<WindowFunction> functions = ((WindowRecordCursorFactory) root).getWindowFunctions();
             Assert.assertEquals(sql, 1, functions.size());
             return functions.getQuick(0);
-        } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
         }
     }
 

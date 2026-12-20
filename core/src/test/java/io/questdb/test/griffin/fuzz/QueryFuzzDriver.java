@@ -230,7 +230,7 @@ public final class QueryFuzzDriver {
                 boolean injectFaultFn = faultType == FaultType.FUNCTION;
                 long preGenS0 = rnd.getSeed0();
                 long preGenS1 = rnd.getSeed1();
-                GeneratedQuery query = QueryGenerator.generate(rnd, tables, null, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isGroupingSetsEnabled(), config.isEquiJoinEnabled(), config);
+                GeneratedQuery query = QueryGenerator.generate(rnd, tables, null, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isSetOperationEnabled(), config.isGroupingSetsEnabled(), config.isEquiJoinEnabled(), config);
                 QueryRunner.Result result;
                 if (faultType != null) {
                     // Fault queries use a crash-and-recover oracle, not the
@@ -294,7 +294,7 @@ public final class QueryFuzzDriver {
                     final long postGenS0 = rnd.getSeed0();
                     final long postGenS1 = rnd.getSeed1();
                     rnd.reset(preGenS0, preGenS1);
-                    final String spellingSql = QueryGenerator.generate(rnd, tables, BindContext.plainSpelling(), injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isGroupingSetsEnabled(), config.isEquiJoinEnabled(), config).sql();
+                    final String spellingSql = QueryGenerator.generate(rnd, tables, BindContext.plainSpelling(), injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isSetOperationEnabled(), config.isGroupingSetsEnabled(), config.isEquiJoinEnabled(), config).sql();
                     Assert.assertTrue(
                             "plain spelling drew a different rnd stream for: " + query.sql(),
                             rnd.getSeed0() == postGenS0 && rnd.getSeed1() == postGenS1
@@ -323,7 +323,7 @@ public final class QueryFuzzDriver {
                         long bindS1 = rnd.nextLong();
                         rnd.reset(preGenS0, preGenS1);
                         BindContext ctx = new BindContext(new Rnd(bindS0, bindS1), CONSTANT_BIND_PROBABILITY_PCT);
-                        GeneratedQuery bindForm = QueryGenerator.generate(rnd, tables, ctx, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isGroupingSetsEnabled(), config.isEquiJoinEnabled(), config);
+                        GeneratedQuery bindForm = QueryGenerator.generate(rnd, tables, ctx, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isSetOperationEnabled(), config.isGroupingSetsEnabled(), config.isEquiJoinEnabled(), config);
                         if (ctx.getBindValues().size() > 0 || ctx.getLimitValue() != null) {
                             query = query.withBind(bindForm.sql(), ctx.getBindNames(), ctx.getBindValues(), ctx.getLimitValue());
                             bindGen++;
@@ -804,9 +804,15 @@ public final class QueryFuzzDriver {
             case LATEST_ON -> config.isLatestOnEnabled()
                     ? null
                     : "-D" + FuzzConfig.LATEST_ON_PROP + "=false";
+            case OUTER_JOIN -> config.isOuterJoinEnabled()
+                    ? describeMissingJoinTables(tables)
+                    : "-D" + FuzzConfig.OUTER_JOIN_PROP + "=false";
             case POSTING -> hasPostingIndexedSymbol(tables)
                     ? null
                     : "the run's random schema drew no posting-indexed SYMBOL, so PostingClause.tryGenerate returns null on every draw";
+            case SET_OPERATION -> config.isSetOperationEnabled()
+                    ? null
+                    : "-D" + FuzzConfig.SET_OPERATION_PROP + "=false";
             case TEMPORAL_JOIN -> describeMissingJoinTables(tables);
             case WINDOW -> config.isWindowEnabled()
                     ? null

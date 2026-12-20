@@ -38,6 +38,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
+import org.jetbrains.annotations.Nullable;
 
 public class LatestByValueDeferredIndexedRowCursorFactory implements RowCursorFactory {
     private final int columnIndex;
@@ -54,6 +55,11 @@ public class LatestByValueDeferredIndexedRowCursorFactory implements RowCursorFa
     @Override
     public void close() {
         Misc.free(symbolFunc);
+    }
+
+    @Override
+    public @Nullable Throwable cursorClosed(@Nullable Throwable failure) {
+        return Function.cursorClosedBestEffort(failure, symbolFunc);
     }
 
     @Override

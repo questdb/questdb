@@ -221,14 +221,22 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      * prefix budget (only when the remaining rows in that row group exceed twice the budget, leaving
      * the rest of the row group and every following row group uncut). Callers that pull a lazy local
      * prefix before parallel dispatch (such as {@code AsyncFilteredRecordCursor#nextLocal}) opt in so
-     * a single large Parquet row group does not execute serially on one thread, while eager-dispatch
-     * callers (such as {@code AsyncTailWindowRecordCursor}) leave it {@code false}.
+     * a single large Parquet row group does not execute serially on one thread, while callers that
+     * dispatch every frame eagerly leave it {@code false}.
      *
      * @param firstFrameRowCount    the rows of the first frame, greater than zero
      * @param isParquetPrefixCapped whether to cap the leading Parquet row group to the prefix budget
      */
     default void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
         rampUpFrameSizes(firstFrameRowCount);
+    }
+
+    /**
+     * Lets each page frame the cursor computes from here on hold up to {@code maxRows} rows, until {@code of()} binds
+     * the cursor to a read again. A cursor that does not split partition frames by row count ignores it.
+     */
+    default void setPageFrameMaxRows(int maxRows) {
+        // no-op by default
     }
 
     /**
@@ -276,7 +284,7 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      *
      * @param maxRows the maximum number of rows in a native frame, at least 1
      */
-    default void setPageFrameMaxRows(long maxRows) {
+    default void capPageFrameRows(long maxRows) {
         // no-op by default
     }
 

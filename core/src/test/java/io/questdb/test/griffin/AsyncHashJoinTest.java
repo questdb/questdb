@@ -40,6 +40,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.join.HashOuterJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncHashJoinSpec;
 import io.questdb.griffin.engine.table.HashJoinInput;
 import io.questdb.griffin.engine.table.HashJoinStageSpec;
@@ -373,7 +374,8 @@ public class AsyncHashJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createProbeAndBuild();
             execute("TRUNCATE TABLE d");
-            // An INNER join over an empty build returns no row and dispatches no probe task.
+            // An INNER join over an empty build returns no row, dispatches no probe task and, since the build
+            // scan holds no row at all, builds nothing.
             final String inner = "SELECT t.k, d.w FROM t JOIN d ON t.k = d.k WHERE t.ts IN '2024-01-01'";
             assertParallelHashJoin(inner, sqlExecutionContext);
             try (RecordCursorFactory factory = select(inner)) {
@@ -381,7 +383,7 @@ public class AsyncHashJoinTest extends AbstractCairoTest {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertFalse(cursor.hasNext());
                     Assert.assertEquals(0, join.getProbeFrameCount());
-                    Assert.assertEquals(0, join.getAtom().getStage(0).getFrozenBuild().getRowCount());
+                    Assert.assertNull(join.getAtom().getStage(0).getFrozenBuild());
                 }
             }
             // A LEFT join reads every probe row with NULL build columns.
@@ -757,13 +759,25 @@ public class AsyncHashJoinTest extends AbstractCairoTest {
                     Assert.assertThrows(UnsupportedOperationException.class, cursor::getRecordB);
                 }
             }
-            // A left input that scans backward, as ORDER BY its timestamp descending asks, followed the
-            // order advice, and the join answers as it does.
-            try (RecordCursorFactory factory = select("SELECT * FROM (SELECT * FROM t ORDER BY ts DESC) t LEFT JOIN d ON t.tk = d.dk")) {
+            // A left input that scans backward, as ORDER BY its timestamp descending asks: the join answers the
+            // questions about its order as the ordinary join does.
+            final String backwardSql = "SELECT * FROM (SELECT * FROM t ORDER BY ts DESC) t LEFT JOIN d ON t.tk = d.dk";
+            try (RecordCursorFactory factory = select(backwardSql)) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
                 Assert.assertNotNull(join);
                 Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_BACKWARD, join.getScanDirection());
-                Assert.assertTrue(join.followedOrderByAdvice());
+                final boolean isEnabledBefore = sqlExecutionContext.isParallelHashJoinEnabled();
+                sqlExecutionContext.setParallelHashJoinEnabled(false);
+                try (RecordCursorFactory ordinary = select(backwardSql)) {
+                    RecordCursorFactory serialJoin = ordinary;
+                    while (!(serialJoin instanceof HashOuterJoinLightRecordCursorFactory)) {
+                        serialJoin = serialJoin.getBaseFactory();
+                    }
+                    Assert.assertEquals(serialJoin.getScanDirection(), join.getScanDirection());
+                    Assert.assertEquals(serialJoin.followedOrderByAdvice(), join.followedOrderByAdvice());
+                } finally {
+                    sqlExecutionContext.setParallelHashJoinEnabled(isEnabledBefore);
+                }
             }
         });
     }
@@ -1067,9 +1081,9 @@ public class AsyncHashJoinTest extends AbstractCairoTest {
         metadata.copyColumnMetadataFrom("b", build.getMetadata());
         metadata.setTimestampIndex(probe.getMetadata().getTimestampIndex());
         final AsyncHashJoinSpec spec = new AsyncHashJoinSpec(
-                new HashJoinInput(probe, probeColumns, new AsyncFilterContext(configuration, null, null, null, null, null, null, 1, 0, 0, 0)),
+                new HashJoinInput(probe, probeColumns, new AsyncFilterContext(configuration, new AsyncFilterResources(null, null, null, null, null, null, null), 1, 0, 0, 0)),
                 new HashJoinStageSpec(
-                        new HashJoinInput(build, buildColumns, new AsyncFilterContext(configuration, null, null, null, null, null, null, 1, 0, 0, 0)),
+                        new HashJoinInput(build, buildColumns, new AsyncFilterContext(configuration, new AsyncFilterResources(null, null, null, null, null, null, null), 1, 0, 0, 0)),
                         keyLayout,
                         true,
                         "b.k=t.k",

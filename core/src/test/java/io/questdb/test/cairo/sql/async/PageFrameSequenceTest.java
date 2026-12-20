@@ -1379,8 +1379,8 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
         }
 
         @Override
-        public void setPageFrameMaxRows(long maxRows) {
-            base.setPageFrameMaxRows(maxRows);
+        public void capPageFrameRows(long maxRows) {
+            base.capPageFrameRows(maxRows);
         }
 
         @Override

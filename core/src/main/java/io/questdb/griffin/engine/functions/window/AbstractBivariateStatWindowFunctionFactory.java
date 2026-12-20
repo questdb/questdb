@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.window;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
@@ -45,12 +46,14 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -68,6 +71,23 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
     static final ArrayColumnTypes BIVAR_COLUMN_TYPES_LV;
     private static final ArrayColumnTypes BIVAR_OVER_PARTITION_RANGE_COLUMN_TYPES;
     private static final ArrayColumnTypes BIVAR_OVER_PARTITION_ROWS_COLUMN_TYPES;
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindStandardFrameWindow(position, windowContext, supportNullsDesc());
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
 
     // Naive sum-of-products formula, used by sliding-window (removable) frames.
     static double computeCorr(double sumXY, double sumXX, double sumYY, double sumX, double sumY, long count) {
@@ -127,6 +147,11 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
     }
 
     @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,
@@ -161,11 +186,12 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                     partitionByRecord
             );
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 // whole partition (no order by, default frame) or (order by, unbounded preceding to unbounded following)
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -272,9 +298,10 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                     );
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new BivarStatOverCurrentRowFunction(argY, argX, isCorrelation, isSample, name);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -330,8 +357,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // if there's no order by then all elements are equal in range mode, thus calculation is done on whole result set
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new BivarStatOverWholeResultSetFunction(argY, argX, isCorrelation, isSample, name);
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -364,7 +390,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                 else if (rowsLo == 0 && rowsHi == 0) {
                     return new BivarStatOverCurrentRowFunction(argY, argX, isCorrelation, isSample, name);
                 } // whole result set
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     return new BivarStatOverWholeResultSetFunction(argY, argX, isCorrelation, isSample, name);
                 } // between [unbounded | x] preceding and [x preceding | current row]
                 else {
@@ -715,12 +741,10 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                 capacity = mapValue.getLong(8);
                 firstIdx = mapValue.getLong(9);
 
-                long newFirstIdx = firstIdx;
-
                 if (frameLoBounded) {
                     // find new lower bound and evict outdated values
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (count > 0) {
@@ -733,14 +757,14 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                                 sumXY -= valX * valY;
                                 count--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 // append current finite pair to buffer
                 if (isFinitePair) {
@@ -752,16 +776,17 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                         firstIdx = memoryDesc.firstIdx;
                     }
 
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, x);
-                    memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES + Double.BYTES, y);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putDouble(slotOffset + Long.BYTES, x);
+                    memory.putDouble(slotOffset + Long.BYTES + Double.BYTES, y);
                     size++;
                 }
 
                 // include newly entered upper-bound values
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + count, capacity);
                     for (long i = count; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
@@ -774,14 +799,14 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                             sumYY += valY * valY;
                             sumXY += valX * valY;
                             count++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             double valX = memory.getDouble(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -792,14 +817,13 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                             sumYY += valY * valY;
                             sumXY += valX * valY;
                             count++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
 
                 result = computeResultNaive(sumXY, sumXX, sumYY, sumX, sumY, count, isCorrelation, isSample);
@@ -1012,7 +1036,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                     hiX = x;
                     hiY = y;
                 } else {
-                    long hiSlot = (loIdx + frameSize - 1) % bufferSize;
+                    long hiSlot = wrapRingIndex(loIdx + frameSize - 1, bufferSize);
                     hiX = memory.getDouble(startOffset + hiSlot * SLOT_SIZE);
                     hiY = memory.getDouble(startOffset + hiSlot * SLOT_SIZE + Double.BYTES);
                 }
@@ -1047,7 +1071,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             value.putDouble(3, sumYY);
             value.putDouble(4, sumXY);
             value.putLong(5, count);
-            value.putLong(6, (loIdx + 1) % bufferSize);
+            value.putLong(6, advanceRingIndex(loIdx, bufferSize));
             value.putLong(7, startOffset);
             memory.putDouble(startOffset + loIdx * SLOT_SIZE, x);
             memory.putDouble(startOffset + loIdx * SLOT_SIZE + Double.BYTES, y);
@@ -1230,12 +1254,10 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             double x = argX.getDouble(record);
             boolean isFinitePair = Numbers.isFinite(y) && Numbers.isFinite(x);
 
-            long newFirstIdx = firstIdx;
-
             if (frameLoBounded) {
                 // find new lower bound and evict outdated values
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (count > 0) {
@@ -1248,14 +1270,14 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                             sumXY -= valX * valY;
                             count--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (isFinitePair) {
                 if (size == capacity) {
@@ -1276,16 +1298,17 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                     capacity <<= 1;
                 }
 
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, x);
-                memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES + Double.BYTES, y);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDouble(slotOffset + Long.BYTES, x);
+                memory.putDouble(slotOffset + Long.BYTES + Double.BYTES, y);
                 size++;
             }
 
             // include newly entered upper-bound values
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + count, capacity);
                 for (long i = count, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
@@ -1298,14 +1321,14 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                         sumYY += valY * valY;
                         sumXY += valX * valY;
                         count++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         double valX = memory.getDouble(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -1316,13 +1339,13 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                         sumYY += valY * valY;
                         sumXY += valX * valY;
                         count++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
 
             result = computeResultNaive(sumXY, sumXX, sumYY, sumX, sumY, count, isCorrelation, isSample);
@@ -1480,12 +1503,12 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             double hiX;
             double hiY;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                long hiSlot = (loIdx + frameSize - 1) % bufferSize;
+                long hiSlot = wrapRingIndex((long) loIdx + frameSize - 1, bufferSize);
                 hiX = buffer.getDouble(hiSlot * SLOT_SIZE);
                 hiY = buffer.getDouble(hiSlot * SLOT_SIZE + Double.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiX = buffer.getDouble((long) (loIdx % bufferSize) * SLOT_SIZE);
-                hiY = buffer.getDouble((long) (loIdx % bufferSize) * SLOT_SIZE + Double.BYTES);
+                hiX = buffer.getDouble((long) loIdx * SLOT_SIZE);
+                hiY = buffer.getDouble((long) loIdx * SLOT_SIZE + Double.BYTES);
             } else {
                 hiX = x;
                 hiY = y;
@@ -1517,7 +1540,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
 
             buffer.putDouble((long) loIdx * SLOT_SIZE, x);
             buffer.putDouble((long) loIdx * SLOT_SIZE + Double.BYTES, y);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

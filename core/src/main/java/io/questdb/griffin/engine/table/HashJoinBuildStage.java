@@ -43,7 +43,6 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.async.PageFrameRoundDispatcher;
 import io.questdb.cairo.sql.async.UnorderedPageFrameReducer;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
@@ -57,7 +56,6 @@ import io.questdb.griffin.engine.join.IntHashJoinBuild;
 import io.questdb.griffin.engine.join.MapHashJoinBuild;
 import io.questdb.griffin.engine.join.SymbolKeyTranslatingRecord;
 import io.questdb.griffin.engine.join.SymbolKeyTranslator;
-import io.questdb.jit.CompiledFilter;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -114,10 +112,9 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
  * for most builds of more than one partition in one more round of tasks.
  * <p>
  * The fused GROUP BY's stage decides at compile time whether the key table is presized by the
- * build's rows; see {@link HashJoinGroupByMetadata#isKeyCapacityPresized()}. Every execution checks
- * that the tables have not outgrown that decision; see {@link #checkTableRowCounts}. A parallel hash
- * join's stage decides it in every execution instead, from the same table sizes, so its executions
- * need no such check; see {@link #isKeyCapacityPresizedFor}.
+ * build's rows; see {@link HashJoinGroupByMetadata#isKeyCapacityPresized()}. A parallel hash
+ * join's stage decides it in every execution instead, from the table sizes; see
+ * {@link #isKeyCapacityPresizedFor}.
  * <p>
  * A parallel hash join's stage may run the leading conjuncts of a LEFT join's ON residual that read
  * the build alone over the build's rows, as the fused GROUP BY runs its ON condition on the build
@@ -166,8 +163,9 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     private final HashJoinBuildFrames buildFrames;
     // The INT layout's only build key column, -1 when the key sinks stage the key instead.
     private final int buildKeyColumn;
-    // An outer join's ON conditions on build columns alone, which drop build rows; null without them.
-    private final Function buildOnFilter;
+    // An outer join's ON conditions on build columns alone, which drop build rows, and each worker's
+    // copy of them, borrowed; the function is null without them.
+    private final ClonedFunction buildOnFilter;
     // The order the build scan opens and walks its frames' rows in: ORDER_ASC or ORDER_DESC.
     private final int buildOrder;
     // Read per execution for the properties that a server reloads, such as the SYMBOL key
@@ -211,9 +209,6 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     private final ObjList<SymbolKeyTranslator> symbolKeyCaches = new ObjList<>();
     private final IntList symbolKeyBuildColumns = new IntList();
     private final IntList symbolKeyProbeColumns = new IntList();
-    // Each worker's copy of the build ON filter, or null when the owner's is thread safe or absent.
-    @Nullable
-    private final ObjList<Function> workerBuildOnFilters;
     // The builds the stage ran, over all its executions; see getBuildCount().
     private long buildCount;
     // The passes that indexed the chain lengths of the stage's builds, over all its executions; see
@@ -285,8 +280,8 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      *
      * @param buildFactory          the build input's page frame scan, borrowed
      * @param buildFilterContext    the build scan's filters and memory pools, borrowed
-     * @param buildOnFilter         an outer join's ON conditions on build columns alone, borrowed
-     * @param workerBuildOnFilters  each worker's copy of the build ON filter, borrowed
+     * @param buildOnFilter         an outer join's ON conditions on build columns alone and each
+     *                              worker's copy of them, borrowed
      * @param keyLayout             the join's equality keys over the probe and the build input
      * @param payloadBuildColumns   the build columns that probes read, in payload order
      * @param probeColumnCount      the columns of the record that probe keys read
@@ -297,8 +292,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             CairoConfiguration configuration,
             RecordCursorFactory buildFactory,
             AsyncFilterContext buildFilterContext,
-            @Nullable Function buildOnFilter,
-            @Nullable ObjList<Function> workerBuildOnFilters,
+            ClonedFunction buildOnFilter,
             @Nullable IntHashSet buildOnFilterColumns,
             HashJoinKeyLayout keyLayout,
             IntList payloadBuildColumns,
@@ -306,7 +300,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             boolean isKeyCapacityPresized,
             int workerCount
     ) {
-        this(configuration, buildFactory, buildFilterContext, buildOnFilter, workerBuildOnFilters, buildOnFilterColumns, false, keyLayout,
+        this(configuration, buildFactory, buildFilterContext, buildOnFilter, buildOnFilterColumns, false, keyLayout,
                 payloadBuildColumns, null, probeColumnCount, null, 0, isKeyCapacityPresized, false, ORDER_ASC, workerCount, 0);
     }
 
@@ -330,7 +324,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             int buildOrder,
             int workerCount
     ) {
-        this(configuration, buildFactory, buildFilterContext, null, null, null, false, keyLayout, payloadBuildColumns,
+        this(configuration, buildFactory, buildFilterContext, new ClonedFunction(), null, false, keyLayout, payloadBuildColumns,
                 probeBuildColumns, probeColumnCount, null, 0, false, true, buildOrder, workerCount, 1);
     }
 
@@ -343,10 +337,9 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      * second key source; see {@link #setKeySourceSwapped(boolean)}.
      *
      * @param buildOnFilter            the leading conjuncts of the ON residual that read the build
-     *                                 alone, compiled against the build scan's columns, borrowed; null
-     *                                 without them
-     * @param workerBuildOnFilters     each worker's copy of them, borrowed; null when they are thread
-     *                                 safe or absent
+     *                                 alone, compiled against the build scan's columns, and each
+     *                                 worker's copy of them, borrowed; its function is null without
+     *                                 them
      * @param buildOnFilterColumns     the build-scan columns that {@code buildOnFilter} reads; null
      *                                 without them or when unknown
      * @param isBuildOnFilterSized     true when an execution runs them over the build's rows only when
@@ -362,8 +355,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             CairoConfiguration configuration,
             RecordCursorFactory buildFactory,
             AsyncFilterContext buildFilterContext,
-            @Nullable Function buildOnFilter,
-            @Nullable ObjList<Function> workerBuildOnFilters,
+            ClonedFunction buildOnFilter,
             @Nullable IntHashSet buildOnFilterColumns,
             boolean isBuildOnFilterSized,
             HashJoinKeyLayout keyLayout,
@@ -375,7 +367,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             int buildOrder,
             int workerCount
     ) {
-        this(configuration, buildFactory, buildFilterContext, buildOnFilter, workerBuildOnFilters, buildOnFilterColumns, isBuildOnFilterSized, keyLayout,
+        this(configuration, buildFactory, buildFilterContext, buildOnFilter, buildOnFilterColumns, isBuildOnFilterSized, keyLayout,
                 payloadBuildColumns, probeBuildColumns, probeColumnCount, swapKeySourceLayout, swapKeySourceColumnCount, false, true, buildOrder, workerCount, 1);
     }
 
@@ -383,8 +375,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             CairoConfiguration configuration,
             RecordCursorFactory buildFactory,
             AsyncFilterContext buildFilterContext,
-            @Nullable Function buildOnFilter,
-            @Nullable ObjList<Function> workerBuildOnFilters,
+            ClonedFunction buildOnFilter,
             @Nullable IntHashSet buildOnFilterColumns,
             boolean isBuildOnFilterSized,
             HashJoinKeyLayout keyLayout,
@@ -409,13 +400,13 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         this.buildFilterContext = buildFilterContext;
         final int buildColumnCount = buildFactory.getMetadata().getColumnCount();
         this.buildDecodeColumns = newBuildDecodeColumns(keyLayout, buildFilterContext, false, null, buildColumnCount);
-        this.buildDecodeColumnsWithOnFilter = buildOnFilter != null
+        final Function onFilter = buildOnFilter.getFunction();
+        this.buildDecodeColumnsWithOnFilter = onFilter != null
                 ? newBuildDecodeColumns(keyLayout, buildFilterContext, true, buildOnFilterColumns, buildColumnCount)
                 : this.buildDecodeColumns;
         // Only a parallel hash join's stage decides per execution whether it runs the build ON filter.
-        assert !isBuildOnFilterSized || (buildOnFilter != null && isKeyCapacityPresizedPerExecution);
+        assert !isBuildOnFilterSized || (onFilter != null && isKeyCapacityPresizedPerExecution);
         this.buildOnFilter = buildOnFilter;
-        this.workerBuildOnFilters = workerBuildOnFilters;
         this.isBuildOnFilterSized = isBuildOnFilterSized;
         this.isKeyStaged = keyLayout.isKeyStaged();
         this.isSymbolKey = keyLayout.isSymbolKey();
@@ -450,9 +441,9 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
                 && (buildFilter == null
                 || buildFilter.isThreadSafe()
                 || buildFilterContext.getFilter(0) != buildFilter)
-                && (buildOnFilter == null
-                || buildOnFilter.isThreadSafe()
-                || workerBuildOnFilters != null);
+                && (onFilter == null
+                || onFilter.isThreadSafe()
+                || buildOnFilter.get(0) != onFilter);
         // Sinks read the borrowed input metadatas when they are instantiated, so every sink
         // this execution will ever need is taken here, while the inputs are still alive. The
         // builds, the stagers, the translating records and the frames allocate no native memory
@@ -625,12 +616,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             isBuildFiltersInitialized = false;
             // An execution that does not run the build ON filter left it and its copies alone.
             if (isBuildOnFilterActive) {
-                failure = cursorClosed(failure, buildOnFilter);
-                if (workerBuildOnFilters != null) {
-                    for (int i = 0, n = workerBuildOnFilters.size(); i < n; i++) {
-                        failure = cursorClosed(failure, workerBuildOnFilters.getQuick(i));
-                    }
-                }
+                failure = buildOnFilter.cursorClosed(failure);
             }
         }
         failure = Misc.clearObjListBestEffort(failure, slots);
@@ -712,12 +698,11 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     }
 
     /**
-     * An outer join's ON conditions on build columns alone, which the stage borrows; null without
-     * them.
+     * An outer join's ON conditions on build columns alone and each worker's copy of them, which the
+     * stage borrows; its function is null without them.
      */
     @TestOnly
-    @Nullable
-    public Function getBuildOnFilter() {
+    public ClonedFunction getBuildOnFilter() {
         return buildOnFilter;
     }
 
@@ -733,6 +718,15 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      */
     public boolean isBuildKnownEmpty() {
         return buildFrames.isKnownEmpty();
+    }
+
+    /**
+     * True when the build scan holds no row before any filter runs, which {@link #prepareBuild()} counted from the
+     * scan's frames; read once the build is prepared.
+     */
+    boolean isBuildInputEmpty() {
+        assert isBuildPrepared;
+        return buildFrames.getRowCount() == 0;
     }
 
     /**
@@ -856,16 +850,6 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     }
 
     /**
-     * Each worker's copy of the build ON filter, which the stage borrows; null when the owner's
-     * filter is thread safe or absent.
-     */
-    @TestOnly
-    @Nullable
-    public ObjList<Function> getWorkerBuildOnFilters() {
-        return workerBuildOnFilters;
-    }
-
-    /**
      * True when the open cursor's build ran on the workers with its frames' rows written straight
      * into the frames' regions of the heap, as a build whose frames keep every row does; see
      * {@link IntHashJoinBuild#beginUnfilteredPartitioning}.
@@ -890,8 +874,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         // The open scan serves the build input's symbol tables; build() walks its frames.
         buildFrames.open(buildFactory, buildOrder, executionContext);
         isKeyCapacityPresized = isCompiledKeyCapacityPresized;
-        checkTableRowCounts(probeSymbols, executionContext);
-        isBuildOnFilterActive = buildOnFilter != null;
+        isBuildOnFilterActive = buildOnFilter.getFunction() != null;
         initBuildFilters(executionContext);
     }
 
@@ -913,7 +896,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         buildFrames.open(buildCursor, buildFactory.getMetadata(), executionContext);
         isKeyCapacityPresized = isKeyCapacityPresizedFor(probeSymbols, buildCursor);
         // The size rule reads the sizes that the presize decision reads.
-        isBuildOnFilterActive = buildOnFilter != null && (!isBuildOnFilterSized || isKeyCapacityPresized);
+        isBuildOnFilterActive = buildOnFilter.getFunction() != null && (!isBuildOnFilterSized || isKeyCapacityPresized);
         initBuildFilters(executionContext);
     }
 
@@ -1180,31 +1163,6 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         }
     }
 
-    /**
-     * True when a failure of a parallel hash join's build ON filter on a row leaves the filter to
-     * the pairs, see {@link #applyAbandonableBuildOnFilter}: whatever a function raises for a value
-     * that it cannot convert, compute or compare, rather than a cancellation or a memory limit
-     * breach, which fail the build as they fail any, or a JVM error other than a stack overflow.
-     * Functions raise such failures in many forms: regexp_replace() raises its own as critical
-     * errors, and a regex raises a stack overflow on a long value, which unwinds the stack to the
-     * build's loop. Should a failure of the environment pass for one, the pairs raise it again, as
-     * they run the filter where the serial join does.
-     */
-    private static boolean hasFilterColumnTops(PageFrameMemory frameMemory, @Nullable IntHashSet filterColumns) {
-        if (filterColumns == null) {
-            return frameMemory.hasColumnTops();
-        }
-        // Check only columns the compiled filter reads so unprojected Parquet payload columns
-        // (which publish address 0) do not disable JIT filtering.
-        for (int i = 0, n = filterColumns.size(); i < n; i++) {
-            final int col = filterColumns.get(i);
-            if (frameMemory.getPageAddress(col) == 0 && frameMemory.getAuxPageAddress(col) == 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static @Nullable IntHashSet newBuildDecodeColumns(
             HashJoinKeyLayout keyLayout,
             AsyncFilterContext buildFilterContext,
@@ -1232,6 +1190,16 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         return columns.size() < buildColumnCount ? columns : null;
     }
 
+    /**
+     * True when a failure of a parallel hash join's build ON filter on a row leaves the filter to
+     * the pairs, see {@link #applyAbandonableBuildOnFilter}: whatever a function raises for a value
+     * that it cannot convert, compute or compare, rather than a cancellation or a memory limit
+     * breach, which fail the build as they fail any, or a JVM error other than a stack overflow.
+     * Functions raise such failures in many forms: regexp_replace() raises its own as critical
+     * errors, and a regex raises a stack overflow on a long value, which unwinds the stack to the
+     * build's loop. Should a failure of the environment pass for one, the pairs raise it again, as
+     * they run the filter where the serial join does.
+     */
     private static boolean isAbandonable(Throwable th) {
         if (th instanceof CairoException e) {
             return !e.isInterruption() && !e.isOutOfMemory();
@@ -1476,54 +1444,6 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     }
 
     /**
-     * Throws {@link TableReferenceOutOfDateException}, on which the query caches and the other
-     * holders of a compiled factory compile the query again, when the tables have changed size
-     * since the planner chose from their sizes, so much that the choice now costs far more memory
-     * than a new compile's plan would. The planner compared the tables' {@link TableReader#size()},
-     * and so does this check, through the readers of the two open scans:
-     * <ul>
-     * <li>The planner presizes the key table by the build's rows when the build table had no more
-     * rows than the probe table, as every INNER join that builds its smaller table does. Once the
-     * build table holds more than twice the probe table's rows, an INNER join builds more than
-     * twice the rows that a new compile would, and any join sizes its key table for rows whose
-     * keys repeat. The factor of two keeps tables of about equal size from recompiling every few
-     * inserts. The alternate orientation of {@link HashJoinGroupByBuildChoiceRecordCursorFactory}
-     * builds the table that the primary probes, which held at least as many rows at compile time.
-     * The planner presizes its key table only when the two tables held equal rows, and this rule
-     * then checks the alternate as it checks the primary. An outer join's ON condition on the
-     * build alone that reads a variable-size column, and does more than compare columns,
-     * constants and bind variables, takes the fused plan only under the presize condition, since
-     * the build runs it on every build row, and so does one that passes a STRING, VARCHAR, BINARY
-     * or ARRAY value that it computes from a build column to anything but a comparison, so the
-     * new compile also returns such a query to the ordinary plan.</li>
-     * <li>A RIGHT join takes the fused plan only under the presize condition, so the first rule
-     * returns it to the ordinary plan once its build table holds more than twice the preserved
-     * table's rows. A reused factory keeps building the larger table while it holds between one
-     * and two times the preserved table's rows.</li>
-     * </ul>
-     * A new compile reads the same sizes and passes this check, so a recompile repeats only when
-     * the tables change again in between. An input that is not a table scan offers no reader, and
-     * keeps the compile-time choice. So does an execution whose context
-     * {@link SqlExecutionContext#isTableRowCountChangeTolerated() tolerates} row count changes.
-     */
-    private void checkTableRowCounts(SymbolTableSource probeScan, SqlExecutionContext executionContext) {
-        if (executionContext.isTableRowCountChangeTolerated()
-                || !(probeScan instanceof TablePageFrameCursor probeCursor)
-                || !(buildFrames.getSymbolTableSource() instanceof TablePageFrameCursor buildCursor)) {
-            return;
-        }
-        final TableReader probeReader = probeCursor.getTableReader();
-        final TableReader buildReader = buildCursor.getTableReader();
-        // An open table scan always holds its reader.
-        assert probeReader != null && buildReader != null;
-        final long buildRows = buildReader.size();
-        // Row counts stay far below 2^62, so twice the probe rows cannot overflow.
-        if (isKeyCapacityPresized && buildRows > 2 * probeReader.size()) {
-            throw TableReferenceOutOfDateException.of(buildReader.getTableToken());
-        }
-    }
-
-    /**
      * Counts the key rows of a build of more than one partition on the workers, in one more round of
      * tasks, each over as many consecutive partitions, in place of the owner's single pass. A key's
      * rows lie in one partition and link only to each other, so each task counts its partitions'
@@ -1587,31 +1507,16 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         rows.clear();
         final Function filter = buildFilterContext.getFilter(slotId);
         if (filter != null) {
-            final CompiledFilter compiledFilter = buildFilterContext.getCompiledFilter();
-            if (compiledFilter == null
-                    || hasFilterColumnTops(frameMemory, buildFilterContext.getFilterUsedColumnIndexes())
-                    || frameMemory.hasColumnTypeCasts()) {
-                AsyncFilterUtils.applyFilter(filter, rows, record, rowCount);
-            } else {
-                AsyncFilterUtils.applyCompiledFilter(
-                        compiledFilter,
-                        buildFilterContext.getBindVarMemory(),
-                        buildFilterContext.getBindVarFunctions(),
-                        frameMemory,
-                        buildFrames.getAddressCache(),
-                        buildFilterContext.getDataAddresses(slotId),
-                        buildFilterContext.getAuxAddresses(slotId),
-                        rows,
-                        rowCount
-                );
-            }
+            // The context filters the frame into the slot's filtered rows, which the caller passes in.
+            assert rows == buildFilterContext.getFilteredRows(slotId);
+            buildFilterContext.filterFrame(slotId, frameMemory, record, buildFrames.getAddressCache(), rowCount);
         }
         if (!isBuildOnFilterActive) {
             // The WHERE filter alone filters the build, so it ran above.
             assert filter != null;
             return;
         }
-        final Function onFilter = slotId == -1 || workerBuildOnFilters == null ? buildOnFilter : workerBuildOnFilters.getQuick(slotId);
+        final Function onFilter = buildOnFilter.get(slotId);
         if (isKeyCapacityPresizedPerExecution) {
             // A parallel hash join's stage.
             if (!isBuildOnFilterAbandoned) {
@@ -1680,15 +1585,6 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         // An execution that does not run the build ON filter leaves it and its copies alone.
         if (isBuildOnFilterActive) {
             buildOnFilter.init(buildSymbols, executionContext);
-            if (workerBuildOnFilters != null) {
-                final boolean isCloneSymbolTables = executionContext.getCloneSymbolTables();
-                executionContext.setCloneSymbolTables(true);
-                try {
-                    Function.init(workerBuildOnFilters, buildSymbols, executionContext, buildOnFilter);
-                } finally {
-                    executionContext.setCloneSymbolTables(isCloneSymbolTables);
-                }
-            }
         }
     }
 

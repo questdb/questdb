@@ -223,7 +223,7 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
     @Test
     public void testInnerJoinThenSubQueryOnOtherOuterColumn() throws Exception {
         assertRows(
-                true,
+                false,
                 "SELECT o.id, l.aid, l.did, l.cid FROM o JOIN LATERAL (SELECT a.id aid, d.id did, c.id cid FROM a JOIN d ON d.x = a.x JOIN (SELECT * FROM c WHERE x = o.k) c ON c.y < o.k2) l ORDER BY 1, 2, 3, 4",
                 """
                         id\taid\tdid\tcid
@@ -328,10 +328,10 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
                         1\t31\t4
                         4\t34\t2
                         """,
-                "Async Hash Join",
-                "condition: l.x=o.k",
-                "postJoinFilter: l.cy<o.k2",
-                "buildJitFilter: 30<id"
+                "Filter filter: l.cy<o.k2",
+                "Hash Join Light",
+                "condition: l.__qdb_outer_ref__0_k=o.k",
+                "filter: 30<id"
         );
     }
 
@@ -372,7 +372,7 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
     @Test
     public void testLeftJoinThenSubQueryOnOtherOuterColumn() throws Exception {
         assertRows(
-                true,
+                false,
                 "SELECT o.id, l.aid, l.did, l.cid FROM o JOIN LATERAL (SELECT a.id aid, d.id did, c.id cid FROM a LEFT JOIN d ON d.x = a.x JOIN (SELECT * FROM c WHERE x = o.k) c ON c.y < o.k2) l ORDER BY 1, 2, 3, 4",
                 """
                         id\taid\tdid\tcid
@@ -493,7 +493,7 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
                 RIGHT_JOIN_ROWS,
                 "Filter filter: c.y<__qdb_outer_ref__0.__qdb_outer_ref__0_k2",
                 "Hash Join Light",
-                "condition: c.x=__qdb_outer_ref__0_k"
+                "condition: __qdb_outer_ref__0_k=__qdb_outer_ref__0_k"
         );
     }
 
@@ -756,8 +756,7 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
     // The outer side is a GROUP BY, which the body reads through a shared cursor in the sub-query that the
     // RIGHT join keeps: aa holds one row per outer row, the count of the a rows of its k, so s holds both
     // d rows for every k. d row 40 (x = 1) matches c rows 30, 31 and 32, d row 41 (x = 3) matches c row 35,
-    // and s.x < 3 keeps d row 40. The WHERE clause stays after the RIGHT join, whose slave reads the shared
-    // cursor in a join of its own, see SqlOptimiser.isWherePushableBelowJoin().
+    // and s.x < 3 keeps d row 40: it reads the side that the RIGHT join keeps, so it filters the scan of d.
     @Test
     public void testRightJoinToSubQueryOverSharedGroupBy() throws Exception {
         assertRowsAndPlan(
@@ -778,10 +777,10 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
                         2\t1\t32
                         """,
                 """
-                                            Filter filter: s.x<3
-                                                Hash Right Outer Join
-                                                  condition: s.x=c.x
+                                            Hash Right Outer Join
+                                              condition: s.x=c.x
                         """,
+                "filter: x<3",
                 "(Shared)"
         );
     }
@@ -871,7 +870,7 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
     @Test
     public void testTwoLateralJoinsWithInnerJoinThenSubQueryOnOtherOuterColumn() throws Exception {
         assertRows(
-                true,
+                false,
                 "SELECT o.id, l1.cid, l2.eid FROM o JOIN LATERAL (SELECT c.id cid FROM d JOIN (SELECT * FROM c WHERE x = o.k) c ON c.y < o.k2 AND d.id = 40) l1 JOIN LATERAL (SELECT e.id eid FROM d JOIN (SELECT * FROM c WHERE y = o.k2) e ON e.id > o.k AND d.id = 40) l2 ORDER BY 1, 2, 3",
                 """
                         id\tcid\teid

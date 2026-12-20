@@ -320,9 +320,9 @@ public class GroupByVectorizedNullKeyTest extends AbstractCairoTest {
 
     @Test
     public void testNullKeyBufferFreedWhenMapAllocationFails() throws Exception {
-        // When the first per-worker map's or a later one's allocation fails, the failed factory frees
-        // the maps it has allocated, which assertMemoryLeak checks, and the query compiles once the maps
-        // allocate again.
+        // The factory allocates its maps when its cursor first opens. When the first per-worker map's or
+        // a later one's allocation fails, the factory frees the maps it has allocated, the NULL key's map
+        // among them, which assertMemoryLeak checks, and the query runs once the maps allocate again.
         final AtomicInteger allocations = new AtomicInteger();
         final AtomicInteger failingAllocation = new AtomicInteger(-1);
         configOverrideRostiAllocFacade(new RostiAllocFacadeImpl() {
@@ -342,14 +342,19 @@ public class GroupByVectorizedNullKeyTest extends AbstractCairoTest {
                 for (int failAt : new int[]{0, 2}) {
                     allocations.set(0);
                     failingAllocation.set(failAt);
-                    try {
-                        engine.select(sql, context).close();
-                        Assert.fail("expected the map allocation to fail");
-                    } catch (CairoException e) {
-                        Assert.assertTrue(e.getMessage(), e.isOutOfMemory());
-                        TestUtils.assertContains(e.getFlyweightMessage(), "could not allocate rosti hash table");
+                    try (RecordCursorFactory factory = engine.select(sql, context)) {
+                        try (RecordCursor ignored = factory.getCursor(context)) {
+                            Assert.fail("expected the map allocation to fail");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.getMessage(), e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "could not allocate rosti hash table");
+                        }
+                        Assert.assertEquals(failAt + 1, allocations.get());
+                        failingAllocation.set(-1);
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertTrue(cursor.hasNext());
+                        }
                     }
-                    Assert.assertEquals(failAt + 1, allocations.get());
                 }
                 failingAllocation.set(-1);
             }

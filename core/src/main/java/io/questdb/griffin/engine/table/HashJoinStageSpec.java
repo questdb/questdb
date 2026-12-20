@@ -109,6 +109,8 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
     // the rest of the residual; null when the residual leads with no conjunct of the build alone.
     @Nullable
     private BuildOnFilter buildOnFilter;
+    // What getBuildOnFilterWithCopies() returns without a build ON filter: no function, no copies.
+    private final ClonedFunction noBuildOnFilter = new ClonedFunction();
     // The keys as the serial plan's EXPLAIN prints them.
     private final String condition;
     private final boolean isOuter;
@@ -314,7 +316,15 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
      */
     @Nullable
     public Function getBuildOnFilter() {
-        return buildOnFilter != null ? buildOnFilter.filter : null;
+        return buildOnFilter != null ? buildOnFilter.filter.getFunction() : null;
+    }
+
+    /**
+     * {@link #getBuildOnFilter()} and each worker's copy of it, which the stage's build borrows; its
+     * function is null without a build ON filter.
+     */
+    public ClonedFunction getBuildOnFilterWithCopies() {
+        return buildOnFilter != null ? buildOnFilter.filter : noBuildOnFilter;
     }
 
     /**
@@ -592,7 +602,7 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
             // scan's columns, and, when an execution runs them over the build's rows only for a build
             // table no larger than the probe table, the rule by which it decides.
             if (buildOnFilter != null) {
-                sink.attr("buildOnFilter").val(buildOnFilter.filter);
+                sink.attr("buildOnFilter").val(buildOnFilter.filter.getFunction());
                 if (buildOnFilter.isSized) {
                     sink.attr("buildOnFilterPushdown").val("when the build table holds no more rows than the probe table");
                 }
@@ -612,12 +622,6 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
     // The shared template's instance of the query's orientation.
     HashJoinStageStepper getTemplateStepper() {
         return templateStepper;
-    }
-
-    // Each worker's copy of the build ON filter, null when it is thread safe or absent.
-    @Nullable
-    ObjList<Function> getWorkerBuildOnFilters() {
-        return buildOnFilter != null ? buildOnFilter.workerFilters : null;
     }
 
     // Each worker's copy of the ON residual, null when the residual is thread safe or absent.
@@ -708,8 +712,9 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
      * Takes ownership of what it is given, and frees it on close.
      */
     public static final class BuildOnFilter implements QuietCloseable {
-        // The leading conjuncts, compiled against the build scan's columns.
-        private final Function filter;
+        // The leading conjuncts, compiled against the build scan's columns, and each worker's copy of
+        // them, which are null when the conjuncts are thread safe.
+        private final ClonedFunction filter = new ClonedFunction();
         // The build-scan columns that the leading conjuncts read; null when unknown.
         @Nullable
         private final IntHashSet filterColumns;
@@ -718,9 +723,7 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
         // conjuncts make up the whole residual.
         @Nullable
         private Function remainder;
-        // Each worker's copy of the leading conjuncts and of the rest; null when thread safe or absent.
-        @Nullable
-        private ObjList<Function> workerFilters;
+        // Each worker's copy of the rest; null when thread safe or absent.
         @Nullable
         private ObjList<Function> workerRemainders;
 
@@ -733,16 +736,14 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
          * @param filterColumns the build-scan columns that {@code filter} reads; null when unknown
          */
         public BuildOnFilter(Function filter, boolean isSized, @Nullable IntHashSet filterColumns) {
-            this.filter = filter;
+            this.filter.setFunction(filter);
             this.isSized = isSized;
             this.filterColumns = filterColumns;
         }
 
         @Override
         public void close() {
-            Throwable failure = Misc.freeObjListBestEffort(null, workerFilters);
-            workerFilters = null;
-            failure = Misc.freeBestEffort(failure, filter);
+            Throwable failure = filter.close(null);
             failure = Misc.freeObjListBestEffort(failure, workerRemainders);
             workerRemainders = null;
             failure = Misc.freeBestEffort(failure, remainder);
@@ -763,8 +764,7 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
          * Takes each worker's copy of the leading conjuncts; null when they are thread safe.
          */
         public void ofWorkerFilters(@Nullable ObjList<Function> workerFilters) {
-            assert this.workerFilters == null;
-            this.workerFilters = workerFilters;
+            filter.setPerWorkerFunctions(workerFilters);
         }
 
         /**

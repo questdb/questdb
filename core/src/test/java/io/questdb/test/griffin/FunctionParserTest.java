@@ -35,7 +35,6 @@ import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.view.ViewDefinition;
@@ -43,9 +42,8 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
-import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.PostOrderTreeTraversalAlgo;
-import io.questdb.griffin.SqlCodeGenerator;
+import io.questdb.griffin.FunctionResolver;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -60,7 +58,9 @@ import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.ShortFunction;
 import io.questdb.griffin.engine.functions.StrFunction;
+import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.array.ArrayCreateFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.InStrFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.NotFunctionFactory;
@@ -97,7 +97,18 @@ import io.questdb.griffin.engine.functions.eq.EqDateFunctionFactory;
 import io.questdb.griffin.engine.functions.eq.EqDoubleFunctionFactory;
 import io.questdb.griffin.engine.functions.eq.EqIntFunctionFactory;
 import io.questdb.griffin.engine.functions.eq.EqLongFunctionFactory;
-import io.questdb.griffin.engine.functions.eq.EqStrFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.ArgMaxCharLongGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.ArgMaxDoubleLongGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.ArgMaxLongDoubleGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.ArgMaxLongTimestampGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.ArgMaxTimestampLongGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.ArgMinDoubleLongGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.ArgMinLongDoubleGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.ArgMinLongTimestampGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.ArgMinTimestampLongGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.BitAndByteGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.BitAndIntGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.BitAndShortGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.CountDistinctLong256GroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.CountGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.CountLongConstGroupByFunction;
@@ -116,22 +127,19 @@ import io.questdb.griffin.engine.functions.str.LengthStrFunctionFactory;
 import io.questdb.griffin.engine.functions.str.LengthSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.str.ToCharBinFunctionFactory;
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
-import io.questdb.griffin.model.QueryColumn;
-import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.plan.logical.RequirementFact;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256Impl;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
-import io.questdb.std.ObjectPool;
-import io.questdb.std.Transient;
-import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.millitime.DateFormatUtils;
 import io.questdb.std.datetime.millitime.MillisecondClock;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cairo.TestRecord;
 import io.questdb.test.cairo.security.NoSystemAdminSecurityContext;
@@ -150,6 +158,25 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void overloadFromCharToDoubleDoesNotExist() {
         assertEquals(7, ColumnType.overloadDistance(ColumnType.CHAR, ColumnType.DOUBLE));
+    }
+
+    @Test
+    public void overloadFromIntegerToLong256IsTheWidestConversion() {
+        for (short from : new short[]{ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG}) {
+            final int toLong256 = ColumnType.overloadDistance(from, ColumnType.LONG256);
+            assertNotEquals(OVERLOAD_NONE, toLong256);
+            for (short to = ColumnType.BOOLEAN; to <= ColumnType.NULL; to++) {
+                final int distance = ColumnType.overloadDistance(from, to);
+                if (to != ColumnType.LONG256 && distance != OVERLOAD_NONE) {
+                    assertTrue(distance < toLong256);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void overloadFromLong256ToLongDoesNotExist() {
+        assertEquals(OVERLOAD_NONE, ColumnType.overloadDistance(ColumnType.LONG256, ColumnType.LONG));
     }
 
     @Test
@@ -179,6 +206,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testAmbiguousFunctionInvocation() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
+            @Override
             public String getSignature() {
                 return "+(DD)"; // double,double
             }
@@ -200,6 +232,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             }
         });
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
             @Override
             public String getSignature() {
                 return "+(FF)"; // float,float
@@ -226,6 +263,75 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         FunctionParser functionParser = createFunctionParser();
         Function f = parseFunction("a + c", metadata, functionParser);
         assertEquals(123.123f, f.getFloat(null), 0.0001);
+    }
+
+    @Test
+    public void testArgMinMaxCastTieKeepsValueType() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("i", ColumnType.INT));
+            metadata.add(new TableColumnMetadata("l", ColumnType.LONG));
+            metadata.add(new TableColumnMetadata("d", ColumnType.DATE));
+            metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+            for (boolean isValueTypeFirst : new boolean[]{true, false}) {
+                functions.clear();
+                if (isValueTypeFirst) {
+                    functions.add(new ArgMaxLongDoubleGroupByFunctionFactory());
+                    functions.add(new ArgMaxTimestampLongGroupByFunctionFactory());
+                    functions.add(new ArgMinLongDoubleGroupByFunctionFactory());
+                    functions.add(new ArgMinTimestampLongGroupByFunctionFactory());
+                }
+                functions.add(new ArgMaxDoubleLongGroupByFunctionFactory());
+                functions.add(new ArgMaxLongTimestampGroupByFunctionFactory());
+                functions.add(new ArgMinDoubleLongGroupByFunctionFactory());
+                functions.add(new ArgMinLongTimestampGroupByFunctionFactory());
+                if (!isValueTypeFirst) {
+                    functions.add(new ArgMaxLongDoubleGroupByFunctionFactory());
+                    functions.add(new ArgMaxTimestampLongGroupByFunctionFactory());
+                    functions.add(new ArgMinLongDoubleGroupByFunctionFactory());
+                    functions.add(new ArgMinTimestampLongGroupByFunctionFactory());
+                }
+                final FunctionParser functionParser = createFunctionParser();
+                for (String call : new String[]{"arg_max(i, i)", "arg_max(l, l)", "arg_min(i, i)", "arg_min(l, l)"}) {
+                    try (Function function = parseFunction(call, metadata, functionParser)) {
+                        assertEquals(call, ColumnType.LONG, function.getType());
+                    }
+                }
+                for (String call : new String[]{"arg_max(d, d)", "arg_max(ts, ts)", "arg_min(d, d)", "arg_min(ts, ts)"}) {
+                    try (Function function = parseFunction(call, metadata, functionParser)) {
+                        assertEquals(call, ColumnType.TIMESTAMP, function.getType());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testArgMinResolvesLikeArgMax() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("k", ColumnType.SYMBOL, IndexType.NONE, 0, false, null));
+            metadata.add(new TableColumnMetadata("s", ColumnType.STRING));
+            metadata.add(new TableColumnMetadata("v", ColumnType.VARCHAR));
+            metadata.add(new TableColumnMetadata("c", ColumnType.CHAR));
+            metadata.add(new TableColumnMetadata("d", ColumnType.DOUBLE));
+            metadata.add(new TableColumnMetadata("i", ColumnType.INT));
+            metadata.add(new TableColumnMetadata("l", ColumnType.LONG));
+            metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+            final FunctionParser functionParser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final StringSink expected = new StringSink();
+            final StringSink actual = new StringSink();
+            for (String value : new String[]{"k", "s", "v", "c", "null"}) {
+                for (String key : new String[]{"d", "i", "l", "ts"}) {
+                    final String args = "(" + value + ", " + key + ")";
+                    expected.put(args).put(" -> ")
+                            .put(describeResolution("arg_max" + args, metadata, functionParser).replace("ArgMax", "ArgMin"))
+                            .put('\n');
+                    actual.put(args).put(" -> ").put(describeResolution("arg_min" + args, metadata, functionParser)).put('\n');
+                }
+            }
+            TestUtils.assertEquals(expected, actual);
+        });
     }
 
     @Test
@@ -763,6 +869,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         final AtomicInteger constructionCount = new AtomicInteger();
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
+            @Override
             public String getSignature() {
                 return "tracked_arg()";
             }
@@ -792,6 +903,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             @Override
             public int getExecutionRequirements() {
                 return SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
+            }
+
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
             }
 
             @Override
@@ -858,6 +974,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             }
 
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "ent_secure()";
             }
@@ -890,7 +1011,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             }
             assertEquals(0, constructionCount.get());
 
-            sqlExecutionContext.setLiveViewCompile(true);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.CREATE);
             try {
                 try {
                     parseFunction("ent_secure()", new GenericRecordMetadata(), createFunctionParser());
@@ -904,7 +1025,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                 }
                 assertEquals(0, constructionCount.get());
             } finally {
-                sqlExecutionContext.setLiveViewCompile(false);
+                sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         } finally {
             sqlExecutionContext.setAllowNonDeterministicFunction(isAllowed);
@@ -998,6 +1119,28 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testFoldedTextConstantsPreserveDecodedValues() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<String> values = new ObjList<>();
+            values.add(null);
+            values.add("");
+            values.add("'");
+            values.add("'edge'");
+            values.add("'leading");
+            values.add("O'Reilly");
+            values.add("True");
+            values.add("fAlSe");
+            values.add("'\u03bb\u4e2d'");
+            for (int i = 0, n = values.size(); i < n; i++) {
+                final String value = values.getQuick(i);
+                assertFoldedTextValue(ColumnType.STRING, value);
+                assertFoldedTextValue(ColumnType.VARCHAR, value);
+                assertFoldedTextValue(ColumnType.SYMBOL, value);
+            }
+        });
+    }
+
+    @Test
     public void testFunctionDoesNotExist() {
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
         metadata.add(new TableColumnMetadata("a", ColumnType.BOOLEAN));
@@ -1007,6 +1150,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
 
     @Test
     public void testFunctionFactoryException() {
+        final RuntimeException failure = new RuntimeException("oops");
         functions.add(new FunctionFactory() {
             @Override
             public String getSignature() {
@@ -1015,11 +1159,17 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
 
             @Override
             public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
-                throw new RuntimeException("oops");
+                throw failure;
             }
         });
-        final GenericRecordMetadata metadata = new GenericRecordMetadata();
-        assertFail(0, "exception in function factory", "x()", metadata);
+        try {
+            parseFunction("x()", new GenericRecordMetadata(), createFunctionParser());
+            fail();
+        } catch (SqlException e) {
+            assertEquals(0, e.getPosition());
+            TestUtils.assertEquals("exception in function factory: oops", e.getFlyweightMessage());
+            assertSame(failure, e.getCause());
+        }
     }
 
     @Test
@@ -1039,7 +1189,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         assertFail(0, "bad function factory (NULL), check log", "x()", metadata);
     }
 
-    // The next three tests pin the cleanup contract of FunctionParser.checkAndCreateFunction():
+    // The next three tests pin the cleanup contract of FunctionResolver.createFunction():
     // when a factory fails to construct (throwing SqlException, throwing a generic exception, or
     // returning null), every already-parsed argument must be closed and the intended validation
     // error must survive. Functions can allocate native memory, so a fail-fast cleanup that
@@ -1116,6 +1266,33 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testUntypedNullPrefersNullableOverload() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("l", ColumnType.LONG));
+            final ObjList<FunctionFactory> factories = new ObjList<>();
+            factories.add(new ArgMaxCharLongGroupByFunctionFactory());
+            factories.add(new ArgMaxDoubleLongGroupByFunctionFactory());
+            factories.add(new BitAndByteGroupByFunctionFactory());
+            factories.add(new BitAndIntGroupByFunctionFactory());
+            factories.add(new BitAndShortGroupByFunctionFactory());
+            for (boolean isReversed : new boolean[]{false, true}) {
+                functions.clear();
+                for (int i = 0, n = factories.size(); i < n; i++) {
+                    functions.add(factories.getQuick(isReversed ? n - 1 - i : i));
+                }
+                final FunctionParser functionParser = createFunctionParser();
+                try (Function function = parseFunction("arg_max(null, l)", metadata, functionParser)) {
+                    assertEquals(ColumnType.DOUBLE, function.getType());
+                }
+                try (Function function = parseFunction("bit_and(null)", metadata, functionParser)) {
+                    assertEquals(ColumnType.INT, function.getType());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testArgCountMismatchClosesArgsAndKeepsError() {
         // invalidArgument(): the function exists but no overload matches the argument count.
         assertResolutionFailureClosesArgs(2, "wrong number of arguments", "parent(bad_arg(), bad_arg())", neverInvokedFactory("parent(TTT)"));
@@ -1159,6 +1336,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         functions.add(new OrFunctionFactory());
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
+            @Override
             public String getSignature() {
                 return "counted()";
             }
@@ -1179,6 +1361,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             }
         });
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
             @Override
             public String getSignature() {
                 return "nested()";
@@ -1380,6 +1567,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
 
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1397,6 +1589,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantBoolean() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1431,6 +1628,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testImplicitConstantByte() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1463,6 +1665,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantDate() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1497,6 +1704,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testImplicitConstantDouble() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1529,6 +1741,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantFloat() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1563,6 +1780,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testImplicitConstantInt() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1595,6 +1817,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantLong() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1629,6 +1856,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testImplicitConstantNull() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1662,6 +1894,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testImplicitConstantNullSymbol() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1679,6 +1916,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantShort() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1712,6 +1954,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantStr() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1748,6 +1995,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     public void testImplicitConstantSymbol() throws SqlException {
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "x()";
             }
@@ -1765,6 +2017,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testImplicitConstantTimestamp() throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -1884,97 +2141,143 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     }
 
     @Test
-    public void testNonDeterministicRejectionFreesFunctionNativeMemory() throws Exception {
-        // A context that forbids non-deterministic functions (e.g. materialized-view validation)
-        // rejects such a function AFTER it is successfully constructed. The rejection must close the
-        // returned function - not merely free its argument list - so a function that owns native
-        // memory it allocated during construction (over and above its arguments) does not leak.
-        //
-        // No production function currently reaches this exact path: rnd_* functions allocate lazily
-        // in init() (rejected before init), and the diff's InLongConstFunction derives its
-        // non-determinism from its key, which is rejected at the key node before the IN function is
-        // ever built. This test therefore uses a synthetic function that both allocates native memory
-        // in its constructor and reports isNonDeterministic()==true, exercising the FunctionParser
-        // rejection path directly and guarding it against future functions with that shape.
-        functions.add(new FunctionFactory() {
-            @Override
-            public String getSignature() {
-                return "nondet_alloc()";
-            }
-
-            @Override
-            public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
-                return new NonDeterministicAllocatingFunction();
-            }
-        });
-        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+    public void testRequirementCaptures() throws Exception {
+        // A capture holds the first administrative call or SHOW statement, and the first non-deterministic function,
+        // its resolver records while the capture is open. Every capture sees what the captures it encloses see and keeps
+        // what it saw first; an enclosing capture that saw nothing takes what an enclosed one saw first.
         assertMemoryLeak(() -> {
-            final FunctionParser functionParser = createFunctionParser();
-            final boolean allowed = sqlExecutionContext.allowNonDeterministicFunctions();
+            final FunctionParser functionParser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final FunctionResolver resolver = functionParser.getFunctionResolver();
+            final int administrative = SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
+            resolver.addStatementRequirements(1, "SHOW BEFORE", administrative, sqlExecutionContext);
+
+            final int outer = resolver.beginRequirementCapture();
+            assertNull(resolver.getCapturedAdministrativeFact(outer));
+            assertNull(resolver.getCapturedNonDeterministicFact(outer));
+            resolver.addStatementRequirements(3, "SHOW TABLES", SqlExecutionRequirements.DISCLOSES_OBJECTS, sqlExecutionContext);
+            assertNull(resolver.getCapturedAdministrativeFact(outer));
+            resolver.addStatementRequirements(5, "SHOW OUTER", administrative, sqlExecutionContext);
+            final int inner = resolver.beginRequirementCapture();
+            assertNull(resolver.getCapturedAdministrativeFact(inner));
+            resolver.addStatementRequirements(7, "SHOW INNER", administrative, sqlExecutionContext);
+            resolver.addStatementRequirements(9, "SHOW LATER", administrative, sqlExecutionContext);
+            assertRequirementFact(resolver.getCapturedAdministrativeFact(inner), RequirementFact.Kind.ADMINISTRATIVE, "SHOW INNER", 7, true);
+            assertRequirementFact(resolver.getCapturedAdministrativeFact(outer), RequirementFact.Kind.ADMINISTRATIVE, "SHOW OUTER", 5, true);
+
             sqlExecutionContext.setAllowNonDeterministicFunction(false);
             try {
-                parseFunction("nondet_alloc()", metadata, functionParser);
-                fail("expected non-deterministic rejection");
-            } catch (SqlException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), "non-deterministic function cannot be used in materialized view");
+                // the right operand of + constructs first
+                try (Function ignored = parseFunction("rnd_int() + rnd_long()", new GenericRecordMetadata(), functionParser)) {
+                    assertRequirementFact(resolver.getCapturedNonDeterministicFact(inner), RequirementFact.Kind.NON_DETERMINISTIC, "rnd_long", 12, false);
+                    assertSame(resolver.getCapturedNonDeterministicFact(inner), resolver.getCapturedNonDeterministicFact(outer));
+                    assertSame(resolver.getCapturedNonDeterministicFact(inner), resolver.getFirstNonDeterministicCall());
+                }
+                resolver.endRequirementCapture(inner);
+                final int empty = resolver.beginRequirementCapture();
+                assertNull(resolver.getCapturedNonDeterministicFact(empty));
+                try (Function ignored = parseFunction("rnd_double()", new GenericRecordMetadata(), functionParser)) {
+                    assertRequirementFact(resolver.getCapturedNonDeterministicFact(empty), RequirementFact.Kind.NON_DETERMINISTIC, "rnd_double", 0, false);
+                    assertRequirementFact(resolver.getCapturedNonDeterministicFact(outer), RequirementFact.Kind.NON_DETERMINISTIC, "rnd_long", 12, false);
+                    assertRequirementFact(resolver.getFirstNonDeterministicCall(), RequirementFact.Kind.NON_DETERMINISTIC, "rnd_long", 12, false);
+                }
+                resolver.endRequirementCapture(empty);
             } finally {
-                sqlExecutionContext.setAllowNonDeterministicFunction(allowed);
+                sqlExecutionContext.setAllowNonDeterministicFunction(true);
             }
+            resolver.endRequirementCapture(outer);
+
+            final int enclosing = resolver.beginRequirementCapture();
+            final int enclosed = resolver.beginRequirementCapture();
+            resolver.addStatementRequirements(11, "SHOW NESTED", administrative, sqlExecutionContext);
+            assertSame(resolver.getCapturedAdministrativeFact(enclosed), resolver.getCapturedAdministrativeFact(enclosing));
+            assertRequirementFact(resolver.getCapturedAdministrativeFact(enclosing), RequirementFact.Kind.ADMINISTRATIVE, "SHOW NESTED", 11, true);
+            // ending a capture ends the captures it encloses
+            resolver.endRequirementCapture(enclosing);
+            final int next = resolver.beginRequirementCapture();
+            assertEquals(enclosing, next);
+            assertNull(resolver.getCapturedAdministrativeFact(next));
+            assertNull(resolver.getCapturedNonDeterministicFact(next));
+
+            resolver.clear();
+            assertNull(resolver.getFirstNonDeterministicCall());
+            assertEquals(0, resolver.beginRequirementCapture());
+            resolver.clear();
         });
     }
 
     @Test
-    public void testNonDeterministicFunctionIsClosedWhenRejected() throws Exception {
-        final AtomicInteger closeCount = new AtomicInteger();
-        functions.add(new FunctionFactory() {
+    public void testSelectedFunctionConstructsWithoutParsingOrOverloadLookup() throws SqlException {
+        final AtomicInteger constructionCount = new AtomicInteger();
+        final FunctionFactoryDescriptor overload = new FunctionFactoryDescriptor(new AddIntFunctionFactory() {
             @Override
-            public String getSignature() {
-                return "test_non_deterministic()";
+            public int getExecutionRequirements() {
+                return SqlExecutionRequirements.REQUIRES_LIVE_WAL_PROGRESS;
             }
 
             @Override
-            public Function newInstance(
-                    int position,
-                    ObjList<Function> args,
-                    IntList argPositions,
-                    CairoConfiguration configuration,
-                    SqlExecutionContext sqlExecutionContext
-            ) {
-                return new BooleanFunction() {
-                    @Override
-                    public void close() {
-                        closeCount.incrementAndGet();
-                    }
-
-                    @Override
-                    public boolean getBool(Record rec) {
-                        return true;
-                    }
-
-                    @Override
-                    public boolean isNonDeterministic() {
-                        return true;
-                    }
-                };
+            public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext executionContext) {
+                constructionCount.incrementAndGet();
+                assertEquals(17, position);
+                assertEquals(11, argPositions.getQuick(0));
+                assertEquals(19, argPositions.getQuick(1));
+                assertSame(sqlExecutionContext, executionContext);
+                return super.newInstance(position, args, argPositions, configuration, executionContext);
             }
         });
+        // The selected descriptor need not be in this parser's overload cache. No parse call
+        // initializes its execution context, and construction must not repeat overload lookup.
+        final FunctionParser parser = createFunctionParser();
+        final ObjList<Function> args = new ObjList<>();
+        args.add(new IntConstant(40));
+        args.add(new IntConstant(2));
+        final IntList argPositions = new IntList();
+        argPositions.add(11);
+        argPositions.add(19);
+        try (Function function = parser.getFunctionResolver().createFunction(overload, 17, "+", args, argPositions, sqlExecutionContext)) {
+            assertEquals(1, constructionCount.get());
+            assertEquals(0, args.size());
+            assertEquals(17, parser.getFunctionResolver().getExecutionRequirements().getLiveWalProgressPosition());
+            parser.clear();
+            assertEquals(42, function.getInt(null));
+        }
+    }
 
-        final boolean isAllowed = sqlExecutionContext.allowNonDeterministicFunctions();
+    @Test
+    public void testSelectedFunctionRejectsAdministrativeFactoryBeforeConstruction() throws SqlException {
+        final AtomicInteger constructionCount = new AtomicInteger();
+        final FunctionFactoryDescriptor overload = new FunctionFactoryDescriptor(new FunctionFactory() {
+            @Override
+            public int getExecutionRequirements() {
+                return SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
+            }
+
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
+            public String getSignature() {
+                return "ent_secure()";
+            }
+
+            @Override
+            public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext executionContext) {
+                constructionCount.incrementAndGet();
+                return BooleanConstant.TRUE;
+            }
+        });
+        final boolean allowed = sqlExecutionContext.allowNonDeterministicFunctions();
         sqlExecutionContext.setAllowNonDeterministicFunction(false);
         try {
-            try {
-                parseFunction("test_non_deterministic()", new GenericRecordMetadata(), createFunctionParser());
-                fail("expected non-deterministic function rejection");
-            } catch (SqlException e) {
-                assertEquals(0, e.getPosition());
-                TestUtils.assertContains(
-                        e.getFlyweightMessage(),
-                        "non-deterministic function cannot be used in materialized view: test_non_deterministic"
-                );
-            }
-            assertEquals(1, closeCount.get());
+            createFunctionParser().getFunctionResolver().createFunction(overload, 23, "admin_alias", null, null, sqlExecutionContext);
+            fail("expected administrative function rejection");
+        } catch (SqlException e) {
+            assertEquals(23, e.getPosition());
+            TestUtils.assertContains(e.getFlyweightMessage(), "administrative function cannot be used in materialized view: admin_alias");
+            assertEquals(0, constructionCount.get());
         } finally {
-            sqlExecutionContext.setAllowNonDeterministicFunction(isAllowed);
+            sqlExecutionContext.setAllowNonDeterministicFunction(allowed);
         }
     }
 
@@ -1984,7 +2287,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         functions.add(countingFactory("list_objects()", SqlExecutionRequirements.DISCLOSES_OBJECTS, constructionCount));
         try (SqlExecutionContextImpl nonAdmin = new SqlExecutionContextImpl(engine, 1).with(new NoSystemAdminSecurityContext())) {
             // outside materialized and live views, the function lists what the caller may see
-            Misc.free(createFunctionParser().parseFunction(expr("list_objects()"), new GenericRecordMetadata(), nonAdmin));
+            Misc.free(parseFunction("list_objects()", new GenericRecordMetadata(), createFunctionParser(), nonAdmin));
             assertEquals(1, constructionCount.get());
 
             // NoSystemAdminSecurityContext.isSystemAdmin() is true: authorizeSystemAdmin() decides
@@ -1995,7 +2298,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                     0,
                     "catalogue function cannot be used in materialized view without SYSTEM ADMIN: list_objects"
             );
-            nonAdmin.setLiveViewCompile(true);
+            nonAdmin.setLiveViewCompileMode(LiveViewCompileMode.CREATE);
             try {
                 assertParseFails(
                         "list_objects()",
@@ -2004,7 +2307,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                         "catalogue function cannot be used in live view without SYSTEM ADMIN: list_objects"
                 );
             } finally {
-                nonAdmin.setLiveViewCompile(false);
+                nonAdmin.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
             assertEquals(1, constructionCount.get());
         }
@@ -2021,7 +2324,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
 
         // and the refresh, which has no caller to authorize, compiles what CREATE accepted
         try (SqlExecutionContext refreshContext = new MatViewRefreshLikeContext(new NoSystemAdminSecurityContext())) {
-            Misc.free(createFunctionParser().parseFunction(expr("list_objects()"), new GenericRecordMetadata(), refreshContext));
+            Misc.free(parseFunction("list_objects()", new GenericRecordMetadata(), createFunctionParser(), refreshContext));
         }
         assertEquals(3, constructionCount.get());
     }
@@ -2035,6 +2338,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             final AtomicInteger closeCount = new AtomicInteger();
             final AtomicInteger constructionCount = new AtomicInteger();
             functions.add(new FunctionFactory() {
+                @Override
+                public Constness getConstness() {
+                    return Constness.ROW;
+                }
+
                 @Override
                 public String getSignature() {
                     return "tracked_arg()";
@@ -2165,7 +2473,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testRandomFunctionDefaultsToNonDeterministicAndUnstable() throws Exception {
         functions.add(new RndIntervalFunctionFactory());
-        functions.add(new FunctionFactory() {
+        final FunctionFactory randomOnlyFactory = new FunctionFactory() {
             @Override
             public String getSignature() {
                 return "random_only()";
@@ -2191,7 +2499,14 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                     }
                 };
             }
-        });
+
+            @Override
+            public boolean isRandom() {
+                return true;
+            }
+        };
+        functions.add(randomOnlyFactory);
+        assertTrue(randomOnlyFactory.isNonDeterministic());
 
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
         final FunctionParser parser = createFunctionParser();
@@ -2224,24 +2539,12 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             assertFalse(explicitDetRandom.isStableWithinExecution());
         }
 
-        final boolean isAllowed = sqlExecutionContext.allowNonDeterministicFunctions();
-        sqlExecutionContext.setAllowNonDeterministicFunction(false);
-        try {
-            assertParseFails(
-                    "rnd_interval()",
-                    sqlExecutionContext,
-                    0,
-                    "non-deterministic function cannot be used in materialized view: rnd_interval"
-            );
-            assertParseFails(
-                    "random_only()",
-                    sqlExecutionContext,
-                    0,
-                    "non-deterministic function cannot be used in materialized view: random_only"
-            );
-        } finally {
-            sqlExecutionContext.setAllowNonDeterministicFunction(isAllowed);
-        }
+        execute("CREATE TABLE base (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        assertExceptionNoLeakCheck(
+                "CREATE MATERIALIZED VIEW mv AS (SELECT ts, count() c FROM base WHERE ts IN rnd_interval() SAMPLE BY 1h) PARTITION BY DAY",
+                75,
+                "non-deterministic function cannot be used in materialized view: rnd_interval"
+        );
     }
 
     @Test
@@ -2295,6 +2598,12 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                 return 7.8;
             }
         });
+    }
+
+    @Test
+    public void testSubqueryIsNotSupported() throws Exception {
+        functions.add(new AddIntFunctionFactory());
+        assertMemoryLeak(() -> assertFail(5, "sub-query is not supported in this context", "1 + (SELECT 1)", new GenericRecordMetadata()));
     }
 
     @Test
@@ -2552,398 +2861,6 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     }
 
     @Test
-    public void testParseFunctionTrackingVarSizeArgumentBasicAndEdges() throws Exception {
-        assertMemoryLeak(() -> {
-            final GenericRecordMetadata metadata = new GenericRecordMetadata();
-            metadata.add(new TableColumnMetadata("s", ColumnType.SYMBOL, IndexType.NONE, 0, true, null));
-            metadata.add(new TableColumnMetadata("w", ColumnType.INT));
-            metadata.add(new TableColumnMetadata("str_col", ColumnType.STRING));
-            metadata.add(new TableColumnMetadata("vch_col", ColumnType.VARCHAR));
-
-            bindVariableService.clear();
-            bindVariableService.setStr(0, "ABC");
-
-            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
-
-            // null node returns null and leaves hasVarSizeArgument() false.
-            assertNull(parser.parseFunctionTrackingVarSizeArgument(null, metadata, sqlExecutionContext));
-            assertFalse(parser.hasVarSizeArgument());
-
-            // argCount == 0 leaves: LITERAL, CONSTANT, BIND_VARIABLE, 0-arg FUNCTION.
-            for (String leaf : new String[]{"s", "'abc'", "$1", "now()"}) {
-                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr(leaf), metadata, sqlExecutionContext)) {
-                    assertNotNull(leaf, fn);
-                    assertFalse(leaf, parser.hasVarSizeArgument());
-                }
-            }
-
-            // Expressions without a non-boolean consumer of a column-derived var-size value.
-            for (String cheap : new String[]{
-                    "lower(s) = 'a'",
-                    "lower(s) = upper(s)",
-                    "NOT (lower(s) = 'a' OR s::VARCHAR <> 'b')",
-                    "length(lower('ABC')) > 0",
-                    "length(lower($1)) > 0",
-                    "length(str_col) > 0",
-                    "vch_col ~ 'a'",
-                    "abs(w + 1) > 0",
-                    "coalesce(w + 1, 0, 1) > 0",
-                    "CASE WHEN 1 > 0 THEN 'aa' ELSE 'bb' END ~ 'a'",
-            }) {
-                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr(cheap), metadata, sqlExecutionContext)) {
-                    assertNotNull(cheap, fn);
-                    assertFalse(cheap, parser.hasVarSizeArgument());
-                }
-            }
-
-            // Expressions where a non-boolean operation consumes a column-derived var-size value
-            // across paramCount 1, 2, and >= 3, including NODE_FLAG_HAS_COLUMN propagated through a boolean op.
-            for (String expensive : new String[]{
-                    "length(lower(s)) > 0",
-                    "lower(s) ~ 'a'",
-                    "concat('a', 'b', lower(s)) = 'aba'",
-                    "CASE WHEN w > 0 THEN lower(s) ELSE 'b' END = 'a'",
-                    "coalesce(length(lower(s)), 0, 1) > 0",
-                    "CASE WHEN w > 0 THEN 'aa' ELSE 'bb' END ~ 'a'",
-            }) {
-                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr(expensive), metadata, sqlExecutionContext)) {
-                    assertNotNull(expensive, fn);
-                    assertTrue(expensive, parser.hasVarSizeArgument());
-                }
-            }
-
-            // Non-tracking parseFunction resets hasVarSizeArgument() to false.
-            try (Function fn = parser.parseFunction(expr("length(lower(s)) > 0"), metadata, sqlExecutionContext)) {
-                assertNotNull(fn);
-                assertFalse(parser.hasVarSizeArgument());
-            }
-
-            // clear() resets hasVarSizeArgument() to false.
-            try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr("length(lower(s)) > 0"), metadata, sqlExecutionContext)) {
-                assertNotNull(fn);
-                assertTrue(parser.hasVarSizeArgument());
-            }
-            parser.clear();
-            assertFalse(parser.hasVarSizeArgument());
-
-            // Synthetic OPERATION "||" ASTs exercising reassociateConstants:
-            // Unquoted non-numeric constants (null) are reassociation-safe:
-            // (s || null) || null = 'x' reassociates to s || (null || null) = 'x' (cheap: constant child);
-            // Quoted literals ('a', 'b') are marked widening and do not reassociate:
-            // (s || 'a') || 'b' = 'x' and (s || null) || s = 'x' stay expensive (column-derived var-size child under ||).
-            functions.add(new EqStrFunctionFactory());
-            functions.add(new FunctionFactory() {
-                @Override
-                public String getSignature() {
-                    return "||(SS)";
-                }
-
-                @Override
-                public Function newInstance(
-                        int position,
-                        ObjList<Function> args,
-                        IntList argPositions,
-                        CairoConfiguration configuration,
-                        SqlExecutionContext executionContext
-                ) {
-                    final Function l = args.getQuick(0);
-                    final Function r = args.getQuick(1);
-                    return new StrFunction() {
-                        @Override
-                        public CharSequence getStrA(Record rec) {
-                            return String.valueOf(l.getStrA(rec)) + r.getStrA(rec);
-                        }
-
-                        @Override
-                        public CharSequence getStrB(Record rec) {
-                            return getStrA(rec);
-                        }
-
-                        @Override
-                        public boolean isConstant() {
-                            return l.isConstant() && r.isConstant();
-                        }
-                    };
-                }
-            });
-            final FunctionParser synthParser = createFunctionParser();
-
-            final ExpressionNode reassociatedEq = binaryOp("=",
-                    binaryOp("||", binaryOp("||", literalNode("s"), constNode("null")), constNode("null")),
-                    constNode("'x'"));
-            try (Function fn = synthParser.parseFunctionTrackingVarSizeArgument(reassociatedEq, metadata, sqlExecutionContext)) {
-                assertNotNull(fn);
-                assertFalse(synthParser.hasVarSizeArgument());
-            }
-
-            final ExpressionNode quotedNotReassociatedEq = binaryOp("=",
-                    binaryOp("||", binaryOp("||", literalNode("s"), constNode("'a'")), constNode("'b'")),
-                    constNode("'x'"));
-            try (Function fn = synthParser.parseFunctionTrackingVarSizeArgument(quotedNotReassociatedEq, metadata, sqlExecutionContext)) {
-                assertNotNull(fn);
-                assertTrue(synthParser.hasVarSizeArgument());
-            }
-
-            final ExpressionNode nonReassociatedEq = binaryOp("=",
-                    binaryOp("||", binaryOp("||", literalNode("s"), constNode("null")), literalNode("s")),
-                    constNode("'x'"));
-            try (Function fn = synthParser.parseFunctionTrackingVarSizeArgument(nonReassociatedEq, metadata, sqlExecutionContext)) {
-                assertNotNull(fn);
-                assertTrue(synthParser.hasVarSizeArgument());
-            }
-        });
-    }
-
-    @Test
-    public void testParseFunctionTrackingVarSizeArgumentFailureAndReentrancy() throws Exception {
-        assertMemoryLeak(() -> {
-            final GenericRecordMetadata metadata = new GenericRecordMetadata();
-            metadata.add(new TableColumnMetadata("s", ColumnType.SYMBOL, IndexType.NONE, 0, true, null));
-            metadata.add(new TableColumnMetadata("w", ColumnType.INT));
-
-            final var factories = engine.getFunctionFactoryCache().getFactories();
-            final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
-            descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
-                @Override
-                public String getSignature() {
-                    return "test_accept_cursor(C)";
-                }
-
-                @Override
-                public Function newInstance(
-                        int position,
-                        ObjList<Function> args,
-                        IntList argPositions,
-                        CairoConfiguration configuration,
-                        SqlExecutionContext executionContext
-                ) {
-                    final Function cursorArg = args.getQuick(0);
-                    return new BooleanFunction() {
-                        @Override
-                        public void close() {
-                            Misc.free(cursorArg);
-                        }
-
-                        @Override
-                        public boolean getBool(Record rec) {
-                            return true;
-                        }
-                    };
-                }
-            }));
-            assertNull(factories.get("test_accept_cursor"));
-            factories.put("test_accept_cursor", descriptors);
-
-            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
-            final int[] nestedMode = {0};
-            final boolean[] nestedObservedHasVarSize = {false};
-            final boolean[] nestedCaughtFailure = {false};
-            try (SqlCodeGenerator stubGen = new SqlCodeGenerator(
-                    configuration,
-                    parser,
-                    new PostOrderTreeTraversalAlgo(),
-                    new ObjectPool<>(QueryColumn.FACTORY, 4),
-                    new ObjectPool<>(ExpressionNode.FACTORY, 4),
-                    null,
-                    null
-            ) {
-                @Override
-                public RecordCursorFactory generate(@Transient IQueryModel model, @Transient SqlExecutionContext executionContext) throws SqlException {
-                    switch (nestedMode[0]) {
-                        case 1 -> {
-                            // Succeeding inner tracking parse with var-size argument (built without touching compiler pool).
-                            final ExpressionNode innerExpr = binaryOp(">", unaryFn("length", unaryFn("lower", literalNode("s"))), constNode("0"));
-                            try (Function inner = parser.parseFunctionTrackingVarSizeArgument(innerExpr, metadata, executionContext)) {
-                                assertNotNull(inner);
-                                nestedObservedHasVarSize[0] = parser.hasVarSizeArgument();
-                            }
-                        }
-                        case 2 -> {
-                            // Succeeding inner non-tracking parse.
-                            final ExpressionNode innerExpr = binaryOp(">", literalNode("w"), constNode("0"));
-                            try (Function inner = parser.parseFunction(innerExpr, metadata, executionContext)) {
-                                assertNotNull(inner);
-                                nestedObservedHasVarSize[0] = parser.hasVarSizeArgument();
-                            }
-                        }
-                        case 3 -> {
-                            // Failing inner tracking parse that pushes partial var-size flags, then caught by caller.
-                            final ExpressionNode innerExpr = binaryOp("+", unaryFn("length", unaryFn("lower", literalNode("s"))), literalNode("missing_col"));
-                            try {
-                                Misc.free(parser.parseFunctionTrackingVarSizeArgument(innerExpr, metadata, executionContext));
-                                fail("expected inner parse failure");
-                            } catch (SqlException e) {
-                                TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column: missing_col");
-                                assertFalse(parser.hasVarSizeArgument());
-                                nestedCaughtFailure[0] = true;
-                            }
-                        }
-                        default -> fail("unexpected nestedMode: " + nestedMode[0]);
-                    }
-                    return select("SELECT 1");
-                }
-            }) {
-                parser.setSqlCodeGenerator(stubGen);
-
-                // (1) Top-level parse failure leaves hasVarSizeArgument == false and restores stacks cleanly.
-                try {
-                    Misc.free(parser.parseFunctionTrackingVarSizeArgument(expr("length(lower(s)) + nonexistent"), metadata, sqlExecutionContext));
-                    fail("expected SqlException");
-                } catch (SqlException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column: nonexistent");
-                }
-                assertFalse(parser.hasVarSizeArgument());
-                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr("length(lower(s)) > 0"), metadata, sqlExecutionContext)) {
-                    assertNotNull(fn);
-                    assertTrue(parser.hasVarSizeArgument());
-                }
-                try (Function fn = parser.parseFunction(expr("w > 0"), metadata, sqlExecutionContext)) {
-                    assertNotNull(fn);
-                    assertFalse(parser.hasVarSizeArgument());
-                }
-
-                // (2) Nested succeeding tracking parse (true) inside outer tracking parse (false).
-                nestedMode[0] = 1;
-                nestedObservedHasVarSize[0] = false;
-                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(
-                        binaryOp("and", binaryOp(">", literalNode("w"), constNode("0")), cursorCallNode("test_accept_cursor")),
-                        metadata,
-                        sqlExecutionContext
-                )) {
-                    assertNotNull(fn);
-                    assertTrue(nestedObservedHasVarSize[0]);
-                    assertFalse(parser.hasVarSizeArgument());
-                }
-
-                // (3) Nested succeeding non-tracking parse inside outer tracking parse (true).
-                nestedMode[0] = 2;
-                nestedObservedHasVarSize[0] = true;
-                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(
-                        binaryOp("and", binaryOp(">", unaryFn("length", unaryFn("lower", literalNode("s"))), constNode("0")), cursorCallNode("test_accept_cursor")),
-                        metadata,
-                        sqlExecutionContext
-                )) {
-                    assertNotNull(fn);
-                    assertFalse(nestedObservedHasVarSize[0]);
-                    assertTrue(parser.hasVarSizeArgument());
-                }
-
-                // (4) Nested failing tracking parse caught by caller, inside outer tracking parse (true).
-                nestedMode[0] = 3;
-                nestedCaughtFailure[0] = false;
-                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(
-                        binaryOp("and", binaryOp(">", unaryFn("length", unaryFn("lower", literalNode("s"))), constNode("0")), cursorCallNode("test_accept_cursor")),
-                        metadata,
-                        sqlExecutionContext
-                )) {
-                    assertNotNull(fn);
-                    assertTrue(nestedCaughtFailure[0]);
-                    assertTrue(parser.hasVarSizeArgument());
-                }
-
-                // (5) Nested failing tracking parse caught by caller, inside outer tracking parse (false).
-                nestedMode[0] = 3;
-                nestedCaughtFailure[0] = false;
-                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(
-                        binaryOp("and", binaryOp(">", literalNode("w"), constNode("0")), cursorCallNode("test_accept_cursor")),
-                        metadata,
-                        sqlExecutionContext
-                )) {
-                    assertNotNull(fn);
-                    assertTrue(nestedCaughtFailure[0]);
-                    assertFalse(parser.hasVarSizeArgument());
-                }
-
-                // (6) Nested succeeding tracking parse (true), followed by outer sibling failure:
-                // outer throws SqlException and leaves hasVarSizeArgument == false.
-                nestedMode[0] = 1;
-                nestedObservedHasVarSize[0] = false;
-                try {
-                    Misc.free(parser.parseFunctionTrackingVarSizeArgument(
-                            binaryOp("and", binaryOp(">", literalNode("nonexistent"), constNode("0")), cursorCallNode("test_accept_cursor")),
-                            metadata,
-                            sqlExecutionContext
-                    ));
-                    fail("expected outer parse failure");
-                } catch (SqlException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column: nonexistent");
-                }
-                assertTrue(nestedObservedHasVarSize[0]);
-                assertFalse(parser.hasVarSizeArgument());
-
-                // (7) Nested re-entrancy with non-empty nodeFlagsStack (nodeFlagsDepth > 0):
-                // PostOrderTreeTraversalAlgo visits rhs before lhs, so rhs pushes outer flags onto
-                // nodeFlagsStack before lhs triggers the nested parse.
-                for (int mode : new int[]{1, 2, 3}) {
-                    nestedMode[0] = mode;
-                    nestedObservedHasVarSize[0] = mode == 2;
-                    nestedCaughtFailure[0] = false;
-                    try (Function fn = parser.parseFunctionTrackingVarSizeArgument(
-                            binaryOp("and", cursorCallNode("test_accept_cursor"), binaryOp(">", unaryFn("length", unaryFn("lower", literalNode("s"))), constNode("0"))),
-                            metadata,
-                            sqlExecutionContext
-                    )) {
-                        assertNotNull(fn);
-                        if (mode == 1) {
-                            assertTrue(nestedObservedHasVarSize[0]);
-                        } else if (mode == 2) {
-                            assertFalse(nestedObservedHasVarSize[0]);
-                        } else {
-                            assertTrue(nestedCaughtFailure[0]);
-                        }
-                        assertTrue(parser.hasVarSizeArgument());
-                    }
-                }
-                for (int mode : new int[]{1, 3}) {
-                    nestedMode[0] = mode;
-                    nestedObservedHasVarSize[0] = false;
-                    nestedCaughtFailure[0] = false;
-                    try (Function fn = parser.parseFunctionTrackingVarSizeArgument(
-                            binaryOp("and", cursorCallNode("test_accept_cursor"), binaryOp(">", literalNode("w"), constNode("0"))),
-                            metadata,
-                            sqlExecutionContext
-                    )) {
-                        assertNotNull(fn);
-                        if (mode == 1) {
-                            assertTrue(nestedObservedHasVarSize[0]);
-                        } else {
-                            assertTrue(nestedCaughtFailure[0]);
-                        }
-                        assertFalse(parser.hasVarSizeArgument());
-                    }
-                }
-
-                // (8) Outer non-tracking parseFunction containing a nested tracking parse that sets
-                // hasVarSizeArgument = true: inner observes true, outer clears it back to false.
-                nestedMode[0] = 1;
-                nestedObservedHasVarSize[0] = false;
-                try (Function fn = parser.parseFunction(
-                        binaryOp("and", binaryOp(">", literalNode("w"), constNode("0")), cursorCallNode("test_accept_cursor")),
-                        metadata,
-                        sqlExecutionContext
-                )) {
-                    assertNotNull(fn);
-                    assertTrue(nestedObservedHasVarSize[0]);
-                    assertFalse(parser.hasVarSizeArgument());
-                }
-
-                // (9) Subsequent tracking and non-tracking parses still work cleanly.
-                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr("length(lower(s)) > 0"), metadata, sqlExecutionContext)) {
-                    assertNotNull(fn);
-                    assertTrue(parser.hasVarSizeArgument());
-                }
-                try (Function fn = parser.parseFunctionTrackingVarSizeArgument(expr("w > 0"), metadata, sqlExecutionContext)) {
-                    assertNotNull(fn);
-                    assertFalse(parser.hasVarSizeArgument());
-                }
-            } finally {
-                parser.setSqlCodeGenerator(null);
-                factories.remove("test_accept_cursor");
-            }
-        });
-    }
-
-    @Test
     public void testVarArgFunction() throws SqlException {
         functions.add(new InStrFunctionFactory());
 
@@ -2977,6 +2894,28 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             fail();
         } catch (SqlException e) {
             assertEquals("[2] too few arguments for 'in'", e.getMessage());
+        }
+    }
+
+    @Test
+    public void testViewMetadataSubqueryRejectsAdministrativeFactOnly() throws SqlException {
+        // the one check of a view's PIVOT IN subquery rejects an administrative call or SHOW statement at the position
+        // its fact records, and passes no fact and a fact of another requirement
+        SqlExecutionRequirements.checkViewMetadataSubquery(null);
+        SqlExecutionRequirements.checkViewMetadataSubquery(RequirementFact.nonDeterministic("now", 4));
+        try {
+            SqlExecutionRequirements.checkViewMetadataSubquery(RequirementFact.administrative("backup_instance_name", 9, false));
+            fail();
+        } catch (SqlException e) {
+            assertEquals(9, e.getPosition());
+            TestUtils.assertEquals("administrative function cannot be used in view PIVOT IN subquery: backup_instance_name", e.getFlyweightMessage());
+        }
+        try {
+            SqlExecutionRequirements.checkViewMetadataSubquery(RequirementFact.administrative("SHOW TABLES", 12, true));
+            fail();
+        } catch (SqlException e) {
+            assertEquals(12, e.getPosition());
+            TestUtils.assertEquals("administrative statement cannot be used in view PIVOT IN subquery: SHOW TABLES", e.getFlyweightMessage());
         }
     }
 
@@ -3014,6 +2953,107 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         assertEquals(expected, function.getDouble(record), 0.00001);
     }
 
+    private void assertFoldedTextValue(int type, String value) throws SqlException {
+        functions.clear();
+        functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
+            public String getSignature() {
+                return "decoded_text()";
+            }
+
+            @Override
+            public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext executionContext) {
+                return switch (type) {
+                    case ColumnType.STRING -> new StrFunction() {
+                        @Override
+                        public CharSequence getStrA(Record rec) {
+                            return value;
+                        }
+
+                        @Override
+                        public CharSequence getStrB(Record rec) {
+                            return value;
+                        }
+
+                        @Override
+                        public boolean isConstant() {
+                            return true;
+                        }
+                    };
+                    case ColumnType.VARCHAR -> new VarcharFunction() {
+                        private final Utf8String utf8Value = value == null ? null : new Utf8String(value);
+
+                        @Override
+                        public Utf8Sequence getVarcharA(Record rec) {
+                            return utf8Value;
+                        }
+
+                        @Override
+                        public Utf8Sequence getVarcharB(Record rec) {
+                            return utf8Value;
+                        }
+
+                        @Override
+                        public boolean isConstant() {
+                            return true;
+                        }
+                    };
+                    default -> new SymbolFunction() {
+                        @Override
+                        public int getInt(Record rec) {
+                            return value == null ? SymbolTable.VALUE_IS_NULL : 0;
+                        }
+
+                        @Override
+                        public CharSequence getSymbol(Record rec) {
+                            return value;
+                        }
+
+                        @Override
+                        public CharSequence getSymbolB(Record rec) {
+                            return value;
+                        }
+
+                        @Override
+                        public boolean isConstant() {
+                            return true;
+                        }
+
+                        @Override
+                        public boolean isSymbolTableStatic() {
+                            return false;
+                        }
+
+                        @Override
+                        public CharSequence valueBOf(int key) {
+                            return key == SymbolTable.VALUE_IS_NULL ? null : value;
+                        }
+
+                        @Override
+                        public CharSequence valueOf(int key) {
+                            return key == SymbolTable.VALUE_IS_NULL ? null : value;
+                        }
+                    };
+                };
+            }
+        });
+        try (Function function = parseFunction("decoded_text()", new GenericRecordMetadata(), createFunctionParser())) {
+            assertEquals(type, function.getType());
+            TestUtils.assertEquals(value, function.getStrA(null));
+            TestUtils.assertEquals(value, function.getStrB(null));
+            if (type == ColumnType.SYMBOL) {
+                final int key = value == null ? SymbolTable.VALUE_IS_NULL : 0;
+                assertEquals(key, function.getInt(null));
+                TestUtils.assertEquals(value, ((SymbolFunction) function).valueOf(key));
+            }
+        }
+    }
+
     private void assertCastToFloat(Record record) throws SqlException {
         functions.add(new AddFloatFunctionFactory());
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
@@ -3036,43 +3076,16 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         assertEquals(expected, function.getLong(record));
     }
 
-    private static ExpressionNode binaryOp(String token, ExpressionNode lhs, ExpressionNode rhs) {
-        final ExpressionNode node = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.OPERATION, token, 0, 0);
-        node.paramCount = 2;
-        node.lhs = lhs;
-        node.rhs = rhs;
-        return node;
-    }
-
-    private static ExpressionNode constNode(String token) {
-        return ExpressionNode.FACTORY.newInstance().of(ExpressionNode.CONSTANT, token, 0, 0);
-    }
-
-    private static ExpressionNode cursorCallNode(String fnName) {
-        final ExpressionNode queryNode = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.QUERY, null, 0, 0);
-        queryNode.queryModel = QueryModel.FACTORY.newInstance();
-        final ExpressionNode callNode = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.FUNCTION, fnName, 0, 0);
-        callNode.paramCount = 1;
-        callNode.rhs = queryNode;
-        return callNode;
-    }
-
-    private static ExpressionNode literalNode(String token) {
-        return ExpressionNode.FACTORY.newInstance().of(ExpressionNode.LITERAL, token, 0, 0);
-    }
-
-    private static ExpressionNode unaryFn(String fnName, ExpressionNode arg) {
-        final ExpressionNode node = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.FUNCTION, fnName, 0, 0);
-        node.paramCount = 1;
-        node.rhs = arg;
-        return node;
-    }
-
     // Registers a bad_arg() factory whose function's close() throws, simulating an
     // allocating/cursor argument that fails to release cleanly, and returns the shared close counter.
     private static AtomicInteger addThrowingArgFactory() {
         final AtomicInteger closeCount = new AtomicInteger();
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
             @Override
             public String getSignature() {
                 return "bad_arg()";
@@ -3097,12 +3110,26 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         return closeCount;
     }
 
+    private static void assertRequirementFact(RequirementFact fact, RequirementFact.Kind kind, String name, int position, boolean isStatement) {
+        assertNotNull(fact);
+        assertEquals(kind, fact.getKind());
+        assertEquals(kind == RequirementFact.Kind.ADMINISTRATIVE, fact.isAdministrative());
+        assertEquals(name, fact.getName());
+        assertEquals(position, fact.getPosition());
+        assertEquals(isStatement, fact.isStatement());
+    }
+
     // A factory with the given execution requirements that counts the functions it constructs.
     private static FunctionFactory countingFactory(String signature, int executionRequirements, AtomicInteger constructionCount) {
         return new FunctionFactory() {
             @Override
             public int getExecutionRequirements() {
                 return executionRequirements;
+            }
+
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
             }
 
             @Override
@@ -3122,6 +3149,12 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                 return BooleanConstant.TRUE;
             }
         };
+    }
+
+    private static String describeResolution(String call, GenericRecordMetadata metadata, FunctionParser functionParser) throws SqlException {
+        try (Function function = parseFunction(call, metadata, functionParser)) {
+            return function.getClass().getSimpleName() + ' ' + ColumnType.nameOf(function.getType());
+        }
     }
 
     // A parent factory that matches on signature but must never have newInstance() invoked, used for
@@ -3222,7 +3255,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
 
     private void assertParseFails(String expression, SqlExecutionContext context, int expectedPos, String expectedMessage) throws SqlException {
         try {
-            Misc.free(createFunctionParser().parseFunction(expr(expression), new GenericRecordMetadata(), context));
+            Misc.free(parseFunction(expression, new GenericRecordMetadata(), createFunctionParser(), context));
             fail("expected rejection of " + expression);
         } catch (SqlException e) {
             assertEquals(expectedPos, e.getPosition());
@@ -3256,6 +3289,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     private FunctionFactory dummyGeoHashFunctionFactory(final int type, long hash) {
         return new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "geohash_func()";
             }
@@ -3269,6 +3307,11 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
 
     private void testConstantPassThru(Function constant) throws SqlException {
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "x()";
@@ -3297,38 +3340,6 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         @Override
         public boolean isMatViewRefresh() {
             return true;
-        }
-    }
-
-    /**
-     * A non-deterministic function that allocates tracked native memory in its constructor and frees
-     * it in {@link #close()}. Used to prove that FunctionParser closes the returned function when it
-     * rejects a non-deterministic function, rather than leaking the memory the function owns.
-     */
-    private static class NonDeterministicAllocatingFunction extends LongFunction {
-        private static final long ALLOC_BYTES = 1024;
-        private long addr = Unsafe.malloc(ALLOC_BYTES, MemoryTag.NATIVE_DEFAULT);
-
-        @Override
-        public void close() {
-            if (addr != 0) {
-                addr = Unsafe.free(addr, ALLOC_BYTES, MemoryTag.NATIVE_DEFAULT);
-            }
-        }
-
-        @Override
-        public long getLong(Record rec) {
-            return 42;
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.val("nondet_alloc()");
         }
     }
 }

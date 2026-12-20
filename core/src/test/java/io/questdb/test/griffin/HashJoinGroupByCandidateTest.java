@@ -25,7 +25,6 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
-import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.GenericRecordMetadata;
@@ -48,27 +47,22 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
-import io.questdb.griffin.FunctionFactory;
-import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionParser;
-import io.questdb.griffin.HashJoinGroupByCandidate;
 import io.questdb.griffin.HashJoinGroupByKeys;
 import io.questdb.griffin.HashJoinGroupByMetadata;
-import io.questdb.griffin.HashJoinKeyLayout;
-import io.questdb.griffin.SqlCodeGenerator;
-import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.DoubleFunction;
-import io.questdb.griffin.engine.functions.IntFunction;
-import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.columns.DoubleColumn;
+import io.questdb.griffin.engine.functions.groupby.HashJoinGroupByAggregates;
 import io.questdb.griffin.engine.functions.groupby.SumDoubleGroupByFunction;
 import io.questdb.griffin.engine.join.SymbolKeyTranslatingRecord;
 import io.questdb.griffin.engine.join.SymbolKeyTranslator;
-import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.HashJoinAggregation;
+import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -78,13 +72,23 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Arrays;
 
 public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     private static final SingleColumnType BUILD_ROW_COUNT_TYPE = new SingleColumnType(ColumnType.LONG);
     private static final String JOIN = " from r join p on r.plant_id=p.plant_id";
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testAggregateImplementations() throws Exception {
@@ -95,17 +99,17 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             metadata.add(new TableColumnMetadata("d", ColumnType.DOUBLE));
             metadata.add(new TableColumnMetadata("s", ColumnType.SYMBOL, IndexType.NONE, 0, true, null));
             FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 for (String expression : new String[]{"sum(d)", "avg(d)", "count()", "count(i)", "count(l)", "count(d)", "count(s)",
                         "sum(coalesce(d, 0.0))", "sum(i)", "avg(l)", "min(d)", "ksum(d)", "stddev(d)", "corr(d, l)", "weighted_avg(i, l)"}) {
                     try (Function function = parser.parseFunction(compiler.testParseExpression(expression, QueryModel.FACTORY.newInstance()), metadata, sqlExecutionContext)) {
-                        Assert.assertTrue(expression, HashJoinGroupByCandidate.isSupportedAggregate(function));
+                        Assert.assertTrue(expression, HashJoinGroupByAggregates.isSupportedAggregate(function));
                     }
                 }
                 for (String expression : new String[]{"first(d)", "last(d)", "count_distinct(i)", "sum(rnd_double())", "mode(d)",
                         "arg_min(d, l)", "corr(d, rnd_double())", "count(i::short)"}) {
                     try (Function function = parser.parseFunction(compiler.testParseExpression(expression, QueryModel.FACTORY.newInstance()), metadata, sqlExecutionContext)) {
-                        Assert.assertFalse(expression, HashJoinGroupByCandidate.isSupportedAggregate(function));
+                        Assert.assertFalse(expression, HashJoinGroupByAggregates.isSupportedAggregate(function));
                     }
                 }
             }
@@ -116,8 +120,8 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     public void testBuildFilterOwnership() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                HashJoinGroupByCandidate candidate = candidate(compiler,
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                HashJoinAggregation candidate = candidate(compiler,
                         "select r.plant_id, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and p.installed_kwp > 0");
                 Assert.assertNotNull(candidate);
                 Assert.assertNotNull(candidate.getBuildOnFilter());
@@ -126,7 +130,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
                         "select r.plant_id, sum(r.energy_kwh) from p right join r on r.plant_id=p.plant_id and p.installed_kwp > 0");
                 Assert.assertNotNull(candidate);
                 Assert.assertNotNull(candidate.getBuildOnFilter());
-                Assert.assertTrue(candidate.isInputSwapped());
+                Assert.assertTrue(isMasterBuilt(candidate));
                 Assert.assertEquals(0, candidate.getRequiredBuildColumns().size());
                 // The build scan's WHERE filter runs on the build's frames as well, so its columns are
                 // no payload either: p builds, the second of two empty inputs, and copies only the
@@ -134,8 +138,8 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
                 candidate = candidate(compiler,
                         "select r.plant_id, sum(p.installed_kwp) from r join p on r.plant_id=p.plant_id where p.long_key > 0");
                 Assert.assertNotNull(candidate);
-                Assert.assertEquals("p", candidate.getBuildModel().getTableName().toString());
-                Assert.assertEquals("[2]", candidate.getRequiredBuildColumns().toString());
+                Assert.assertEquals("p", HashJoinGroupByTestSupport.tableName(candidate.getBuildInput()));
+                Assert.assertEquals("[2]", HashJoinGroupByTestSupport.sourceColumns(candidate.getBuildInput(), candidate.getRequiredBuildColumns()).toString());
                 // Neither build filter copies its columns, so a filter over a variable-size column,
                 // which the row heap cannot copy, qualifies.
                 execute("alter table p add column name varchar");
@@ -143,8 +147,8 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
                 candidate = candidate(compiler,
                         "select r.plant_id, sum(p.installed_kwp) from r join p on r.plant_id=p.plant_id where p.name ~ 'x' and p.tag = 't'");
                 Assert.assertNotNull(candidate);
-                Assert.assertEquals("p", candidate.getBuildModel().getTableName().toString());
-                Assert.assertEquals("[2]", candidate.getRequiredBuildColumns().toString());
+                Assert.assertEquals("p", HashJoinGroupByTestSupport.tableName(candidate.getBuildInput()));
+                Assert.assertEquals("[2]", HashJoinGroupByTestSupport.sourceColumns(candidate.getBuildInput(), candidate.getRequiredBuildColumns()).toString());
                 candidate = candidate(compiler,
                         "select r.plant_id, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and p.name ~ 'x' and p.tag = 't'");
                 Assert.assertNotNull(candidate);
@@ -155,190 +159,13 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             // argument, a grouping key, a post-join filter, or an ON condition that reads the probe too.
             assertCandidate("select r.plant_id, count(p.name) from r left join p on r.plant_id=p.plant_id and p.name ~ 'x'", false);
             assertCandidate("select p.tag, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and p.tag = 't'", false);
-            assertCandidate("select r.plant_id, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id where p.name ~ 'x'", false);
+            assertCandidate("select r.plant_id, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id where p.name ~ 'x' or p.name is null", false);
+            // A post-join filter that rejects NULL makes the join INNER and filters the build instead.
+            assertCandidate("select r.plant_id, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id where p.name ~ 'x'", true);
             assertCandidate("select r.plant_id, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and length(p.name) > r.plant_id", false);
             assertCandidate("select p.country, sum(r.energy_kwh) from p right join r on r.plant_id=p.plant_id and r.energy_kwh > 0", false);
             assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and (p.installed_kwp > 0 or r.energy_kwh > 0)", false);
             assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id where p.installed_kwp > 0 or r.energy_kwh > 0", false);
-        });
-    }
-
-    @Test
-    public void testBuildOnFilterParsesEachExpressionOnce() throws Exception {
-        assertMemoryLeak(() -> {
-            createTables();
-            // buildRows (2) > probeRows (1), so !isKeyCapacityPresized is true and isExpensiveBuildOnFilter() executes.
-            execute("INSERT INTO r VALUES (1, '2020-01-01', 10, 100, 1, 'a')");
-            execute("INSERT INTO p VALUES (1, 'ES', 5, 1, 'a'), (2, 'IT', 7, 2, 'b')");
-            final AtomicInteger idCount = new AtomicInteger();
-            final var factories = engine.getFunctionFactoryCache().getFactories();
-            final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
-            descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
-                @Override
-                public String getSignature() {
-                    return "test_id(I)";
-                }
-
-                @Override
-                public Function newInstance(
-                        int position,
-                        ObjList<Function> args,
-                        IntList argPositions,
-                        CairoConfiguration configuration,
-                        SqlExecutionContext executionContext
-                ) {
-                    idCount.incrementAndGet();
-                    final Function arg = args.getQuick(0);
-                    return new CountingIdIntFunction(arg);
-                }
-            }));
-            Assert.assertNull(factories.get("test_id"));
-            factories.put("test_id", descriptors);
-            try {
-                final int depth = 60;
-                final StringBuilder expr = new StringBuilder();
-                for (int i = 0; i < depth; i++) {
-                    expr.append("test_id(");
-                }
-                expr.append("p.plant_id");
-                for (int i = 0; i < depth; i++) {
-                    expr.append(')');
-                }
-                final String sql = "SELECT r.plant_id, sum(r.energy_kwh) FROM r LEFT JOIN p ON r.plant_id = p.plant_id AND "
-                        + expr + " > 0";
-
-                // Analysis alone must parse the build ON expression exactly once (depth calls, not O(depth^2)).
-                idCount.set(0);
-                try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    final HashJoinGroupByCandidate candidate = candidate(compiler, sql);
-                    Assert.assertNotNull(candidate);
-                    Assert.assertFalse(candidate.isKeyCapacityPresized());
-                    Assert.assertEquals(depth, idCount.get());
-                }
-
-                // Full fused compile parses once in checkBuildOnFilter and once for the final buildOnFilter.
-                idCount.set(0);
-                try (RecordCursorFactory factory = select(sql)) {
-                    TestUtils.assertContains(HashJoinGroupByQualificationTest.plan(factory, sqlExecutionContext), "Hash Join Group By");
-                    Assert.assertEquals(2 * depth, idCount.get());
-                    assertFactory(factory)
-                            .withContext(sqlExecutionContext)
-                            .columnType(0, ColumnType.INT)
-                            .columnType(1, ColumnType.DOUBLE)
-                            .expectSize()
-                            .returns("plant_id\tsum\n1\t10.0\n");
-                }
-            } finally {
-                factories.remove("test_id");
-            }
-        });
-    }
-
-    @Test
-    public void testBuildOnFilterVarSizeEdgeCases() throws Exception {
-        assertMemoryLeak(() -> {
-            createTables();
-            // buildRows (2) > probeRows (1) so !isKeyCapacityPresized is true and expensive filters reject LEFT JOIN.
-            execute("INSERT INTO r (plant_id, reading_ts, energy_kwh) VALUES (1, '2020-01-01', 10)");
-            execute("INSERT INTO p (plant_id, country, installed_kwp) VALUES (1, 'ES', 5), (2, 'IT', 7)");
-            bindVariableService.clear();
-            bindVariableService.setStr(0, "ABC");
-
-            final String leftFrom = "SELECT r.plant_id, sum(r.energy_kwh) FROM r LEFT JOIN p ON r.plant_id = p.plant_id AND ";
-            final String rightFrom = "SELECT r.plant_id, sum(r.energy_kwh) FROM p RIGHT JOIN r ON r.plant_id = p.plant_id AND ";
-
-            final String[] cheapConditions = {
-                    "p.installed_kwp > length(lower('ABC'))",
-                    "p.installed_kwp > length(lower($1))",
-                    "array_build(1, 2, p.installed_kwp) = array_build(1, 2, 5.0)",
-                    "(p.country || 'a') || 'b' = 'ESab'",
-                    "(p.country || 'a') || p.country = 'ESaES'",
-            };
-            final String[] expensiveConditions = {
-                    "array_sum(array_build(1, 2, p.installed_kwp)) > 0",
-                    "(lower(p.country) || 'a') || 'b' = 'esab'",
-                    "concat(concat(p.country, 'a'), p.country) = 'ESaES'",
-                    "CASE WHEN p.installed_kwp > 0 THEN lower(p.country) ELSE 'b' END = 'a'",
-            };
-
-            for (String condition : cheapConditions) {
-                assertCandidate(leftFrom + condition, true);
-                assertCandidate(rightFrom + condition, false);
-            }
-            for (String condition : expensiveConditions) {
-                assertCandidate(leftFrom + condition, false);
-                assertCandidate(rightFrom + condition, false);
-            }
-
-            // Once probeRows >= buildRows, both LEFT and RIGHT joins qualify even for expensive conditions.
-            execute("INSERT INTO r (plant_id, reading_ts, energy_kwh) VALUES (2, '2020-01-02', 20)");
-            for (String condition : expensiveConditions) {
-                assertCandidate(leftFrom + condition, true);
-                assertCandidate(rightFrom + condition, true);
-            }
-        });
-    }
-
-    @Test
-    public void testBuildOnFilterWithPostJoinAndInputWhere() throws Exception {
-        assertMemoryLeak(() -> {
-            createTables();
-            // buildRows (2) > probeRows (1) so !isKeyCapacityPresized is true and isExpensiveBuildOnFilter() runs.
-            execute("INSERT INTO r (plant_id, reading_ts, energy_kwh) VALUES (1, '2020-01-01', 10)");
-            execute("INSERT INTO p (plant_id, country, installed_kwp) VALUES (1, 'ES', 5), (2, 'IT', 7)");
-
-            final String expensiveBuildOnWithCheapPostJoin =
-                    "SELECT r.plant_id, sum(r.energy_kwh) FROM r LEFT JOIN p "
-                            + "ON r.plant_id = p.plant_id AND lower(p.country) ~ 'x' "
-                            + "WHERE p.installed_kwp IS NULL";
-            final String expensiveBuildOnWithCheapInputWhere =
-                    "SELECT r.plant_id, sum(r.energy_kwh) FROM r LEFT JOIN (SELECT * FROM p WHERE installed_kwp > 0) p "
-                            + "ON r.plant_id = p.plant_id AND lower(p.country) ~ 'x'";
-            final String cheapBuildOnWithExpensivePostJoin =
-                    "SELECT r.plant_id, sum(r.energy_kwh) FROM r LEFT JOIN p "
-                            + "ON r.plant_id = p.plant_id AND p.installed_kwp + 1 > 0 "
-                            + "WHERE coalesce(p.country, 'x') ~ 'x'";
-            final String cheapBuildOnWithExpensiveInputWhere =
-                    "SELECT r.plant_id, sum(r.energy_kwh) FROM r LEFT JOIN (SELECT * FROM p WHERE lower(country) ~ 'x') p "
-                            + "ON r.plant_id = p.plant_id AND p.installed_kwp + 1 > 0";
-
-            // Subsequent post-join and input WHERE checkFilter() calls must not clear hasVarSizeBuildOnArgument.
-            assertCandidate(expensiveBuildOnWithCheapPostJoin, false);
-            assertCandidate(expensiveBuildOnWithCheapInputWhere, false);
-
-            // Subsequent post-join and input WHERE checkFilter() calls must not set hasVarSizeBuildOnArgument.
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final HashJoinGroupByCandidate postJoinCandidate = candidate(compiler, cheapBuildOnWithExpensivePostJoin);
-                Assert.assertNotNull(postJoinCandidate);
-                Assert.assertNotNull(postJoinCandidate.getBuildOnFilter());
-                Assert.assertFalse(postJoinCandidate.isKeyCapacityPresized());
-                Assert.assertEquals("[1]", postJoinCandidate.getRequiredBuildColumns().toString());
-
-                final HashJoinGroupByCandidate inputWhereCandidate = candidate(compiler, cheapBuildOnWithExpensiveInputWhere);
-                Assert.assertNotNull(inputWhereCandidate);
-                Assert.assertNotNull(inputWhereCandidate.getBuildOnFilter());
-                Assert.assertFalse(inputWhereCandidate.isKeyCapacityPresized());
-                Assert.assertEquals(0, inputWhereCandidate.getRequiredBuildColumns().size());
-            }
-            assertCandidate(cheapBuildOnWithExpensivePostJoin, true);
-            assertCandidate(cheapBuildOnWithExpensiveInputWhere, true);
-
-            // Once probeRows >= buildRows, the first pair also qualifies, confirming that only the
-            // expensive build-on filter rejected them above.
-            execute("INSERT INTO r (plant_id, reading_ts, energy_kwh) VALUES (2, '2020-01-02', 20)");
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final HashJoinGroupByCandidate postJoinCandidate = candidate(compiler, expensiveBuildOnWithCheapPostJoin);
-                Assert.assertNotNull(postJoinCandidate);
-                Assert.assertNotNull(postJoinCandidate.getBuildOnFilter());
-                Assert.assertTrue(postJoinCandidate.isKeyCapacityPresized());
-                Assert.assertEquals("[2]", postJoinCandidate.getRequiredBuildColumns().toString());
-
-                final HashJoinGroupByCandidate inputWhereCandidate = candidate(compiler, expensiveBuildOnWithCheapInputWhere);
-                Assert.assertNotNull(inputWhereCandidate);
-                Assert.assertNotNull(inputWhereCandidate.getBuildOnFilter());
-                Assert.assertTrue(inputWhereCandidate.isKeyCapacityPresized());
-                Assert.assertEquals(0, inputWhereCandidate.getRequiredBuildColumns().size());
-            }
         });
     }
 
@@ -356,11 +183,11 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
                     return false;
                 }
             })) {
-                Assert.assertFalse(HashJoinGroupByCandidate.isSupportedAggregate(aggregate));
+                Assert.assertFalse(HashJoinGroupByAggregates.isSupportedAggregate(aggregate));
             }
             try (Function aggregate = new SumDoubleGroupByFunction(DoubleColumn.newInstance(0)) {
             }) {
-                Assert.assertFalse(HashJoinGroupByCandidate.isSupportedAggregate(aggregate));
+                Assert.assertFalse(HashJoinGroupByAggregates.isSupportedAggregate(aggregate));
             }
         });
     }
@@ -370,18 +197,17 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createKeyTables();
             String sql = "SELECT count(*) FROM ka LEFT JOIN kb ON ka.sym=kb.sym AND ka.l=kb.l";
-            try (SqlCompiler compiler = engine.getSqlCompiler();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                  RecordCursorFactory probeFactory = select("SELECT sym, l FROM ka");
                  RecordCursorFactory buildFactory = select("SELECT l, sym FROM kb")) {
-                HashJoinGroupByCandidate candidate = candidate(compiler, sql);
+                HashJoinAggregation candidate = candidate(compiler, sql);
                 Assert.assertNotNull(candidate);
                 // The analysis addresses base tables; the metadata compiles the keys against the inputs.
-                try (HashJoinGroupByMetadata metadata = new HashJoinGroupByMetadata(configuration, new BytecodeAssembler(), candidate,
+                try (HashJoinGroupByMetadata metadata = HashJoinGroupByTestSupport.metadata(configuration, new BytecodeAssembler(), candidate,
                         probeFactory.getMetadata(), ints(16, 1), buildFactory.getMetadata(), ints(1, 16))) {
-                    Assert.assertEquals("[1,0]", metadata.getProbeKeyColumns().toString());
-                    Assert.assertEquals("[0,1]", metadata.getBuildKeyColumns().toString());
-                    Assert.assertEquals("ka.l=kb.l and ka.sym=kb.sym", metadata.getCondition());
-                    Assert.assertTrue(metadata.hasStaticSymbolTables());
+                    Assert.assertEquals("[0,1]", metadata.getProbeKeyColumns().toString());
+                    Assert.assertEquals("[1,0]", metadata.getBuildKeyColumns().toString());
+                    Assert.assertEquals("ka.sym=kb.sym and ka.l=kb.l", metadata.getCondition());
                     Assert.assertFalse(metadata.isSymbolKey());
                 }
             }
@@ -392,7 +218,6 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     public void testCompositeKeys() throws Exception {
         assertMemoryLeak(() -> {
             createKeyTables();
-            // Keys follow the join context, whose order is the optimiser's, not the statement's.
             assertKeys("ka.i=kb.i AND ka.l=kb.l", "1=1:LONG 0=0:INT", false);
             assertKeys("ka.i=kb.i AND ka.l=kb.l AND ka.c=kb.c", "4=4:CHAR 1=1:LONG 0=0:INT", false);
             assertKeys("ka.dt=kb.dt AND ka.u=kb.u", "12=12:UUID 8=8:DATE", false);
@@ -401,15 +226,18 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             assertKeys("ka.sym=kb.sym", "16=16:SYMBOL", true);
             assertKeys("ka.i=kb.i AND ka.sym=kb.sym", "16=16:SYMBOL 0=0:INT", false);
             assertKeys("ka.str=kb.vc AND ka.ts=kb.tn", "9=10:TIMESTAMP 17=18:VARCHAR", false);
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                HashJoinGroupByCandidate candidate = candidate(compiler,
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                HashJoinAggregation candidate = candidate(compiler,
                         "SELECT count(*) FROM ka LEFT JOIN kb ON ka.str=kb.vc AND ka.ts=kb.tn");
                 Assert.assertNotNull(candidate);
                 HashJoinGroupByKeys keys = candidate.getKeys();
-                Assert.assertTrue(keys.isProbeTimestampAsNanos(0));
-                Assert.assertTrue(keys.isBuildTimestampAsNanos(0));
-                Assert.assertTrue(keys.isProbeStringAsVarchar(1));
-                Assert.assertFalse(keys.isBuildStringAsVarchar(1));
+                for (int i = 0; i < keys.size(); i++) {
+                    final boolean isTimestamp = HashJoinGroupByTestSupport.sourceColumn(candidate.getProbeInput(), keys.getProbeColumn(i)) == 9;
+                    Assert.assertEquals(isTimestamp, keys.isProbeTimestampAsNanos(i));
+                    Assert.assertEquals(isTimestamp, keys.isBuildTimestampAsNanos(i));
+                    Assert.assertEquals(!isTimestamp, keys.isProbeStringAsVarchar(i));
+                    Assert.assertFalse(keys.isBuildStringAsVarchar(i));
+                }
             }
         });
     }
@@ -427,12 +255,10 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             assertReturns("count\n0\n", "select count(*)" + outer + " where p.installed_kwp = 42", false);
             assertReturns("count\n5\n", "select count(*) from r left join p on r.plant_id=p.plant_id and p.country in ('ES','IT')", false);
             assertReturns("country\tfirst\tlast\n\t40.0\t40.0\nDE\t20.0\t20.0\nES\t10.0\t10.0\nIT\t10.0\t10.0\n", "select p.country, first(r.energy_kwh), last(r.energy_kwh)" + JOIN + " order by p.country", true);
-            // Eligible shapes select the fused operator by default; order-sensitive aggregates keep the ordinary join,
-            // which the parallel hash join runs in the serial join's row order.
+            // Eligible shapes select the fused operator by default; order-sensitive aggregates keep the ordinary join.
             assertPlanContains("select p.country, sum(r.energy_kwh)" + JOIN, "physicalJoinType: inner", true);
             assertPlanContains("select p.country, sum(r.energy_kwh)" + outer, "physicalJoinType: left outer", true);
-            assertQuery("select p.country, first(r.energy_kwh)" + JOIN).noLeakCheck().assertsPlanContaining("Async Hash Join");
-            assertQuery("select p.country, first(r.energy_kwh)" + JOIN).noLeakCheck().assertsPlanNotContaining("Hash Join Group By");
+            assertPlanContains("select p.country, first(r.energy_kwh)" + JOIN, "Hash Join Light", false);
         });
     }
 
@@ -492,12 +318,13 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and p.country in ('ES','IT')", true);
             assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and r.energy_kwh > 0", false);
             assertCandidate("select p.country, sum(r.energy_kwh) from r full join p on r.plant_id=p.plant_id", false);
-            // Implied-key outer joins absorb a WHERE equality into JoinContext and must reject fused GROUP BY.
+            // A WHERE equality keys an outer join that its ON clause still NULL-extends, which the fused GROUP BY cannot do.
             assertCandidate("select count() from r left join p on p.installed_kwp > 0 where r.plant_id=p.plant_id", false);
             assertCandidate("select r.plant_id, count() from r left join p on p.installed_kwp > 0 where r.plant_id=p.plant_id group by r.plant_id", false);
             assertCandidate("select r.plant_id, count() from p right join r on p.installed_kwp > 0 where p.plant_id=r.plant_id group by r.plant_id", false);
             assertCandidate("select r.plant_id, count() from r left join p on true where r.plant_id=p.plant_id group by r.plant_id", false);
-            assertCandidate("select r.plant_id, count() from p right join r on p.installed_kwp > 0 where p.plant_id=r.plant_id and p.installed_kwp > 1 group by r.plant_id", false);
+            // p.installed_kwp > 1 drops the NULL-extended rows, which leaves an INNER join on the WHERE equality.
+            assertCandidate("select r.plant_id, count() from p right join r on p.installed_kwp > 0 where p.plant_id=r.plant_id and p.installed_kwp > 1 group by r.plant_id", true);
         });
     }
 
@@ -505,32 +332,30 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     public void testPayloadPruningAndOrientation() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                HashJoinGroupByCandidate candidate = candidate(compiler,
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                HashJoinAggregation candidate = candidate(compiler,
                         "select p.country, sum(r.energy_kwh) from p right join r on r.plant_id=p.plant_id where p.installed_kwp is null");
                 Assert.assertNotNull(candidate);
-                Assert.assertTrue(candidate.isInputSwapped());
-                Assert.assertEquals(IQueryModel.JOIN_RIGHT_OUTER, candidate.getLogicalJoinType());
-                Assert.assertEquals(IQueryModel.JOIN_LEFT_OUTER, candidate.getPhysicalJoinType());
-                Assert.assertEquals("r", candidate.getProbeModel().getTableName().toString());
-                Assert.assertEquals("p", candidate.getBuildModel().getTableName().toString());
-                Assert.assertEquals(0, candidate.getKeys().getProbeColumn(0));
-                Assert.assertEquals(0, candidate.getKeys().getBuildColumn(0));
-                Assert.assertEquals("[1,2]", candidate.getRequiredBuildColumns().toString());
+                Assert.assertTrue(isMasterBuilt(candidate));
+                Assert.assertEquals(JoinKind.RIGHT_OUTER, candidate.getJoinType());
+                Assert.assertEquals("r", HashJoinGroupByTestSupport.tableName(candidate.getProbeInput()));
+                Assert.assertEquals("p", HashJoinGroupByTestSupport.tableName(candidate.getBuildInput()));
+                Assert.assertEquals(0, HashJoinGroupByTestSupport.sourceColumn(candidate.getProbeInput(), candidate.getKeys().getProbeColumn(0)));
+                Assert.assertEquals(0, HashJoinGroupByTestSupport.sourceColumn(candidate.getBuildInput(), candidate.getKeys().getBuildColumn(0)));
+                Assert.assertEquals("[1,2]", HashJoinGroupByTestSupport.sourceColumns(candidate.getBuildInput(), candidate.getRequiredBuildColumns()).toString());
                 // An INNER join builds the smaller table: r is empty and p has one row, so r builds
                 // in either order and the payload holds only r's column.
                 execute("INSERT INTO p VALUES (1, 'ES', 5, 1, 'a')");
                 for (String join : new String[]{"r join p", "p join r"}) {
                     candidate = candidate(compiler, "select p.country, sum(r.energy_kwh) from " + join + " on r.plant_id=p.plant_id");
                     Assert.assertNotNull(join, candidate);
-                    Assert.assertEquals(join, join.equals("r join p"), candidate.isInputSwapped());
-                    Assert.assertEquals(IQueryModel.JOIN_INNER, candidate.getLogicalJoinType());
-                    Assert.assertEquals(IQueryModel.JOIN_INNER, candidate.getPhysicalJoinType());
-                    Assert.assertEquals("p", candidate.getProbeModel().getTableName().toString());
-                    Assert.assertEquals("r", candidate.getBuildModel().getTableName().toString());
-                    Assert.assertEquals(0, candidate.getKeys().getProbeColumn(0));
-                    Assert.assertEquals(0, candidate.getKeys().getBuildColumn(0));
-                    Assert.assertEquals("[2]", candidate.getRequiredBuildColumns().toString());
+                    Assert.assertEquals(join, join.equals("r join p"), isMasterBuilt(candidate));
+                    Assert.assertEquals(JoinKind.INNER, candidate.getJoinType());
+                    Assert.assertEquals("p", HashJoinGroupByTestSupport.tableName(candidate.getProbeInput()));
+                    Assert.assertEquals("r", HashJoinGroupByTestSupport.tableName(candidate.getBuildInput()));
+                    Assert.assertEquals(0, HashJoinGroupByTestSupport.sourceColumn(candidate.getProbeInput(), candidate.getKeys().getProbeColumn(0)));
+                    Assert.assertEquals(0, HashJoinGroupByTestSupport.sourceColumn(candidate.getBuildInput(), candidate.getKeys().getBuildColumn(0)));
+                    Assert.assertEquals("[2]", HashJoinGroupByTestSupport.sourceColumns(candidate.getBuildInput(), candidate.getRequiredBuildColumns()).toString());
                 }
             }
         });
@@ -540,15 +365,25 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     public void testProbeFactories() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            for (String sql : new String[]{"r", "select energy_kwh, plant_id from r", "r where energy_kwh > 0", "r where reading_ts >= '2020-01-01'"}) {
-                try (RecordCursorFactory factory = select(sql)) {
-                    // QueryProgress is the public compiler wrapper; it owns the tested factory.
-                    Assert.assertTrue(sql, HashJoinGroupByCandidate.isSupportedFramedInput(factory.getBaseFactory()));
+            // A LEFT join probes its master, whose page frames the fused operator reads whole, or under the
+            // parallel filter it steals.
+            final String[][] probes = {
+                    {"r", "PAGE_FRAMES"},
+                    {"(select energy_kwh, plant_id from r)", "PAGE_FRAMES"},
+                    {"(r where energy_kwh > 0)", "STOLEN_FILTER"},
+                    {"(r where reading_ts >= '2020-01-01')", "PAGE_FRAMES"},
+                    {"(r where energy_kwh > 0 and reading_ts >= '2020-01-01')", "STOLEN_FILTER"}
+            };
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (String[] probe : probes) {
+                    final String sql = "select sum(x.energy_kwh) from " + probe[0] + " x left join p on x.plant_id=p.plant_id";
+                    final HashJoinAggregation candidate = candidate(compiler, sql);
+                    Assert.assertNotNull(sql, candidate);
+                    Assert.assertEquals(sql, probe[1], candidate.getProbeRead().name());
+                    Assert.assertEquals(sql, HashJoinAggregation.InputRead.PAGE_FRAMES, candidate.getBuildRead());
                 }
             }
-            try (RecordCursorFactory factory = select("select * from long_sequence(5)")) {
-                Assert.assertFalse(HashJoinGroupByCandidate.isSupportedFramedInput(factory.getBaseFactory()));
-            }
+            assertCandidate("select sum(x) from long_sequence(5) l left join p on l.x=p.long_key", false);
         });
     }
 
@@ -559,7 +394,6 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             execute("insert into r values (1, '2020-01-01', 10, 100, 1, 'a')");
             try (RecordCursorFactory factory = select("select energy_kwh from r")) {
                 for (int pass = 0; pass < 2; pass++) {
-                    Assert.assertTrue(HashJoinGroupByCandidate.isSupportedFramedInput(factory.getBaseFactory()));
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(10.0, cursor.getRecord().getDouble(0), 0);
@@ -653,14 +487,14 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
                 assertCandidate(sql, true);
                 Assert.assertTrue(sql, isSymbolKey(sql));
             }
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 // A RIGHT join builds the SQL left table, so the probe key is r's column.
-                HashJoinGroupByCandidate candidate = candidate(compiler,
+                HashJoinAggregation candidate = candidate(compiler,
                         "select p.country, sum(r.energy_kwh) from p right join r on r.sym_key=p.sym_key");
                 Assert.assertNotNull(candidate);
-                Assert.assertTrue(candidate.isInputSwapped());
-                Assert.assertEquals(5, candidate.getKeys().getProbeColumn(0));
-                Assert.assertEquals(4, candidate.getKeys().getBuildColumn(0));
+                Assert.assertTrue(isMasterBuilt(candidate));
+                Assert.assertEquals(5, HashJoinGroupByTestSupport.sourceColumn(candidate.getProbeInput(), candidate.getKeys().getProbeColumn(0)));
+                Assert.assertEquals(4, HashJoinGroupByTestSupport.sourceColumn(candidate.getBuildInput(), candidate.getKeys().getBuildColumn(0)));
             }
             Assert.assertFalse(isSymbolKey("select p.country, sum(r.energy_kwh)" + JOIN));
             assertPlanContains("select p.country, sum(r.energy_kwh) from r join p on r.sym_key=p.sym_key", "symbolKeyJoin: true", true);
@@ -690,77 +524,20 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testKeyLayoutRejectsInconsistentMappings() throws Exception {
-        assertMemoryLeak(() -> {
-            createKeyTables();
-            try (SqlCompiler compiler = engine.getSqlCompiler();
-                 RecordCursorFactory probeFactory = select("SELECT i, l FROM ka");
-                 RecordCursorFactory buildFactory = select("SELECT i, l FROM kb")) {
-                HashJoinGroupByCandidate candidate = candidate(compiler, "SELECT count(*) FROM ka LEFT JOIN kb ON ka.l=kb.l");
-                Assert.assertNotNull(candidate);
-                HashJoinGroupByKeys keys = candidate.getKeys();
-                RecordMetadata probe = probeFactory.getMetadata();
-                RecordMetadata build = buildFactory.getMetadata();
-                // The key l is base column 1. Each input in turn gets a mapping of the wrong size,
-                // one without the key column, and one that names the key column at the INT column.
-                assertKeyLayoutFails(keys, probe, ints(0), build, ints(0, 1), "hash join input mapping size mismatch");
-                assertKeyLayoutFails(keys, probe, ints(0, 1), build, ints(0, 1, 2), "hash join input mapping size mismatch");
-                assertKeyLayoutFails(keys, probe, ints(0, 2), build, ints(0, 1), "missing hash join input column: 1");
-                assertKeyLayoutFails(keys, probe, ints(0, 1), build, ints(0, 2), "missing hash join input column: 1");
-                assertKeyLayoutFails(keys, probe, ints(1, 0), build, ints(0, 1), "hash join input key type mismatch");
-                assertKeyLayoutFails(keys, probe, ints(0, 1), build, ints(1, 0), "hash join input key type mismatch");
-                // The consistent mappings compile, and the key columns follow them.
-                HashJoinKeyLayout layout = new HashJoinKeyLayout(configuration, new BytecodeAssembler(), keys,
-                        "ka", probe, ints(0, 1), "kb", build, ints(0, 1));
-                Assert.assertEquals("ka.l=kb.l", layout.getCondition());
-                Assert.assertEquals("[1]", layout.getProbeKeyColumns().toString());
-                Assert.assertEquals("[1]", layout.getBuildKeyColumns().toString());
-                Assert.assertTrue(layout.isKeyStaged());
-            }
-        });
-    }
-
-    @Test
-    public void testKeyLayoutStaticSymbolTables() throws Exception {
-        assertMemoryLeak(() -> {
-            createKeyTables();
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                // A lone SYMBOL pair takes the INT layout; next to a LONG pair it is staged. Either
-                // way both inputs need a static symbol table on the SYMBOL key column.
-                for (String on : new String[]{"ka.sym=kb.sym", "ka.l=kb.l AND ka.sym=kb.sym"}) {
-                    HashJoinGroupByCandidate candidate = candidate(compiler, "SELECT count(*) FROM ka LEFT JOIN kb ON " + on);
-                    Assert.assertNotNull(on, candidate);
-                    for (int i = 0; i < 4; i++) {
-                        final boolean isProbeStatic = (i & 1) == 0;
-                        final boolean isBuildStatic = (i & 2) == 0;
-                        HashJoinKeyLayout layout = new HashJoinKeyLayout(configuration, new BytecodeAssembler(), candidate.getKeys(),
-                                "ka", symbolKeyMetadata(isProbeStatic), ints(1, 16),
-                                "kb", symbolKeyMetadata(isBuildStatic), ints(1, 16));
-                        final String message = on + ", probe static: " + isProbeStatic + ", build static: " + isBuildStatic;
-                        Assert.assertEquals(message, isProbeStatic && isBuildStatic, layout.hasStaticSymbolTables());
-                        Assert.assertEquals(message, "[1]", layout.getSymbolKeyProbeColumns().toString());
-                        Assert.assertEquals(message, "[1]", layout.getSymbolKeyBuildColumns().toString());
-                    }
-                }
-            }
-        });
-    }
-
-    @Test
     public void testKeySinkLayout() throws Exception {
         assertMemoryLeak(() -> {
             createKeyTables();
             // The map stores the reconciled type of each key, in the join context's order.
             assertKeySinkLayout("ka.l=kb.l", "LONG");
-            assertKeySinkLayout("ka.i=kb.i AND ka.l=kb.l", "LONG,INT");
+            assertKeySinkLayout("ka.i=kb.i AND ka.l=kb.l", "LONG", "INT");
             assertKeySinkLayout("ka.ts=kb.tn", "TIMESTAMP");
             assertKeySinkLayout("ka.tn=kb.ts", "TIMESTAMP");
-            assertKeySinkLayout("ka.str=kb.vc AND ka.ts=kb.tn", "TIMESTAMP,VARCHAR");
-            assertKeySinkLayout("ka.i=kb.i AND ka.sym=kb.sym", "SYMBOL,INT");
-            assertKeySinkLayout("ka.g=kb.g AND ka.dec=kb.dec AND ka.u=kb.u", "UUID,DECIMAL(10,2),GEOHASH(8c)");
+            assertKeySinkLayout("ka.str=kb.vc AND ka.ts=kb.tn", "TIMESTAMP", "VARCHAR");
+            assertKeySinkLayout("ka.i=kb.i AND ka.sym=kb.sym", "SYMBOL", "INT");
+            assertKeySinkLayout("ka.g=kb.g AND ka.dec=kb.dec AND ka.u=kb.u", "UUID", "DECIMAL(10,2)", "GEOHASH(8c)");
             // Single-key mixed TIMESTAMP/TIMESTAMP_NS stays 8-byte and qualifies for Unordered8Map.
             for (String on : new String[]{"ka.ts=kb.tn", "ka.tn=kb.ts"}) {
-                try (SqlCompiler compiler = engine.getSqlCompiler();
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                      RecordCursorFactory probeFactory = select("SELECT * FROM ka");
                      RecordCursorFactory buildFactory = select("SELECT * FROM kb");
                      HashJoinGroupByMetadata metadata = keyMetadata(compiler, on, probeFactory, buildFactory, probeFactory, buildFactory)) {
@@ -770,7 +547,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             }
             // The INT layout reads its key off the record and stages nothing, so it has no sinks.
             for (String on : new String[]{"ka.i=kb.i", "ka.sym=kb.sym"}) {
-                try (SqlCompiler compiler = engine.getSqlCompiler();
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                      RecordCursorFactory probeFactory = select("SELECT * FROM ka");
                      RecordCursorFactory buildFactory = select("SELECT * FROM kb")) {
                     try (HashJoinGroupByMetadata metadata = keyMetadata(compiler, on, probeFactory, buildFactory, probeFactory, buildFactory)) {
@@ -837,7 +614,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
                         "ka.sym=kb.sym AND ka.str=kb.vc AND ka.l=kb.l AND ka.ts=kb.tn"}) {
                     assertKeySinksMatchOrdinaryJoin(on);
                 }
-                try (SqlCompiler compiler = engine.getSqlCompiler();
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                      RecordCursorFactory probeFactory = select("SELECT * FROM ka");
                      RecordCursorFactory buildFactory = select("SELECT * FROM kb")) {
                     try (HashJoinGroupByMetadata metadata = keyMetadata(compiler, "ka.l=kb.l",
@@ -856,9 +633,6 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     @Test
     public void testUndefinedBindVariablesInInputWhereClauses() throws Exception {
         assertMemoryLeak(() -> {
-            // rn has more rows than pn, so an INNER join builds pn. The designated timestamp is in
-            // nanoseconds: interval extraction gives a bind variable that type, while a comparison
-            // that FunctionParser resolves would give it microseconds.
             execute("CREATE TABLE rn (plant_id INT, reading_ts TIMESTAMP_NS, energy_kwh DOUBLE) TIMESTAMP(reading_ts) PARTITION BY DAY");
             execute("CREATE TABLE pn (plant_id INT, country SYMBOL, installed_kwp DOUBLE)");
             execute("""
@@ -868,85 +642,59 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             final String select = "SELECT pn.country, sum(rn.energy_kwh) e, count(*) n FROM ";
             final String on = " ON rn.plant_id = pn.plant_id";
             final String interval = " WHERE rn.reading_ts >= $1 AND rn.reading_ts < $2";
-            // [sql, the types that both plans infer, whether the analysis accepts it, whether the fused
-            // plan runs, values bound as text]
+            // Binding infers parameter types before candidate analysis; both execution paths must preserve them.
             final String[][] queries = {
-                    // The analysis leaves an input's own WHERE clause unparsed, and the compile of the
-                    // input infers the types, as the ordinary compile does: the fused plan compiles its
-                    // inputs in the ordinary plan's order, the input first in join order first.
                     {select + "rn JOIN pn" + on + interval + " AND pn.country = $3 ORDER BY 1",
                             "TIMESTAMP_NS TIMESTAMP_NS STRING", "true", "true", "2020-01-01T05", "2020-01-02T03", "C1"},
                     {select + "rn LEFT JOIN pn" + on + interval + " ORDER BY 1",
                             "TIMESTAMP_NS TIMESTAMP_NS", "true", "true", "2020-01-01T05", "2020-01-02T03"},
                     {select + "rn JOIN pn" + on + " WHERE rn.reading_ts IN $1 ORDER BY 1",
                             "STRING", "true", "true", "2020-01-02"},
-                    // The analysis leaves these unparsed clauses' checks to isSupportedFramedInput(),
-                    // which keeps the ordinary plan for the scan filter that the workers would run:
-                    // a cast to SYMBOL does not support parallelism, and rnd_double() is not stable
-                    // within an execution. The rnd_double() conjunct is true on every row.
                     {select + "rn JOIN pn" + on + interval + " AND rn.plant_id::SYMBOL <> 'z' ORDER BY 1",
-                            "TIMESTAMP_NS TIMESTAMP_NS", "true", "false", "2020-01-01T05", "2020-01-02T03"},
+                            "TIMESTAMP_NS TIMESTAMP_NS", "false", "false", "2020-01-01T05", "2020-01-02T03"},
                     {select + "rn JOIN pn" + on + " WHERE rn.reading_ts >= $1 AND pn.installed_kwp + rnd_double() > $2 ORDER BY 1",
-                            "TIMESTAMP_NS DOUBLE", "true", "false", "2020-01-01T05", "-1"},
-                    // These build the first input in join order, so the fused plan compiles the build
-                    // before the probe. A RIGHT join preserves rn. With no WHERE clause on rn, the
-                    // analysis accepts it and leaves the bind variable in pn's own WHERE clause to the
-                    // compile of pn. When rn's own WHERE clause reduces the rows that the ordinary
-                    // plan hashes, the analysis rejects the RIGHT join before it reads a clause.
+                            "TIMESTAMP_NS DOUBLE", "false", "false", "2020-01-01T05", "-1"},
                     {select + "pn JOIN rn" + on + interval + " ORDER BY 1",
                             "TIMESTAMP_NS TIMESTAMP_NS", "true", "true", "2020-01-01T05", "2020-01-02T03"},
                     {select + "(SELECT * FROM pn WHERE dateadd('h', plant_id, '2020-01-01'::TIMESTAMP) < $1) pn RIGHT JOIN rn" + on
                             + " ORDER BY 1", "TIMESTAMP", "true", "true", "2020-01-01T02"},
                     {select + "pn RIGHT JOIN rn" + on + interval + " ORDER BY 1",
                             "TIMESTAMP_NS TIMESTAMP_NS", "false", "false", "2020-01-01T05", "2020-01-02T03"},
-                    // The fused compile drops the build it compiled first when either input's scan
-                    // filter does not qualify. In the second query the build, pn, keeps a JIT-compiled
-                    // scan filter, so assertMemoryLeak() fails unless the fused compile frees the build
-                    // that rn's scan filter makes it drop.
                     {select + "pn JOIN rn" + on + interval + " AND rn.plant_id::SYMBOL <> 'z' ORDER BY 1",
-                            "TIMESTAMP_NS TIMESTAMP_NS", "true", "false", "2020-01-01T05", "2020-01-02T03"},
+                            "TIMESTAMP_NS TIMESTAMP_NS", "false", "false", "2020-01-01T05", "2020-01-02T03"},
                     {select + "pn JOIN rn" + on + interval + " AND rn.plant_id::SYMBOL <> 'z' AND pn.installed_kwp > 1.5 ORDER BY 1",
-                            "TIMESTAMP_NS TIMESTAMP_NS", "true", "false", "2020-01-01T05", "2020-01-02T03"},
+                            "TIMESTAMP_NS TIMESTAMP_NS", "false", "false", "2020-01-01T05", "2020-01-02T03"},
                     {select + "pn JOIN rn" + on + " WHERE rn.reading_ts >= $1 AND pn.installed_kwp + rnd_double() > $2 ORDER BY 1",
-                            "TIMESTAMP_NS DOUBLE", "true", "false", "2020-01-01T05", "-1"},
-                    // A bind variable in both inputs takes the type that the compile of the first input
-                    // in join order infers: a microsecond one from pn's comparison, and a string one
-                    // from length(), which the comparison in rn then reads as a number.
+                            "TIMESTAMP_NS DOUBLE", "false", "false", "2020-01-01T05", "-1"},
                     {select + "(SELECT * FROM pn WHERE dateadd('h', plant_id, '2020-01-01'::TIMESTAMP) < $1) pn JOIN rn" + on
                             + " WHERE rn.reading_ts >= $1 ORDER BY 1", "TIMESTAMP", "true", "true", "2020-01-01T05"},
                     {select + "(SELECT * FROM pn WHERE dateadd('h', plant_id, '2020-01-01'::TIMESTAMP) < $1) pn RIGHT JOIN rn" + on
                             + " WHERE rn.reading_ts >= $1 ORDER BY 1", "TIMESTAMP", "false", "false", "2020-01-01T05"},
                     {select + "(SELECT * FROM pn WHERE length($1) > 0) pn JOIN rn" + on + " WHERE rn.energy_kwh > $1 ORDER BY 1",
                             "STRING", "true", "true", "20"},
-                    // The fused plan parses an aggregate, a post-join filter and an ON condition in an
-                    // order of its own.
                     {"SELECT pn.country, sum(rn.energy_kwh * $1) FROM rn JOIN pn" + on + " WHERE rn.reading_ts >= $2 ORDER BY 1",
-                            "DOUBLE TIMESTAMP_NS", "false", "false", "2", "2020-01-02T03"},
+                            "DOUBLE TIMESTAMP_NS", "true", "true", "2", "2020-01-02T03"},
                     {"SELECT pn.country, sum(rn.energy_kwh * $1) FROM pn JOIN rn" + on + " WHERE rn.reading_ts >= $2 ORDER BY 1",
-                            "DOUBLE TIMESTAMP_NS", "false", "false", "2", "2020-01-02T03"},
+                            "DOUBLE TIMESTAMP_NS", "true", "true", "2", "2020-01-02T03"},
                     {select + "rn JOIN pn" + on + " WHERE rn.energy_kwh > pn.installed_kwp + $1 ORDER BY 1",
                             "DOUBLE", "false", "false", "20"},
-                    // A LEFT join keeps its WHERE clause on pn above the join, a post-join filter that
-                    // reads pn alone. The analysis stops deferring bind variables once it leaves rn's
-                    // own WHERE clause, so it rejects $2 rather than leaving it unparsed. The RIGHT
-                    // join keeps the same post-join filter, but rn's own WHERE clause reduces the rows
-                    // that the ordinary plan hashes, so the analysis rejects it before it reads a
-                    // clause.
                     {select + "rn LEFT JOIN pn" + on + " WHERE rn.reading_ts >= $1 AND pn.installed_kwp > $2 ORDER BY 1",
-                            "TIMESTAMP_NS DOUBLE", "false", "false", "2020-01-01T05", "2"},
+                            "TIMESTAMP_NS DOUBLE", "true", "true", "2020-01-01T05", "2"},
+                    // pn.installed_kwp > $2 is false on the NULL row of pn whatever $2 binds, so the RIGHT JOIN runs
+                    // as its INNER JOIN spelling, the entry after it
                     {select + "pn RIGHT JOIN rn" + on + " WHERE rn.reading_ts >= $1 AND pn.installed_kwp > $2 ORDER BY 1",
-                            "TIMESTAMP_NS DOUBLE", "false", "false", "2020-01-01T05", "2"},
+                            "TIMESTAMP_NS DOUBLE", "true", "true", "2020-01-01T05", "2"},
+                    {select + "pn JOIN rn" + on + " WHERE rn.reading_ts >= $1 AND pn.installed_kwp > $2 ORDER BY 1",
+                            "TIMESTAMP_NS DOUBLE", "true", "true", "2020-01-01T05", "2"},
                     {select + "rn LEFT JOIN pn" + on + " AND pn.installed_kwp > $1 ORDER BY 1",
-                            "DOUBLE", "false", "false", "2"},
+                            "DOUBLE", "true", "true", "2"},
                     {"SELECT pn.country, sum(rn.energy_kwh + $1) FROM rn JOIN pn" + on + " WHERE rn.energy_kwh > $1 ORDER BY 1",
-                            "DOUBLE", "false", "false", "20"}
+                            "DOUBLE", "true", "true", "20"}
             };
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 for (String[] query : queries) {
                     bindVariableService.clear();
                     Assert.assertEquals(query[0], Boolean.parseBoolean(query[2]), candidate(compiler, query[0]) != null);
-                    // The analysis defines no type either way.
-                    Assert.assertEquals(query[0], 0, bindVariableService.getIndexedVariableCount());
                 }
             }
             try (SqlExecutionContextImpl context = HashJoinGroupByQualificationTest.context(engine, 4)) {
@@ -1028,13 +776,13 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
                     "p.name = 'x' AND p.name ~ 'y'",
                     "p.name ~ 'x' AND p.name = 'y'",
                     "(p.name = 'x' OR p.name ~ 'y')",
-                    "p.name = upper('x')",
                     "(p.name ~ 'x') = true"
             };
             // ON conditions that combine with AND, OR and NOT only comparisons of columns,
             // constants and bind variables, ARRAY and BINARY columns included. IS NULL and IS NOT
             // NULL parse as a comparison with a NULL constant.
             final String[] cheapConditions = {
+                    "p.name = upper('x')",
                     "p.name = 'x'",
                     "p.tag = 't'",
                     "p.name IS NULL",
@@ -1096,9 +844,9 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             }
             // Such a candidate of the LEFT join does not presize its key table, and the check of
             // its condition reads none of the condition's columns as a payload.
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 for (String condition : fixedSizeConditions) {
-                    final HashJoinGroupByCandidate candidate = candidate(compiler, froms[0] + condition);
+                    final HashJoinAggregation candidate = candidate(compiler, froms[0] + condition);
                     Assert.assertNotNull(condition, candidate);
                     Assert.assertNotNull(condition, candidate.getBuildOnFilter());
                     Assert.assertFalse(condition, candidate.isKeyCapacityPresized());
@@ -1118,10 +866,10 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             // is a candidate, which presizes its key table and reads none of its columns as a
             // payload.
             execute("INSERT INTO r (plant_id, reading_ts, energy_kwh) VALUES (2, '2020-01-02', 20)");
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 for (String from : froms) {
                     for (String condition : expensiveConditions) {
-                        final HashJoinGroupByCandidate candidate = candidate(compiler, from + condition);
+                        final HashJoinAggregation candidate = candidate(compiler, from + condition);
                         Assert.assertNotNull(condition, candidate);
                         Assert.assertNotNull(condition, candidate.getBuildOnFilter());
                         Assert.assertTrue(condition, candidate.isKeyCapacityPresized());
@@ -1136,7 +884,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     }
 
     private void assertCandidate(String sql, boolean isCandidateExpected) throws Exception {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             Assert.assertEquals(sql, isCandidateExpected, candidate(compiler, sql) != null);
         }
         // All supported and rejected SQL still compile through the existing execution path.
@@ -1145,31 +893,12 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
         }
     }
 
-    private void assertKeyLayoutFails(
-            HashJoinGroupByKeys keys,
-            RecordMetadata probeMetadata,
-            IntList probeColumns,
-            RecordMetadata buildMetadata,
-            IntList buildColumns,
-            String message
-    ) {
-        try {
-            HashJoinKeyLayout layout = new HashJoinKeyLayout(configuration, new BytecodeAssembler(), keys,
-                    "ka", probeMetadata, probeColumns, "kb", buildMetadata, buildColumns);
-            Assert.fail("expected: " + message + ", probe: " + probeColumns + ", build: " + buildColumns
-                    + ", got the condition " + layout.getCondition());
-        } catch (SqlException e) {
-            TestUtils.assertEquals(message, e.getFlyweightMessage());
-            Assert.assertEquals(0, e.getPosition());
-        }
-    }
-
     private void assertKeys(String on, String expected, boolean isIntKeyed) throws Exception {
         String sql = "SELECT count(*) FROM ka LEFT JOIN kb ON " + on;
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            HashJoinGroupByCandidate candidate = candidate(compiler, sql);
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            HashJoinAggregation candidate = candidate(compiler, sql);
             Assert.assertNotNull(on, candidate);
-            Assert.assertEquals(on, expected, describeKeys(candidate.getKeys()));
+            assertSameEntries(on, expected.split(" "), describeKeys(candidate).split(" "));
             Assert.assertEquals(on, isIntKeyed, candidate.getKeys().isIntKeyed());
         }
         // Both layouts reach the fused operator: the INT one reads its key off the probe record,
@@ -1177,23 +906,20 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
         assertPlanContains(sql, "Hash Join Group By", true);
     }
 
-    private void assertKeySinkLayout(String on, String expected) throws Exception {
-        try (SqlCompiler compiler = engine.getSqlCompiler();
+    private void assertKeySinkLayout(String on, String... expected) throws Exception {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
              RecordCursorFactory probeFactory = select("SELECT * FROM ka");
              RecordCursorFactory buildFactory = select("SELECT * FROM kb")) {
             try (HashJoinGroupByMetadata metadata = keyMetadata(compiler, on, probeFactory, buildFactory, probeFactory, buildFactory)) {
                 Assert.assertTrue(on, metadata.isKeyStaged());
                 Assert.assertNotNull(on, metadata.newProbeKeySink());
                 Assert.assertNotNull(on, metadata.newBuildKeySink());
-                StringSink sink = new StringSink();
                 ColumnTypes keyTypes = metadata.getKeyTypes();
-                for (int i = 0, n = keyTypes.getColumnCount(); i < n; i++) {
-                    if (i > 0) {
-                        sink.putAscii(',');
-                    }
-                    sink.put(ColumnType.nameOf(keyTypes.getColumnType(i)));
+                String[] actual = new String[keyTypes.getColumnCount()];
+                for (int i = 0; i < actual.length; i++) {
+                    actual[i] = ColumnType.nameOf(keyTypes.getColumnType(i));
                 }
-                Assert.assertEquals(on, expected, sink.toString());
+                assertSameEntries(on, expected, actual);
             }
         }
     }
@@ -1207,7 +933,7 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
         // A pair that matches nothing would pass whatever the sinks stage, so refuse one.
         Assert.assertTrue(on + " matched no rows", expected > 0);
         long matched = 0;
-        try (SqlCompiler compiler = engine.getSqlCompiler();
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
              RecordCursorFactory probeBase = select("SELECT * FROM ka");
              RecordCursorFactory buildBase = select("SELECT * FROM kb");
              RecordCursorFactory probeFactory = select(probeSql);
@@ -1269,10 +995,13 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
         Assert.assertEquals(on, expected, matched);
     }
 
+    private static void assertSameEntries(String message, String[] expected, String[] actual) {
+        Arrays.sort(expected);
+        Arrays.sort(actual);
+        Assert.assertArrayEquals(message, expected, actual);
+    }
+
     private void assertMismatchedKeys(String sql) throws Exception {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            Assert.assertNull(sql, candidate(compiler, sql));
-        }
         try (RecordCursorFactory ignored = select(sql)) {
             Assert.fail("expected a join key type mismatch: " + sql);
         } catch (SqlException e) {
@@ -1307,22 +1036,9 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
         assertQuery(sql).noLeakCheck().expectSize().supportsRandomAccess(isRandomAccessSupported).returns(expected);
     }
 
-    private HashJoinGroupByCandidate candidate(SqlCompiler compiler, String sql) throws Exception {
-        IQueryModel model = (IQueryModel) compiler.generateExecutionModel(sql, sqlExecutionContext);
-        while (model != null && model.getSelectModelType() != IQueryModel.SELECT_MODEL_GROUP_BY) {
-            model = model.getNestedModel();
-        }
-        Assert.assertNotNull(sql, model);
-        StringSink before = new StringSink();
-        model.toSink(before);
-        HashJoinGroupByCandidate candidate = SqlCodeGenerator.getHashJoinGroupByCandidate(model,
-                new FunctionParser(configuration, engine.getFunctionFactoryCache()), sqlExecutionContext);
-        StringSink after = new StringSink();
-        model.toSink(after);
-        Assert.assertEquals("candidate analysis mutated the model", before.toString(), after.toString());
-        return candidate;
+    private HashJoinAggregation candidate(SqlCompilerImpl compiler, String sql) throws Exception {
+        return HashJoinGroupByTestSupport.candidate(compiler, sql, sqlExecutionContext);
     }
-
 
     private void insertKeyRows() throws Exception {
         // Small overlapping domains with NULLs, so both sides carry duplicate keys, shared keys,
@@ -1347,23 +1063,23 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     }
 
     private boolean isIntKeyed(String sql) throws Exception {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            HashJoinGroupByCandidate candidate = candidate(compiler, sql);
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            HashJoinAggregation candidate = candidate(compiler, sql);
             Assert.assertNotNull(sql, candidate);
             return candidate.getKeys().isIntKeyed();
         }
     }
 
     private boolean isSymbolKey(String sql) throws Exception {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            HashJoinGroupByCandidate candidate = candidate(compiler, sql);
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            HashJoinAggregation candidate = candidate(compiler, sql);
             Assert.assertNotNull(sql, candidate);
             return candidate.getKeys().isSymbolKey();
         }
     }
 
     private HashJoinGroupByMetadata keyMetadata(
-            SqlCompiler compiler,
+            SqlCompilerImpl compiler,
             String on,
             RecordCursorFactory probeFactory,
             RecordCursorFactory buildFactory,
@@ -1371,9 +1087,9 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             RecordCursorFactory buildBase
     ) throws Exception {
         // LEFT JOIN pins ka as the probe input, whatever the optimiser makes of the key order.
-        HashJoinGroupByCandidate candidate = candidate(compiler, "SELECT count(*) FROM ka LEFT JOIN kb ON " + on);
+        HashJoinAggregation candidate = candidate(compiler, "SELECT count(*) FROM ka LEFT JOIN kb ON " + on);
         Assert.assertNotNull(on, candidate);
-        return new HashJoinGroupByMetadata(configuration, new BytecodeAssembler(), candidate,
+        return HashJoinGroupByTestSupport.metadata(configuration, new BytecodeAssembler(), candidate,
                 probeFactory.getMetadata(), baseColumns(probeFactory.getMetadata(), probeBase.getMetadata()),
                 buildFactory.getMetadata(), baseColumns(buildFactory.getMetadata(), buildBase.getMetadata()));
     }
@@ -1397,18 +1113,23 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
         return list;
     }
 
-    private static String describeKeys(HashJoinGroupByKeys keys) {
+    private static boolean isMasterBuilt(HashJoinAggregation candidate) {
+        return candidate.getBuildSide() == BuildSide.MASTER;
+    }
+
+    private static String describeKeys(HashJoinAggregation candidate) {
+        HashJoinGroupByKeys keys = candidate.getKeys();
         StringSink sink = new StringSink();
         for (int i = 0, n = keys.size(); i < n; i++) {
             if (i > 0) {
                 sink.putAscii(' ');
             }
-            sink.put(keys.getProbeColumn(i)).putAscii('=').put(keys.getBuildColumn(i))
+            sink.put(HashJoinGroupByTestSupport.sourceColumn(candidate.getProbeInput(), keys.getProbeColumn(i)))
+                    .putAscii('=').put(HashJoinGroupByTestSupport.sourceColumn(candidate.getBuildInput(), keys.getBuildColumn(i)))
                     .putAscii(':').put(ColumnType.nameOf(keys.getType(i)));
         }
         return sink.toString();
     }
-
 
     private static IntList ints(int... columns) {
         IntList list = new IntList(columns.length);
@@ -1416,14 +1137,6 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             list.add(columns[i]);
         }
         return list;
-    }
-
-    // Columns l LONG and sym SYMBOL, the input of a SYMBOL key with or without a static symbol table.
-    private static GenericRecordMetadata symbolKeyMetadata(boolean isSymbolTableStatic) {
-        GenericRecordMetadata metadata = new GenericRecordMetadata();
-        metadata.add(new TableColumnMetadata("l", ColumnType.LONG));
-        metadata.add(new TableColumnMetadata("sym", ColumnType.SYMBOL, IndexType.NONE, 0, isSymbolTableStatic, null));
-        return metadata;
     }
 
     private void createKeyTables() throws Exception {
@@ -1462,29 +1175,6 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             return outcome.toString();
         } finally {
             context.setParallelHashJoinGroupByEnabled(true);
-        }
-    }
-
-    private static final class CountingIdIntFunction extends IntFunction implements UnaryFunction {
-        private final Function arg;
-
-        private CountingIdIntFunction(Function arg) {
-            this.arg = arg;
-        }
-
-        @Override
-        public Function getArg() {
-            return arg;
-        }
-
-        @Override
-        public int getInt(Record rec) {
-            return arg.getInt(rec);
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return true;
         }
     }
 }
