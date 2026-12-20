@@ -73,6 +73,7 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
 public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory {
     private static final UnorderedPageFrameReducer AGGREGATE = AsyncGroupByRecordCursorFactory::aggregate;
     private static final UnorderedPageFrameReducer FILTER_AND_AGGREGATE = AsyncGroupByRecordCursorFactory::filterAndAggregate;
+    private static final int MIN_SHARD_BATCH_SIZE = 32;
 
     private RecordCursorFactory base;
     private AsyncGroupByRecordCursor cursor;
@@ -446,8 +447,10 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
                             continue;
                         }
                         final Map shard = shards.getQuick(s);
-                        for (int b = lo; b < hi; b += batchSize) {
-                            final int bEnd = Math.min(b + batchSize, hi);
+                        for (int b = lo; b < hi; ) {
+                            // Cap batches by the shard's free headroom so duplicates do not grow
+                            // shards prematurely, with a floor to avoid tiny tail batches.
+                            final int bEnd = Math.min(hi, b + Math.min(batchSize, Math.max(shard.freeBatchCapacity(), MIN_SHARD_BATCH_SIZE)));
                             GroupByUtils.aggregateKeyedBatch(
                                     record,
                                     shard,
@@ -460,6 +463,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
                                     bEnd,
                                     baseRowId
                             );
+                            b = bEnd;
                         }
                         lo = hi;
                     }

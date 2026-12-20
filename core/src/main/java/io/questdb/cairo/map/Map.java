@@ -170,6 +170,12 @@ public interface Map extends Mutable, Closeable, Reopenable {
     @Override
     void close();
 
+    /**
+     * Returns the maximum batch size that {@link #reserveCapacity(long)} and
+     * {@link #probeBatch}/{@link #probeBatchFiltered} accept without growing capacity up front.
+     */
+    int freeBatchCapacity();
+
     MapRecordCursor getCursor();
 
     @TestOnly

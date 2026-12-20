@@ -244,6 +244,11 @@ public class Unordered4Map implements Map, Reopenable {
     }
 
     @Override
+    public int freeBatchCapacity() {
+        return Math.max(0, free - 1);
+    }
+
+    @Override
     public MapRecordCursor getCursor() {
         if (hasZero) {
             return cursor.init(memStart, memLimit, zeroMemStart, size + 1);

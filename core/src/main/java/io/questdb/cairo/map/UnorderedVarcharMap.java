@@ -328,6 +328,11 @@ public class UnorderedVarcharMap implements Map, Reopenable {
     }
 
     @Override
+    public int freeBatchCapacity() {
+        return Math.max(0, free - 1);
+    }
+
+    @Override
     public MapRecordCursor getCursor() {
         return cursor.init(memStart, memLimit, size);
     }

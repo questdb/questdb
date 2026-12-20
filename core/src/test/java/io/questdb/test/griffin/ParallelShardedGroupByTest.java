@@ -442,6 +442,76 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testShardedClusteredKeysDoNotOverReserveMemory() throws Exception {
+        assertMemoryLeak(() -> {
+            // Seed partition enables sharding; 3 MiB fits initial shards but fails if duplicate runs grow them.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 3 * 1024 * 1024L);
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 100);
+            setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 40_000);
+            setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 4 * 1024L);
+            runParallel(1, (engine, compiler, ctx) -> {
+                execute(compiler, "CREATE TABLE t (ki INT, kl LONG, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                execute(
+                        compiler,
+                        """
+                                INSERT INTO t
+                                SELECT (x % 200)::int, (x % 200)::long, 1L,
+                                       dateadd('s', x::int, '2024-01-01T00:00:00.000000Z')
+                                FROM long_sequence(200)
+                                """,
+                        ctx
+                );
+                execute(
+                        compiler,
+                        """
+                                INSERT INTO t
+                                SELECT ((x - 1) / 1000)::int,
+                                       ((x - 1) / 1000)::long,
+                                       1L,
+                                       dateadd('u', x::int, '2024-01-02T00:00:00.000000Z')
+                                FROM long_sequence(200_000)
+                                """,
+                        ctx
+                );
+
+                assertParallel(
+                        compiler,
+                        ctx,
+                        "SELECT kl, count(*) c, min(v + 0L) mn FROM t ORDER BY kl LIMIT 3",
+                        """
+                                kl\tc\tmn
+                                0\t1001\t1
+                                1\t1001\t1
+                                2\t1001\t1
+                                """
+                );
+                assertParallel(
+                        compiler,
+                        ctx,
+                        "SELECT ki, count(*) c, min(v + 0L) mn FROM t ORDER BY ki LIMIT 3",
+                        """
+                                ki\tc\tmn
+                                0\t1001\t1
+                                1\t1001\t1
+                                2\t1001\t1
+                                """
+                );
+                assertParallel(
+                        compiler,
+                        ctx,
+                        "SELECT ki, count(*) c, sum(v) s, min(v) mn, max(v) mx, count_distinct(v) cd FROM t ORDER BY ki LIMIT 3",
+                        """
+                                ki\tc\ts\tmn\tmx\tcd
+                                0\t1001\t1001\t1\t1\t1
+                                1\t1001\t1001\t1\t1\t1
+                                2\t1001\t1001\t1\t1\t1
+                                """
+                );
+            });
+        });
+    }
+
+    @Test
     public void testShardedScatterMemoryLimitRecovery() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 4 * 1024L);

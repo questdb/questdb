@@ -403,6 +403,15 @@ public class OrderedMap implements Map, Reopenable {
         }
     }
 
+    @Override
+    public int freeBatchCapacity() {
+        if (keySize <= 0) {
+            return Integer.MAX_VALUE;
+        }
+        final long alignedEntrySize = Bytes.align8b(keySize + valueSize);
+        return (int) Math.min(Integer.MAX_VALUE, (heapLimit - kPos) / alignedEntrySize);
+    }
+
     public long getAppendOffset() {
         return kPos;
     }
