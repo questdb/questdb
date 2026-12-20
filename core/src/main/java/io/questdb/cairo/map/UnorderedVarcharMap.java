@@ -48,6 +48,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
@@ -263,6 +264,44 @@ public class UnorderedVarcharMap implements Map, Reopenable {
     // public for testing
     public static long unpackHash(long hashSizeFlags) {
         return hashSizeFlags & 0xffffffffL;
+    }
+
+    @Override
+    public void aggregateSharded(
+            PageFrameMemoryRecord record,
+            long rowCount,
+            long rowIdsAddr,
+            long baseRowId,
+            GroupByFunctionsUpdater functionUpdater,
+            ObjList<Map> shards,
+            int shardShift,
+            RecordSink mapSink
+    ) {
+        final int directColumnIndex = mapSink.getDirectColumnIndex();
+        final Key lookupKey = key;
+        for (long p = 0; p < rowCount; p++) {
+            final long r;
+            if (rowIdsAddr == 0) {
+                r = p;
+                record.setRowIndex(r);
+            } else {
+                r = Unsafe.getLong(rowIdsAddr + (p << 3));
+                record.setFilteredRowIndex(r, p);
+            }
+            if (directColumnIndex >= 0) {
+                lookupKey.putVarchar(record.getVarcharA(directColumnIndex));
+            } else {
+                mapSink.copy(record, lookupKey);
+            }
+            final long hashCode = lookupKey.hash();
+            final UnorderedVarcharMap shard = (UnorderedVarcharMap) shards.getQuick((int) (hashCode >>> shardShift));
+            final FlyweightPackedMapValue shardValue = shard.probeDirect(hashCode, lookupKey.ptrWithUnstableFlag, lookupKey.size, lookupKey.flags);
+            if (shardValue.isNew()) {
+                functionUpdater.updateNew(shardValue, record, baseRowId + r);
+            } else {
+                functionUpdater.updateExisting(shardValue, record, baseRowId + r);
+            }
+        }
     }
 
     @Override
@@ -743,6 +782,23 @@ public class UnorderedVarcharMap implements Map, Reopenable {
             batchAddr += Long.BYTES;
         }
         return memStart;
+    }
+
+    private FlyweightPackedMapValue probeDirect(long hashCode, long ptrWithUnstableFlag, int keyLen, byte keyFlags) {
+        final long index = hashCode & mask;
+        final long startAddress = getStartAddress(index);
+        final long loadedHashSizeFlags = Unsafe.getLong(startAddress);
+        final long currentHashSizeFlags = packHashSizeFlags(hashCode, keyLen, keyFlags);
+        if (loadedHashSizeFlags == 0) {
+            return asNew(startAddress, hashCode, ptrWithUnstableFlag, keyLen, currentHashSizeFlags, value);
+        }
+        if (makePackComparable(loadedHashSizeFlags) == makePackComparable(currentHashSizeFlags)) {
+            final long currentPtr = Unsafe.getLong(startAddress + 8) & PTR_MASK;
+            if (Vect.memeq(currentPtr, ptrWithUnstableFlag & PTR_MASK, keyLen)) {
+                return valueOf(startAddress, false, value);
+            }
+        }
+        return probe0(startAddress, hashCode, ptrWithUnstableFlag, keyLen, currentHashSizeFlags, value);
     }
 
     private FlyweightPackedMapValue probeReadOnly(long startAddress, long ptr, long size, long packedHashSizeFlagsToFind, FlyweightPackedMapValue value) {

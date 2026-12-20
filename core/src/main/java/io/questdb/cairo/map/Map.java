@@ -30,6 +30,8 @@ import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Mutable;
+import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -118,6 +120,51 @@ public interface Map extends Mutable, Closeable, Reopenable {
             return srcCapacity;
         }
         return Math.min(srcCapacity, 1024);
+    }
+
+    /**
+     * Single-pass sharded aggregation for keys that are expensive to hash or evaluate twice.
+     */
+    default void aggregateSharded(
+            PageFrameMemoryRecord record,
+            long rowCount,
+            long rowIdsAddr,
+            long baseRowId,
+            GroupByFunctionsUpdater functionUpdater,
+            ObjList<Map> shards,
+            int shardShift,
+            RecordSink mapSink
+    ) {
+        for (long p = 0; p < rowCount; p++) {
+            final long r;
+            if (rowIdsAddr == 0) {
+                r = p;
+                record.setRowIndex(r);
+            } else {
+                r = Unsafe.getLong(rowIdsAddr + (p << 3));
+                record.setFilteredRowIndex(r, p);
+            }
+            final MapKey lookupKey = withKey();
+            mapSink.copy(record, lookupKey);
+            lookupKey.commit();
+            final long hashCode = lookupKey.hash();
+
+            final Map shard = shards.getQuick((int) (hashCode >>> shardShift));
+            final MapKey shardKey;
+            if (shard != this) {
+                shardKey = shard.withKey();
+                shardKey.copyFrom(lookupKey);
+            } else {
+                shardKey = lookupKey;
+            }
+
+            final MapValue shardValue = shardKey.createValue(hashCode);
+            if (shardValue.isNew()) {
+                functionUpdater.updateNew(shardValue, record, baseRowId + r);
+            } else {
+                functionUpdater.updateExisting(shardValue, record, baseRowId + r);
+            }
+        }
     }
 
     @Override
@@ -228,6 +275,22 @@ public interface Map extends Mutable, Closeable, Reopenable {
     }
 
     void restoreInitialCapacity();
+
+    /**
+     * Partitions rows in {@code [batchStart, batchEnd)} into per-shard row-index slices inside
+     * {@code buffer}. Returns {@code false} without allocating scratch memory when this map or
+     * sink does not support direct-column scatter.
+     */
+    default boolean scatterShards(
+            PageFrameMemoryRecord record,
+            RecordSink mapSink,
+            long batchStart,
+            long batchEnd,
+            long rowIdsAddr,
+            ShardScatterBuffer buffer
+    ) {
+        return false;
+    }
 
     /**
      * Initializes the empty value pattern used by {@link #probeBatch} to pre-populate

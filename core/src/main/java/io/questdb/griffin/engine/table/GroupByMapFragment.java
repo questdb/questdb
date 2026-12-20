@@ -203,7 +203,9 @@ public class GroupByMapFragment implements QuietCloseable {
             // Phase 2: open. The only place a per-query OOM can fire; on a breach the list is
             // already full (size == NUM_SHARDS), so reuse never indexes past the end.
             for (int i = 0; i < NUM_SHARDS; i++) {
-                shards.getQuick(i).reopen();
+                final Map shard = shards.getQuick(i);
+                shard.reopen();
+                shard.setBatchEmptyValue(groupByFunctionsUpdater);
             }
         } else {
             for (int i = 0; i < NUM_SHARDS; i++) {
@@ -213,6 +215,7 @@ public class GroupByMapFragment implements QuietCloseable {
                 final Map shard = shards.getQuick(i);
                 shard.setMemoryTracker(memoryTracker);
                 shard.reopen(keyCapacity, heapSize);
+                shard.setBatchEmptyValue(groupByFunctionsUpdater);
             }
         }
     }

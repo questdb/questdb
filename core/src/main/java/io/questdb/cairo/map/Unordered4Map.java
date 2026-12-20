@@ -543,6 +543,45 @@ public class Unordered4Map implements Map, Reopenable {
     }
 
     @Override
+    public boolean scatterShards(
+            PageFrameMemoryRecord record,
+            RecordSink mapSink,
+            long batchStart,
+            long batchEnd,
+            long rowIdsAddr,
+            ShardScatterBuffer buffer
+    ) {
+        final int directColumnIndex = mapSink.getDirectColumnIndex();
+        final long columnAddr = directColumnIndex >= 0 ? record.getPageAddress(directColumnIndex) : 0;
+        if (columnAddr == 0) {
+            return false;
+        }
+        final int count = (int) (batchEnd - batchStart);
+        buffer.begin(count);
+        final int shardShift = buffer.getShardShift();
+        final int[] shardEnds = buffer.getShardEnds();
+        final byte[] rowShardIds = buffer.getRowShardIds();
+        if (rowIdsAddr == 0) {
+            for (int i = 0; i < count; i++) {
+                final int k = Unsafe.getInt(columnAddr + (batchStart + i) * Integer.BYTES);
+                final int shard = (int) (Hash.hashInt64(k) >>> shardShift);
+                rowShardIds[i] = (byte) shard;
+                shardEnds[shard]++;
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                final long r = Unsafe.getLong(rowIdsAddr + ((batchStart + i) << 3));
+                final int k = Unsafe.getInt(columnAddr + r * Integer.BYTES);
+                final int shard = (int) (Hash.hashInt64(k) >>> shardShift);
+                rowShardIds[i] = (byte) shard;
+                shardEnds[shard]++;
+            }
+        }
+        buffer.finish(batchStart, count, rowIdsAddr);
+        return true;
+    }
+
+    @Override
     public void setBatchEmptyValue(GroupByFunctionsUpdater updater) {
         if (batchEmptyValueStart != 0) {
             batchEmptyValueStart = Unsafe.free(batchEmptyValueStart, valueSize, memoryTag, memoryTracker);

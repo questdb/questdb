@@ -36,6 +36,7 @@ import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
+import io.questdb.cairo.map.ShardScatterBuffer;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameFilteredMemoryRecord;
 import io.questdb.cairo.sql.PageFrameMemory;
@@ -314,7 +315,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             if (fragment.isNotSharded()) {
                 aggregateNonShardedBatched(record, frameRowCount, baseRowId, atom, slotId, fragment, mapSink);
             } else {
-                aggregateSharded(record, frameRowCount, baseRowId, functionUpdater, fragment, mapSink);
+                aggregateSharded(record, frameRowCount, 0, baseRowId, atom, slotId, functionUpdater, fragment, mapSink);
             }
 
             atom.maybeEnableSharding(fragment);
@@ -383,43 +384,6 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         }
     }
 
-    private static void aggregateFilteredSharded(
-            PageFrameMemoryRecord record,
-            DirectLongList rows,
-            long baseRowId,
-            GroupByFunctionsUpdater functionUpdater,
-            GroupByMapFragment fragment,
-            RecordSink mapSink
-    ) {
-        // The first map is used to write keys.
-        final Map lookupShard = fragment.getShards().getQuick(0);
-        for (long p = 0, n = rows.size(); p < n; p++) {
-            long r = rows.get(p);
-            record.setFilteredRowIndex(r, p);
-
-            final MapKey lookupKey = lookupShard.withKey();
-            mapSink.copy(record, lookupKey);
-            lookupKey.commit();
-            final long hashCode = lookupKey.hash();
-
-            final Map shard = fragment.getShardMap(hashCode);
-            final MapKey shardKey;
-            if (shard != lookupShard) {
-                shardKey = shard.withKey();
-                shardKey.copyFrom(lookupKey);
-            } else {
-                shardKey = lookupKey;
-            }
-
-            MapValue shardValue = shardKey.createValue(hashCode);
-            if (shardValue.isNew()) {
-                functionUpdater.updateNew(shardValue, record, baseRowId + r);
-            } else {
-                functionUpdater.updateExisting(shardValue, record, baseRowId + r);
-            }
-        }
-    }
-
     private static void aggregateNonShardedBatched(
             PageFrameMemoryRecord record,
             long frameRowCount,
@@ -448,38 +412,77 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
 
     private static void aggregateSharded(
             PageFrameMemoryRecord record,
-            long frameRowCount,
+            long rowCount,
+            long rowIdsAddr,
             long baseRowId,
+            AsyncGroupByAtom atom,
+            int slotId,
             GroupByFunctionsUpdater functionUpdater,
             GroupByMapFragment fragment,
             RecordSink mapSink
     ) {
-        // The first map is used to write keys.
-        final Map lookupShard = fragment.getShards().getQuick(0);
-        for (long r = 0; r < frameRowCount; r++) {
-            record.setRowIndex(r);
+        if (rowCount == 0) {
+            return;
+        }
+        final ObjList<Map> shards = fragment.getShards();
+        final Map lookupShard = shards.getQuick(0);
+        if (!(record instanceof PageFrameFilteredMemoryRecord)) {
+            final ShardScatterBuffer scatterBuffer = atom.getScatterBuffer(slotId);
+            long superEnd = Math.min(ShardScatterBuffer.BATCH_SIZE, rowCount);
+            if (lookupShard.scatterShards(record, mapSink, 0, superEnd, rowIdsAddr, scatterBuffer)) {
+                final ObjList<GroupByFunction> functions = atom.getGroupByFunctions(slotId);
+                final FlyweightPackedMapValue mapValue = atom.getBatchMapValue(slotId);
+                final int batchSize = atom.getBatchSize();
+                final DirectLongList batchList = atom.getBatchList(slotId);
+                batchList.ensureCapacity(batchSize);
+                final long batchAddr = batchList.getAddress();
 
-            final MapKey lookupKey = lookupShard.withKey();
-            mapSink.copy(record, lookupKey);
-            lookupKey.commit();
-            final long hashCode = lookupKey.hash();
-
-            final Map shard = fragment.getShardMap(hashCode);
-            final MapKey shardKey;
-            if (shard != lookupShard) {
-                shardKey = shard.withKey();
-                shardKey.copyFrom(lookupKey);
-            } else {
-                shardKey = lookupKey;
-            }
-
-            MapValue shardValue = shardKey.createValue(hashCode);
-            if (shardValue.isNew()) {
-                functionUpdater.updateNew(shardValue, record, baseRowId + r);
-            } else {
-                functionUpdater.updateExisting(shardValue, record, baseRowId + r);
+                for (long superStart = 0; ; ) {
+                    final int[] shardEnds = scatterBuffer.getShardEnds();
+                    final long scatteredRowIdsAddr = scatterBuffer.getScatteredRowIdsAddress();
+                    for (int s = 0, n = scatterBuffer.getNumShards(), lo = 0; s < n; s++) {
+                        final int hi = shardEnds[s];
+                        if (lo == hi) {
+                            continue;
+                        }
+                        final Map shard = shards.getQuick(s);
+                        for (int b = lo; b < hi; b += batchSize) {
+                            final int bEnd = Math.min(b + batchSize, hi);
+                            GroupByUtils.aggregateKeyedBatch(
+                                    record,
+                                    shard,
+                                    mapSink,
+                                    functions,
+                                    mapValue,
+                                    batchAddr,
+                                    scatteredRowIdsAddr,
+                                    b,
+                                    bEnd,
+                                    baseRowId
+                            );
+                        }
+                        lo = hi;
+                    }
+                    superStart = superEnd;
+                    if (superStart >= rowCount) {
+                        return;
+                    }
+                    superEnd = Math.min(superStart + ShardScatterBuffer.BATCH_SIZE, rowCount);
+                    final boolean scattered = lookupShard.scatterShards(record, mapSink, superStart, superEnd, rowIdsAddr, scatterBuffer);
+                    assert scattered;
+                }
             }
         }
+        lookupShard.aggregateSharded(
+                record,
+                rowCount,
+                rowIdsAddr,
+                baseRowId,
+                functionUpdater,
+                shards,
+                GroupByMapFragment.NUM_SHARDS_SHR,
+                mapSink
+        );
     }
 
     private static void filterAndAggregate(
@@ -514,7 +517,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
                     aggregateFilteredNonShardedBatched(record, rows, baseRowId, atom, slotId, fragment, mapSink);
                 }
             } else {
-                aggregateFilteredSharded(record, rows, baseRowId, functionUpdater, fragment, mapSink);
+                aggregateSharded(record, rows.size(), rows.getAddress(), baseRowId, atom, slotId, functionUpdater, fragment, mapSink);
             }
             atom.maybeEnableSharding(fragment);
         } catch (Throwable th) {
