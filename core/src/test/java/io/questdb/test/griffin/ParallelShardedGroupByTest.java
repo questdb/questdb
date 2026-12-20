@@ -512,6 +512,96 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testShardedScatterAcrossSuperBatches() throws Exception {
+        assertMemoryLeak(() -> {
+            final int keys = 5_003;
+            final int seedRows = keys;
+            final int largeRows = 200_000;
+            long unfilteredRows = 0;
+            long unfilteredSum = 0;
+            long filteredRows = 0;
+            long filteredSum = 0;
+            long filteredMax = 0;
+            for (int n : new int[]{seedRows, largeRows}) {
+                for (long x = 1; x <= n; x++) {
+                    unfilteredRows++;
+                    unfilteredSum += x;
+                    if (x % 3 != 0) {
+                        filteredRows++;
+                        filteredSum += x;
+                        filteredMax = Math.max(filteredMax, x);
+                    }
+                }
+            }
+            final String expectedUnfiltered = "groups\trows\ttotal_sum\n" + keys + "\t" + unfilteredRows + "\t" + unfilteredSum + "\n";
+            final String expectedFiltered = "groups\trows\ttotal_sum\n" + keys + "\t" + filteredRows + "\t" + filteredSum + "\n";
+            final String expectedWideUnfiltered = "groups\trows\ttotal_sum\tlo\thi\tav_cnt\n"
+                    + keys + "\t" + unfilteredRows + "\t" + unfilteredSum + "\t1\t" + largeRows + "\t" + keys + "\n";
+            final String expectedWideFiltered = "groups\trows\ttotal_sum\tlo\thi\tav_cnt\n"
+                    + keys + "\t" + filteredRows + "\t" + filteredSum + "\t1\t" + filteredMax + "\t" + keys + "\n";
+
+            // 100_000-row frames span multiple 32_768-row scatter chunks even after the 2/3 filter;
+            // 3 frames across 2 workers guarantee at least one large frame runs after sharding enables.
+            setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100_000);
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1_000);
+            runParallel(2, (engine, compiler, ctx) -> {
+                execute(compiler, "CREATE TABLE t (ki INT, kl LONG, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                execute(
+                        compiler,
+                        """
+                                INSERT INTO t
+                                SELECT (x % 5003)::int, (x % 5003)::long, x,
+                                       dateadd('s', x::int, '2024-01-01T00:00:00.000000Z')
+                                FROM long_sequence(5_003)
+                                """,
+                        ctx
+                );
+                execute(
+                        compiler,
+                        """
+                                INSERT INTO t
+                                SELECT (x % 5003)::int, (x % 5003)::long, x,
+                                       dateadd('u', x::int, '2024-01-02T00:00:00.000000Z')
+                                FROM long_sequence(200_000)
+                                """,
+                        ctx
+                );
+
+                final String nonVecSum = "sum(CASE WHEN v > 0 THEN v ELSE 0L END) sv";
+                final String[] innerProjections = {
+                        // Unordered4Map (4B key, 16B value)
+                        "ki, count(*) c, " + nonVecSum,
+                        // Unordered8Map (8B key, 16B value)
+                        "kl, count(*) c, " + nonVecSum,
+                        // OrderedMap 4B key (4B key, 48B value > 32B unordered limit)
+                        "ki, count(*) c, " + nonVecSum + ", min(v) mn, max(v) mx, avg(v) av",
+                        // OrderedMap 8B key (8B key, 48B value > 32B unordered limit)
+                        "kl, count(*) c, " + nonVecSum + ", min(v) mn, max(v) mx, avg(v) av"
+                };
+                final String[] groupKeys = {"ki", "kl", "ki", "kl"};
+                for (int i = 0; i < innerProjections.length; i++) {
+                    final boolean isWide = i >= 2;
+                    final String outerSelect = isWide
+                            ? "SELECT count(*) groups, sum(c) rows, sum(sv) total_sum, min(mn) lo, max(mx) hi, count(av) av_cnt"
+                            : "SELECT count(*) groups, sum(c) rows, sum(sv) total_sum";
+                    assertParallelCount(
+                            compiler,
+                            ctx,
+                            outerSelect + " FROM (SELECT " + innerProjections[i] + " FROM t GROUP BY " + groupKeys[i] + ")",
+                            isWide ? expectedWideUnfiltered : expectedUnfiltered
+                    );
+                    assertParallelCount(
+                            compiler,
+                            ctx,
+                            outerSelect + " FROM (SELECT " + innerProjections[i] + " FROM t WHERE v % 3 != 0 GROUP BY " + groupKeys[i] + ")",
+                            isWide ? expectedWideFiltered : expectedFiltered
+                    );
+                }
+            });
+        });
+    }
+
+    @Test
     public void testShardedScatterMemoryLimitRecovery() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 4 * 1024L);
