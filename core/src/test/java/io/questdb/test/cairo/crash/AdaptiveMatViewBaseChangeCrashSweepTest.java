@@ -170,15 +170,16 @@ public class AdaptiveMatViewBaseChangeCrashSweepTest extends AbstractAdaptiveCra
     }
 
     // Asserts the rows of the query, "t|cnt" each as readRows() reads them, through the assertQuery() battery; the
-    // failure names the crash point and the check.
-    private void assertRows(String message, String sql, boolean isSizeKnown, List<String> rows) throws Exception {
+    // failure names the crash point and the check. A scan of the view knows its size and reaches its rows at random;
+    // a SAMPLE BY, whose output already comes in timestamp order and so needs no sort, does neither.
+    private void assertRows(String message, String sql, boolean isScan, List<String> rows) throws Exception {
         final StringSink expected = new StringSink();
         expected.put("t\tcnt\n");
         for (String row : rows) {
             expected.put(row.replace('|', '\t')).put('\n');
         }
         try {
-            assertQuery(sql).noLeakCheck().expectSize(isSizeKnown).returns(expected);
+            assertQuery(sql).noLeakCheck().expectSize(isScan).supportsRandomAccess(isScan).returns(expected);
         } catch (AssertionError e) {
             throw new AssertionError(message + ": " + e.getMessage(), e);
         }
