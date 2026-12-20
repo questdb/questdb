@@ -54,12 +54,14 @@ import io.questdb.cutlass.line.tcp.SymbolCache;
 import io.questdb.cutlass.line.tcp.WalTableUpdateDetails;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
+import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.server.QwpIngressHttpProcessor;
 import io.questdb.cutlass.qwp.server.QwpIngressProcessorState;
 import io.questdb.cutlass.qwp.server.QwpIngressUpgradeProcessor;
 import io.questdb.cutlass.qwp.server.QwpManagedUpgradeValidator;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.network.PeerDisconnectedException;
+import io.questdb.network.PeerIsSlowToReadException;
 import io.questdb.network.PlainSocketFactory;
 import io.questdb.network.ServerDisconnectException;
 import io.questdb.std.CharSequenceLongHashMap;
@@ -1392,6 +1394,7 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
             }
 
             // 7. onClientCloseBlockedBehindAck() and onCloseResponseSendBlocked() release WalWriters & session.
+            //    7a. Direct-watermark session WITH pending durable work stays open until onCloseResponseSendBlocked().
             final AtomicInteger clientCloseBlockCount = new AtomicInteger();
             try (QwpIngressProcessorState state7 = new QwpIngressProcessorState(
                     RECV_BUFFER_SIZE,
@@ -1400,19 +1403,22 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
                     httpConfig.getLineHttpProcessorConfiguration()
             )) {
                 state7.of(-1, AllowAllSecurityContext.INSTANCE);
+                state7.setDurableAckEnabled(true);
+                state7.setDurableAckTiers(DurabilityTier.REPLICATED | DurabilityTier.LEGACY_TRUE);
                 state7.setManagedSession(new StubManagedSession(
                         SAMPLE_BINDING_B64, new AtomicBoolean(true), clientCloseBlockCount, new AtomicLong(0L)
                 ));
-                feedMessage(state7, deferred(oneRowMessage("drain_disc_tab", 7L, 7_000_000L)));
+                feedMessage(state7, oneRowMessage("drain_disc_tab", 7L, 7_000_000L));
                 state7.prepareMessage();
                 state7.processPreparedMessage();
+                state7.commit();
                 Assert.assertEquals(1, engine.getBusyWalWriterCount());
 
                 state7.onDurableAckBlocked();
                 state7.onClientCloseBlockedBehindAck(1000);
                 Assert.assertEquals("onClientCloseBlockedBehindAck must release WalWriters immediately",
                         0, engine.getBusyWalWriterCount());
-                Assert.assertEquals("direct-watermark session stays open for pre-close-response ACK flush",
+                Assert.assertEquals("direct-watermark session with pending durable work stays open for pre-close ACK flush",
                         0, clientCloseBlockCount.get());
 
                 state7.onCloseResponseSendBlocked();
@@ -1420,6 +1426,33 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
                         1, clientCloseBlockCount.get());
                 state7.onDisconnected();
                 Assert.assertEquals(1, clientCloseBlockCount.get());
+            }
+
+            //    7b. Direct-watermark session WITHOUT pending durable work closes immediately on onClientCloseBlockedBehindAck().
+            final AtomicInteger directNoPendingCloseCount = new AtomicInteger();
+            try (QwpIngressProcessorState state7b = new QwpIngressProcessorState(
+                    RECV_BUFFER_SIZE,
+                    httpConfig.getSendBufferSize(),
+                    engine,
+                    httpConfig.getLineHttpProcessorConfiguration()
+            )) {
+                state7b.of(-1, AllowAllSecurityContext.INSTANCE);
+                state7b.setDurableAckEnabled(true);
+                state7b.setManagedSession(new StubManagedSession(
+                        SAMPLE_BINDING_B64, new AtomicBoolean(true), directNoPendingCloseCount, new AtomicLong(0L)
+                ));
+                feedMessage(state7b, deferred(oneRowMessage("drain_disc_tab", 77L, 7_700_000L)));
+                state7b.prepareMessage();
+                state7b.processPreparedMessage();
+                Assert.assertEquals(1, engine.getBusyWalWriterCount());
+
+                state7b.onDurableAckBlocked();
+                state7b.onClientCloseBlockedBehindAck(1000);
+                Assert.assertEquals(0, engine.getBusyWalWriterCount());
+                Assert.assertEquals("direct-watermark session with no pending durable work must close immediately",
+                        1, directNoPendingCloseCount.get());
+                state7b.onDisconnected();
+                Assert.assertEquals(1, directNoPendingCloseCount.get());
             }
 
             // 8. Standalone onFatalCloseBlocked() (without prior deferRoleChangeClose) must release
@@ -1519,6 +1552,7 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
 
             final AtomicBoolean directUnresolvedAdmitted = new AtomicBoolean(true);
             final AtomicInteger directUnresolvedCloseCount = new AtomicInteger();
+            final AtomicLong directUnresolvedWatermark = new AtomicLong(0L);
             try (QwpIngressProcessorState state10 = new QwpIngressProcessorState(
                     RECV_BUFFER_SIZE,
                     httpConfig.getSendBufferSize(),
@@ -1526,26 +1560,39 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
                     httpConfig.getLineHttpProcessorConfiguration()
             )) {
                 state10.of(-1, AllowAllSecurityContext.INSTANCE);
+                state10.setDurableAckEnabled(true);
+                state10.setDurableAckTiers(DurabilityTier.REPLICATED | DurabilityTier.LEGACY_TRUE);
                 state10.setManagedSession(new StubManagedSession(
-                        SAMPLE_BINDING_B64, directUnresolvedAdmitted, directUnresolvedCloseCount, new AtomicLong(0L)
+                        SAMPLE_BINDING_B64, directUnresolvedAdmitted, directUnresolvedCloseCount, directUnresolvedWatermark
                 ));
-                feedMessage(state10, deferred(oneRowMessage("drain_disc_tab", 10L, 10_000_000L)));
+                feedMessage(state10, oneRowMessage("drain_disc_tab", 10L, 10_000_000L));
                 state10.prepareMessage();
                 state10.processPreparedMessage();
+                state10.commit();
                 Assert.assertEquals(1, engine.getBusyWalWriterCount());
 
+                state10.markSequenceUnresolved(1L);
                 state10.onErrorBlocked((byte) 1, 1L, "parse error");
                 Assert.assertEquals("onErrorBlocked must release WalWriters immediately", 0, engine.getBusyWalWriterCount());
-                Assert.assertEquals(0, directUnresolvedCloseCount.get());
+                Assert.assertEquals("direct-watermark session with pending durable work stays open for durable progress",
+                        0, directUnresolvedCloseCount.get());
                 Assert.assertFalse(state10.isManagedWriteRevoked());
                 directUnresolvedAdmitted.set(false);
                 Assert.assertTrue(state10.isManagedWriteRevoked());
+
+                // Once durable upload covers all pending work and onDurableAckSent() drains pendingDurableSeqTxns,
+                // the broken-pipeline direct-watermark session must close immediately without waiting for disconnect.
+                directUnresolvedWatermark.set(1_000L);
+                Assert.assertEquals(1, state10.collectDurableProgress(DefaultDurableAckRegistry.INSTANCE).size());
+                state10.onDurableAckSent();
+                Assert.assertEquals("onDurableAckSent must close direct-watermark session once broken pipeline has no pending durable work",
+                        1, directUnresolvedCloseCount.get());
                 state10.onDisconnected();
                 Assert.assertEquals(1, directUnresolvedCloseCount.get());
             }
 
             drainWalQueue();
-            assertQuery("SELECT v FROM drain_disc_tab").noLeakCheck().expectSize().returns("v\n6\n");
+            assertQuery("SELECT v FROM drain_disc_tab").noLeakCheck().expectSize().returns("v\n6\n7\n10\n");
         });
     }
 
@@ -2403,6 +2450,337 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testManagedWireBrokenPipelineDurableAckPollAndPingRevocation() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE wire_rev_tab (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            HttpFullFatServerConfiguration httpConfig = managedHttpConfig(MANAGED_BUFFER_SIZE);
+
+            // 1. rejectFrame() on malformed QWP frame releases WalWriters and closes delegating session immediately
+            //    while connection remains open; also covers managedStatusPhrase(429).
+            {
+                QwpManagedUpgradeValidator prevValidator = engine.getQwpManagedUpgradeValidator();
+                DurableAckRegistry prevRegistry = engine.getDurableAckRegistry();
+                try {
+                    engine.setDurableAckRegistry(new ReplicatedDurableAckRegistry());
+                    engine.setQwpManagedUpgradeValidator((headers, securityContext) -> {
+                        throw new QwpManagedUpgradeValidator.HandshakeRefusedException(
+                                429, "capacity_exhausted", "too many managed connections"
+                        );
+                    });
+                    String resp429 = runRejectedManagedHandshake(httpConfig, MANAGED_BUFFER_SIZE, validManagedHeader());
+                    Assert.assertTrue(resp429, resp429.startsWith("HTTP/1.1 429 Too Many Requests\r\n"));
+                    Assert.assertTrue(resp429, resp429.contains("\r\nX-QuestDB-Error-Code: capacity_exhausted\r\n"));
+                } finally {
+                    engine.setQwpManagedUpgradeValidator(prevValidator);
+                    engine.setDurableAckRegistry(prevRegistry);
+                }
+
+                QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
+                byte[] frame0 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("wire_rev_tab", 1L, 1_000_000L));
+                byte[] badFrame1 = createMaskedFrame(WebSocketOpcode.BINARY, new byte[]{0x01, 0x02, 0x03});
+                byte[] wire = concat(frame0, badFrame1);
+                PhasedNetworkFacade nf = new PhasedNetworkFacade(wire);
+                long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                RecordingRawSocket rawSocket = new RecordingRawSocket(sendBuf, SEND_BUFFER_SIZE);
+                AtomicInteger closeCount = new AtomicInteger();
+                try (QwpIngressWireHarness.TestableContext context = new QwpIngressWireHarness.TestableContext(
+                        httpConfig, nf, rawSocket, recvBuf, RECV_BUFFER_SIZE
+                )) {
+                    QwpIngressProcessorState state = new QwpIngressProcessorState(
+                            RECV_BUFFER_SIZE,
+                            httpConfig.getSendBufferSize(),
+                            engine,
+                            httpConfig.getLineHttpProcessorConfiguration()
+                    );
+                    state.of(-1, AllowAllSecurityContext.INSTANCE);
+                    state.setDurableAckEnabled(true);
+                    state.setDurableAckTiers(DurabilityTier.REPLICATED | DurabilityTier.LEGACY_TRUE);
+                    state.setManagedSession(new StubManagedSession(SAMPLE_BINDING_B64, new AtomicBoolean(true), closeCount, null));
+                    getLV().set(context, state);
+
+                    drive(processor, context, nf, frame0.length);
+                    Assert.assertEquals(1, engine.getBusyWalWriterCount());
+                    Assert.assertEquals(0, closeCount.get());
+
+                    drive(processor, context, nf, wire.length);
+                    Assert.assertTrue("bad frame 1 must emit error response", hasErrorResponseForSeq(rawSocket.sentFrames, 1));
+                    Assert.assertEquals("rejectFrame must release WalWriters immediately", 0, engine.getBusyWalWriterCount());
+                    Assert.assertEquals("rejectFrame must close delegating managed session immediately", 1, closeCount.get());
+                } finally {
+                    Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                    Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+
+            // 2. Broken pipeline (hasUnresolvedSequence()) with direct-watermark session + pending durable work:
+            //    a subsequent binary frame after gate revocation triggers roleChangeCloseWithUploadGrace().
+            {
+                QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
+                byte[] frame0 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("wire_rev_tab", 2L, 2_000_000L));
+                byte[] badFrame1 = createMaskedFrame(WebSocketOpcode.BINARY, new byte[]{0x01, 0x02, 0x03});
+                byte[] frame2 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("wire_rev_tab", 3L, 3_000_000L));
+                byte[] wire = concat(frame0, badFrame1, frame2);
+                PhasedNetworkFacade nf = new PhasedNetworkFacade(wire);
+                long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                RecordingRawSocket rawSocket = new RecordingRawSocket(sendBuf, SEND_BUFFER_SIZE);
+                AtomicBoolean admitted = new AtomicBoolean(true);
+                AtomicInteger closeCount = new AtomicInteger();
+                AtomicLong watermark = new AtomicLong(0L);
+                try (QwpIngressWireHarness.TestableContext context = new QwpIngressWireHarness.TestableContext(
+                        httpConfig, nf, rawSocket, recvBuf, RECV_BUFFER_SIZE
+                )) {
+                    QwpIngressProcessorState state = new QwpIngressProcessorState(
+                            RECV_BUFFER_SIZE,
+                            httpConfig.getSendBufferSize(),
+                            engine,
+                            httpConfig.getLineHttpProcessorConfiguration()
+                    );
+                    state.of(-1, AllowAllSecurityContext.INSTANCE);
+                    state.setDurableAckEnabled(true);
+                    state.setDurableAckTiers(DurabilityTier.REPLICATED | DurabilityTier.LEGACY_TRUE);
+                    state.setManagedSession(new StubManagedSession(SAMPLE_BINDING_B64, admitted, closeCount, watermark));
+                    getLV().set(context, state);
+
+                    drive(processor, context, nf, frame0.length + badFrame1.length);
+                    Assert.assertTrue(state.hasUnresolvedSequence());
+                    Assert.assertEquals("WalWriters released immediately on broken pipeline", 0, engine.getBusyWalWriterCount());
+                    Assert.assertEquals("direct-watermark session stays open while durable work is pending", 0, closeCount.get());
+
+                    // Upload completes and gate revokes; next binary frame hits hasUnresolvedSequence() + isManagedWriteRevoked().
+                    watermark.set(1_000L);
+                    admitted.set(false);
+                    try {
+                        drive(processor, context, nf, wire.length);
+                    } catch (ServerDisconnectException ignore) {
+                        // role-change close
+                    }
+                    Assert.assertTrue("revoked broken pipeline must emit CLOSE frame", hasCloseFrame(rawSocket.sentFrames));
+                    Assert.assertEquals("revoked broken pipeline CLOSE must release managed session", 1, closeCount.get());
+                } finally {
+                    Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                    Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+
+            // 3. FLAG_DURABLE_ACK_POLL after gate revocation must NOT return early pinning WalWriters/session;
+            //    must trigger roleChangeCloseWithUploadGrace(), release WalWriters, and emit CLOSE once covered.
+            {
+                QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
+                byte[] frame0 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("wire_rev_tab", 4L, 4_000_000L));
+                byte[] pollFrame1 = createMaskedFrame(WebSocketOpcode.BINARY, durableAckPollMessage());
+                byte[] wire = concat(frame0, pollFrame1);
+                PhasedNetworkFacade nf = new PhasedNetworkFacade(wire);
+                long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                RecordingRawSocket rawSocket = new RecordingRawSocket(sendBuf, SEND_BUFFER_SIZE);
+                AtomicBoolean admitted = new AtomicBoolean(true);
+                AtomicInteger closeCount = new AtomicInteger();
+                AtomicLong watermark = new AtomicLong(1_000L);
+                try (QwpIngressWireHarness.TestableContext context = new QwpIngressWireHarness.TestableContext(
+                        httpConfig, nf, rawSocket, recvBuf, RECV_BUFFER_SIZE
+                )) {
+                    QwpIngressProcessorState state = new QwpIngressProcessorState(
+                            RECV_BUFFER_SIZE,
+                            httpConfig.getSendBufferSize(),
+                            engine,
+                            httpConfig.getLineHttpProcessorConfiguration()
+                    );
+                    state.of(-1, AllowAllSecurityContext.INSTANCE);
+                    state.setDurableAckEnabled(true);
+                    state.setDurableAckTiers(DurabilityTier.REPLICATED | DurabilityTier.LEGACY_TRUE);
+                    state.setManagedSession(new StubManagedSession(SAMPLE_BINDING_B64, admitted, closeCount, watermark));
+                    getLV().set(context, state);
+
+                    drive(processor, context, nf, frame0.length);
+                    Assert.assertEquals(1, engine.getBusyWalWriterCount());
+
+                    // Demote before client sends FLAG_DURABLE_ACK_POLL.
+                    admitted.set(false);
+                    try {
+                        drive(processor, context, nf, wire.length);
+                    } catch (ServerDisconnectException ignore) {
+                        // role-change close
+                    }
+                    Assert.assertTrue("FLAG_DURABLE_ACK_POLL after demote must trigger CLOSE", hasCloseFrame(rawSocket.sentFrames));
+                    Assert.assertEquals("FLAG_DURABLE_ACK_POLL after demote must release WalWriters", 0, engine.getBusyWalWriterCount());
+                    Assert.assertEquals("FLAG_DURABLE_ACK_POLL after demote must close managed session", 1, closeCount.get());
+                } finally {
+                    Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                    Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+
+            // 3b. FLAG_DURABLE_ACK_POLL when durable ACK was not negotiated breaks pipeline and
+            //     immediately releases WalWriters and delegating managed session.
+            {
+                QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
+                byte[] frame0 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("wire_rev_tab", 44L, 4_400_000L));
+                byte[] pollFrame1 = createMaskedFrame(WebSocketOpcode.BINARY, durableAckPollMessage());
+                byte[] wire = concat(frame0, pollFrame1);
+                PhasedNetworkFacade nf = new PhasedNetworkFacade(wire);
+                long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                RecordingRawSocket rawSocket = new RecordingRawSocket(sendBuf, SEND_BUFFER_SIZE);
+                AtomicInteger closeCount = new AtomicInteger();
+                try (QwpIngressWireHarness.TestableContext context = new QwpIngressWireHarness.TestableContext(
+                        httpConfig, nf, rawSocket, recvBuf, RECV_BUFFER_SIZE
+                )) {
+                    QwpIngressProcessorState state = new QwpIngressProcessorState(
+                            RECV_BUFFER_SIZE,
+                            httpConfig.getSendBufferSize(),
+                            engine,
+                            httpConfig.getLineHttpProcessorConfiguration()
+                    );
+                    state.of(-1, AllowAllSecurityContext.INSTANCE);
+                    state.setDurableAckEnabled(false);
+                    state.setManagedSession(new StubManagedSession(SAMPLE_BINDING_B64, new AtomicBoolean(true), closeCount, null));
+                    getLV().set(context, state);
+
+                    drive(processor, context, nf, frame0.length);
+                    Assert.assertEquals(1, engine.getBusyWalWriterCount());
+                    drive(processor, context, nf, pollFrame1.length);
+                    Assert.assertTrue("unnegotiated FLAG_DURABLE_ACK_POLL must emit error frame",
+                            hasErrorResponseForSeq(rawSocket.sentFrames, 1));
+                    Assert.assertEquals("unnegotiated FLAG_DURABLE_ACK_POLL must release WalWriters",
+                            0, engine.getBusyWalWriterCount());
+                    Assert.assertEquals("unnegotiated FLAG_DURABLE_ACK_POLL must close delegating session",
+                            1, closeCount.get());
+                } finally {
+                    Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                    Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+
+            // 4. WebSocket PING after gate revocation checks isManagedWriteRevoked() BEFORE flushPendingAck:
+            //    4a. Even when flushPendingAck throws PISR, deferRoleChangeClose() arms and releases WalWriters.
+            {
+                QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
+                byte[] frame0 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("wire_rev_tab", 5L, 5_000_000L));
+                byte[] frame1 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("wire_rev_tab", 6L, 6_000_000L));
+                byte[] pingFrame = createMaskedFrame(WebSocketOpcode.PING, new byte[]{0x01, 0x02});
+                byte[] wire = concat(frame0, frame1, pingFrame);
+                PhasedNetworkFacade nf = new PhasedNetworkFacade(wire);
+                long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                RecordingRawSocket rawSocket = new RecordingRawSocket(sendBuf, SEND_BUFFER_SIZE);
+                AtomicBoolean admitted = new AtomicBoolean(true);
+                AtomicInteger closeCount = new AtomicInteger();
+                AtomicLong watermark = new AtomicLong(0L);
+                try (QwpIngressWireHarness.TestableContext context = new QwpIngressWireHarness.TestableContext(
+                        httpConfig, nf, rawSocket, recvBuf, RECV_BUFFER_SIZE
+                )) {
+                    QwpIngressProcessorState state = new QwpIngressProcessorState(
+                            RECV_BUFFER_SIZE,
+                            httpConfig.getSendBufferSize(),
+                            engine,
+                            httpConfig.getLineHttpProcessorConfiguration()
+                    );
+                    state.of(-1, AllowAllSecurityContext.INSTANCE);
+                    state.setDurableAckEnabled(true);
+                    state.setDurableAckTiers(DurabilityTier.REPLICATED | DurabilityTier.LEGACY_TRUE);
+                    state.setManagedSession(new StubManagedSession(SAMPLE_BINDING_B64, admitted, closeCount, watermark));
+                    getLV().set(context, state);
+
+                    drive(processor, context, nf, frame0.length);
+                    Assert.assertEquals(1, engine.getBusyWalWriterCount());
+                    long frame0SeqTxn = okAckSeqTxn(rawSocket.sentFrames, 0, "wire_rev_tab");
+                    Assert.assertTrue(frame0SeqTxn >= 1L);
+                    drive(processor, context, nf, frame1.length);
+                    Assert.assertEquals(1, engine.getBusyWalWriterCount());
+
+                    // Advance watermark partially (covers frame0, not frame1) so PING has durable progress to flush,
+                    // then demote and force send backpressure (PISR) on PING's ACK flush:
+                    // handlePing must STILL arm deferRoleChangeClose() and release WalWriters BEFORE throwing PISR.
+                    watermark.set(frame0SeqTxn);
+                    admitted.set(false);
+                    rawSocket.blockedSends.add(rawSocket.sentFrames.size() + 1);
+                    try {
+                        drive(processor, context, nf, pingFrame.length);
+                        Assert.fail("expected PeerIsSlowToReadException on blocked PING durable ACK flush");
+                    } catch (PeerIsSlowToReadException expected) {
+                        // expected write backpressure
+                    }
+                    Assert.assertTrue("PING under send backpressure must still arm deferRoleChangeClose", state.isRoleChangeCloseDeferred());
+                    Assert.assertEquals("PING under send backpressure must release WalWriters immediately", 0, engine.getBusyWalWriterCount());
+                    state.onDisconnected();
+                    Assert.assertEquals(1, closeCount.get());
+                } finally {
+                    Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                    Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+
+            //    4b. Normal (non-blocked) PING after gate revocation arms deferral and returns cleanly,
+            //        releasing WalWriters immediately, then emits CLOSE once upload completes on next PING.
+            {
+                QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
+                byte[] frame0 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("wire_rev_tab", 7L, 7_000_000L));
+                byte[] ping1 = createMaskedFrame(WebSocketOpcode.PING, new byte[]{0x03});
+                byte[] ping2 = createMaskedFrame(WebSocketOpcode.PING, new byte[]{0x04});
+                byte[] wire = concat(frame0, ping1, ping2);
+                PhasedNetworkFacade nf = new PhasedNetworkFacade(wire);
+                long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                RecordingRawSocket rawSocket = new RecordingRawSocket(sendBuf, SEND_BUFFER_SIZE);
+                AtomicBoolean admitted = new AtomicBoolean(true);
+                AtomicInteger closeCount = new AtomicInteger();
+                AtomicLong watermark = new AtomicLong(0L);
+                try (QwpIngressWireHarness.TestableContext context = new QwpIngressWireHarness.TestableContext(
+                        httpConfig, nf, rawSocket, recvBuf, RECV_BUFFER_SIZE
+                )) {
+                    QwpIngressProcessorState state = new QwpIngressProcessorState(
+                            RECV_BUFFER_SIZE,
+                            httpConfig.getSendBufferSize(),
+                            engine,
+                            httpConfig.getLineHttpProcessorConfiguration()
+                    );
+                    state.of(-1, AllowAllSecurityContext.INSTANCE);
+                    state.setDurableAckEnabled(true);
+                    state.setDurableAckTiers(DurabilityTier.REPLICATED | DurabilityTier.LEGACY_TRUE);
+                    state.setManagedSession(new StubManagedSession(SAMPLE_BINDING_B64, admitted, closeCount, watermark));
+                    getLV().set(context, state);
+
+                    drive(processor, context, nf, frame0.length);
+                    Assert.assertEquals(1, engine.getBusyWalWriterCount());
+                    admitted.set(false);
+                    drive(processor, context, nf, ping1.length);
+                    Assert.assertTrue("non-blocked PING after demote must arm deferRoleChangeClose", state.isRoleChangeCloseDeferred());
+                    Assert.assertEquals("non-blocked PING after demote must release WalWriters", 0, engine.getBusyWalWriterCount());
+                    Assert.assertFalse("CLOSE must wait for pending durable upload", hasCloseFrame(rawSocket.sentFrames));
+
+                    watermark.set(1_000L);
+                    try {
+                        drive(processor, context, nf, ping2.length);
+                    } catch (ServerDisconnectException ignore) {
+                        // role-change close completed
+                    }
+                    Assert.assertTrue("second PING after upload must emit CLOSE", hasCloseFrame(rawSocket.sentFrames));
+                    Assert.assertEquals("session must close after CLOSE emitted", 1, closeCount.get());
+                } finally {
+                    Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                    Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT v FROM wire_rev_tab").noLeakCheck().expectSize().returns("v\n1\n2\n4\n44\n5\n6\n7\n");
+        });
+    }
+
+    private static byte[] durableAckPollMessage() {
+        byte[] message = new byte[QwpConstants.HEADER_SIZE];
+        message[0] = 'Q';
+        message[1] = 'W';
+        message[2] = 'P';
+        message[3] = '1';
+        message[4] = QwpConstants.VERSION;
+        message[5] = QwpConstants.FLAG_DURABLE_ACK_POLL;
+        return message;
+    }
+
     private static void feedMessage(QwpIngressProcessorState state, byte[] message) {
         long ptr = Unsafe.malloc(message.length, MemoryTag.NATIVE_DEFAULT);
         try {
@@ -2413,6 +2791,16 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
         } finally {
             Unsafe.free(ptr, message.length, MemoryTag.NATIVE_DEFAULT);
         }
+    }
+
+    private static boolean hasCloseFrame(ObjList<byte[]> frames) {
+        for (int i = 0, n = frames.size(); i < n; i++) {
+            byte[] frame = frames.getQuick(i);
+            if (frame.length >= 2 && (frame[0] & 0x0F) == WebSocketOpcode.CLOSE) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static HttpFullFatServerConfiguration managedHttpConfig(int requestHeaderBufferSize) {

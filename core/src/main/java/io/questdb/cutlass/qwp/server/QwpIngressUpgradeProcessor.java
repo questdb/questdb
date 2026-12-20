@@ -1238,6 +1238,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             case 413 -> "Payload Too Large";
             case 421 -> "Misdirected Request";
             case 422 -> "Unprocessable Entity";
+            case 429 -> "Too Many Requests";
             case 500 -> "Internal Server Error";
             case 503 -> "Service Unavailable";
             default -> "Error";
@@ -1996,6 +1997,11 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                 );
                 return;
             }
+            if (state.isManagedWriteRevoked()) {
+                state.markSequenceUnresolved(seq);
+                roleChangeCloseWithUploadGrace(context, state, "managed execution gate revoked");
+                return;
+            }
             // A poll must never close an in-progress FLAG_DEFER_COMMIT group.
             // Withhold its cumulative OK ACK until a later real commit covers
             // both the deferred rows and this sequence. Durable progress for
@@ -2443,6 +2449,15 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             state.releaseIdleWriters();
         }
 
+        // Check managed write revocation BEFORE flushPendingAck so send
+        // backpressure on a parked ACK cannot skip revocation/writer release;
+        // roleChangeCloseWithUploadGrace flushes pending ACKs and handles
+        // backpressure via deferRoleChangeClose / onFatalCloseBlocked.
+        if (!state.isRoleChangeCloseDeferred() && state.isManagedWriteRevoked()) {
+            roleChangeCloseWithUploadGrace(context, state, "managed execution gate revoked");
+            return;
+        }
+
         // PING is a documented flush point for pending ACK/durable-ACK frames.
         // A client may send PING specifically to prod the server into emitting
         // acks for commits whose uploads have completed since the last message.
@@ -2486,9 +2501,6 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                 );
                 return;
             }
-        } else if (state.isManagedWriteRevoked()) {
-            roleChangeCloseWithUploadGrace(context, state, "managed execution gate revoked");
-            return;
         }
 
         // Can only send pong when the response sink is clear. If a prior ACK

@@ -1317,15 +1317,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
     }
 
-    /**
-     * Releases checked-out {@code WalWriter}s and any registry-delegating managed
-     * session once the connection pipeline is permanently broken by an error frame
-     * (no subsequent writes can execute on this connection).
-     */
-    public void releaseManagedResourcesForBrokenPipeline() {
-        releaseWritersAndDelegatingManagedSessionForClosing();
-    }
-
     // Survives per-message clear(); reset only on onDisconnected().
     public boolean hasUnresolvedSequence() {
         return firstUnresolvedSequence != -1;
@@ -1617,6 +1608,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 // only reports further advances.
                 lastDurableSeqTxns.put(tableName, durableSeqTxn);
             }
+        }
+        if ((hasUnresolvedSequence() || isRoleChangeCloseDeferred())
+                && !hasPendingDurableWork()
+                && managedSession != null) {
+            closeManagedSession();
         }
     }
 
@@ -1987,6 +1983,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     public void releaseIdleWriters() {
         tudCache.releaseIdleWriters();
+    }
+
+    /**
+     * Releases checked-out {@code WalWriter}s and any managed session that no
+     * longer needs to supply durable watermarks once the connection pipeline is
+     * permanently broken by an error frame (no subsequent writes can execute).
+     */
+    public void releaseManagedResourcesForBrokenPipeline() {
+        releaseWritersAndDelegatingManagedSessionForClosing();
     }
 
     /**
@@ -2793,17 +2798,18 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     // Releases checked-out WalWriters immediately once a connection enters a terminal closing
-    // path where no further writes can occur (deferred role-change close or send-blocked
-    // pre-CLOSE flush). Also closes registry-delegating managed sessions immediately because
-    // readFrontier() never consults them; direct-watermark sessions stay open only until the
-    // CLOSE frame is written and releaseManagedSessionAndWritersForPostCloseWait() closes them.
+    // path where no further writes can occur (deferred role-change close, broken pipeline, or
+    // send-blocked pre-CLOSE flush). Closes the managed session immediately unless a
+    // direct-watermark session still has pending durable work to query; otherwise it stays open
+    // only until durable work drains (onDurableAckSent) or the CLOSE frame is written
+    // (releaseManagedSessionAndWritersForPostCloseWait).
     private void releaseWritersAndDelegatingManagedSessionForClosing() {
         if (managedSession != null) {
             try {
                 clear();
                 tudCache.reset();
             } finally {
-                if (!managedSessionSuppliesWatermarks) {
+                if (!managedSessionSuppliesWatermarks || !hasPendingDurableWork()) {
                     closeManagedSession();
                 }
             }
