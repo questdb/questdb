@@ -42,10 +42,12 @@ import io.questdb.network.NetworkFacade;
 import io.questdb.network.NetworkFacadeImpl;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.StationaryMillisClock;
+import io.questdb.std.Utf8SequenceObjHashMap;
 import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.datetime.millitime.MillisecondClockImpl;
 import io.questdb.std.datetime.nanotime.StationaryNanosClock;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 
@@ -65,6 +67,7 @@ public class HttpServerConfigurationBuilder {
     private String httpProtocolVersion = "HTTP/1.1 ";
     private byte httpStaticContentAuthType = SecurityContext.AUTH_TYPE_NONE;
     private boolean isQueryCacheEnabled = true;
+    private CharSequence jsonKeepAliveHeader = "Keep-Alive: timeout=5, max=10000\r\n";
     private NanosecondClock nanosecondClock = StationaryNanosClock.INSTANCE;
     private NetworkFacade nf = NetworkFacadeImpl.INSTANCE;
     private boolean pessimisticHealthCheck = false;
@@ -73,6 +76,8 @@ public class HttpServerConfigurationBuilder {
     private int receiveBufferSize = 1024 * 1024;
     private int sendBufferSize = 1024 * 1024;
     private boolean serverKeepAlive = true;
+    private FilesFacade staticContentFilesFacade = TestFilesFacadeImpl.INSTANCE;
+    private Utf8SequenceObjHashMap<Utf8Sequence> staticContentRedirectMap = StaticContentProcessorConfiguration.DEFAULT_REDIRECT_MAP;
     private int tcpSndBufSize;
     private int workerCount;
 
@@ -101,7 +106,7 @@ public class HttpServerConfigurationBuilder {
 
                 @Override
                 public CharSequence getKeepAliveHeader() {
-                    return "Keep-Alive: timeout=5, max=10000\r\n";
+                    return jsonKeepAliveHeader;
                 }
 
                 @Override
@@ -127,7 +132,7 @@ public class HttpServerConfigurationBuilder {
             private final StaticContentProcessorConfiguration staticContentProcessorConfiguration = new StaticContentProcessorConfiguration() {
                 @Override
                 public FilesFacade getFilesFacade() {
-                    return TestFilesFacadeImpl.INSTANCE;
+                    return staticContentFilesFacade;
                 }
 
                 @Override
@@ -143,6 +148,11 @@ public class HttpServerConfigurationBuilder {
                 @Override
                 public CharSequence getPublicDirectory() {
                     return baseDir;
+                }
+
+                @Override
+                public Utf8SequenceObjHashMap<Utf8Sequence> getRedirectMap() {
+                    return staticContentRedirectMap;
                 }
 
                 @Override
@@ -368,6 +378,11 @@ public class HttpServerConfigurationBuilder {
         return this;
     }
 
+    public HttpServerConfigurationBuilder withJsonKeepAliveHeader(CharSequence jsonKeepAliveHeader) {
+        this.jsonKeepAliveHeader = jsonKeepAliveHeader;
+        return this;
+    }
+
     public HttpServerConfigurationBuilder withNanosClock(NanosecondClock nanosecondClock) {
         this.nanosecondClock = nanosecondClock;
         return this;
@@ -415,6 +430,16 @@ public class HttpServerConfigurationBuilder {
 
     public HttpServerConfigurationBuilder withStaticContentAuthRequired(byte httpStaticContentAuthType) {
         this.httpStaticContentAuthType = httpStaticContentAuthType;
+        return this;
+    }
+
+    public HttpServerConfigurationBuilder withStaticContentFilesFacade(FilesFacade filesFacade) {
+        this.staticContentFilesFacade = filesFacade;
+        return this;
+    }
+
+    public HttpServerConfigurationBuilder withStaticContentRedirectMap(Utf8SequenceObjHashMap<Utf8Sequence> redirectMap) {
+        this.staticContentRedirectMap = redirectMap;
         return this;
     }
 
