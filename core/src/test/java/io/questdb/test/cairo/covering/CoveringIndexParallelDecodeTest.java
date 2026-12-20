@@ -904,6 +904,9 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                         ctx
                 );
                 engine.releaseAllWriters();
+                // The serial joins hash the filter's rows; the fused hash join GROUP BY would read the table's
+                // page frames instead of the covering index.
+                ctx.setParallelHashJoinGroupByEnabled(false);
 
                 final String filteredCov = "(SELECT * FROM cov WHERE sym = 'A' AND vk IS NOT NULL)";
                 assertHashJoinOverCoveredAsyncFilter(

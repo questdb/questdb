@@ -148,6 +148,7 @@ public class AlterViewTest extends AbstractViewTest {
                                     Build
                                       joinType: inner
                                       condition: t2.k=t1.k
+                                      inputSwap: when the left input is smaller
                                       symbolKeyJoin: true
                                       buildPayload: copied when the probe is large enough
                                         PageFrame
@@ -452,6 +453,7 @@ public class AlterViewTest extends AbstractViewTest {
                                     Build
                                       joinType: inner
                                       condition: t2.k=t1.k
+                                      inputSwap: when the left input is smaller
                                       symbolKeyJoin: true
                                       buildPayload: copied when the probe is large enough
                                         PageFrame

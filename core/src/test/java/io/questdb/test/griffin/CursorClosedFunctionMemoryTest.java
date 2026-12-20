@@ -521,11 +521,13 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable();
             bindVariableService.setStr(0, JSON_LIMITS);
+            // A LIMIT that the query computes may be negative, so the join stays serial and reads the last
+            // rows of a when it is.
             assertQuery("SELECT a.s, b.s FROM t a JOIN t b ON a.s = b.s LIMIT length(json_extract($1, '$.n'))")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining(
-                            isParallel ? "Async Hash Join" : "Hash Join Light",
+                            "Hash Join Light",
                             "Limit value: length(json_extract())[2]"
                     )
                     .returns("""
@@ -541,11 +543,12 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable();
             bindVariableService.setStr(0, JSON_LIMITS);
+            // A LIMIT that the query computes may be negative, so the join stays serial.
             assertQuery("SELECT a.s, b.s FROM t a JOIN t b ON a.s = b.s LIMIT length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining(
-                            isParallel ? "Async Hash Join" : "Hash Join Light",
+                            "Hash Join Light",
                             "Limit left: length(json_extract())[1] right: length(json_extract())[3]"
                     )
                     .returns("""
@@ -575,8 +578,9 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                     zabcz\tzabcz
                     """;
             bindVariableService.setStr(0, "{\"n\":\"ab\"}");
+            // A LIMIT that the query computes may be negative, so the join stays serial.
             assertQuery(query).noLeakCheck().assertsPlanContaining(
-                    isParallel ? "Async Hash Join" : "Hash Join Light",
+                    "Hash Join Light",
                     "Limit value: length(json_extract())"
             );
             assertQuery(query).noLeakCheck().noRandomAccess().assertBinds(new ObjList<>(

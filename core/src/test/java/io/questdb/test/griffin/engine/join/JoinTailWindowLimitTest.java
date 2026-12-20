@@ -1346,6 +1346,31 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLastRowsFollowTheOrderAdviceOfTheirScan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT id, (x % 4)::INT k, timestamp_sequence('2024-01-01', 3_600_000_000) ts FROM long_sequence(72))"
+                    + " TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT (x % 4)::INT k, x w FROM long_sequence(4))");
+            // The scan of an interval of m, which the ORDER BY runs backward, returns its last rows in its own
+            // order, so they follow the order advice as the scan does, and the plan derives that they do.
+            final String sql = "SELECT m.id, s.w FROM m JOIN s ON m.k = s.k WHERE m.ts >= '2024-01-02T19:00' AND m.ts < '2024-01-02T22:00'"
+                    + " ORDER BY m.ts DESC LIMIT -2";
+            try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
+                final LastRowsRecordCursorFactory lastRows = findLastRows(factory);
+                Assert.assertTrue(lastRows.getBaseFactory().followedOrderByAdvice());
+                Assert.assertTrue(lastRows.followedOrderByAdvice());
+                Assert.assertEquals(lastRows.getBaseFactory().getScanDirection(), lastRows.getScanDirection());
+            }
+            // m's rows 44, 45 and 46 fall in the interval, newest first, and the LIMIT keeps the last two of them.
+            assertQuery(sql).noLeakCheck().noRandomAccess().expectSize().returns("""
+                    id\tw
+                    45\t1
+                    44\t4
+                    """);
+        });
+    }
+
+    @Test
     public void testLastRowsReadNoFramePastTheOldestRowTheyNeed() throws Exception {
         assertMemoryLeak(() -> {
             // hourly partitions of 2_800, 3_600 and 3_600 rows from the end

@@ -47,14 +47,16 @@ import java.sql.ResultSet;
 import java.sql.Types;
 
 /**
- * Drives the parallel hash join under a bound LIMIT through PG wire with the real pgjdbc driver:
- * named statements whose LIMIT, or both bounds of a range LIMIT, and a value of the join's ON
- * residual, are bind variables, executed many times with new values, positive, larger than the
- * table, zero and negative, in text and binary transfer, against a server whose connections run
- * the operator and one whose connections run the
- * ordinary plan. Each execution of the cached statement reads its own LIMIT, and the two servers
- * return the same rows in the same order. A parameter that the SELECT list and the LIMIT share, sent
- * without a type, takes the type of its first use, in the SELECT list, on both servers.
+ * Drives joins under a bound LIMIT through PG wire with the real pgjdbc driver: named statements
+ * whose LIMIT, or both bounds of a range LIMIT, and a value of the join's ON residual, are bind
+ * variables, executed many times with new values, positive, larger than the table, zero and
+ * negative, in text and binary transfer, against a server whose connections run the operator and
+ * one whose connections run the ordinary plan. Each execution of the cached statement reads its own
+ * LIMIT, and the two servers return the same rows in the same order. A bound LIMIT directly over a
+ * join may be negative, so the join stays serial and reads the last rows of its first table; one
+ * over a UNION ALL of joins reaches the parallel join of each branch. A parameter that the SELECT
+ * list and the LIMIT share, sent without a type, takes the type of its first use, in the SELECT
+ * list, on both servers.
  */
 public class PGAsyncHashJoinLimitTest extends BasePGTest {
     // [residual value, LIMIT]: the values each execution binds.
@@ -77,15 +79,18 @@ public class PGAsyncHashJoinLimitTest extends BasePGTest {
             // A range whose bounds are the bind values: swapped, positive, with a negative upper bound
             // that counts from the end, and from zero.
             "SELECT f.ts, f.k, f.v, d.w FROM f LEFT JOIN d ON f.k = d.k LIMIT ?, ?",
+            // A LIMIT over a UNION ALL of joins, which reaches the parallel join of each branch.
+            "SELECT f.k, f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > ? UNION ALL SELECT f.k, f.v, d.w FROM f LEFT JOIN d ON f.k = d.k LIMIT ?",
     };
     // One JDBC placeholder and a literal $1 that reuses it, which pgjdbc leaves to the server.
     private static final String[] UNTYPED_QUERIES = {
             "SELECT left(f.v::VARCHAR, ?) y FROM f JOIN d ON f.k = d.k LIMIT $1",
             "SELECT f.k + ? y FROM f JOIN d ON f.k = d.k LIMIT $1",
+            "SELECT f.k + ? y FROM f JOIN d ON f.k = d.k UNION ALL SELECT f.k + $1 y FROM f JOIN d ON f.k = d.k LIMIT $1",
     };
     // The parameter's and the column's types that Describe reports for each untyped query: the first
     // use of the parameter, left(VARCHAR, INT) or INT + INT, types it, as PostgreSQL's does, int4.
-    private static final String[] UNTYPED_QUERY_TYPES = {"int4, varchar", "int4, int4"};
+    private static final String[] UNTYPED_QUERY_TYPES = {"int4, varchar", "int4, int4", "int4, int4"};
     private static final long[] UNTYPED_VALUES = {2, 3, 0, -1, 500};
     private static final int WORKER_COUNT = 4;
 
@@ -195,17 +200,23 @@ public class PGAsyncHashJoinLimitTest extends BasePGTest {
                                 plan.append(resultSet.getString(1)).append('\n');
                             }
                         }
-                        Assert.assertEquals(plan.toString(), isParallel, plan.toString().contains("Hash Join workers:"));
+                        Assert.assertEquals(plan.toString(), isParallel && isLimitReachingTheOperator(sql), plan.toString().contains("Hash Join workers:"));
                     }
                 }
             }
         }
     }
 
+    // Whether the query's bound LIMIT reaches a parallel hash join: over a UNION ALL of joins it does,
+    // and directly over a join, whose first table's last rows it may read, it keeps the serial join.
+    private static boolean isLimitReachingTheOperator(String sql) {
+        return sql.contains("UNION ALL");
+    }
+
     // Executes every outer LIMIT query's named statement with every LIMIT, twice over, in binary and
     // text transfer, and appends the rows to the sink. On the server that runs the operator, each
-    // execution's joins take its LIMIT: the last of them to open its cursor cut its first window
-    // for a positive LIMIT's rows, and for every row otherwise.
+    // execution's joins under a UNION ALL take its LIMIT: the last of them to open its cursor cut its
+    // first window for a positive LIMIT's rows, and for every row otherwise.
     private void readOuterLimits(int port, StringSink sink, boolean isParallel) throws Exception {
         final StringSink rows = new StringSink();
         for (boolean isBinary : new boolean[]{true, false}) {
@@ -224,7 +235,7 @@ public class PGAsyncHashJoinLimitTest extends BasePGTest {
                                 rows.clear();
                                 printToSink(rows, resultSet, null);
                             }
-                            final long firstWindowRows = isParallel ? (limit > 0 ? limit : Long.MAX_VALUE) : -1;
+                            final long firstWindowRows = isParallel && isLimitReachingTheOperator(sql) ? (limit > 0 ? limit : Long.MAX_VALUE) : -1;
                             Assert.assertEquals(sql + ", LIMIT " + limit, firstWindowRows, AsyncHashJoinRecordCursorFactory.takeLastFirstWindowRowsForTesting());
                             sink.put(sql).put(' ').put(limit).put('\n').put(rows);
                         }
@@ -273,7 +284,7 @@ public class PGAsyncHashJoinLimitTest extends BasePGTest {
                                 plan.append(resultSet.getString(1)).append('\n');
                             }
                         }
-                        Assert.assertEquals(plan.toString(), isParallel, plan.toString().contains("Hash Join workers:"));
+                        Assert.assertEquals(plan.toString(), isParallel && isLimitReachingTheOperator(sql), plan.toString().contains("Hash Join workers:"));
                     }
                 }
             }

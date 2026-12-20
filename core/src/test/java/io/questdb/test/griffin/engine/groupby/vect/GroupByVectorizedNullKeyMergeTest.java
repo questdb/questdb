@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.groupby.vect;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -136,8 +137,8 @@ public class GroupByVectorizedNullKeyMergeTest extends AbstractCairoTest {
 
     @Test
     public void testNullKeyMapAllocationFails() throws Exception {
-        // The factory allocates the map of the NULL key before the per-worker maps; when its
-        // allocation fails, the factory allocates no per-worker map, and the query compiles and runs
+        // The factory allocates the map of the NULL key before the per-worker maps, as its first cursor
+        // opens; when its allocation fails, the factory allocates no per-worker map, and the query runs
         // once the allocation succeeds.
         final int workerCount = 4;
         final AtomicInteger allocations = new AtomicInteger();
@@ -153,8 +154,10 @@ public class GroupByVectorizedNullKeyMergeTest extends AbstractCairoTest {
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, workerCount)
                     .with(securityContext, bindVariableService, null, -1, circuitBreaker)) {
                 Rosti.enableOOMOnMalloc();
-                try {
-                    engine.select(COLUMN_TOP_SQL, context).close();
+                try (
+                        RecordCursorFactory factory = engine.select(COLUMN_TOP_SQL, context);
+                        RecordCursor ignore = factory.getCursor(context)
+                ) {
                     Assert.fail("expected the allocation of the NULL key's map to fail");
                 } catch (CairoException e) {
                     Assert.assertTrue(e.getMessage(), e.isOutOfMemory());
@@ -170,9 +173,9 @@ public class GroupByVectorizedNullKeyMergeTest extends AbstractCairoTest {
 
     @Test
     public void testPerWorkerMapAllocationFailsAfterNullKeyMap() throws Exception {
-        // The allocation of the last per-worker map fails after the map of the NULL key and the other
-        // per-worker maps succeeded: the factory frees them all, which assertMemoryLeak checks, and
-        // the query compiles and runs once the allocation succeeds.
+        // The allocation of the last per-worker map, as the first cursor opens, fails after the map of
+        // the NULL key and the other per-worker maps succeeded: the factory frees them all, which
+        // assertMemoryLeak checks, and the query runs once the allocation succeeds.
         final int workerCount = 4;
         final AtomicInteger allocations = new AtomicInteger();
         final AtomicBoolean isFailing = new AtomicBoolean(true);
@@ -190,8 +193,10 @@ public class GroupByVectorizedNullKeyMergeTest extends AbstractCairoTest {
             createColumnTopTable();
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, workerCount)
                     .with(securityContext, bindVariableService, null, -1, circuitBreaker)) {
-                try {
-                    engine.select(COLUMN_TOP_SQL, context).close();
+                try (
+                        RecordCursorFactory factory = engine.select(COLUMN_TOP_SQL, context);
+                        RecordCursor ignore = factory.getCursor(context)
+                ) {
                     Assert.fail("expected the allocation of the last per-worker map to fail");
                 } catch (CairoException e) {
                     Assert.assertTrue(e.getMessage(), e.isOutOfMemory());

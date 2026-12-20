@@ -1322,6 +1322,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                 Build
                                   joinType: inner
                                   condition: s.k=t.k
+                                  inputSwap: when the left input is smaller
                                   buildPayload: copied when the probe is large enough
                                   buildFilter: ct=u
                                     PageFrame

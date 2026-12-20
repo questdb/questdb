@@ -359,6 +359,9 @@ public class JoinScanLimitTest extends AbstractCairoTest {
         // Without a filter after them, LEFT, ASOF, LT and CROSS joins return at least one row for every row
         // of t in the order of t, so the filter of t still takes the LIMIT. The LEFT joins NULL-extend rows
         // 1, 2 and 3, the ASOF and LT joins pair them with q row 1, and the CROSS join with every u row.
+        // The test targets the serial joins: the parallel hash join steals the filter of t and takes the
+        // LIMIT itself.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             createTables();
             assertScanLimit("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1",

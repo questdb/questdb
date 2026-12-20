@@ -268,6 +268,15 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         return nullKeyFrameCounter.get();
     }
 
+    /**
+     * The native memory of the NULL key's map, which the factory allocates with the per-worker maps and frees on close;
+     * 0 before the first cursor opens.
+     */
+    @TestOnly
+    public long getNullKeyMapMemory() {
+        return pNullKeyRosti != 0 ? Rosti.getAllocMemory(pNullKeyRosti) : 0;
+    }
+
     @Override
     public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) throws SqlException {
         assert sharedId > 0;

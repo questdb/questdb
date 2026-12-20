@@ -307,9 +307,13 @@ public class PGAsyncHashJoinTest extends BasePGTest {
             execute("INSERT INTO fs SELECT 'k' || x, x, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(300_000)");
             execute("INSERT INTO fs SELECT 'k' || ((x - 1) % 900 + 1), x, timestamp_sequence('2024-03-01', 1_000_000) FROM long_sequence(1_000)");
             execute("CREATE TABLE ds AS (SELECT ('k' || x)::SYMBOL sym, x w FROM long_sequence(1_000))");
+            // A bound LIMIT directly over a join may be negative, which keeps the serial join, so the LIMIT
+            // stands over a UNION ALL of joins, whose first one reads the LIMIT's rows.
+            final String join = "SELECT fs.ts, fs.sym, ds.w FROM fs LEFT JOIN ds ON fs.sym = ds.sym";
+            final String intervalJoin = join + " WHERE fs.ts IN '2024-03-01'";
             final String[] queries = {
-                    "SELECT fs.ts, fs.sym, ds.w FROM fs LEFT JOIN ds ON fs.sym = ds.sym LIMIT ?",
-                    "SELECT fs.ts, fs.sym, ds.w FROM fs LEFT JOIN ds ON fs.sym = ds.sym WHERE fs.ts IN '2024-03-01' LIMIT ?",
+                    join + " UNION ALL " + join + " LIMIT ?",
+                    intervalJoin + " UNION ALL " + intervalJoin + " LIMIT ?",
             };
             final long[][] limits = {{18_749, 18_750, 18_749}, {10, 1_000_000, 10}};
             final StringSink expected = new StringSink();
