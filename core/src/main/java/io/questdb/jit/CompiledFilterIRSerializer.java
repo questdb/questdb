@@ -74,6 +74,7 @@ import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.Trimmable;
 import io.questdb.std.Uuid;
 import io.questdb.std.datetime.millitime.DateFormatUtils;
 import io.questdb.std.str.StringSink;
@@ -157,6 +158,11 @@ public class CompiledFilterIRSerializer implements Mutable {
     private static final int FUNCTION = 3;
     private static final int INSTRUCTION_SIZE = Integer.BYTES + Integer.BYTES + Long.BYTES + Long.BYTES;
     private static final int LITERAL = 4;
+    // Maximum expression nesting depth accepted for JIT compilation, matching the default
+    // cairo.sql.expression.max.depth limit. Deeper trees fall back to the Java filter so the
+    // serializer's recursive typing and width-marking passes stay well within the thread stack
+    // (and deeper predicates already exceed the default IR memory budget anyway).
+    private static final int MAX_JIT_EXPRESSION_DEPTH = 1_000;
     // Maximum number of labels supported by the backend (must match LabelArray::MAX_LABELS in x86.h)
     private static final int MAX_LABELS = 8;
     // What hasUnharmonisedOperandWidths() adds to the type code of a narrow-int IMM before it
@@ -431,7 +437,12 @@ public class CompiledFilterIRSerializer implements Mutable {
         i64WidenLeaves.clear();
         narrowKeptConstants.clear();
         typeStack.clear();
-        traverseNodes.clear();
+        traverseNodes.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
+    }
+
+    @TestOnly
+    public int getTraverseNodesCapacity() {
+        return traverseNodes.capacity();
     }
 
     /**
@@ -895,73 +906,128 @@ public class CompiledFilterIRSerializer implements Mutable {
 
     /**
      * Mirrors the shapes a plain SQL literal expresses and renders the token of every literal
-     * constant on the way; the backend has no opcode for anything else.
+     * constant on the way; the backend has no opcode for anything else. Walks iteratively and
+     * rejects trees deeper than {@link #MAX_JIT_EXPRESSION_DEPTH} so downstream recursive passes
+     * never overflow the thread stack.
      */
     private boolean hasJitShape(BoundExpression expression) {
-        if (expression instanceof ColumnExpression column) {
-            final int index = input.getColumnIndexById(column.getColumnId());
-            return column.isDirectReference() && index >= 0
-                    && metadata.getColumnIndexQuiet(metadata.getColumnName(index)) == index;
-        }
-        if (expression instanceof ConstantExpression constant) {
-            if (constant.getSource() != null) {
-                foldedConstants.put(constant.getSource(), constant);
-                return hasJitShape(constant.getSource());
+        final int nodeBase = traverseNodes.size();
+        final int indexBase = typeStack.size();
+        BoundExpression cur = expression;
+        try {
+            while (true) {
+                while (true) {
+                    if (cur instanceof ColumnExpression column) {
+                        if (!isDirectJitColumn(column)) {
+                            return false;
+                        }
+                        cur = null;
+                        break;
+                    }
+                    if (cur instanceof BindVariableExpression parameter) {
+                        if (!parameter.isDirectReference()) {
+                            return false;
+                        }
+                        cur = null;
+                        break;
+                    }
+                    if (cur instanceof ConstantExpression constant) {
+                        final FunctionExpression source = constant.getSource();
+                        if (source == null) {
+                            final CharSequence token = constant.isLiteral() ? constantToken(constant) : null;
+                            if (token == null) {
+                                return false;
+                            }
+                            constantTokens.put(constant, token);
+                            cur = null;
+                            break;
+                        }
+                        foldedConstants.put(source, constant);
+                        cur = source;
+                    }
+                    if (!(cur instanceof FunctionExpression call)) {
+                        return false;
+                    }
+                    if (traverseNodes.size() - nodeBase >= MAX_JIT_EXPRESSION_DEPTH) {
+                        return false;
+                    }
+                    final String name = call.getName();
+                    final int count = call.getArgumentCount();
+                    if (isIntervalIn(call)) {
+                        // The Java filter types an expression key and may search intervals over it; the JIT has no type for it
+                        // before it visits the key's leaves, so it takes a column or a bind variable alone. The walks that read
+                        // every constant's token read the interval's too; the range checks read the parsed intervals.
+                        final BoundExpression key = call.argumentAt(0);
+                        if (!(key instanceof ColumnExpression || key instanceof BindVariableExpression)) {
+                            return false;
+                        }
+                        final ConstantExpression interval = (ConstantExpression) call.argumentAt(1);
+                        constantTokens.put(interval, constantToken(interval));
+                        if (isEmptyIntervalIn(call)) {
+                            // An empty-interval IN emits a constant-false pairing and never reads the key,
+                            // which column pruning may have dropped from the scan output.
+                            if (!(key instanceof ColumnExpression column
+                                    ? column.isDirectReference()
+                                    : ((BindVariableExpression) key).isDirectReference())) {
+                                return false;
+                            }
+                            cur = null;
+                            break;
+                        }
+                        if (!(key instanceof ColumnExpression column
+                                ? isDirectJitColumn(column)
+                                : ((BindVariableExpression) key).isDirectReference())) {
+                            return false;
+                        }
+                        cur = null;
+                        break;
+                    }
+                    if (EqDoubleKeyFunctionFactory.NAME.equals(name)) {
+                        // The backends compare the bits of two FLOAT or two DOUBLE columns as integers of their width, and
+                        // no IR reads the bits of any other operand.
+                        assert count == 2 : "the signature of " + name + " takes two arguments";
+                        final BoundExpression left = call.argumentAt(0);
+                        final BoundExpression right = call.argumentAt(1);
+                        if (!(left instanceof ColumnExpression leftCol) || !(right instanceof ColumnExpression rightCol)
+                                || !isDirectJitColumn(leftCol) || !isDirectJitColumn(rightCol)
+                                || !isBitComparableColumnPair(leftCol, rightCol)) {
+                            return false;
+                        }
+                        cur = null;
+                        break;
+                    }
+                    if (count >= 2 && !hasJitCompatibleTimestampConstants(call)) {
+                        return false;
+                    }
+                    final boolean isUnary = count == 1 && ("-".equals(name) || SqlKeywords.isNotKeyword(name));
+                    if (!isUnary && (count != 2 || !isJitOperator(name)) && (count < 2 || !SqlKeywords.isInKeyword(name))) {
+                        return false;
+                    }
+                    traverseNodes.add(call);
+                    typeStack.add(1);
+                    cur = call.argumentAt(0);
+                }
+                while (traverseNodes.size() > nodeBase) {
+                    final int top = traverseNodes.size() - 1;
+                    final int indexTop = typeStack.size() - 1;
+                    final FunctionExpression parent = (FunctionExpression) traverseNodes.getQuick(top);
+                    final int nextIndex = typeStack.getQuick(indexTop);
+                    if (nextIndex < parent.getArgumentCount()) {
+                        typeStack.setQuick(indexTop, nextIndex + 1);
+                        cur = parent.argumentAt(nextIndex);
+                        break;
+                    }
+                    traverseNodes.setPos(top);
+                    typeStack.setPos(indexTop);
+                }
+                if (cur == null) {
+                    return true;
+                }
             }
-            final CharSequence token = constant.isLiteral() ? constantToken(constant) : null;
-            if (token == null) {
-                return false;
-            }
-            constantTokens.put(constant, token);
-            return true;
+        } finally {
+            traverseNodes.setPos(nodeBase);
+            typeStack.setPos(indexBase);
         }
-        if (expression instanceof BindVariableExpression parameter) {
-            return parameter.isDirectReference();
-        }
-        if (!(expression instanceof FunctionExpression call)) {
-            return false;
-        }
-        final String name = call.getName();
-        final int count = call.getArgumentCount();
-        if (isIntervalIn(call)) {
-            // The Java filter types an expression key and may search intervals over it; the JIT has no type for it
-            // before it visits the key's leaves, so it takes a column or a bind variable alone. The walks that read
-            // every constant's token read the interval's too; the range checks read the parsed intervals.
-            final BoundExpression key = call.argumentAt(0);
-            if (!(key instanceof ColumnExpression || key instanceof BindVariableExpression)) {
-                return false;
-            }
-            final ConstantExpression interval = (ConstantExpression) call.argumentAt(1);
-            constantTokens.put(interval, constantToken(interval));
-            if (isEmptyIntervalIn(call)) {
-                // An empty-interval IN emits a constant-false pairing and never reads the key,
-                // which column pruning may have dropped from the scan output.
-                return key instanceof ColumnExpression column
-                        ? column.isDirectReference()
-                        : ((BindVariableExpression) key).isDirectReference();
-            }
-            return hasJitShape(key);
-        }
-        if (EqDoubleKeyFunctionFactory.NAME.equals(name)) {
-            // The backends compare the bits of two FLOAT or two DOUBLE columns as integers of their width, and
-            // no IR reads the bits of any other operand.
-            assert count == 2 : "the signature of " + name + " takes two arguments";
-            return hasJitShape(call.argumentAt(0)) && hasJitShape(call.argumentAt(1))
-                    && isBitComparableColumnPair(call.argumentAt(0), call.argumentAt(1));
-        }
-        if (count >= 2 && !hasJitCompatibleTimestampConstants(call)) {
-            return false;
-        }
-        final boolean isUnary = count == 1 && ("-".equals(name) || SqlKeywords.isNotKeyword(name));
-        if (!isUnary && (count != 2 || !isJitOperator(name)) && (count < 2 || !SqlKeywords.isInKeyword(name))) {
-            return false;
-        }
-        for (int i = 0; i < count; i++) {
-            if (!hasJitShape(call.argumentAt(i))) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private boolean isBitComparableColumnPair(BoundExpression left, BoundExpression right) {
@@ -971,6 +1037,12 @@ public class CompiledFilterIRSerializer implements Mutable {
         final int typeTag = ColumnType.tagOf(metadata.getColumnType(columnIndex(left)));
         return (typeTag == ColumnType.FLOAT || typeTag == ColumnType.DOUBLE)
                 && typeTag == ColumnType.tagOf(metadata.getColumnType(columnIndex(right)));
+    }
+
+    private boolean isDirectJitColumn(ColumnExpression column) {
+        final int index = input.getColumnIndexById(column.getColumnId());
+        return column.isDirectReference() && index >= 0
+                && metadata.getColumnIndexQuiet(metadata.getColumnName(index)) == index;
     }
 
     private boolean isWideLaneEligible(BoundExpression node) {

@@ -3496,6 +3496,415 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testDeepExpressionsInOrAndOffsetSubtrees() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        (0, '2024-01-01T00:00:00.000000Z'),
+                        (1, '2024-01-02T00:00:00.000000Z'),
+                        (0, '2024-01-03T00:00:00.000000Z')
+                    """);
+
+            node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 2_500);
+            try {
+                final int depth = 2_000;
+
+                // Deep non-timestamp expression inside an OR branch exercises iterative referencesTimestamp()
+                // returning false without overflowing the stack; the OR stays a full scan.
+                final StringBuilder deepNonTs = new StringBuilder();
+                for (int i = 0; i < depth; i++) {
+                    deepNonTs.append("(v + ");
+                }
+                deepNonTs.append('v');
+                for (int i = 0; i < depth; i++) {
+                    deepNonTs.append(')');
+                }
+                assertQuery("SELECT v, ts FROM t WHERE " + deepNonTs + " > 0 OR ts = '2024-01-01T00:00:00.000000Z' ORDER BY ts")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanNotContaining("Interval forward scan on: t")
+                        .returns("""
+                                v\tts
+                                0\t2024-01-01T00:00:00.000000Z
+                                1\t2024-01-02T00:00:00.000000Z
+                                """);
+
+                // Deep non-timestamp conjunct paired with a timestamp constraint in an OR branch:
+                // referencesTimestamp() must walk the entire 2,000-deep left operand before finding ts
+                // on the right and enabling an interval scan (stubbing referencesTimestamp to false fails).
+                assertQuery("SELECT v, ts FROM t WHERE (" + deepNonTs
+                        + " >= 0 AND ts = '2024-01-03T00:00:00.000000Z') OR ts = '2024-01-01T00:00:00.000000Z' ORDER BY ts")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t")
+                        .returns("""
+                                v\tts
+                                0\t2024-01-01T00:00:00.000000Z
+                                0\t2024-01-03T00:00:00.000000Z
+                                """);
+
+                // Deep expression referencing ts at the leaf exercises iterative referencesTimestamp()
+                // returning true after descending the entire chain.
+                final StringBuilder deepWithTsLeaf = new StringBuilder();
+                for (int i = 0; i < depth; i++) {
+                    deepWithTsLeaf.append("(v + ");
+                }
+                deepWithTsLeaf.append("CASE WHEN ts = '2024-01-03T00:00:00.000000Z' THEN 1 ELSE 0 END");
+                for (int i = 0; i < depth; i++) {
+                    deepWithTsLeaf.append(')');
+                }
+                assertQuery("SELECT v, ts FROM t WHERE " + deepWithTsLeaf + " > 0 OR ts = '2024-01-01T00:00:00.000000Z' ORDER BY ts")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanNotContaining("Interval forward scan on: t")
+                        .returns("""
+                                v\tts
+                                0\t2024-01-01T00:00:00.000000Z
+                                1\t2024-01-02T00:00:00.000000Z
+                                0\t2024-01-03T00:00:00.000000Z
+                                """);
+
+                // Projected offset with `!=` (which monotonic inversion does not handle) requires
+                // findProjectedOffset() to extract an interval scan (stubbing findProjectedOffset to null fails).
+                assertQuery("""
+                        SELECT v, shifted_ts
+                        FROM (SELECT v, dateadd('h', 1, ts) AS shifted_ts FROM t)
+                        WHERE shifted_ts != '2024-01-02T01:00:00.000000Z'
+                        ORDER BY shifted_ts
+                        """)
+                        .noLeakCheck()
+                        .timestamp("shifted_ts")
+                        .withPlanContaining("Interval forward scan on: t")
+                        .withPlanNotContaining("filter:")
+                        .returns("""
+                                v\tshifted_ts
+                                0\t2024-01-01T01:00:00.000000Z
+                                0\t2024-01-03T01:00:00.000000Z
+                                """);
+
+                // Deep expression containing a projected timestamp offset exercises iterative
+                // findProjectedOffset() and hasMixedProjectedOffsets() without overflowing the stack.
+                final StringBuilder deepWithOffset = new StringBuilder();
+                for (int i = 0; i < depth; i++) {
+                    deepWithOffset.append("(v + ");
+                }
+                deepWithOffset.append("CASE WHEN shifted_ts = '2024-01-03T01:00:00.000000Z' THEN 1 ELSE 0 END");
+                for (int i = 0; i < depth; i++) {
+                    deepWithOffset.append(')');
+                }
+                assertQuery("SELECT v, shifted_ts FROM (SELECT v, dateadd('h', 1, ts) AS shifted_ts FROM t) WHERE "
+                        + deepWithOffset + " > 0 ORDER BY shifted_ts")
+                        .noLeakCheck()
+                        .timestamp("shifted_ts")
+                        .withPlanNotContaining("Interval forward scan on: t")
+                        .returns("""
+                                v\tshifted_ts
+                                1\t2024-01-02T01:00:00.000000Z
+                                0\t2024-01-03T01:00:00.000000Z
+                                """);
+
+                // Deep expression mixing two different projected offsets exercises iterative
+                // hasMixedProjectedOffsets() rejection at depth 2,000.
+                assertQuery("SELECT v, s1, s2 FROM (SELECT v, dateadd('h', 1, ts) AS s1, dateadd('h', 2, ts) AS s2 FROM t) WHERE s1 = CASE WHEN "
+                        + deepNonTs + " >= 0 THEN s2 ELSE s2 END")
+                        .noLeakCheck()
+                        .timestamp("s1")
+                        .withPlanNotContaining("Interval forward scan on: t")
+                        .returns("v\ts1\ts2\n");
+
+                // Left-leaning deep expression pushes > MAX_RETAINED_SCRATCH_CAPACITY frames onto
+                // flattenStack and traverseArgIndices, exercising stack growth and clear() trimming.
+                final int leftDepth = 1_200;
+                final StringBuilder leftDeep = new StringBuilder();
+                leftDeep.append("(".repeat(leftDepth));
+                leftDeep.append('v');
+                for (int i = 0; i < leftDepth; i++) {
+                    leftDeep.append(" + 0)");
+                }
+                assertQuery("SELECT v, ts FROM t WHERE " + leftDeep + " > 0 OR ts = '2024-01-01T00:00:00.000000Z' ORDER BY ts")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanNotContaining("Interval forward scan on: t")
+                        .returns("""
+                                v\tts
+                                0\t2024-01-01T00:00:00.000000Z
+                                1\t2024-01-02T00:00:00.000000Z
+                                """);
+                assertQuery("SELECT v, shifted_ts FROM (SELECT v, dateadd('h', 1, ts) AS shifted_ts FROM t) WHERE "
+                        + leftDeep + " > CASE WHEN shifted_ts = '2024-01-03T01:00:00.000000Z' THEN -1 ELSE 10 END ORDER BY shifted_ts")
+                        .noLeakCheck()
+                        .timestamp("shifted_ts")
+                        .withPlanNotContaining("Interval forward scan on: t")
+                        .returns("""
+                                v\tshifted_ts
+                                0\t2024-01-03T01:00:00.000000Z
+                                """);
+
+                // Wide variadic call (> 1,024 args) exercises O(depth) traversal without expanding
+                // flattenStack proportionally to argument width.
+                final StringBuilder wideCoalesce = new StringBuilder("COALESCE(");
+                for (int i = 0; i < 1_200; i++) {
+                    wideCoalesce.append("NULL::INT, ");
+                }
+                wideCoalesce.append("v)");
+                assertQuery("SELECT v, ts FROM t WHERE " + wideCoalesce + " > 0 OR ts = '2024-01-01T00:00:00.000000Z' ORDER BY ts")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanNotContaining("Interval forward scan on: t")
+                        .returns("""
+                                v\tts
+                                0\t2024-01-01T00:00:00.000000Z
+                                1\t2024-01-02T00:00:00.000000Z
+                                """);
+                assertQuery("SELECT v, shifted_ts FROM (SELECT v, dateadd('h', 1, ts) AS shifted_ts FROM t) WHERE "
+                        + wideCoalesce + " > CASE WHEN shifted_ts = '2024-01-03T01:00:00.000000Z' THEN -1 ELSE 10 END ORDER BY shifted_ts")
+                        .noLeakCheck()
+                        .timestamp("shifted_ts")
+                        .withPlanNotContaining("Interval forward scan on: t")
+                        .returns("""
+                                v\tshifted_ts
+                                0\t2024-01-03T01:00:00.000000Z
+                                """);
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 1_000);
+            }
+        });
+    }
+
+    @Test
+    public void testLateralProjectedOffsetWithNonProjectedInnerCall() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT)");
+            execute("INSERT INTO a VALUES (0), (1)");
+            execute("CREATE TABLE b (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO b VALUES
+                        (1, '2024-01-01T00:00:00.000000Z'),
+                        (2, '2024-01-02T00:00:00.000000Z'),
+                        (3, '2024-01-03T00:00:00.000000Z')
+                    """);
+
+            // Correlated JOIN LATERAL pushes the outer filter below the inner computing projection,
+            // marking only the outer dateadd() as a projected offset while its inner dateadd() stays
+            // unmarked; IntervalExtractor.isSameOffset() must reject the unmarked inner call cleanly.
+            assertQuery("""
+                    SELECT a.k AS ak, j.k AS bk, j.shifted
+                    FROM a
+                    JOIN LATERAL (
+                        SELECT k, shifted
+                        FROM (
+                            SELECT b.k, dateadd('h', 1, dateadd('m', 30, b.ts)) AS shifted
+                            FROM b
+                            WHERE b.k > a.k
+                        )
+                        WHERE shifted = '2024-01-02T01:30:00.000000Z'
+                    ) j ON true
+                    ORDER BY ak, bk
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            ak\tbk\tshifted
+                            0\t2\t2024-01-02T01:30:00.000000Z
+                            1\t2\t2024-01-02T01:30:00.000000Z
+                            """);
+
+            // Same correlated JOIN LATERAL shape with a non-offset inner call (timestamp_floor).
+            assertQuery("""
+                    SELECT a.k AS ak, j.k AS bk, j.shifted
+                    FROM a
+                    JOIN LATERAL (
+                        SELECT k, shifted
+                        FROM (
+                            SELECT b.k, dateadd('h', 1, timestamp_floor('d', b.ts)) AS shifted
+                            FROM b
+                            WHERE b.k > a.k
+                        )
+                        WHERE shifted = '2024-01-02T01:00:00.000000Z'
+                    ) j ON true
+                    ORDER BY ak, bk
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            ak\tbk\tshifted
+                            0\t2\t2024-01-02T01:00:00.000000Z
+                            1\t2\t2024-01-02T01:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testMixedProjectedOffsetsNotStripped() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, b BOOLEAN, ts2 TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        (0, false, '2024-01-05T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                        (1, true, '2024-01-06T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z'),
+                        (2, false, '2024-01-07T00:00:00.000000Z', '2024-01-03T00:00:00.000000Z')
+                    """);
+
+            // Different strides with the same unit must not be stripped to ts = ts.
+            assertQuery("""
+                    SELECT v, s1, s2
+                    FROM (SELECT v, dateadd('h', 1, ts) AS s1, dateadd('h', 2, ts) AS s2 FROM t)
+                    WHERE s1 = s2
+                    """)
+                    .noLeakCheck()
+                    .timestamp("s1")
+                    .returns("v\ts1\ts2\n");
+
+            // Different units with the same stride must not be stripped to ts = ts.
+            assertQuery("""
+                    SELECT v, s1, s2
+                    FROM (SELECT v, dateadd('h', 1, ts) AS s1, dateadd('m', 1, ts) AS s2 FROM t)
+                    WHERE s1 = s2
+                    """)
+                    .noLeakCheck()
+                    .timestamp("s1")
+                    .returns("v\ts1\ts2\n");
+
+            // Same outer offset ('m', -30) with different nesting depths must not match in isSameOffset() (both orders).
+            assertQuery("""
+                    SELECT v, ts
+                    FROM t
+                    WHERE and_offset(ts::timestamp, 'm', 30) = and_offset(and_offset(ts::timestamp, 'm', 30), 'h', 1)
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("v\tts\n");
+
+            assertQuery("""
+                    SELECT v, ts
+                    FROM t
+                    WHERE and_offset(and_offset(ts::timestamp, 'm', 30), 'h', 1) = and_offset(ts::timestamp, 'm', 30)
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("v\tts\n");
+
+            // Same unit and stride over different timestamp columns must not match in isSameOffset():
+            // using a SHORT-typed range RHS fails with SqlException: Invalid date if isSameOffset()
+            // erroneously accepts s1 and s2 as the same offset and unwraps s1 to ts.
+            assertQuery("""
+                    SELECT v, s1, s2
+                    FROM (SELECT v, dateadd('h', 1, ts) AS s1, dateadd('h', 1, ts2) AS s2 FROM t)
+                    WHERE s1 < s2::long::short
+                    ORDER BY s1
+                    """)
+                    .noLeakCheck()
+                    .timestamp("s1")
+                    .returns("v\ts1\ts2\n");
+
+            // Same outer offset ('m', 30) with different nesting depths over different columns (both orders):
+            // fails with SqlException: Invalid date if isSameOffset() skips the ColumnExpression check.
+            assertQuery("""
+                    SELECT v, s1, s2
+                    FROM (
+                        SELECT v, s1, dateadd('m', 30, inner_s) AS s2
+                        FROM (SELECT v, dateadd('m', 30, ts2) AS s1, dateadd('h', 1, ts) AS inner_s FROM t)
+                    )
+                    WHERE s2 < s1::long::short
+                    ORDER BY s2
+                    """)
+                    .noLeakCheck()
+                    .timestamp("s2")
+                    .returns("v\ts1\ts2\n");
+
+            assertQuery("""
+                    SELECT v, s1, s2
+                    FROM (
+                        SELECT v, s1, dateadd('m', 30, inner_s) AS s2
+                        FROM (SELECT v, dateadd('m', 30, ts2) AS s1, dateadd('h', 1, ts) AS inner_s FROM t)
+                    )
+                    WHERE s1::long::short > s2
+                    ORDER BY s2
+                    """)
+                    .noLeakCheck()
+                    .timestamp("s2")
+                    .returns("v\ts1\ts2\n");
+
+            // Projected offset via and_offset() mixed directly with raw ts (both argument orders)
+            // must be rejected by hasMixedProjectedOffsets() instead of unwrapping to ts = ts.
+            assertQuery("""
+                    SELECT v, ts
+                    FROM t
+                    WHERE and_offset(ts::timestamp, 'h', 1) = ts
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("v\tts\n");
+
+            assertQuery("""
+                    SELECT v, ts
+                    FROM t
+                    WHERE ts = and_offset(ts::timestamp, 'h', 1)
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("v\tts\n");
+
+            // Projected offset mixed with a non-projected function wrapping raw ts or a different projected offset:
+            // hasMixedProjectedOffsets() must descend into non-projected FunctionExpression children, or
+            // unwrapping and_offset(ts::timestamp, 'h', 1) to ts fails validateRangeBound() with SqlException: Invalid date.
+            assertQuery("""
+                    SELECT v, ts
+                    FROM t
+                    WHERE and_offset(ts::timestamp, 'h', 1) < ts::long::short
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("v\tts\n");
+
+            assertQuery("""
+                    SELECT v, ts
+                    FROM t
+                    WHERE and_offset(ts::timestamp, 'h', 1) < and_offset(ts::timestamp, 'h', 2)::long::short
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("v\tts\n");
+
+            // Non-function OR branch (boolean column) exercises referencesTimestamp() early exit.
+            assertQuery("""
+                    SELECT v, ts
+                    FROM t
+                    WHERE b OR ts = '2024-01-01T00:00:00.000000Z'
+                    ORDER BY ts
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanNotContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            0\t2024-01-01T00:00:00.000000Z
+                            1\t2024-01-02T00:00:00.000000Z
+                            """);
+
+            // Positive control: identical nested projected offsets match in isSameOffset() and drop s2 = s2.
+            assertQuery("""
+                    SELECT v, s2
+                    FROM (
+                        SELECT v, dateadd('m', 30, s1) AS s2
+                        FROM (SELECT v, dateadd('h', 1, ts) AS s1 FROM t)
+                    )
+                    WHERE s2 = s2 AND s2 = '2024-01-02T01:30:00.000000Z'
+                    ORDER BY s2
+                    """)
+                    .noLeakCheck()
+                    .timestamp("s2")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            v\ts2
+                            1\t2024-01-02T01:30:00.000000Z
+                            """);
+        });
+    }
+
     private static String generateRandomExpr(Rnd rnd, String[] dates, String[] days, int depth) {
         if (depth >= 3 || (depth > 0 && rnd.nextInt(10) < 4)) {
             return generateRandomLeaf(rnd, dates, days);

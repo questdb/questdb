@@ -24,6 +24,7 @@
 
 package io.questdb.test.jit;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.GeoHashes;
@@ -48,6 +49,7 @@ import io.questdb.jit.CompiledFilterIRSerializer;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Trimmable;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TableModel;
@@ -4592,6 +4594,121 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         });
     }
 
+    @Test
+    public void testDeepExpressionDeclinedCleanly() throws Exception {
+        assertMemoryLeak(() -> {
+            // Under default expression max depth (1,000), a folded constant chain of 600 additions
+            // must NOT double-count depth and must still compile to JIT IR.
+            final StringBuilder foldedUnderDefault = new StringBuilder("along > ");
+            for (int i = 0; i < 600; i++) {
+                foldedUnderDefault.append("1 + ");
+            }
+            foldedUnderDefault.append('1');
+            serialize(foldedUnderDefault.toString());
+            assertIRStackBalanced();
+
+            node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 4_000);
+            try {
+                // 999 nested additions under `>` put leaves at depth 1,000 (the exact JIT depth limit).
+                final StringBuilder atLimit = new StringBuilder();
+                for (int i = 0; i < 999; i++) {
+                    atLimit.append("(anint + ");
+                }
+                atLimit.append("anint");
+                for (int i = 0; i < 999; i++) {
+                    atLimit.append(')');
+                }
+                atLimit.append(" > 0");
+                try (MemoryCARW largeIrMemory = Vm.getCARWInstance(8 * 1024, 8, MemoryTag.NATIVE_JIT)) {
+                    serialize(largeIrMemory, atLimit.toString(), false, false, true);
+                    assertIRStackBalanced(largeIrMemory);
+                    Assert.assertTrue(serializer.getTraverseNodesCapacity() >= 1_000);
+                } finally {
+                    // Drop the static serializer's reference to the closed buffer and verify trimming.
+                    serializer.clear();
+                }
+                Assert.assertTrue(serializer.getTraverseNodesCapacity() <= Trimmable.MAX_RETAINED_CAPACITY);
+
+                // One level deeper exceeds the JIT depth limit and declines cleanly.
+                final StringBuilder pastLimit = new StringBuilder();
+                for (int i = 0; i < 1_000; i++) {
+                    pastLimit.append("(anint + ");
+                }
+                pastLimit.append("anint");
+                for (int i = 0; i < 1_000; i++) {
+                    pastLimit.append(')');
+                }
+                pastLimit.append(" > 0");
+                final SqlException pastLimitEx = Assert.assertThrows(SqlException.class, () -> serialize(pastLimit.toString()));
+                TestUtils.assertContains(pastLimitEx.getFlyweightMessage(), "unsupported JIT filter expression");
+
+                // 999 nested folded constant additions under `>` put leaves at depth 1,000 (the exact limit).
+                final StringBuilder foldedAtLimit = new StringBuilder("along > ");
+                for (int i = 0; i < 999; i++) {
+                    foldedAtLimit.append("(1 + ");
+                }
+                foldedAtLimit.append('1');
+                for (int i = 0; i < 999; i++) {
+                    foldedAtLimit.append(')');
+                }
+                serialize(foldedAtLimit.toString());
+                assertIRStackBalanced();
+
+                // 1,000 nested folded constant additions exceed the depth limit and decline cleanly.
+                final StringBuilder deepFoldedConst = new StringBuilder("along > ");
+                for (int i = 0; i < 1_000; i++) {
+                    deepFoldedConst.append("(1 + ");
+                }
+                deepFoldedConst.append('1');
+                for (int i = 0; i < 1_000; i++) {
+                    deepFoldedConst.append(')');
+                }
+                final SqlException foldedEx = Assert.assertThrows(SqlException.class, () -> serialize(deepFoldedConst.toString()));
+                TestUtils.assertContains(foldedEx.getFlyweightMessage(), "unsupported JIT filter expression");
+
+                // Wide IN lists must not grow traverseNodes with list width (neither when arg 0 is
+                // unsupported nor when all elements are scanned).
+                final StringBuilder wideInArgs = new StringBuilder("(");
+                for (int i = 1; i <= 20_000; i++) {
+                    if (i > 1) {
+                        wideInArgs.append(',');
+                    }
+                    wideInArgs.append(i);
+                }
+                wideInArgs.append(')');
+                final SqlException wideBadKeyEx = Assert.assertThrows(
+                        SqlException.class,
+                        () -> serialize("abs(anint) IN " + wideInArgs)
+                );
+                TestUtils.assertContains(wideBadKeyEx.getFlyweightMessage(), "unsupported JIT filter expression");
+                Assert.assertTrue(serializer.getTraverseNodesCapacity() <= 16);
+
+                final SqlException wideGoodKeyEx = Assert.assertThrows(
+                        SqlException.class,
+                        () -> serialize("anint IN " + wideInArgs)
+                );
+                TestUtils.assertContains(wideGoodKeyEx.getFlyweightMessage(), "exceeded JIT IN list threshold");
+                Assert.assertTrue(serializer.getTraverseNodesCapacity() <= 16);
+
+                // A 3,400-deep arithmetic expression declines cleanly without overflowing the JVM stack.
+                final StringBuilder deepAdd = new StringBuilder();
+                for (int i = 0; i < 3_400; i++) {
+                    deepAdd.append("(anint + ");
+                }
+                deepAdd.append("anint");
+                for (int i = 0; i < 3_400; i++) {
+                    deepAdd.append(')');
+                }
+                deepAdd.append(" > 0");
+                final SqlException deepEx = Assert.assertThrows(SqlException.class, () -> serialize(deepAdd.toString()));
+                TestUtils.assertContains(deepEx.getFlyweightMessage(), "unsupported JIT filter expression");
+            } finally {
+                serializer.clear();
+                node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 1_000);
+            }
+        });
+    }
+
     // Reads one of getExecHint()'s private gate flags after a serialize() call, so a test can pin
     // WHICH arm produced an execution hint rather than only the hint itself. Same reasoning as
     // assertUnharmonisedWidthWalk(): the alternative is a seam in the production class for a flag
@@ -4729,6 +4846,10 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
      * {@link #assertIR}.
      */
     private void assertIRStackBalanced() {
+        assertIRStackBalanced(irMemory);
+    }
+
+    private void assertIRStackBalanced(MemoryCARW irMemory) {
         long offset = 0;
         int depth = 0;
         boolean hasReturn = false;

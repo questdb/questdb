@@ -50,6 +50,7 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -85,6 +86,7 @@ public final class IntervalExtractor implements Mutable {
     private final LongList points = new LongList();
     private final RuntimeIntervalModelBuilder rootIntervals = new RuntimeIntervalModelBuilder();
     private final LongList tempInvertedIntervals = new LongList();
+    private final IntList traverseArgIndices = new IntList();
     private IntervalAnalysis analysis;
     private IntervalBoundSource bounds;
     private RuntimeIntervalModelBuilder intervals = rootIntervals;
@@ -129,6 +131,10 @@ public final class IntervalExtractor implements Mutable {
         orTreeNodes.clear();
         if (orTreeNodes.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
             orTreeNodes.restoreInitialCapacity();
+        }
+        traverseArgIndices.clear();
+        if (traverseArgIndices.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
+            traverseArgIndices.restoreInitialCapacity();
         }
         Throwable failure = Misc.clearBestEffort(null, offsetIntervals);
         for (int i = 0, n = builderPool.size(); i < n; i++) {
@@ -217,40 +223,6 @@ public final class IntervalExtractor implements Mutable {
         return pointValue(constant);
     }
 
-    private static FunctionExpression findProjectedOffset(BoundExpression expression) {
-        if (!(expression instanceof FunctionExpression call)) {
-            return null;
-        }
-        if (call.isProjectedOffset()) {
-            return call;
-        }
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            final FunctionExpression offset = findProjectedOffset(call.argumentAt(i));
-            if (offset != null) {
-                return offset;
-            }
-        }
-        return null;
-    }
-
-    private static boolean hasMixedProjectedOffsets(BoundExpression expression, FunctionExpression offset, int timestampColumnId) {
-        if (expression instanceof ColumnExpression column) {
-            return column.getColumnId() == timestampColumnId;
-        }
-        if (!(expression instanceof FunctionExpression call)) {
-            return false;
-        }
-        if (call.isProjectedOffset()) {
-            return !isSameOffset(call, offset);
-        }
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            if (hasMixedProjectedOffsets(call.argumentAt(i), offset, timestampColumnId)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static boolean isSameStaticUpperBound(IntervalAnalysis analysis, RuntimeIntervalModelBuilder intervals) {
         final LongList expected = analysis.getStaticUpperBoundIntervals();
         final LongList actual = intervals.getStaticUpperBoundIntervals();
@@ -267,20 +239,6 @@ public final class IntervalExtractor implements Mutable {
             }
         }
         return true;
-    }
-
-    private static boolean referencesTimestamp(BoundExpression expression, int timestampColumnId) {
-        if (expression instanceof ColumnExpression column) {
-            return column.getColumnId() == timestampColumnId;
-        }
-        if (expression instanceof FunctionExpression call) {
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                if (referencesTimestamp(call.argumentAt(i), timestampColumnId)) {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 
     /**
@@ -333,14 +291,24 @@ public final class IntervalExtractor implements Mutable {
                 && (bound.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0;
     }
 
-    private static boolean isSameOffset(BoundExpression left, BoundExpression right) {
-        if (left instanceof ColumnExpression l && right instanceof ColumnExpression r) {
-            return l.getColumnId() == r.getColumnId();
+    private static boolean isSameOffset(FunctionExpression leftOffset, FunctionExpression rightOffset) {
+        BoundExpression left = leftOffset;
+        BoundExpression right = rightOffset;
+        while (left instanceof FunctionExpression l && right instanceof FunctionExpression r) {
+            if (!l.isProjectedOffset()) {
+                return false;
+            }
+            // hasMixedProjectedOffsets() validates the reference offset against itself first, so every
+            // inner call along rightOffset already passed the isProjectedOffset() check above.
+            assert r.isProjectedOffset() : "non-projected call inside validated reference offset chain";
+            if (offsetUnit(l) != offsetUnit(r) || offsetStride(l) != offsetStride(r)) {
+                return false;
+            }
+            left = offsetTimestamp(l);
+            right = offsetTimestamp(r);
         }
-        return left instanceof FunctionExpression l && right instanceof FunctionExpression r
-                && l.isProjectedOffset() && r.isProjectedOffset()
-                && offsetUnit(l) == offsetUnit(r) && offsetStride(l) == offsetStride(r)
-                && isSameOffset(offsetTimestamp(l), offsetTimestamp(r));
+        return left instanceof ColumnExpression l && right instanceof ColumnExpression r
+                && l.getColumnId() == r.getColumnId();
     }
 
     private static TimestampOffsetFunctionFactory offsetLayout(FunctionExpression offset) {
@@ -634,6 +602,44 @@ public final class IntervalExtractor implements Mutable {
         return (!hadIntervalsBefore && intervals.hasIntervalFilters()) ? BRANCH_SUPERSET : BRANCH_UNCONSTRAINED;
     }
 
+    private @Nullable FunctionExpression findProjectedOffset(FunctionExpression root) {
+        final int stackMark = flattenStack.size();
+        final int indexMark = traverseArgIndices.size();
+        FunctionExpression call = root;
+        int argIndex = 0;
+        try {
+            while (true) {
+                if (argIndex == 0 && call.isProjectedOffset()) {
+                    return call;
+                }
+                final int count = call.getArgumentCount();
+                if (argIndex < count) {
+                    final BoundExpression arg = call.argumentAt(argIndex++);
+                    if (arg instanceof FunctionExpression child) {
+                        if (argIndex < count) {
+                            flattenStack.add(call);
+                            traverseArgIndices.add(argIndex);
+                        }
+                        call = child;
+                        argIndex = 0;
+                    }
+                } else if (flattenStack.size() > stackMark) {
+                    final int top = flattenStack.size() - 1;
+                    call = (FunctionExpression) flattenStack.getQuick(top);
+                    flattenStack.setPos(top);
+                    final int indexTop = traverseArgIndices.size() - 1;
+                    argIndex = traverseArgIndices.getQuick(indexTop);
+                    traverseArgIndices.setPos(indexTop);
+                } else {
+                    return null;
+                }
+            }
+        } finally {
+            flattenStack.setPos(stackMark);
+            traverseArgIndices.setPos(indexMark);
+        }
+    }
+
     private void flattenSameOperatorChain(BoundExpression root, boolean isOr) {
         final int stackMark = flattenStack.size();
         flattenStack.add(root);
@@ -654,6 +660,51 @@ public final class IntervalExtractor implements Mutable {
             }
         } finally {
             flattenStack.setPos(stackMark);
+        }
+    }
+
+    private boolean hasMixedProjectedOffsets(FunctionExpression predicate, FunctionExpression offset, int timestampColumnId) {
+        final int stackMark = flattenStack.size();
+        final int indexMark = traverseArgIndices.size();
+        FunctionExpression call = predicate;
+        int argIndex = 0;
+        try {
+            while (true) {
+                if (argIndex == 0 && call.isProjectedOffset()) {
+                    if (!isSameOffset(call, offset)) {
+                        return true;
+                    }
+                    argIndex = call.getArgumentCount();
+                }
+                final int count = call.getArgumentCount();
+                if (argIndex < count) {
+                    final BoundExpression arg = call.argumentAt(argIndex++);
+                    if (arg instanceof ColumnExpression column) {
+                        if (column.getColumnId() == timestampColumnId) {
+                            return true;
+                        }
+                    } else if (arg instanceof FunctionExpression child) {
+                        if (argIndex < count) {
+                            flattenStack.add(call);
+                            traverseArgIndices.add(argIndex);
+                        }
+                        call = child;
+                        argIndex = 0;
+                    }
+                } else if (flattenStack.size() > stackMark) {
+                    final int top = flattenStack.size() - 1;
+                    call = (FunctionExpression) flattenStack.getQuick(top);
+                    flattenStack.setPos(top);
+                    final int indexTop = traverseArgIndices.size() - 1;
+                    argIndex = traverseArgIndices.getQuick(indexTop);
+                    traverseArgIndices.setPos(indexTop);
+                } else {
+                    return false;
+                }
+            }
+        } finally {
+            flattenStack.setPos(stackMark);
+            traverseArgIndices.setPos(indexMark);
         }
     }
 
@@ -1755,6 +1806,49 @@ public final class IntervalExtractor implements Mutable {
         }
         assert search.getTimestampType() == timestampType : "interval search parsed at another precision";
         return search.getIntervals();
+    }
+
+    private boolean referencesTimestamp(BoundExpression expression, int timestampColumnId) {
+        if (!(expression instanceof FunctionExpression root)) {
+            assert !(expression instanceof ColumnExpression column) || column.getColumnId() != timestampColumnId;
+            return false;
+        }
+        final int stackMark = flattenStack.size();
+        final int indexMark = traverseArgIndices.size();
+        FunctionExpression call = root;
+        int argIndex = 0;
+        try {
+            while (true) {
+                final int count = call.getArgumentCount();
+                if (argIndex < count) {
+                    final BoundExpression arg = call.argumentAt(argIndex++);
+                    if (arg instanceof ColumnExpression column) {
+                        if (column.getColumnId() == timestampColumnId) {
+                            return true;
+                        }
+                    } else if (arg instanceof FunctionExpression child) {
+                        if (argIndex < count) {
+                            flattenStack.add(call);
+                            traverseArgIndices.add(argIndex);
+                        }
+                        call = child;
+                        argIndex = 0;
+                    }
+                } else if (flattenStack.size() > stackMark) {
+                    final int top = flattenStack.size() - 1;
+                    call = (FunctionExpression) flattenStack.getQuick(top);
+                    flattenStack.setPos(top);
+                    final int indexTop = traverseArgIndices.size() - 1;
+                    argIndex = traverseArgIndices.getQuick(indexTop);
+                    traverseArgIndices.setPos(indexTop);
+                } else {
+                    return false;
+                }
+            }
+        } finally {
+            flattenStack.setPos(stackMark);
+            traverseArgIndices.setPos(indexMark);
+        }
     }
 
     private void releaseBuilder(RuntimeIntervalModelBuilder builder) {
