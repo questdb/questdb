@@ -302,8 +302,7 @@ public final class MatViewAlter {
                 throw SqlException.matViewDoesNotExist(viewNamePosition, viewToken.getTableName());
             }
             final TableToken preCheckBaseToken = engine.getTableTokenIfExists(baseTableName);
-            if (preCheckBaseToken != null
-                    && (preCheckBaseToken.isDelta() || engine.getTableSequencerAPI().getPendingDeltaTableSwitch(preCheckBaseToken) > 0)) {
+            if (engine.getDeltaTableCoordinator().isDeltaOrSwitchPending(preCheckBaseToken)) {
                 throw SqlException.$(viewNamePosition, "Delta tables are not allowed as base tables [name=").put(baseTableName).put(']');
             }
             try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
@@ -320,8 +319,7 @@ public final class MatViewAlter {
                     // so a refused ALTER leaves the view valid and its backlog intact.
                     synchronized (engine.getDependentViewGraph()) {
                         final TableToken currentBaseToken = engine.getTableTokenIfExists(baseTableName);
-                        if (currentBaseToken != null
-                                && (currentBaseToken.isDelta() || engine.getTableSequencerAPI().getPendingDeltaTableSwitch(currentBaseToken) > 0)) {
+                        if (engine.getDeltaTableCoordinator().isDeltaOrSwitchPending(currentBaseToken)) {
                             throw SqlException.$(viewNamePosition, "Delta tables are not allowed as base tables [name=").put(baseTableName).put(']');
                         }
                         walWriter.resetMatViewState(

@@ -24,13 +24,17 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CairoTable;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
@@ -44,6 +48,7 @@ import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
@@ -59,6 +64,8 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import java.lang.reflect.Proxy;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.cairo.sql.AsyncWriterCommand.Error.CAIRO_ERROR;
@@ -393,7 +400,7 @@ public class DeltaTableAlterTest extends AbstractCairoTest {
                     writer.completeDeltaTableSwitch(seqTxn);
                 }
                 // Complete only the empty-table handoff fixture; no direct ingestion is exercised.
-                engine.finishDeltaTableSwitch(token);
+                engine.getDeltaTableCoordinator().finishSwitch(token);
                 try (TableWriter writer = engine.getWriter(token, "drain legacy command")) {
                     writer.tick();
                     Assert.assertEquals(originalMaxUncommittedRows, writer.getMetadata().getMaxUncommittedRows());
@@ -421,6 +428,94 @@ public class DeltaTableAlterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGetSequencedWriterRefusesReadOnlyAfterDeltaSwitch() throws Exception {
+        assertMemoryLeak(() -> {
+            isEmptySwitchHandlerEnabled = true;
+            TableToken token = createWalTable();
+            engine.getTableSequencerAPI().beginDeltaTableSwitch(
+                    token,
+                    TestUtils.getSequencerMetadataVersion(engine, token)
+            );
+            drainWalQueue();
+            TableToken deltaToken = engine.verifyTableName("x");
+            Assert.assertTrue(deltaToken.isDelta());
+            isReadOnly = true;
+            try {
+                CairoException error = Assert.assertThrows(
+                        CairoException.class,
+                        () -> engine.getTableWriterAPI(deltaToken, "read-only-delta")
+                );
+                Assert.assertTrue(error.isReadOnlyAccessRefusal());
+            } finally {
+                isReadOnly = false;
+            }
+        });
+    }
+
+    @Test
+    public void testIsDeltaOrSwitchPendingDetectsBothStates() throws Exception {
+        assertMemoryLeak(() -> {
+            isEmptySwitchHandlerEnabled = true;
+            TableToken walToken = createWalTable();
+            Assert.assertFalse(engine.getDeltaTableCoordinator().isDeltaOrSwitchPending(walToken));
+            engine.getTableSequencerAPI().beginDeltaTableSwitch(
+                    walToken,
+                    TestUtils.getSequencerMetadataVersion(engine, walToken)
+            );
+            Assert.assertTrue(engine.getDeltaTableCoordinator().isDeltaOrSwitchPending(walToken));
+            drainWalQueue();
+            Assert.assertTrue(engine.verifyTableName("x").isDelta());
+            // Stale pre-switch WAL token must still be detected as Delta after switch completion.
+            Assert.assertTrue(engine.getDeltaTableCoordinator().isDeltaOrSwitchPending(walToken));
+        });
+    }
+
+    @Test
+    public void testMatViewResumeWalFromTxnClearsPendingBaseWithoutDeadlock() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE b1 (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE b2 (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE b3 (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv WITH BASE b1 REFRESH MANUAL AS (SELECT ts, count() c FROM b1 SAMPLE BY 1h)");
+            drainWalQueue();
+
+            TableToken mvToken = engine.verifyTableName("mv");
+            execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+            execute("ALTER MATERIALIZED VIEW mv WITH BASE b2 AS (SELECT ts, count() c FROM b2 SAMPLE BY 1h)");
+            final long pendingSeqTxn = engine.getTableSequencerAPI().lastTxn(mvToken);
+            Assert.assertTrue(engine.getDependentViewGraph().hasPendingDependentView(engine.verifyTableName("b2")));
+
+            // 1. RESUME WAL FROM TXN skips the unapplied ALTER WITH BASE b2 and clears its pending base claim.
+            execute("ALTER MATERIALIZED VIEW mv RESUME WAL FROM TRANSACTION " + (pendingSeqTxn + 1));
+            Assert.assertFalse(engine.getDependentViewGraph().hasPendingDependentView(engine.verifyTableName("b2")));
+
+            // 2. Concurrent RESUME WAL FROM TXN and ALTER WITH BASE must never AB-BA deadlock.
+            execute("ALTER MATERIALIZED VIEW mv SUSPEND WAL");
+            final long resumeTargetTxn = engine.getTableSequencerAPI().lastTxn(mvToken) + 1;
+            final CountDownLatch start = new CountDownLatch(1);
+            final AtomicReference<Throwable> err = new AtomicReference<>();
+            final Thread alterThread = new Thread(() -> {
+                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
+                    start.await(10, TimeUnit.SECONDS);
+                    execute("ALTER MATERIALIZED VIEW mv WITH BASE b3 AS (SELECT ts, count() c FROM b3 SAMPLE BY 1h)", ctx);
+                } catch (Throwable th) {
+                    err.compareAndSet(null, th);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            }, "mv-alter-base");
+            alterThread.start();
+            start.countDown();
+            execute("ALTER MATERIALIZED VIEW mv RESUME WAL FROM TRANSACTION " + resumeTargetTxn);
+            alterThread.join(15_000);
+            Assert.assertFalse("RESUME WAL FROM TXN and ALTER WITH BASE must not deadlock", alterThread.isAlive());
+            if (err.get() != null) {
+                throw new AssertionError(err.get());
+            }
+        });
+    }
+
+    @Test
     public void testReadOnlyExecutionRefusesBeforeSwitch() throws Exception {
         assertMemoryLeak(() -> {
             TableToken token = createWalTable();
@@ -435,6 +530,63 @@ public class DeltaTableAlterTest extends AbstractCairoTest {
                 }
             }
             assertWalUnchanged(token);
+        });
+    }
+
+    @Test
+    public void testRebaseWalRefusedWhileDeltaSwitchPending() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            TableToken token = createWalTable();
+            engine.getTableSequencerAPI().beginDeltaTableSwitch(
+                    token,
+                    TestUtils.getSequencerMetadataVersion(engine, token)
+            );
+            execute("ALTER TABLE x SUSPEND WAL");
+            CairoException error = Assert.assertThrows(CairoException.class, () -> execute("ALTER TABLE x REBASE WAL"));
+            TestUtils.assertContains(error.getFlyweightMessage(), "Delta table switch is pending");
+        });
+    }
+
+    @Test
+    public void testRenameTableCopyPreservesDeltaWriteMode() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken walToken = createWalTable();
+            CairoTable walTable;
+            try (MetadataCacheReader metadataRO = engine.getMetadataCache().readLock()) {
+                walTable = metadataRO.getTable(walToken);
+                Assert.assertNotNull(walTable);
+                Assert.assertEquals(TableWriteMode.WAL_SEGMENTS, walTable.getWriteMode());
+                TableToken deltaRenamed = walToken.renamed("x_renamed").withDelta();
+                CairoTable copied = new CairoTable(deltaRenamed, walTable);
+                Assert.assertEquals(TableWriteMode.DELTA_RUNS, copied.getWriteMode());
+            }
+        });
+    }
+
+    @Test
+    public void testSetTypeWalAndBypassWalRefusedDuringAndAfterDeltaSwitch() throws Exception {
+        assertMemoryLeak(() -> {
+            isEmptySwitchHandlerEnabled = true;
+            TableToken token = createWalTable();
+            engine.getTableSequencerAPI().beginDeltaTableSwitch(
+                    token,
+                    TestUtils.getSequencerMetadataVersion(engine, token)
+            );
+            SqlException walErr = Assert.assertThrows(SqlException.class, () -> execute("ALTER TABLE x SET TYPE WAL"));
+            TestUtils.assertContains(walErr.getFlyweightMessage(), "Delta table switch is pending");
+            SqlException bypassErr = Assert.assertThrows(SqlException.class, () -> execute("ALTER TABLE x SET TYPE BYPASS WAL"));
+            TestUtils.assertContains(bypassErr.getFlyweightMessage(), "Delta table switch is pending");
+            try (Path path = new Path()) {
+                Assert.assertFalse(configuration.getFilesFacade().exists(path.of(root).concat(token).concat(CONVERT_FILE_NAME).$()));
+            }
+
+            drainWalQueue();
+            Assert.assertTrue(engine.verifyTableName("x").isDelta());
+            SqlException afterWalErr = Assert.assertThrows(SqlException.class, () -> execute("ALTER TABLE x SET TYPE WAL"));
+            TestUtils.assertContains(afterWalErr.getFlyweightMessage(), "cannot change table type of a Delta table");
+            SqlException afterBypassErr = Assert.assertThrows(SqlException.class, () -> execute("ALTER TABLE x SET TYPE BYPASS WAL"));
+            TestUtils.assertContains(afterBypassErr.getFlyweightMessage(), "cannot change table type of a Delta table");
         });
     }
 
@@ -494,6 +646,54 @@ public class DeltaTableAlterTest extends AbstractCairoTest {
             }
             Assert.assertEquals(1, engine.getTableSequencerAPI().lastTxn(token));
             Assert.assertTrue(engine.getUpdatedTableToken(token).isDelta());
+        });
+    }
+
+    @Test
+    public void testRemotelyServedAndReadOnlyPartitionsRefusedForDeltaSwitch() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x_remote (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO x_remote VALUES ('2020-01-01T00:00:00.000000Z', 1)");
+            execute("CREATE TABLE x_ro (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO x_ro VALUES ('2020-01-01T00:00:00.000000Z', 1)");
+            execute("CREATE TABLE x_local_uploaded (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO x_local_uploaded VALUES ('2020-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+
+            TableToken remoteToken = engine.verifyTableName("x_remote");
+            try (TableWriter writer = engine.getWriter(remoteToken, "mark-remotely-served")) {
+                writer.getTxWriter().setPartitionParquet(writer.getPartitionTimestamp(0), 1024L);
+                writer.getTxWriter().setPartitionParquetGenerated(0, false);
+                writer.getTxWriter().setPartitionRemote(0, true);
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+            }
+            CairoException remoteErr = Assert.assertThrows(
+                    CairoException.class,
+                    () -> engine.getDeltaTableCoordinator().validateSwitch(remoteToken)
+            );
+            TestUtils.assertContains(remoteErr.getFlyweightMessage(), "Delta conversion requires local partition sources");
+
+            TableToken roToken = engine.verifyTableName("x_ro");
+            try (TableWriter writer = engine.getWriter(roToken, "mark-read-only")) {
+                writer.getTxWriter().setPartitionReadOnly(0, true);
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+            }
+            CairoException roErr = Assert.assertThrows(
+                    CairoException.class,
+                    () -> engine.getDeltaTableCoordinator().validateSwitch(roToken)
+            );
+            TestUtils.assertContains(roErr.getFlyweightMessage(), "Delta conversion requires local partition sources");
+
+            // Local unsealed uploaded partition (e.g. replica-manager UPLOADED=1) remains convertible.
+            TableToken localUploadedToken = engine.verifyTableName("x_local_uploaded");
+            try (TableWriter writer = engine.getWriter(localUploadedToken, "mark-local-uploaded")) {
+                writer.getTxWriter().setPartitionRemote(0, true);
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+            }
+            Assert.assertEquals(0L, engine.getDeltaTableCoordinator().validateSwitch(localUploadedToken));
         });
     }
 

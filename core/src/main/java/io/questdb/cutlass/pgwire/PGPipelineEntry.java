@@ -528,7 +528,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             }
 
             final var roleLock = engine.getRoleSwitchReadLock();
-            final var switchFence = hasWalWriter ? engine.getDeltaSwitchFenceReadLock() : null;
+            final var switchFence = hasWalWriter ? engine.getDeltaTableCoordinator().getSwitchFenceReadLock() : null;
             roleLock.lock();
             try {
                 if (switchFence != null) {
@@ -1759,7 +1759,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                     && create.isWalEnabled() && create.getSelectText() != null);
             final OperationFuture future;
             if (fenced) {
-                future = engine.runUnderRoleFence(
+                future = engine.getDeltaTableCoordinator().runUnderRoleFence(
                         () -> {
                             if (engine.isReadOnlyMode()
                                     && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
@@ -1809,7 +1809,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private void executeFenced(SqlExecutionContext sqlExecutionContext) throws SqlException {
         engine.getMetrics().pgWireMetrics().markStart();
         try {
-            engine.runUnderRoleFence(
+            engine.getDeltaTableCoordinator().runUnderRoleFence(
                     () -> {
                         if (engine.isReadOnlyMode()
                                 && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {

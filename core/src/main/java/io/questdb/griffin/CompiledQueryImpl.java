@@ -25,6 +25,7 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.DeltaTableCoordinator;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.InsertOperation;
 import io.questdb.cairo.sql.OperationFuture;
@@ -70,7 +71,7 @@ public class CompiledQueryImpl implements CompiledQuery, Mutable {
                 try {
                     return writerAPI.apply(operation);
                 } catch (Throwable th) {
-                    retry = CairoEngine.isDeltaPublicationRetry(th);
+                    retry = DeltaTableCoordinator.isPublicationRetry(th);
                     throw th;
                 } finally {
                     if (!retry) {
@@ -86,7 +87,7 @@ public class CompiledQueryImpl implements CompiledQuery, Mutable {
                 try {
                     return writerAPI.apply(operation, true);
                 } catch (Throwable th) {
-                    retry = CairoEngine.isDeltaPublicationRetry(th);
+                    retry = DeltaTableCoordinator.isPublicationRetry(th);
                     throw th;
                 } finally {
                     if (!retry) {

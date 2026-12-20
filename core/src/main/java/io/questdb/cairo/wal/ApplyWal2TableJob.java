@@ -1391,8 +1391,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                             throw CairoException.tableDropped(viewToken);
                         }
                         final TableToken targetBaseToken = engine.getTableTokenIfExists(targetBaseName);
-                        if (targetBaseToken != null
-                                && (targetBaseToken.isDelta() || engine.getTableSequencerAPI().getPendingDeltaTableSwitch(targetBaseToken) > 0)) {
+                        if (engine.getDeltaTableCoordinator().isDeltaOrSwitchPending(targetBaseToken)) {
                             appliedDefinition = false;
                             graph.clearPendingBaseTable(viewToken, seqTxn);
                         } else {
@@ -2164,7 +2163,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     final TableToken currentToken = engine.getUpdatedTableToken(updatedToken);
                     final TableToken switchToken = currentToken != null ? currentToken : updatedToken;
                     if (!engine.isTableDropped(switchToken)) {
-                        engine.finishDeltaTableSwitch(switchToken);
+                        engine.getDeltaTableCoordinator().finishSwitch(switchToken);
                     }
                     final TableToken refreshed = engine.getUpdatedTableToken(switchToken);
                     if (refreshed != null) {

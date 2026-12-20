@@ -116,7 +116,7 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 if (engine.isReadOnlyMode()) {
                     throw CairoException.readOnlyAccess();
                 }
-                if (engine.isDeltaTableSwitchComplete(tableToken, -1)) {
+                if (engine.getDeltaTableCoordinator().isSwitchComplete(tableToken, -1)) {
                     return doneFuture.of(0);
                 }
                 if (tableToken.isWal()
@@ -140,8 +140,8 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 long switchTxn;
                 final long[] validatedSeqTxnOut = new long[1];
                 while (true) {
-                    final long structureVersion = engine.validateDeltaTableSwitch(tableToken, validatedSeqTxnOut);
-                    if (sqlExecutionContext.isValidationOnly() || engine.isDeltaTableSwitchComplete(tableToken, -1)) {
+                    final long structureVersion = engine.getDeltaTableCoordinator().validateSwitch(tableToken, validatedSeqTxnOut);
+                    if (sqlExecutionContext.isValidationOnly() || engine.getDeltaTableCoordinator().isSwitchComplete(tableToken, -1)) {
                         return doneFuture.of(0);
                     }
                     switchTxn = engine.getTableSequencerAPI().beginDeltaTableSwitch(tableToken, structureVersion, validatedSeqTxnOut[0]);
@@ -325,7 +325,7 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
         if (!io.questdb.mp.continuation.SuspensionScope.hasAnyRoleSwitchLock()) {
             writer.awaitDeltaSwitchIfNeeded();
         }
-        return engine.runUnderRoleFence(
+        return engine.getDeltaTableCoordinator().runUnderRoleFence(
                 () -> {
                     // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
                     // lock around the REPLICA flag publish. apply() runs inside the read hold so the flip cannot

@@ -35,6 +35,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.CreateTableResult;
 import io.questdb.cairo.DefaultLifecycleManager;
+import io.questdb.cairo.DeltaTableCoordinator;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ErrorTag;
@@ -3559,10 +3560,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Converting a WAL table to non-WAL is allowed with parquet partitions: the conversion does
                 // not rewrite them, so they stay parquet and remain readable either way.
             }
+            if (tableToken.isWal()) {
+                engine.getTableSequencerAPI().checkNoTableModeTransition(tableToken);
+            }
+            if (engine.verifyTableToken(tableToken).isDelta()) {
+                throw SqlException.$(pos, "cannot change table type of a Delta table");
+            }
             if (!isCancel) {
-                if (tableToken.isWal()) {
-                    engine.getTableSequencerAPI().checkNoTableModeTransition(tableToken);
-                }
                 validateAlterTableSetType(pos, tableToken);
             }
 
@@ -3585,17 +3589,20 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     }
                     engine.fireRoleSwitchMintObserver();
                     path.of(configuration.getDbRoot()).concat(tableToken.getDirName());
-                    if (isCancel) {
-                        ff.removeQuiet(path.concat(WalUtils.CONVERT_FILE_NAME).$());
-                    } else {
-                        synchronized (engine.getDependentViewGraph()) {
-                            final TableToken current = engine.verifyTableToken(tableToken);
-                            if (current.isDelta()) {
-                                throw SqlException.$(pos, "cannot change table type of a Delta table");
-                            }
-                            if (current.isWal()) {
-                                engine.getTableSequencerAPI().checkNoTableModeTransition(current);
-                            }
+                    synchronized (engine.getDependentViewGraph()) {
+                        TableToken current = engine.verifyTableToken(tableToken);
+                        // Check pending switch BEFORE re-reading token.isDelta() to avoid racing
+                        // finishDeltaTableSwitch (which flips token.isDelta before clearing pending).
+                        if (current.isWal()) {
+                            engine.getTableSequencerAPI().checkNoTableModeTransition(current);
+                        }
+                        current = engine.verifyTableToken(current);
+                        if (current.isDelta()) {
+                            throw SqlException.$(pos, "cannot change table type of a Delta table");
+                        }
+                        if (isCancel) {
+                            ff.removeQuiet(path.concat(WalUtils.CONVERT_FILE_NAME).$());
+                        } else {
                             TableUtils.createConvertFile(ff, path, walFlag);
                         }
                     }
@@ -6498,7 +6505,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             if (engine.isReadOnlyMode()) {
                                 throw CairoException.readOnlyAccess();
                             }
-                            engine.runUnderRoleFence(
+                            engine.getDeltaTableCoordinator().runUnderRoleFence(
                                     () -> {
                                         if (engine.isReadOnlyMode()) {
                                             throw CairoException.readOnlyAccess();
@@ -7464,7 +7471,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                                 ? ((FlyweightMessageContainer) e).getFlyweightMessage() : e.getMessage()).I$();
                                     }
                                     if (fenced) {
-                                        engine.runUnderRoleFence(
+                                        engine.getDeltaTableCoordinator().runUnderRoleFence(
                                                 () -> {
                                                     // A demotion between CTAS batches must not run cleanup DDL on the replica.
                                                     // The created table and any accepted prefix remain; preserve the original error.
@@ -7743,7 +7750,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     hasDroppedAny = true;
                     op.onTableOrViewOrMatViewDropped(engine.getDdlListener(tableName), tableToken);
                 } catch (Exception e) {
-                    if (CairoEngine.isDeltaPublicationRetry(e)) {
+                    if (DeltaTableCoordinator.isPublicationRetry(e)) {
                         throw e;
                     }
                     LOG.error().$("Error while dropping table, view or materialized view [").$safe(tableName).$(", error=").$(e).I$();

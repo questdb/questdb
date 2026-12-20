@@ -270,7 +270,7 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
 
     private static void assertCompleted(TableToken token, long seqTxn) {
         Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
-        Assert.assertTrue(engine.isDeltaTableSwitchComplete(token, seqTxn));
+        Assert.assertTrue(engine.getDeltaTableCoordinator().isSwitchComplete(token, seqTxn));
         Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().lastTxn(token));
         TableToken current = engine.verifyTableName(token.getTableName());
         Assert.assertEquals(token, current);
@@ -315,7 +315,7 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
 
     private static void assertPending(TableToken token, long seqTxn) {
         Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(token));
-        Assert.assertFalse(engine.isDeltaTableSwitchComplete(token, seqTxn));
+        Assert.assertFalse(engine.getDeltaTableCoordinator().isSwitchComplete(token, seqTxn));
         Assert.assertFalse(engine.verifyTableName(token.getTableName()).isDelta());
         Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().getPendingDeltaTableSwitch(token));
         Assert.assertThrows(CairoException.class, () -> engine.getTableWriterAPI(token, "refused"));
@@ -424,7 +424,7 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
             // Non-structural ALTER (SET TTL) does not bump metadataVersion, yet must gate beginDeltaTableSwitch.
             execute("ALTER TABLE x SET TTL 1 DAY");
             final long[] validatedSeqTxn = new long[1];
-            final long structureVersion = engine.validateDeltaTableSwitch(token, validatedSeqTxn);
+            final long structureVersion = engine.getDeltaTableCoordinator().validateSwitch(token, validatedSeqTxn);
             Assert.assertEquals(1, validatedSeqTxn[0]);
             Assert.assertEquals(
                     TableSequencerAPI.DELTA_SWITCH_SCHEMA_PENDING,
@@ -437,7 +437,7 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
             drainWalQueue();
             final CairoException err = Assert.assertThrows(
                     CairoException.class,
-                    () -> engine.validateDeltaTableSwitch(token, validatedSeqTxn)
+                    () -> engine.getDeltaTableCoordinator().validateSwitch(token, validatedSeqTxn)
             );
             TestUtils.assertContains(err.getFlyweightMessage(), "TTL is not supported for Delta tables");
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
@@ -548,7 +548,7 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
             failProvider = false;
             engine.getTableSequencerAPI().resumeTable(token, -1);
             drainWalQueue();
-            Assert.assertTrue(engine.isDeltaTableSwitchComplete(token, seqTxn));
+            Assert.assertTrue(engine.getDeltaTableCoordinator().isSwitchComplete(token, seqTxn));
             Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().lastTxn(token));
             Assert.assertEquals(0, engine.getTableSequencerAPI().beginDeltaTableSwitch(token, TestUtils.getSequencerMetadataVersion(engine, token)));
         });

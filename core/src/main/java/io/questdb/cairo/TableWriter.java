@@ -1214,7 +1214,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (isDeltaIndexed) {
             // Every existing row is a NULL key, which the catalogs index before _meta names the column.
             try {
-                addColdDeltaIndex(columnIndex, getSeqTxn(), true);
+                TableWriterDeltaSupport.addColdDeltaIndex(this, columnIndex, getSeqTxn(), true);
             } catch (CairoException e) {
                 runFragile(RECOVER_FROM_COLUMN_OPEN_FAILURE, e);
             }
@@ -1309,7 +1309,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             columnMetadata.setIndexValueBlockCapacity(indexValueBlockSize);
             if (isDelta) {
                 // The catalogs take the definition from this metadata, and publish it before _meta names it.
-                addColdDeltaIndex(columnIndex, getSeqTxn(), false);
+                TableWriterDeltaSupport.addColdDeltaIndex(this, columnIndex, getSeqTxn(), false);
             }
 
             // set the index flag in metadata and create new _meta.swp
@@ -2905,34 +2905,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         // A failed directory/todo sync can leave the new mode visible in memory.
         // Re-establish both durable boundaries on every pending-switch retry.
-        syncDeltaTableDirectory(path.trimTo(pathSize));
+        TableWriterDeltaSupport.syncDirectory(ff, path.trimTo(pathSize));
         clearTodoLog(true);
         // Ensure no pre-switch WAL adaptive save point (with WAL _meta at seqTxn < S) remains on disk:
         // when adaptive durability is active, cover both generations at the post-switch DELTA_RUNS cut;
         // otherwise strip any leftover pre-switch WAL manifest.
-        if (enrolledAdaptive && engine.getLocalDurabilityPolicy().isLocalDurabilityEnabled()) {
-            completeDurableEpochAfter("delta table switch", false);
-        } else {
-            try {
-                boolean removed = false;
-                for (int gen = 0; gen < DurableEpochManifest.GENERATION_COUNT; gen++) {
-                    path.trimTo(pathSize).concat(DurableEpochManifest.FILE_NAME).put('.').put(gen);
-                    if (ff.exists(path.$()) && !DurableEpochManifest.isDeltaMeta(ff, path, pathSize, gen)) {
-                        if (ff.removeQuiet(path.$())) {
-                            removed = true;
-                        }
-                    }
-                }
-                if (removed) {
-                    DurableEpochManifest.fsyncDirectory(configuration, path.trimTo(pathSize), pathSize);
-                }
-                if (engine.getTableSequencerAPI().getTxnTracker(tableToken).getPinnedEpochTxn() >= 0) {
-                    releaseEpochPin();
-                }
-            } finally {
-                path.trimTo(pathSize);
-            }
-        }
+        syncAdaptiveEpochForDeltaSwitch("delta table switch");
     }
 
     @Override
@@ -5206,12 +5184,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         }
                     }
                 }
-                syncDeltaTableFiles(syncPath);
+                TableWriterDeltaSupport.syncFiles(ff, syncPath);
             }
             syncPath.of(configuration.getDbRoot()).concat(tableToken).concat(COLUMN_VERSION_FILE_NAME);
-            syncDeltaTableFile(syncPath, false);
-            syncDeltaTableDirectory(syncPath.of(configuration.getDbRoot()).concat(tableToken));
+            TableWriterDeltaSupport.syncFile(ff, syncPath, false);
+            TableWriterDeltaSupport.syncDirectory(ff, syncPath.of(configuration.getDbRoot()).concat(tableToken));
         }
+        // Advance (or clear) adaptive save points to this frozen pre-switch _txn before writing any
+        // _delta/_catalog so RecoveryCoordinator can never rewind _txn behind stamped baseSeqTxn values.
+        syncAdaptiveEpochForDeltaSwitch("delta table switch prepare");
     }
 
     public void processCommandQueue(TableWriterTask cmd, Sequence commandSubSeq, long cursor, boolean contextAllowsAnyStructureChanges) {
@@ -6215,7 +6196,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         commitSeqTxn(seqTxn);
         if (tableToken.isMatView()) {
-            engine.getDependentViewGraph().clearPendingBaseTablesUpTo(tableToken, seqTxn);
+            // Pending base-table claims in DependentViewGraph are cleared by TableSequencerAPI.resumeTable()
+            // after releasing sequencer.writeLock() so lock order stays role -> DependentViewGraph -> sequencer.
             // RESUME WAL FROM TXN skipped the view's WAL past seqTxn, definition events included: the refreshes that
             // deferred on one run with the definition the view keeps, and RESUME WAL wakes them once it lifted the
             // suspension, see MatViewState.recordAppliedDefinitionSeqTxn().
@@ -7098,18 +7080,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * Builds the index of every Delta partition's catalog at {@code seqTxn}, before {@code _meta} names it, so a
      * reader that sees the index finds it in every partition.
      */
-    private void addColdDeltaIndex(int columnIndex, long seqTxn, boolean isNewColumn) {
-        final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
-        for (int partitionIndex = 0, n = txWriter.getPartitionCount(); partitionIndex < n; partitionIndex++) {
-            if (deltaWriter == null || !txWriter.getPartitionHasDelta(partitionIndex)) {
-                throw CairoException.critical(0).put("cannot index a Delta table partition without a catalog [table=").put(tableToken)
-                        .put(", partitionTimestamp=").ts(timestampType, txWriter.getPartitionTimestampByIndex(partitionIndex))
-                        .put(']');
-            }
-            deltaWriter.addIndex(this, partitionIndex, columnIndex, seqTxn, isNewColumn);
-        }
-    }
-
     private void addColumnToMeta(
             CharSequence columnName,
             int columnType,
@@ -13163,7 +13133,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     private void includeDeltaTimestampBounds(int partitionIndex) {
         if (txWriter.getPartitionHasDelta(partitionIndex)) {
-            readDeltaTimestampBounds(partitionIndex);
+            TableWriterDeltaSupport.readTimestampBounds(this, partitionIndex, tempMem16b);
             attachMinTimestamp = Math.min(attachMinTimestamp, Unsafe.getLong(tempMem16b));
             attachMaxTimestamp = Math.max(attachMaxTimestamp, Unsafe.getLong(tempMem16b + Long.BYTES));
         }
@@ -16829,7 +16799,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             try {
                 processingQueue = true;
                 long cursor;
-                while ((cursor = commandSubSeq.next()) != -1) {
+                while (!(tableToken.isWal() && engine.getTableSequencerAPI().isDeltaTableSwitchPending(tableToken))
+                        && (cursor = commandSubSeq.next()) != -1) {
                     if (cursor > -1) {
                         TableWriterTask cmd = commandQueue.get(cursor);
                         processCommandQueue(cmd, commandSubSeq, cursor, contextAllowsAnyStructureChanges);
@@ -19877,7 +19848,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             long parquetFileSize,
             long partitionSize
     ) {
-        if (readDeltaParquetBaseMinMaxTimestamps(partitionIndex)) {
+        if (TableWriterDeltaSupport.readParquetBaseMinMaxTimestamps(this, partitionIndex, deltaBaseSource, parquetMetaReader, path, pathSize, tempMem16b)) {
+            attachMinTimestamp = Unsafe.getLong(tempMem16b);
+            attachMaxTimestamp = Unsafe.getLong(tempMem16b + Long.BYTES);
             return;
         }
         if (partitionSize == 0 && txWriter.getPartitionHasDelta(partitionIndex)) {
@@ -19888,79 +19861,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             return;
         }
         readPartitionMinMaxTimestamps(partitionTimestamp, partitionPath, tsColumnName, mayBeParquet, parquetFileSize, partitionSize);
-    }
-
-    /**
-     * Reads the timestamp bounds of a Delta partition's Parquet base into attachMinTimestamp and
-     * attachMaxTimestamp, from the metadata slot the catalog selects at its committed length. Returns
-     * false without a catalog or for a native base, which the caller reads as before.
-     */
-    private boolean readDeltaParquetBaseMinMaxTimestamps(int partitionIndex) {
-        if (!txWriter.getPartitionHasDelta(partitionIndex)) {
-            return false;
-        }
-        final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
-        if (deltaWriter == null) {
-            return false;
-        }
-        deltaWriter.readBaseSource(this, partitionIndex, deltaBaseSource);
-        final int kind = deltaBaseSource.getKind();
-        if (kind != PartitionFrameSource.PARQUET
-                && kind != PartitionFrameSource.REMOTE_PARQUET
-                && kind != PartitionFrameSource.BASE_LOCAL_PARQUET) {
-            return false;
-        }
-        // The catalog's base can sit in either slot and outgrow the _txn Parquet size.
-        final long committedBytes = deltaBaseSource.getMetadataCommittedBytes();
-        final Path metaPath = Path.getThreadLocal2(path).trimTo(pathSize);
-        final long metadataNameTxn = kind == PartitionFrameSource.BASE_LOCAL_PARQUET
-                ? txWriter.getPartitionNameTxn(partitionIndex)
-                : deltaBaseSource.getPartitionNameTxn();
-        setPathForNativePartition(metaPath, timestampType, partitionBy, txWriter.getPartitionTimestampByIndex(partitionIndex), metadataNameTxn);
-        deltaBaseSource.appendBasePath(metaPath);
-        metaPath.concat(deltaBaseSource.getMetadataSlot() == 0 ? PARQUET_METADATA_FILE_NAME : PARQUET_METADATA_B_FILE_NAME);
-        final long fd = openRO(ff, metaPath.$(), LOG);
-        final long addr;
-        try {
-            final long available = ff.length(fd);
-            if (committedBytes <= 0 || available < committedBytes) {
-                throw CairoException.critical(0)
-                        .put("Parquet metadata is shorter than catalog prefix [path=").put(metaPath)
-                        .put(", required=").put(committedBytes)
-                        .put(", available=").put(available).put(']');
-            }
-            addr = mapRO(ff, fd, committedBytes, MemoryTag.MMAP_PARQUET_METADATA_READER);
-        } finally {
-            ff.close(fd);
-        }
-        // The committed prefix ends with the base's own footer.
-        try {
-            parquetMetaReader.of(addr, committedBytes);
-            parquetMetaReader.resolveLastFooter(false);
-            final int rowGroupCount = parquetMetaReader.getRowGroupCount();
-            final int timestampIndex = parquetMetaReader.getDesignatedTimestampColumnIndex();
-            if (rowGroupCount == 0) {
-                attachMinTimestamp = Long.MAX_VALUE;
-                attachMaxTimestamp = Long.MIN_VALUE;
-            } else {
-                assert timestampIndex > -1;
-                attachMinTimestamp = parquetMetaReader.getRowGroupMinTimestamp(0, timestampIndex);
-                attachMaxTimestamp = parquetMetaReader.getRowGroupMaxTimestamp(rowGroupCount - 1, timestampIndex);
-            }
-        } finally {
-            parquetMetaReader.clear();
-            ff.munmap(addr, committedBytes, MemoryTag.MMAP_PARQUET_METADATA_READER);
-        }
-        return true;
-    }
-
-    private void readDeltaTimestampBounds(int partitionIndex) {
-        final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
-        if (deltaWriter == null) {
-            throw CairoException.critical(0)
-                    .put("cannot read Delta timestamp bounds without a delta writer [table=").put(tableToken).put(']');
-        }
-        deltaWriter.readTimestampBounds(this, partitionIndex, tempMem16b);
     }
 
     private boolean readCompositePartitionBoundaryTimestamp(int partitionIndex, Path partitionPath, CharSequence columnName, boolean readMax) {
@@ -19997,8 +19897,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         try {
             setStateForTimestamp(other, timestamp);
             final long minTimestamp;
-            if (readDeltaParquetBaseMinMaxTimestamps(partitionIndex)) {
-                minTimestamp = attachMinTimestamp;
+            if (TableWriterDeltaSupport.readParquetBaseMinMaxTimestamps(this, partitionIndex, deltaBaseSource, parquetMetaReader, path, pathSize, tempMem16b)) {
+                minTimestamp = Unsafe.getLong(tempMem16b);
             } else if (txWriter.getPartitionSize(partitionIndex) == 0 && txWriter.getPartitionHasDelta(partitionIndex)) {
                 minTimestamp = Long.MAX_VALUE;
             } else {
@@ -20007,7 +19907,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         : readMinTimestampNative(other, timestamp);
             }
             if (txWriter.getPartitionHasDelta(partitionIndex)) {
-                readDeltaTimestampBounds(partitionIndex);
+                TableWriterDeltaSupport.readTimestampBounds(this, partitionIndex, tempMem16b);
                 return Math.min(minTimestamp, Unsafe.getLong(tempMem16b));
             }
             return minTimestamp;
@@ -21658,22 +21558,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             txWriter.setLagMaxTimestamp(segmentCopyInfo.getMaxTimestamp());
         }
         return overflowLo;
-    }
-
-    private void replaceColdDeltaIndexCovers(int columnIndex, long seqTxn) {
-        PartitionDeltaWriter deltaWriter = null;
-        for (int partitionIndex = 0, n = txWriter.getPartitionCount(); partitionIndex < n; partitionIndex++) {
-            if (!txWriter.getPartitionHasDelta(partitionIndex)) {
-                continue;
-            }
-            if (deltaWriter == null) {
-                deltaWriter = getPartitionDeltaWriter();
-                if (deltaWriter == null) {
-                    return;
-                }
-            }
-            deltaWriter.replaceIndexCovers(this, partitionIndex, columnIndex, seqTxn);
-        }
     }
 
     private void resizePartitionUpdateSink() {
@@ -24156,6 +24040,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 if (candidate.epochTxn < txn) {
                     return false;
                 }
+                if (metadata.getWriteMode() == TableWriteMode.DELTA_RUNS
+                        && !DurableEpochManifest.isDeltaMeta(ff, path.trimTo(pathSize), pathSize, candidate.generation)) {
+                    return false;
+                }
                 hasValidCover |= DurableEpochManifest.validateSections(configuration, tableToken, path.trimTo(pathSize), pathSize,
                         candidate.generation, candidate.epochSeqTxn, candidate.epochTxn);
             }
@@ -24575,80 +24463,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
-    private void syncDeltaTableDirectory(Path syncPath) {
-        if (!Os.isWindows()) {
-            ff.fsyncAndClose(openRO(ff, syncPath.$(), LOG));
-        }
-    }
-
-    private void syncDeltaTableFile(Path syncPath, boolean listed) {
-        final long size = ff.length(syncPath.$());
-        long fd = -1;
-        if (size >= 0) {
-            fd = Os.isWindows() ? ff.openRW(syncPath.$(), CairoConfiguration.O_NONE) : ff.openRO(syncPath.$());
-        }
-        if (fd < 0) {
-            final int errno = ff.errno();
-            // While the writer holds the table, only purge jobs delete its files, and only obsolete versions.
-            // A listed file they removed before its sync is not part of the base.
-            if (listed && !ff.exists(syncPath.$())) {
+    private void syncAdaptiveEpochForDeltaSwitch(CharSequence operation) {
+        if (enrolledAdaptive && engine.getLocalDurabilityPolicy().isLocalDurabilityEnabled()) {
+            completeDurableEpochAfter(operation, false);
+            if (engine.getLocalDurabilityPolicy().isLocalDurabilityEnabled()) {
                 return;
             }
-            throw CairoException.critical(errno).put(size < 0 ? "missing Delta base file [path=" : "cannot open Delta base file [path=")
-                    .put(syncPath).put(']');
         }
-        try {
-            if (ff.length(fd) != size) {
-                throw CairoException.critical(0).put("Delta base changed during sync [path=").put(syncPath).put(']');
-            }
-            ff.fsync(fd);
-        } finally {
-            ff.close(fd);
+        TableWriterDeltaSupport.removePreSwitchWalEpochManifests(configuration, ff, path, pathSize);
+        if (engine.getTableSequencerAPI().getTxnTracker(tableToken).getPinnedEpochTxn() >= 0) {
+            releaseEpochPin();
         }
-    }
-
-    private void syncDeltaTableFiles(Path syncPath) {
-        final int len = syncPath.size();
-        final long find = ff.findFirst(syncPath.$());
-        if (find <= 0) {
-            throw CairoException.critical(ff.errno()).put("cannot sync Delta base [path=").put(syncPath).put(']');
-        }
-        try {
-            int next;
-            do {
-                long name = ff.findName(find);
-                if (Files.notDots(name)) {
-                    int type = ff.findType(find);
-                    syncPath.trimTo(len).concat(name);
-                    if (type == Files.DT_UNKNOWN) {
-                        if (ff.isSoftLink(syncPath.$())) {
-                            type = Files.DT_LNK;
-                        } else if (ff.isDirOrSoftLinkDir(syncPath.$())) {
-                            type = Files.DT_DIR;
-                        } else if (ff.exists(syncPath.$())) {
-                            type = Files.DT_FILE;
-                        } else {
-                            // Entry vanished concurrently (e.g. background purge) before stat.
-                            continue;
-                        }
-                    }
-                    if (type == Files.DT_DIR) {
-                        syncDeltaTableFiles(syncPath);
-                    } else if (type == Files.DT_FILE) {
-                        syncDeltaTableFile(syncPath, true);
-                    } else {
-                        throw CairoException.nonCritical().put("unsupported linked Delta base file [path=").put(syncPath).put(']');
-                    }
-                }
-            } while ((next = ff.findNext(find)) > 0);
-            if (next < 0) {
-                throw CairoException.critical(ff.errno()).put("cannot list Delta base [path=").put(syncPath).put(']');
-            }
-        } finally {
-            ff.findClose(find);
-            syncPath.trimTo(len);
-        }
-        syncDeltaTableDirectory(syncPath);
     }
 
     // System tables (sys.*, telemetry, query trace) are written by background jobs, not by users.
@@ -24746,7 +24571,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     w.tombstoneCover(droppedWriterIdx);
                 }
             }
-            replaceColdDeltaIndexCovers(i, getSeqTxn());
+            TableWriterDeltaSupport.replaceColdDeltaIndexCovers(this, i, getSeqTxn());
         }
     }
 

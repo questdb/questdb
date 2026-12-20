@@ -697,7 +697,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
         final boolean fenced = !(op instanceof CreateTableOperation create && create.isWalEnabled() && create.getSelectText() != null);
         final OperationFuture future;
         if (fenced) {
-            future = engine.runUnderRoleFence(
+            future = engine.getDeltaTableCoordinator().runUnderRoleFence(
                     () -> {
                         if (engine.isReadOnlyMode()
                                 && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {

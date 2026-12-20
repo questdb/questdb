@@ -326,7 +326,7 @@ public class DeltaTableModeTest extends AbstractCairoTest {
 
             execute("CREATE TABLE original (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY TTL 1 DAY WAL");
             final TableToken token = engine.verifyTableName("original");
-            assertRefused(() -> engine.validateDeltaTableSwitch(token), "TTL is not supported for Delta tables");
+            assertRefused(() -> engine.getDeltaTableCoordinator().validateSwitch(token), "TTL is not supported for Delta tables");
             Assert.assertEquals(0, engine.getTableSequencerAPI().lastTxn(token));
             Assert.assertFalse(engine.verifyTableName("original").isDelta());
         });

@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.DeltaTableCoordinator;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.TableStructure;
@@ -121,6 +122,9 @@ public class TableSequencerAPI implements QuietCloseable {
                     || tableToken.isSystem() || tableToken.isProtected()) {
                 throw CairoException.nonCritical().put("Delta conversion requires an ordinary WAL table");
             }
+            if (tableToken.isDelta()) {
+                return 0;
+            }
             // View creation, storage-policy writes, and SET TYPE _convert writes use this monitor
             // through publication. Recheck their preconditions in role -> graph -> sequencer order.
             synchronized (engine.getDependentViewGraph()) {
@@ -133,19 +137,26 @@ public class TableSequencerAPI implements QuietCloseable {
                         throw CairoException.nonCritical().put("table already has a pending type conversion");
                     }
                 }
-                final Lock switchFence = engine.getDeltaSwitchFenceWriteLock();
+                final Lock switchFence = engine.getDeltaTableCoordinator().getSwitchFenceWriteLock();
                 switchFence.lock();
-                try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
-                    try {
-                        if (!sequencer.getTableToken().equals(tableToken)) {
-                            throw TableReferenceOutOfDateException.of(tableToken);
+                try {
+                    if (!isAlreadyPending) {
+                        // Re-check partition layout under deltaSwitchFenceWriteLock so any in-flight
+                        // COLD_SWITCH that won the fence before us is seen before sequencing SWITCH.
+                        engine.getDeltaTableCoordinator().validateSwitchPartitions(tableToken);
+                    }
+                    try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
+                        try {
+                            if (!sequencer.getTableToken().equals(tableToken)) {
+                                throw TableReferenceOutOfDateException.of(tableToken);
+                            }
+                            if (!isAlreadyPending && sequencer.getPendingDeltaTableSwitch() <= 0) {
+                                engine.fireRoleSwitchMintObserver();
+                            }
+                            return sequencer.beginDeltaTableSwitch(validatedMetadataVersion, validatedSeqTxn);
+                        } finally {
+                            sequencer.unlockWrite();
                         }
-                        if (!isAlreadyPending && sequencer.getPendingDeltaTableSwitch() <= 0) {
-                            engine.fireRoleSwitchMintObserver();
-                        }
-                        return sequencer.beginDeltaTableSwitch(validatedMetadataVersion, validatedSeqTxn);
-                    } finally {
-                        sequencer.unlockWrite();
                     }
                 } finally {
                     switchFence.unlock();
@@ -218,7 +229,7 @@ public class TableSequencerAPI implements QuietCloseable {
                             // Never wait while holding roleSwitchReadLock: a staging Delta commit holds
                             // deltaReservedTxn and needs roleSwitchReadLock to accept, which would form
                             // a 3-way deadlock with a pending role-switch writer. Release the fence first.
-                            throw CairoEngine.deltaPublicationRetry();
+                            throw DeltaTableCoordinator.publicationRetry();
                         }
                         if (System.nanoTime() < deadlineNanos) {
                             waitForDeltaPublication = true;
@@ -884,6 +895,7 @@ public class TableSequencerAPI implements QuietCloseable {
         // Constructor enrolment, required publication and pooled return may all take the sequencer lock.
         boolean isCompletingDurableEpoch = false;
         try (TableWriter writer = engine.getWriter(tableToken, WAL_2_TABLE_RESUME_REASON)) {
+            boolean skippedWalTransactions = false;
             try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
                 try {
                     if (resumeFromTxn > 0 && isSuspended(tableToken) && resumeFromTxn - 1 > writer.getAppliedSeqTxn()) {
@@ -892,10 +904,16 @@ public class TableSequencerAPI implements QuietCloseable {
                         }
                         // This _txn-only commit is serialized with other RESUMEs; it does not publish an epoch.
                         writer.skipWalTransactions(resumeFromTxn - 1);
+                        skippedWalTransactions = true;
                     }
                 } finally {
                     sequencer.unlockWrite();
                 }
+            }
+            if (skippedWalTransactions && tableToken.isMatView()) {
+                // Clear pending base-table claims outside sequencer.writeLock() to keep canonical
+                // role -> DependentViewGraph -> sequencer lock order (avoids deadlock with MatViewAlter).
+                engine.getDependentViewGraph().clearPendingBaseTablesUpTo(tableToken, resumeFromTxn - 1);
             }
             isCompletingDurableEpoch = true;
             writer.completeDurableEpochAfter("resume wal");

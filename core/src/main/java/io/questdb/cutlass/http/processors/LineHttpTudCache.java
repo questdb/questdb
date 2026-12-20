@@ -152,7 +152,7 @@ public class LineHttpTudCache implements QuietCloseable {
             // We only need to check for rename, drop, or completed WAL->Delta switch if there are no
             // uncommitted rows; it's too taxing to check for them for every row.
             final boolean isStaleWalAfterSwitch = tud.getWriter() instanceof WalWriter
-                    && engine.isDeltaTableSwitchComplete(tud.getTableToken(), -1);
+                    && engine.getDeltaTableCoordinator().isSwitchComplete(tud.getTableToken(), -1);
             if (!tud.isFirstRow()
                     || !(tud.isTableRenamed() || engine.isTableDropped(tud.getTableToken()) || isStaleWalAfterSwitch)) {
                 // The cache lives as long as the TCP connection, but every HTTP request on that
@@ -318,7 +318,7 @@ public class LineHttpTudCache implements QuietCloseable {
 
     private void commitUnderRoleFence(boolean hasWalWriter) throws Throwable {
         final Lock roleLock = engine.getRoleSwitchReadLock();
-        final Lock switchFence = hasWalWriter ? engine.getDeltaSwitchFenceReadLock() : null;
+        final Lock switchFence = hasWalWriter ? engine.getDeltaTableCoordinator().getSwitchFenceReadLock() : null;
         roleLock.lock();
         try {
             if (switchFence != null) {
