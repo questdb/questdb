@@ -212,7 +212,7 @@ public class GroupByMapFragment implements QuietCloseable {
         int initKeyCapacity = shardKeyCapacity;
         long initPageSize = shardPageSize;
         final long mapSize = map.size();
-        if (mapSize > 0) {
+        if (mapSize > 0 && configuration.isGroupByPresizeEnabled()) {
             // Size shards from the populated unsharded map so sharding does not
             // rehash and reallocate every shard from tiny defaults.
             final int divisor = Math.max(workerCount, 1);

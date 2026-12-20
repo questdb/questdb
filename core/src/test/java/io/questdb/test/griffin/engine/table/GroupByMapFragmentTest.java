@@ -24,13 +24,21 @@
 
 package io.questdb.test.griffin.engine.table;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
+import io.questdb.cairo.map.MapKey;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.table.AsyncGroupByAtom;
 import io.questdb.griffin.engine.table.GroupByMapFragment;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -52,6 +60,110 @@ import org.junit.Test;
  * point deterministic.
  */
 public class GroupByMapFragmentTest extends AbstractCairoTest {
+
+    @Test
+    public void testPresizeDisabledDoesNotPresizeDestShards() throws Exception {
+        final int pageSize = 1_024;
+        for (boolean presizeEnabled : new boolean[]{false, true}) {
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_PRESIZE_ENABLED, String.valueOf(presizeEnabled));
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 10);
+            setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, pageSize);
+            setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 16);
+            assertMemoryLeak(() -> {
+                execute("DROP TABLE IF EXISTS tab");
+                execute("CREATE TABLE tab (v STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                final String pad = "x".repeat(700);
+                execute("INSERT INTO tab SELECT ('" + pad + "_' || (x % 100))::STRING, timestamp_sequence(0, 1_000_000) FROM long_sequence(100)");
+                execute("INSERT INTO tab SELECT ('" + pad + "_' || (x % 100))::STRING, timestamp_sequence(86_400_000_000, 1_000_000) FROM long_sequence(100)");
+
+                final TestWorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+                TestUtils.setupWorkerPool(pool, engine);
+                pool.start(LOG);
+                try (SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, 4)) {
+                    final String query = "SELECT v, count() c FROM tab GROUP BY v";
+                    try (RecordCursorFactory factory = select(query, ctx)) {
+                        final AsyncGroupByAtom atom = (AsyncGroupByAtom) TestUtils.findAtom(factory, query);
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            long rowCount = 0;
+                            while (cursor.hasNext()) {
+                                Assert.assertEquals(2L, cursor.getRecord().getLong(1));
+                                rowCount++;
+                            }
+                            Assert.assertEquals(100L, rowCount);
+                            Assert.assertTrue("query should have sharded", atom.isSharded());
+                            final ObjList<Map> destShards = atom.getDestShards();
+                            Assert.assertEquals(GroupByMapFragment.NUM_SHARDS, destShards.size());
+                            int nonPow2Shards = 0;
+                            int nonEmptyShards = 0;
+                            for (int i = 0; i < GroupByMapFragment.NUM_SHARDS; i++) {
+                                final Map shard = destShards.getQuick(i);
+                                final long heapSize = shard.getHeapSize();
+                                if (shard.size() > 0) {
+                                    nonEmptyShards++;
+                                } else {
+                                    Assert.assertEquals(pageSize, heapSize);
+                                }
+                                if (Long.bitCount(heapSize) != 1) {
+                                    nonPow2Shards++;
+                                }
+                            }
+                            Assert.assertTrue(nonEmptyShards > 0);
+                            if (presizeEnabled) {
+                                Assert.assertTrue("expected presized dest shards when presize is enabled", nonPow2Shards > 0);
+                            } else {
+                                Assert.assertEquals("dest shards must not presize when presize is disabled", 0, nonPow2Shards);
+                            }
+                        }
+                    }
+                } finally {
+                    pool.halt();
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPresizeDisabledDoesNotPresizeShardsFromPopulatedMap() throws Exception {
+        final int pageSize = 1_024;
+        for (boolean presizeEnabled : new boolean[]{false, true}) {
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_PRESIZE_ENABLED, String.valueOf(presizeEnabled));
+            setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, pageSize);
+            setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 16);
+            assertMemoryLeak(() -> {
+                final ArrayColumnTypes keyTypes = new ArrayColumnTypes().add(ColumnType.STRING);
+                final ArrayColumnTypes valueTypes = new ArrayColumnTypes().add(ColumnType.LONG);
+                final String pad = "a".repeat(4_000);
+                try (GroupByMapFragment fragment = new GroupByMapFragment(configuration, keyTypes, valueTypes, 1, 0)) {
+                    final Map map = fragment.getMap();
+                    map.reopen();
+                    // 64 keys of ~8 KiB each give usedHeap > 512 KiB (usedHeap / 256 > 2 KiB > pageSize)
+                    // while leaving at least 192 shards empty so empty-shard initial heap sizes are observable.
+                    for (int i = 0; i < 64; i++) {
+                        final MapKey key = map.withKey();
+                        key.putStr(pad + i);
+                        key.createValue().putLong(0, i);
+                    }
+                    Assert.assertTrue(map.getUsedHeapSize() / GroupByMapFragment.NUM_SHARDS > pageSize);
+
+                    fragment.shard();
+
+                    int emptyShards = 0;
+                    for (int i = 0; i < GroupByMapFragment.NUM_SHARDS; i++) {
+                        final Map shard = fragment.getShards().getQuick(i);
+                        if (shard.size() == 0) {
+                            emptyShards++;
+                            if (presizeEnabled) {
+                                Assert.assertTrue("expected presized shard heap > " + pageSize + ", got " + shard.getHeapSize(), shard.getHeapSize() > pageSize);
+                            } else {
+                                Assert.assertEquals("shard must keep default page size when presize is disabled", pageSize, shard.getHeapSize());
+                            }
+                        }
+                    }
+                    Assert.assertTrue(emptyShards >= GroupByMapFragment.NUM_SHARDS - 64);
+                }
+            });
+        }
+    }
 
     @Test
     public void testShardOpenBreachReleasesPartialShardMap() throws Exception {

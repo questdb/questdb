@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
@@ -189,6 +190,69 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                         Assert.assertEquals(0, atom.getPerWorkerLocks().getAcquiredSlotCount());
                     }
                     Assert.assertEquals(KEY_COUNT, countRows(factory, ctx));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testShardAllShardsUnshardedWorkerFragment() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public int getGroupByShardingThreshold() {
+                    return 10;
+                }
+
+                @Override
+                public long getSqlParallelWorkStealingSpinTimeout() {
+                    return 1_000_000_000L;
+                }
+
+                @Override
+                public int getSqlParallelWorkStealingThreshold() {
+                    return 1;
+                }
+
+                @Override
+                public boolean isSqlParallelGroupByEnabled() {
+                    return true;
+                }
+            };
+            try (
+                    CairoEngine engine = new CairoEngine(configuration);
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 1)
+            ) {
+                engine.execute("DROP TABLE IF EXISTS tab", ctx);
+                // Single partition / single frame with 50 distinct keys (> shardingThreshold=10).
+                // With 1 worker and non-stealing owner config, worker slot 0 processes the sole frame
+                // while atom.isSharded() is false and flips sharded=true at frame end without sharding
+                // its fragment, so shardAll() must shard perWorkerFragments[0] before mergeShard() runs.
+                engine.execute("CREATE TABLE tab AS (SELECT ('k' || (x % 50))::STRING v, x,"
+                        + " timestamp_sequence(0, 1_000_000) ts FROM long_sequence(100))"
+                        + " TIMESTAMP(ts) PARTITION BY DAY", ctx);
+
+                final TestWorkerPool pool = new TestWorkerPool(1, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+                WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+                pool.start(LOG);
+                try (RecordCursorFactory factory = compiler.compile("SELECT v, count() c FROM tab GROUP BY v", ctx).getRecordCursorFactory()) {
+                    final long mergePubBefore = engine.getMessageBus().getGroupByMergeShardPubSeq().current();
+                    long rowCount = 0;
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        final Record record = cursor.getRecord();
+                        while (cursor.hasNext()) {
+                            Assert.assertEquals(2L, record.getLong(1));
+                            rowCount++;
+                        }
+                    }
+                    Assert.assertEquals(50L, rowCount);
+                    Assert.assertTrue(
+                            "expected sharded merge tasks to be published",
+                            engine.getMessageBus().getGroupByMergeShardPubSeq().current() > mergePubBefore
+                    );
+                } finally {
+                    pool.halt();
                 }
             }
         });

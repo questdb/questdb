@@ -711,6 +711,37 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testShardAllMergesUnshardedWorkerFragment() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 100);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_SPIN_TIMEOUT, 1_000_000_000L);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_THRESHOLD, 1);
+        assertMemoryLeak(() -> {
+            // Day 0 exceeds shardingThreshold (5,000 keys); Days 1..4 stay tiny (5 keys each, containing
+            // both disjoint keys and overlapping keys with later timestamps) so workers finishing Days 1..4
+            // before Day 0 crosses row 4,095 leave populated unsharded fragments for shardAll() to shard.
+            execute("CREATE TABLE tab (v STRING, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tab SELECT ('k' || x)::STRING, x, timestamp_sequence(0, 1_000_000) FROM long_sequence(5_000)");
+            for (int day = 1; day <= 4; day++) {
+                final long dayStart = day * 86_400_000_000L;
+                execute("INSERT INTO tab VALUES"
+                        + " ('d" + day + "_1', " + (10_000 + day * 10 + 1) + ", " + (dayStart + 1_000_000L) + "),"
+                        + " ('d" + day + "_2', " + (10_000 + day * 10 + 2) + ", " + (dayStart + 2_000_000L) + "),"
+                        + " ('k" + day + "', " + (20_000 + day) + ", " + (dayStart + 3_000_000L) + ")");
+            }
+
+            withPool(ctx -> {
+                ctx.changePageFrameSizes(10_000, 10_000);
+                try {
+                    assertParallelMatchesSerial(ctx, "SELECT * FROM tab LATEST ON ts PARTITION BY v");
+                    assertParallelMatchesSerial(ctx, "SELECT * FROM tab WHERE x > 0 LATEST ON ts PARTITION BY v");
+                } finally {
+                    ctx.restoreToDefaultPageFrameSizes();
+                }
+            });
+        });
+    }
+
+    @Test
     public void testShardsOfIdleWorkersStaySmall() throws Exception {
         // the page size of a small map at the server's default
         setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 32 * 1024);

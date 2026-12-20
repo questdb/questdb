@@ -298,6 +298,8 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
                     maxSrcHeapSize = Math.max(maxSrcHeapSize, srcMap.getHeapSize());
                     maxSrcUsedHeapSize = Math.max(maxSrcUsedHeapSize, srcUsedHeap);
                 }
+            } else {
+                assert srcFragment.getMap().size() == 0;
             }
         }
         // Include shard from the owner fragment.
@@ -313,6 +315,8 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
                 maxSrcHeapSize = Math.max(maxSrcHeapSize, srcOwnerMap.getHeapSize());
                 maxSrcUsedHeapSize = Math.max(maxSrcUsedHeapSize, srcOwnerUsedHeap);
             }
+        } else {
+            assert ownerFragment.getMap().size() == 0;
         }
         medianList.sort();
         // This is not very precise, but does the job.
@@ -346,12 +350,16 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
 
     private Map reopenDestShard(int shardIndex, long minKeys, long minUsedHeap) {
         Map destMap = destShards.getQuick(shardIndex);
-        final long presizeCap = configuration.getGroupByPresizeMaxCapacity();
-        final long presizeHeap = configuration.getGroupByPresizeMaxHeapSize();
-        final int initKeyCapacity = Math.max(shardKeyCapacity, (int) Math.min(minKeys, presizeCap));
-        final long initHeapSize = minUsedHeap > 0
-                ? Math.max(shardPageSize, Math.min(minUsedHeap, presizeHeap))
-                : shardPageSize;
+        int initKeyCapacity = shardKeyCapacity;
+        long initHeapSize = shardPageSize;
+        if (configuration.isGroupByPresizeEnabled()) {
+            final long presizeCap = configuration.getGroupByPresizeMaxCapacity();
+            final long presizeHeap = configuration.getGroupByPresizeMaxHeapSize();
+            initKeyCapacity = Math.max(shardKeyCapacity, (int) Math.min(minKeys, presizeCap));
+            if (minUsedHeap > 0) {
+                initHeapSize = Math.max(shardPageSize, Math.min(minUsedHeap, presizeHeap));
+            }
+        }
         if (destMap == null) {
             // Lazy variant: the destination shard starts closed so its backing allocates
             // under the bound tracker on the reopen() below, matching the free at clear().
