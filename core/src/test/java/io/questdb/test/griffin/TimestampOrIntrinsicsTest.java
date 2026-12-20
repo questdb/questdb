@@ -3210,10 +3210,10 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             assertFactoryMatchesNonDesignatedOracle(
                     innerOrOffsetSql,
                     """
-                    SELECT v, shifted
-                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t WHERE nts = $1 OR nts = $2)
-                    WHERE shifted IN '2024-01-03'
-                    """,
+                            SELECT v, shifted
+                            FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t WHERE nts = $1 OR nts = $2)
+                            WHERE shifted IN '2024-01-03'
+                            """,
                     offsetCombos
             );
 
@@ -3269,37 +3269,37 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             assertFactoryMatchesNonDesignatedOracle(
                     treeModeOffsetInSql,
                     """
-                    SELECT v, shifted
-                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t WHERE nts = $1 OR nts = $2)
-                    WHERE shifted IN '2024-01-03'
-                    """,
+                            SELECT v, shifted
+                            FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t WHERE nts = $1 OR nts = $2)
+                            WHERE shifted IN '2024-01-03'
+                            """,
                     offsetCombos
             );
             assertFactoryMatchesNonDesignatedOracle(
                     treeModeOffsetBetweenSql,
                     """
-                    SELECT v, shifted
-                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t WHERE nts >= $1 OR nts <= $2)
-                    WHERE shifted BETWEEN '2024-01-03T00:00:00.000000Z' AND '2024-01-04T00:00:00.000000Z'
-                    """,
+                            SELECT v, shifted
+                            FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t WHERE nts >= $1 OR nts <= $2)
+                            WHERE shifted BETWEEN '2024-01-03T00:00:00.000000Z' AND '2024-01-04T00:00:00.000000Z'
+                            """,
                     offsetCombos
             );
             assertFactoryMatchesNonDesignatedOracle(
                     reverseOrderOffsetInSql,
                     """
-                    SELECT v, shifted
-                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t WHERE (nts >= $1 OR nts <= $2) AND (nts = $1 OR nts = $2))
-                    WHERE shifted IN '2024-01-03'
-                    """,
+                            SELECT v, shifted
+                            FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t WHERE (nts >= $1 OR nts <= $2) AND (nts = $1 OR nts = $2))
+                            WHERE shifted IN '2024-01-03'
+                            """,
                     offsetCombos
             );
             assertMatchesOracle(
                     orProjectedOffsetSql,
                     """
-                    SELECT v, shifted
-                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t)
-                    WHERE shifted IN '2024-01-03' OR shifted IN '2024-01-05'
-                    """
+                            SELECT v, shifted
+                            FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t)
+                            WHERE shifted IN '2024-01-03' OR shifted IN '2024-01-05'
+                            """
             );
         });
     }
