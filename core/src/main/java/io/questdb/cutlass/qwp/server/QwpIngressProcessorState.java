@@ -221,6 +221,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     // Completion time of the last receive pass containing data; handlePing checks the idle threshold.
     private long lastDataPassEndMicros;
     private QwpManagedUpgradeValidator.ManagedQwpSession managedSession;
+    private boolean managedSessionSuppliesWatermarks;
     private long messageSequence;
     private byte negotiatedVersion = QwpConstants.VERSION;
     // Bytes that onHeadersReady staged in the raw response buffer waiting to
@@ -485,25 +486,31 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     @Override
     public void close() {
-        closeManagedSession();
-        clearPreparedMessage();
-        final var tudCacheToFree = tudCache;
-        tudCache = null;
-        Throwable cleanupFailure = Misc.freeBestEffort(null, tudCacheToFree);
-        final var streamingDecoderToFree = streamingDecoder;
-        streamingDecoder = null;
-        cleanupFailure = Misc.freeBestEffort(cleanupFailure, streamingDecoderToFree);
-        final var walAppenderToFree = walAppender;
-        walAppender = null;
-        cleanupFailure = Misc.freeBestEffort(cleanupFailure, walAppenderToFree);
-        // The native buffer free cannot throw and must run even when a free
-        // above failed -- previously a tudCache close failure leaked it.
-        if (bufferAddress != 0) {
-            Unsafe.free(bufferAddress, bufferSize, MemoryTag.NATIVE_HTTP_CONN);
-            bufferAddress = 0;
+        try {
+            clearPreparedMessage();
+            final var tudCacheToFree = tudCache;
+            tudCache = null;
+            Throwable cleanupFailure = Misc.freeBestEffort(null, tudCacheToFree);
+            final var streamingDecoderToFree = streamingDecoder;
+            streamingDecoder = null;
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, streamingDecoderToFree);
+            final var walAppenderToFree = walAppender;
+            walAppender = null;
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, walAppenderToFree);
+            // The native buffer free cannot throw and must run even when a free
+            // above failed -- previously a tudCache close failure leaked it.
+            if (bufferAddress != 0) {
+                Unsafe.free(bufferAddress, bufferSize, MemoryTag.NATIVE_HTTP_CONN);
+                bufferAddress = 0;
+            }
+            freeStagedFrame();
+            // Release the managed execution-gate work token AFTER all WalWriters in
+            // tudCache have been rolled back and returned to the pool (O-01 / D-09 drain barrier).
+            closeManagedSession();
+            CairoException.rethrowCleanupFailure(cleanupFailure);
+        } finally {
+            closeManagedSession();
         }
-        freeStagedFrame();
-        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     /**
@@ -733,8 +740,16 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             return false;
         }
         // A boundary commit may separate preparation from engine access, as on the
-        // normal path. Frames that join a pending batch follow their preparation directly.
-        if (!isCommitBatchPending() && !isLiveWriteAllowed()) {
+        // normal path. Frames that join a pending batch follow their preparation directly,
+        // except managed revocation does not acquire the role-switch lock and must be
+        // rechecked before looking up/creating tables or appending rows.
+        if (!isCommitBatchPending()) {
+            if (!isLiveWriteAllowed()) {
+                return false;
+            }
+        } else if (managedSession != null && !managedSession.isWriteAdmitted()) {
+            roleChangeClosePending = true;
+            reject(Status.NOT_ACCEPTING_WRITES, "managed execution gate closed or superseded", fd);
             return false;
         }
         QwpTableBlockCursor block = preparedTableBlock;
@@ -1585,11 +1600,17 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     @Override
     public void onDisconnected() {
-        closeManagedSession();
-        clear();
-        streamingDecoder.reset();
-        tudCache.reset();
-        connectionSymbolDict.clear();  // Reset delta symbol dictionary on disconnect
+        try {
+            clear();
+            streamingDecoder.reset();
+            tudCache.reset();
+            connectionSymbolDict.clear();  // Reset delta symbol dictionary on disconnect
+        } finally {
+            // Release the managed execution-gate work token ONLY AFTER clear() and
+            // tudCache.reset() have rolled back uncommitted rows and returned every
+            // checked-out WalWriter to the pool (O-01 / D-09 drain barrier).
+            closeManagedSession();
+        }
 
         // Reset WebSocket connection state
         highestProcessedSequence = -1;
@@ -1961,9 +1982,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     public void setManagedSession(QwpManagedUpgradeValidator.ManagedQwpSession managedSession) {
-        closeManagedSession();
+        final boolean suppliesWatermarks = managedSession != null && managedSession.suppliesDurableWatermarks();
+        if (this.managedSession != managedSession) {
+            closeManagedSession();
+        }
         this.managedSession = managedSession;
-        this.tudCache.setManagedSession(managedSession);
+        this.managedSessionSuppliesWatermarks = suppliesWatermarks;
+        if (this.tudCache != null) {
+            this.tudCache.setManagedSession(managedSession);
+        }
     }
 
     public int getDurableAckTiers() {
@@ -2128,7 +2155,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     private long readFrontier(DurableAckRegistry registry, boolean isReplicatedTier, CharSequence tableDirName, int tableId) {
         if (isReplicatedTier) {
             final QwpManagedUpgradeValidator.ManagedQwpSession session = managedSession;
-            if (session != null) {
+            if (session != null && managedSessionSuppliesWatermarks) {
                 final long managedTxn = session.durableUploadedTxn(tableDirName, tableId);
                 if (managedTxn != QwpManagedUpgradeValidator.ManagedQwpSession.DELEGATE_TO_REGISTRY) {
                     return managedTxn;
@@ -2141,6 +2168,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     private void closeManagedSession() {
         final QwpManagedUpgradeValidator.ManagedQwpSession session = managedSession;
+        managedSessionSuppliesWatermarks = false;
         if (session != null) {
             managedSession = null;
             if (tudCache != null) {
@@ -2152,14 +2180,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 LOG.error().$('[').$(fd).$("] failed to close managed QWP session: ").$(th).$();
             }
         }
-    }
-
-    private int resolveTableId(CharSequence tableName, CharSequence tableDirName) {
-        final TableToken token = engine.getTableTokenIfExists(tableName);
-        if (token != null && Chars.equals(token.getDirName(), tableDirName)) {
-            return token.getTableId();
-        }
-        return -1;
     }
 
     /**
@@ -2568,7 +2588,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
      * durable ack moves to {@link #retiredIncarnations}, and {@link #resolveCoveredSeqTxn} reports it before
      * the new one. The offsets live as long as the connection, like the client's watermarks.
      */
-    private void recordCommittedTable(String tableName, String tableDirName, long seqTxn) {
+    private void recordCommittedTable(String tableName, String tableDirName, int tableId, long seqTxn) {
         if (seqTxn < 0) {
             return;
         }
@@ -2576,7 +2596,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             pendingAckSeqTxns.put(tableName, seqTxn);
             return;
         }
-        final long wireSeqTxn = toWireSeqTxn(tableName, tableDirName, seqTxn);
+        final long wireSeqTxn = toWireSeqTxn(tableName, tableDirName, tableId, seqTxn);
         pendingAckSeqTxns.put(tableName, wireSeqTxn);
         pendingDurableSeqTxns.put(tableName, wireSeqTxn);
     }
@@ -2769,11 +2789,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     // Maps a committed seqTxn of tableDirName to its wire seqTxn under tableName; see recordCommittedTable.
-    private long toWireSeqTxn(String tableName, String tableDirName, long seqTxn) {
+    private long toWireSeqTxn(String tableName, String tableDirName, int tableId, long seqTxn) {
         final int index = tableIncarnations.keyIndex(tableName);
         final TableIncarnation incarnation;
         if (index > -1) {
-            incarnation = acquireIncarnation().of(null, tableDirName, resolveTableId(tableName, tableDirName), 0);
+            incarnation = acquireIncarnation().of(null, tableDirName, tableId, 0);
             tableIncarnations.putAt(index, tableName, incarnation);
         } else {
             incarnation = tableIncarnations.valueAtQuick(index);
@@ -2788,7 +2808,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                     retiredIncarnations.add(retired);
                 }
                 // Place the new directory's values above every value reported for the name so far.
-                incarnation.of(null, tableDirName, resolveTableId(tableName, tableDirName), Math.max(0, incarnation.highestWireSeqTxn + 1 - seqTxn));
+                incarnation.of(null, tableDirName, tableId, Math.max(0, incarnation.highestWireSeqTxn + 1 - seqTxn));
             }
         }
         final long wireSeqTxn = seqTxn + incarnation.seqTxnOffset;

@@ -90,8 +90,10 @@ public interface QwpManagedUpgradeValidator {
         /**
          * Sentinel return value for {@link #durableUploadedTxn(int)} indicating that the session
          * delegates durable watermark reads to {@code engine.getDurableAckRegistry()}.
+         * Distinct from {@link io.questdb.cairo.wal.DurableAckRegistry#TABLE_GONE} ({@code Long.MIN_VALUE})
+         * and from all valid seqTxn values ({@code >= -1}).
          */
-        long DELEGATE_TO_REGISTRY = Long.MIN_VALUE;
+        long DELEGATE_TO_REGISTRY = Long.MIN_VALUE + 1;
 
         /**
          * Returns the canonical unpadded base64url binding string echoed verbatim on HTTP 101
@@ -129,5 +131,18 @@ public interface QwpManagedUpgradeValidator {
          * on every incoming write batch and inside the commit fence.
          */
         boolean isWriteAdmitted();
+
+        /**
+         * Returns {@code true} when this session supplies Raft-committed durable watermarks directly
+         * via {@link #durableUploadedTxn(CharSequence, int)} rather than delegating to
+         * {@code engine.getDurableAckRegistry()}.
+         * <p>
+         * Implementations that validate {@code tableId >= 0} or require a non-null
+         * {@code tableDirName} should override this method directly instead of relying on the
+         * default sentinel probe.
+         */
+        default boolean suppliesDurableWatermarks() {
+            return durableUploadedTxn(null, -1) != DELEGATE_TO_REGISTRY;
+        }
     }
 }

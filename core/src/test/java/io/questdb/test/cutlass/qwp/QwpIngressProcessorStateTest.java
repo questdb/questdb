@@ -1281,7 +1281,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final DefaultColumnTypes defaultColumnTypes = new DefaultColumnTypes(
                     new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration));
-            final QwpTudCache.CommittedTxnConsumer consumer = (tableName, tableDirName, seqTxn) -> {
+            final QwpTudCache.CommittedTxnConsumer consumer = (tableName, tableDirName, tableId, seqTxn) -> {
             };
             final Utf8String gone = new Utf8String("gone");
             final String[] removals = {
@@ -1468,7 +1468,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final DefaultColumnTypes defaultColumnTypes = new DefaultColumnTypes(
                     new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration));
-            final QwpTudCache.CommittedTxnConsumer consumer = (tableName, tableDirName, seqTxn) -> {
+            final QwpTudCache.CommittedTxnConsumer consumer = (tableName, tableDirName, tableId, seqTxn) -> {
             };
             final Utf8String gone = new Utf8String("gone");
             final Utf8String kept = new Utf8String("kept");
@@ -4120,7 +4120,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 ObjList<Utf8String> captured = new ObjList<>();
                 long[] capturedSeq = new long[]{Long.MIN_VALUE};
                 try {
-                    cache.commitAll((_, tableDirName, seqTxn) -> {
+                    cache.commitAll((_, tableDirName, _, seqTxn) -> {
                         captured.add(new Utf8String(tableDirName));
                         capturedSeq[0] = seqTxn;
                     });
@@ -4186,7 +4186,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 long[] reported = new long[]{Long.MIN_VALUE};
                 int[] calls = new int[]{0};
                 try {
-                    cache.commitAll((_, _, seqTxn) -> {
+                    cache.commitAll((_, _, _, seqTxn) -> {
                         calls[0]++;
                         reported[0] = seqTxn;
                     });
@@ -4203,7 +4203,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 // must not re-issue the txn.
                 calls[0] = 0;
                 try {
-                    cache.commitAll((_, _, _) -> calls[0]++);
+                    cache.commitAll((_, _, _, _) -> calls[0]++);
                 } catch (Exception e) {
                     throw e;
                 } catch (Throwable t) {
@@ -4301,7 +4301,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
 
                 int[] advanced = {0};
                 try {
-                    cache.commitAll((_, _, _) -> advanced[0]++);
+                    cache.commitAll((_, _, _, _) -> advanced[0]++);
                     Assert.fail("commitAll must propagate when a dropped table discards buffered rows");
                 } catch (CairoException e) {
                     Assert.assertTrue(
@@ -4456,7 +4456,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 IllegalStateException consumerFailure = Assert.assertThrows(
                         "commitAll() must propagate the consumer failure",
                         IllegalStateException.class,
-                        () -> cache.commitAll((_, _, seqTxn) -> {
+                        () -> cache.commitAll((_, _, _, seqTxn) -> {
                             offered[0] = seqTxn;
                             throw new IllegalStateException("consumer failed");
                         })
@@ -4471,7 +4471,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 long[] reported = new long[]{Long.MIN_VALUE};
                 int[] calls = new int[]{0};
                 try {
-                    cache.commitAll((_, _, seqTxn) -> {
+                    cache.commitAll((_, _, _, seqTxn) -> {
                         calls[0]++;
                         reported[0] = seqTxn;
                     });
@@ -4486,7 +4486,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 // Exactly-once still holds once a consumer has accepted it.
                 calls[0] = 0;
                 try {
-                    cache.commitAll((_, _, _) -> calls[0]++);
+                    cache.commitAll((_, _, _, _) -> calls[0]++);
                 } catch (Exception e) {
                     throw e;
                 } catch (Throwable t) {
@@ -4582,7 +4582,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
 
                 boolean[] invoked = new boolean[]{false};
                 try {
-                    cache.commitAll((_, _, _) -> invoked[0] = true);
+                    cache.commitAll((_, _, _, _) -> invoked[0] = true);
                 } catch (Exception e) {
                     throw e;
                 } catch (Throwable t) {
@@ -4658,7 +4658,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 long[] reported = new long[]{Long.MIN_VALUE};
                 int[] calls = new int[]{0};
                 try {
-                    cacheB.commitAll((_, _, seqTxn) -> {
+                    cacheB.commitAll((_, _, _, seqTxn) -> {
                         calls[0]++;
                         reported[0] = seqTxn;
                     });
@@ -4676,7 +4676,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 // A genuine commit on this connection must still be reported.
                 tudB.getWriter().newRow(1L).append();
                 try {
-                    cacheB.commitAll((_, _, seqTxn) -> {
+                    cacheB.commitAll((_, _, _, seqTxn) -> {
                         calls[0]++;
                         reported[0] = seqTxn;
                     });
@@ -4760,7 +4760,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 replaceWriterWithFake(tud, true);
 
                 try {
-                    cache.commitIfMaxUncommittedRowsReached((_, _, _) -> {
+                    cache.commitIfMaxUncommittedRowsReached((_, _, _, _) -> {
                     });
                     Assert.fail("commitIfMaxUncommittedRowsReached must propagate discarded buffered rows");
                 } catch (CairoException e) {
@@ -4984,7 +4984,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 long[] reported = new long[]{Long.MIN_VALUE};
                 int[] calls = new int[]{0};
                 try {
-                    cache.commitIfMaxUncommittedRowsReached((_, _, seqTxn) -> {
+                    cache.commitIfMaxUncommittedRowsReached((_, _, _, seqTxn) -> {
                         calls[0]++;
                         reported[0] = seqTxn;
                     });
@@ -5002,7 +5002,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 // data txn, which is strictly ahead of it.
                 calls[0] = 0;
                 try {
-                    cache.commitAll((_, _, seqTxn) -> {
+                    cache.commitAll((_, _, _, seqTxn) -> {
                         calls[0]++;
                         reported[0] = seqTxn;
                     });
@@ -5070,7 +5070,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 long[] reported = new long[]{Long.MIN_VALUE};
                 int[] calls = new int[]{0};
                 try {
-                    cache.commitIfMaxUncommittedRowsReached((_, _, seqTxn) -> {
+                    cache.commitIfMaxUncommittedRowsReached((_, _, _, seqTxn) -> {
                         calls[0]++;
                         reported[0] = seqTxn;
                     });
@@ -5091,7 +5091,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 // state must not re-issue the txn.
                 calls[0] = 0;
                 try {
-                    cache.commitIfMaxUncommittedRowsReached((_, _, _) -> calls[0]++);
+                    cache.commitIfMaxUncommittedRowsReached((_, _, _, _) -> calls[0]++);
                 } catch (Exception e) {
                     throw e;
                 } catch (Throwable t) {
@@ -5917,7 +5917,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
             try (QwpTudCache cache = new QwpTudCache(
                     engine, true, true, defaultColumnTypes, PartitionBy.DAY)
             ) {
-                cache.setCommittedTxnConsumer((tableName, tableDirName, seqTxn) -> consumerNotifications[0]++);
+                cache.setCommittedTxnConsumer((tableName, tableDirName, tableId, seqTxn) -> consumerNotifications[0]++);
                 WalTableUpdateDetails tud = cache.getTableUpdateDetails(
                         AllowAllSecurityContext.INSTANCE, new Utf8String("sal_fail_src"), null, null, 1
                 );
@@ -5965,7 +5965,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                     engine, true, true, defaultColumnTypes, PartitionBy.DAY)
             ) {
                 IllegalStateException reportFailure = new IllegalStateException("simulated report failure");
-                cache.setCommittedTxnConsumer((_, _, _) -> {
+                cache.setCommittedTxnConsumer((_, _, _, _) -> {
                     throw reportFailure;
                 });
                 WalTableUpdateDetails tud = cache.getTableUpdateDetails(
@@ -6097,7 +6097,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
             try (QwpTudCache cache = new QwpTudCache(
                     engine, true, true, defaultColumnTypes, PartitionBy.DAY)
             ) {
-                cache.setCommittedTxnConsumer((tableName, tableDirName, seqTxn) -> consumerNotifications[0]++);
+                cache.setCommittedTxnConsumer((tableName, tableDirName, tableId, seqTxn) -> consumerNotifications[0]++);
                 WalTableUpdateDetails tud = cache.getTableUpdateDetails(
                         AllowAllSecurityContext.INSTANCE, new Utf8String("sal_close_src"), null, null, 1
                 );
@@ -6423,7 +6423,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
             try (QwpTudCache cache = new QwpTudCache(
                     engine, true, true, defaultColumnTypes, PartitionBy.DAY)
             ) {
-                cache.setCommittedTxnConsumer((tableName, tableDirName, seqTxn) -> {
+                cache.setCommittedTxnConsumer((tableName, tableDirName, tableId, seqTxn) -> {
                     committedTableNames.add(tableName);
                     committedDirNames.add(tableDirName);
                     committedSeqTxns.add(seqTxn);
@@ -6493,7 +6493,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
             try (QwpTudCache cache = new QwpTudCache(
                     engine, true, true, defaultColumnTypes, PartitionBy.DAY)
             ) {
-                cache.setCommittedTxnConsumer((tableName, tableDirName, seqTxn) -> committedTableNames.add(tableName));
+                cache.setCommittedTxnConsumer((tableName, tableDirName, tableId, seqTxn) -> committedTableNames.add(tableName));
 
                 WalTableUpdateDetails tud = cache.getTableUpdateDetails(
                         AllowAllSecurityContext.INSTANCE, new Utf8String("win_empty_src"), null, null, 1
@@ -6551,7 +6551,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                     QwpStreamingDecoder decoder = new QwpStreamingDecoder()
             ) {
                 decoder.setSchemaCache(cache);
-                cache.setCommittedTxnConsumer((tableName, tableDirName, seqTxn) -> committedTableNames.add(tableName));
+                cache.setCommittedTxnConsumer((tableName, tableDirName, tableId, seqTxn) -> committedTableNames.add(tableName));
                 WalTableUpdateDetails tud = cache.getTableUpdateDetails(
                         AllowAllSecurityContext.INSTANCE, new Utf8String("rebound_src"), null, null, 1
                 );
@@ -7899,7 +7899,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 row.putInt(1, 7);
                 row.append();
                 try {
-                    cache.commitAll((_, _, _) -> {
+                    cache.commitAll((_, _, _, _) -> {
                     });
                 } catch (Throwable th) {
                     throw new AssertionError(th);
@@ -9273,7 +9273,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
         public void commitAll(CommittedTxnConsumer consumer) throws Throwable {
             if (consumer != null && commitTableNames != null) {
                 for (int i = 0; i < commitTableNames.length; i++) {
-                    consumer.accept(commitTableNames[i], commitDirNames[i], commitSeqTxns[i]);
+                    consumer.accept(commitTableNames[i], commitDirNames[i], -1, commitSeqTxns[i]);
                 }
             }
             commitTableNames = null;
@@ -9297,7 +9297,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
             maxRowsCommitCallCount++;
             if (consumer != null && maxRowsCommitTableNames != null) {
                 for (int i = 0; i < maxRowsCommitTableNames.length; i++) {
-                    consumer.accept(maxRowsCommitTableNames[i], maxRowsCommitDirNames[i], maxRowsCommitSeqTxns[i]);
+                    consumer.accept(maxRowsCommitTableNames[i], maxRowsCommitDirNames[i], -1, maxRowsCommitSeqTxns[i]);
                 }
             }
             maxRowsCommitTableNames = null;

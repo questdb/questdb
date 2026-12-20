@@ -239,7 +239,6 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
     private final StringSink ownedBySink = new StringSink();
     private final Utf8StringSink ownedByUtf8Sink = new Utf8StringSink();
     private final int recvBufferSize;
-    private final int requestHeaderBufferSize;
 
     public QwpIngressUpgradeProcessor(CairoEngine engine, HttpFullFatServerConfiguration httpConfiguration) {
         this.engine = engine;
@@ -251,7 +250,6 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         this.idleWriterReleaseMicros = lineConfiguration.getQwpMinIdleMsBeforeWriterRelease() * 1000L;
         this.isBrowserTlsTerminationEnabled = httpConfiguration.isBrowserTlsTerminationEnabled();
         this.recvBufferSize = httpConfiguration.getRecvBufferSize();
-        this.requestHeaderBufferSize = httpConfiguration.getHttpContextConfiguration().getRequestHeaderBufferSize();
         // Advertise the effective batch cap, not the QWP protocol ceiling. The
         // HTTP recv buffer is the actual binding constraint on inbound
         // WebSocket frame size, and it is checked before the QWP parser ever
@@ -459,122 +457,130 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         // to its role, otherwise the client keeps using the expiring id while
         // following the 421 redirect/retry path.
         byte[] sessionCookieValueBytes = QwpIngressHttpProcessor.getSessionCookieValueBytes(context);
-        byte role = engine.getQwpServerInfoProvider().role();
-        byte[] roleBytes = QwpEgressMsgKind.roleNameBytes(role);
         HttpRequestHeader requestHeader = context.getRequestHeader();
         QwpManagedUpgradeValidator managedValidator = engine.getQwpManagedUpgradeValidator();
 
-        if (managedValidator == null && (role == QwpEgressMsgKind.ROLE_REPLICA || role == QwpEgressMsgKind.ROLE_PRIMARY_CATCHUP)) {
-            stageRoleReject(context, bufferAddr, bufferSize, role, sessionCookieValueBytes);
-            return;
+        byte role = 0;
+        byte[] roleBytes = null;
+        if (managedValidator == null) {
+            role = engine.getQwpServerInfoProvider().role();
+            roleBytes = QwpEgressMsgKind.roleNameBytes(role);
+            if (role == QwpEgressMsgKind.ROLE_REPLICA || role == QwpEgressMsgKind.ROLE_PRIMARY_CATCHUP) {
+                stageRoleReject(context, bufferAddr, bufferSize, role, sessionCookieValueBytes);
+                return;
+            }
         }
 
         QwpManagedUpgradeValidator.ManagedQwpSession managedSession = null;
         byte[] managedFormatBytes = null;
         byte[] managedBindingBytes = null;
-        if (managedValidator != null) {
-            if (requestHeaderBufferSize < QwpManagedUpgradeValidator.MIN_HTTP_HEADER_CAPACITY_BYTES
-                    || bufferSize < QwpManagedUpgradeValidator.MIN_HTTP_HEADER_CAPACITY_BYTES) {
-                LOG.error().$("managed QWP upgrade refused: HTTP header buffer capacity below 16 KiB minimum [fd=")
-                        .$(context.getFd())
-                        .$(", requestHeaderBufferSize=").$(requestHeaderBufferSize)
-                        .$(", sendBufferSize=").$(bufferSize).I$();
-                stageManagedReject(
-                        context,
-                        bufferAddr,
-                        bufferSize,
-                        503,
-                        "unsupported_configuration",
-                        "managed QWP requires HTTP header buffer capacity >= 16384 bytes",
-                        sessionCookieValueBytes
-                );
-                return;
-            }
-            if (requestHeader.hasDuplicateHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MANAGED_FORMAT)
-                    || requestHeader.hasDuplicateHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MANAGED_BINDING)
-                    || requestHeader.hasDuplicateHeader(QwpIngressHttpProcessor.HEADER_X_QWP_REQUEST_DURABLE_ACK)) {
-                LOG.error().$("managed QWP upgrade refused: duplicate managed or durable-ack header [fd=")
-                        .$(context.getFd()).I$();
-                stageManagedReject(
-                        context,
-                        bufferAddr,
-                        bufferSize,
-                        400,
-                        "invalid_message",
-                        "duplicate managed QWP upgrade header",
-                        sessionCookieValueBytes
-                );
-                return;
-            }
-            Utf8Sequence managedDurableHdr = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_REQUEST_DURABLE_ACK);
-            if (managedDurableHdr == null || !Utf8s.equalsAscii("true", managedDurableHdr)) {
-                LOG.error().$("managed QWP upgrade refused: X-QWP-Request-Durable-Ack must be exact 'true' [fd=")
-                        .$(context.getFd()).I$();
-                stageManagedReject(
-                        context,
-                        bufferAddr,
-                        bufferSize,
-                        400,
-                        "invalid_message",
-                        "managed QWP requires X-QWP-Request-Durable-Ack: true",
-                        sessionCookieValueBytes
-                );
-                return;
-            }
-            try {
-                managedSession = managedValidator.validateUpgrade(requestHeader, context.getSecurityContext());
-            } catch (QwpManagedUpgradeValidator.HandshakeRefusedException e) {
-                final int httpStatus = e.httpStatus();
-                final String errorCode = e.errorCode();
-                final String message = e.getMessage() != null ? e.getMessage() : errorCode;
-                LOG.info().$("managed QWP upgrade refused [fd=").$(context.getFd())
-                        .$(", status=").$(httpStatus)
-                        .$(", code=").$(errorCode)
-                        .$(", reason=").$safe(message).I$();
-                stageManagedReject(context, bufferAddr, bufferSize, httpStatus, errorCode, message, sessionCookieValueBytes);
-                return;
-            }
-            String canonicalFormat = managedSession.canonicalFormatHeader();
-            String canonicalBinding = managedSession.canonicalBindingHeader();
-            if (!QwpManagedUpgradeValidator.FORMAT_MC1.equals(canonicalFormat)
-                    || canonicalBinding.isEmpty()
-                    || canonicalBinding.length() > QwpManagedUpgradeValidator.MAX_BINDING_HEADER_BYTES) {
-                closeManagedSessionQuietly(context.getFd(), managedSession);
-                stageManagedReject(
-                        context,
-                        bufferAddr,
-                        bufferSize,
-                        500,
-                        "unsupported_configuration",
-                        "managed validator returned invalid canonical echo headers",
-                        sessionCookieValueBytes
-                );
-                return;
-            }
-            managedFormatBytes = canonicalFormat.getBytes(StandardCharsets.US_ASCII);
-            managedBindingBytes = canonicalBinding.getBytes(StandardCharsets.US_ASCII);
-
-            if (role == QwpEgressMsgKind.ROLE_REPLICA || role == QwpEgressMsgKind.ROLE_PRIMARY_CATCHUP) {
-                closeManagedSessionQuietly(context.getFd(), managedSession);
-                stageManagedReject(
-                        context,
-                        bufferAddr,
-                        bufferSize,
-                        409,
-                        "superseded",
-                        "node role is not writable primary",
-                        sessionCookieValueBytes
-                );
-                return;
-            }
-        }
-
         boolean sessionAttached = false;
         try {
+            if (managedValidator != null) {
+                final int requestHeaderBufferSize = httpConfiguration.getHttpContextConfiguration().getRequestHeaderBufferSize();
+                if (requestHeaderBufferSize < QwpManagedUpgradeValidator.MIN_HTTP_HEADER_CAPACITY_BYTES
+                        || bufferSize < QwpManagedUpgradeValidator.MIN_HTTP_HEADER_CAPACITY_BYTES) {
+                    LOG.error().$("managed QWP upgrade refused: HTTP header buffer capacity below 16 KiB minimum [fd=")
+                            .$(context.getFd())
+                            .$(", requestHeaderBufferSize=").$(requestHeaderBufferSize)
+                            .$(", sendBufferSize=").$(bufferSize).I$();
+                    stageManagedReject(
+                            context,
+                            bufferAddr,
+                            bufferSize,
+                            503,
+                            "unsupported_configuration",
+                            "managed QWP requires HTTP header buffer capacity >= 16384 bytes",
+                            sessionCookieValueBytes
+                    );
+                    return;
+                }
+                if (requestHeader.hasDuplicateHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MANAGED_FORMAT)
+                        || requestHeader.hasDuplicateHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MANAGED_BINDING)
+                        || requestHeader.hasDuplicateHeader(QwpIngressHttpProcessor.HEADER_X_QWP_REQUEST_DURABLE_ACK)) {
+                    LOG.error().$("managed QWP upgrade refused: duplicate managed or durable-ack header [fd=")
+                            .$(context.getFd()).I$();
+                    stageManagedReject(
+                            context,
+                            bufferAddr,
+                            bufferSize,
+                            400,
+                            "invalid_message",
+                            "duplicate managed QWP upgrade header",
+                            sessionCookieValueBytes
+                    );
+                    return;
+                }
+                Utf8Sequence managedDurableHdr = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_REQUEST_DURABLE_ACK);
+                if (managedDurableHdr == null || !Utf8s.equalsAscii("true", managedDurableHdr)) {
+                    LOG.error().$("managed QWP upgrade refused: X-QWP-Request-Durable-Ack must be exact 'true' [fd=")
+                            .$(context.getFd()).I$();
+                    stageManagedReject(
+                            context,
+                            bufferAddr,
+                            bufferSize,
+                            400,
+                            "invalid_message",
+                            "managed QWP requires X-QWP-Request-Durable-Ack: true",
+                            sessionCookieValueBytes
+                    );
+                    return;
+                }
+                try {
+                    managedSession = managedValidator.validateUpgrade(requestHeader, context.getSecurityContext());
+                } catch (QwpManagedUpgradeValidator.HandshakeRefusedException e) {
+                    final int httpStatus = e.httpStatus();
+                    final String errorCode = e.errorCode();
+                    final String message = e.getMessage() != null ? e.getMessage() : errorCode;
+                    LOG.info().$("managed QWP upgrade refused [fd=").$(context.getFd())
+                            .$(", status=").$(httpStatus)
+                            .$(", code=").$(errorCode)
+                            .$(", reason=").$safe(message).I$();
+                    stageManagedReject(context, bufferAddr, bufferSize, httpStatus, errorCode, message, sessionCookieValueBytes);
+                    return;
+                }
+                String canonicalFormat = managedSession.canonicalFormatHeader();
+                String canonicalBinding = managedSession.canonicalBindingHeader();
+                if (!QwpManagedUpgradeValidator.FORMAT_MC1.equals(canonicalFormat)
+                        || canonicalBinding == null
+                        || canonicalBinding.isEmpty()
+                        || canonicalBinding.length() > QwpManagedUpgradeValidator.MAX_BINDING_HEADER_BYTES) {
+                    stageManagedReject(
+                            context,
+                            bufferAddr,
+                            bufferSize,
+                            500,
+                            "unsupported_configuration",
+                            "managed validator returned invalid canonical echo headers",
+                            sessionCookieValueBytes
+                    );
+                    return;
+                }
+                managedFormatBytes = canonicalFormat.getBytes(StandardCharsets.US_ASCII);
+                managedBindingBytes = canonicalBinding.getBytes(StandardCharsets.US_ASCII);
+
+                role = engine.getQwpServerInfoProvider().role();
+                roleBytes = QwpEgressMsgKind.roleNameBytes(role);
+                if (role == QwpEgressMsgKind.ROLE_REPLICA
+                        || role == QwpEgressMsgKind.ROLE_PRIMARY_CATCHUP
+                        || !managedSession.isWriteAdmitted()) {
+                    stageManagedReject(
+                            context,
+                            bufferAddr,
+                            bufferSize,
+                            409,
+                            "superseded",
+                            "node role is not writable primary",
+                            sessionCookieValueBytes
+                    );
+                    return;
+                }
+            }
+
             // Before sizing the 101 response, which echoes the owner. A client that
             // asked for an owner and got no echo landed on a server that ignored the
             // request, so it must not count on its tables getting that owner.
-            if (!negotiateOwnedBy(context, requestHeader, bufferAddr, bufferSize, sessionCookieValueBytes)) {
+            if (!negotiateOwnedBy(context, requestHeader, bufferAddr, bufferSize, sessionCookieValueBytes, managedSession != null)) {
                 return;
             }
             final Utf8Sequence ownedByEcho = ownedByEchoSink.size() > 0 ? ownedByEchoSink : null;
@@ -613,8 +619,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                 // Managed QWP requires replicated STATUS_DURABLE_ACK without silent legacy downgrade.
                 // A managed session may supply Raft-committed watermarks directly via durableUploadedTxn(),
                 // or delegate to an enabled replicated DurableAckRegistry.
-                boolean hasSessionWatermark = managedSession.durableUploadedTxn(null, -1)
-                        != QwpManagedUpgradeValidator.ManagedQwpSession.DELEGATE_TO_REGISTRY;
+                boolean hasSessionWatermark = managedSession.suppliesDurableWatermarks();
                 boolean hasReplicatedRegistry = ackRegistry.isEnabled()
                         && ackRegistry.isTierSetAvailable(DurabilityTier.REPLICATED);
                 if (!hasSessionWatermark && !hasReplicatedRegistry) {
@@ -697,8 +702,6 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             state.setNegotiatedVersion((byte) negotiatedVersion);
             state.setDurableAckEnabled(durableAckEnabled);
             state.setDurableAckTiers(grantedTiers);
-            state.setManagedSession(managedSession);
-            sessionAttached = true;
 
             // Write the 101 Switching Protocols response (reuse the pre-computed accept key)
             int bytesWritten = QwpIngressHttpProcessor.writeResponse(
@@ -721,6 +724,8 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                 }
                 bytesWritten += serverInfoBytes;
             }
+            state.setManagedSession(managedSession);
+            sessionAttached = true;
             // The HttpRequestProcessor contract forbids PeerIsSlowToReadException
             // from onHeadersReady, so we defer the raw-socket send to
             // onRequestComplete where PISR propagates cleanly into the framework's
@@ -2763,11 +2768,24 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             HttpRequestHeader requestHeader,
             long bufferAddr,
             int bufferSize,
-            byte[] sessionCookieValueBytes
+            byte[] sessionCookieValueBytes,
+            boolean managed
     ) {
         ownedByEchoSink.clear();
         if (!QwpIngressHttpProcessor.decodeOwnedBy(requestHeader, ownedByUtf8Sink, ownedBySink)) {
             LOG.error().$("WebSocket upgrade names a malformed owner [fd=").$(context.getFd()).I$();
+            if (managed) {
+                stageManagedReject(
+                        context,
+                        bufferAddr,
+                        bufferSize,
+                        400,
+                        "invalid_message",
+                        QwpIngressHttpProcessor.ERROR_INVALID_OWNED_BY,
+                        sessionCookieValueBytes
+                );
+                return false;
+            }
             // a precomputed response, so a malformed owner allocates nothing
             final int bytesWritten = writeBadRequestResponse(bufferAddr, bufferSize, QwpIngressHttpProcessor.ERROR_INVALID_OWNED_BY);
             if (bytesWritten < 0) {
@@ -2784,14 +2802,38 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         } catch (CairoException e) {
             if (e.isReadOnlyAccessRefusal()) {
                 // The security context turned replica-side after the role check: the node is read-only now.
-                stageRoleReject(context, bufferAddr, bufferSize, QwpEgressMsgKind.ROLE_REPLICA, sessionCookieValueBytes);
+                if (managed) {
+                    stageManagedReject(
+                            context,
+                            bufferAddr,
+                            bufferSize,
+                            409,
+                            "superseded",
+                            "node role is not writable primary",
+                            sessionCookieValueBytes
+                    );
+                } else {
+                    stageRoleReject(context, bufferAddr, bufferSize, QwpEgressMsgKind.ROLE_REPLICA, sessionCookieValueBytes);
+                }
                 return false;
             }
             LOG.error().$("WebSocket upgrade owner refused [fd=").$(context.getFd())
                     .$(", owner=").$safe(ownedBySink)
                     .$(", error=").$safe(e.getFlyweightMessage())
                     .I$();
-            stageForbiddenReject(context, bufferAddr, bufferSize, "owned_by refused: " + e.getFlyweightMessage());
+            if (managed) {
+                stageManagedReject(
+                        context,
+                        bufferAddr,
+                        bufferSize,
+                        403,
+                        "not_authorized",
+                        "owned_by refused: " + e.getFlyweightMessage(),
+                        sessionCookieValueBytes
+                );
+            } else {
+                stageForbiddenReject(context, bufferAddr, bufferSize, "owned_by refused: " + e.getFlyweightMessage());
+            }
             return false;
         }
         QwpIngressHttpProcessor.encodeOwnedBy(ownedByUtf8Sink, ownedByEchoSink);

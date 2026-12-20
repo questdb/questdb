@@ -233,6 +233,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     @Override
     public void close() {
         reset();
+        managedSession = null;
         tableUpdateDetails.clear();
         cachedTableCount = 0;
         // Thread the frees so one failing close cannot skip the rest; the
@@ -864,7 +865,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      */
     @FunctionalInterface
     public interface CommittedTxnConsumer {
-        void accept(String tableName, String tableDirName, long seqTxn);
+        void accept(String tableName, String tableDirName, int tableId, long seqTxn);
     }
 
     /**
@@ -1150,6 +1151,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             if (!autoCreateNewColumns) {
                 return null;
             }
+            if (managedSession != null && !managedSession.isWriteAdmitted()) {
+                throw CairoException.readOnlyAccess();
+            }
 
             for (int i = 0; i < schema.size(); i++) {
                 if (!isValidQwpSchemaColumnName(schema.getQuick(i), maxFileNameLength)) {
@@ -1174,6 +1178,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             }
             tableToken = authorizeOwnerOrGetTable(securityContext, tableNameUtf16);
             if (tableToken == null) {
+                if (managedSession != null && !managedSession.isWriteAdmitted()) {
+                    throw CairoException.readOnlyAccess();
+                }
                 tableToken = engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
             }
         }
@@ -1331,12 +1338,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         if (seqTxn < 0 || seqTxn <= tud.getLastReportedSeqTxn()) {
             return;
         }
-        if (tud.getTableToken().isMatView()) {
+        final TableToken token = tud.getTableToken();
+        if (token.isMatView()) {
             hasCommittedMatViewRows = true;
         }
         consumer.accept(
-                tud.getTableToken().getTableName(),
-                tud.getTableToken().getDirName(),
+                token.getTableName(),
+                token.getDirName(),
+                token.getTableId(),
                 seqTxn
         );
         tud.setLastReportedSeqTxn(seqTxn);
