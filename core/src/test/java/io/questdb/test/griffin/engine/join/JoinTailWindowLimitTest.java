@@ -1994,14 +1994,14 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     .returns("id\tk\n7\t10\n8\t12\n");
             assertQuery("SELECT t.id, s.k FROM t LEFT JOIN " + nonRaSlave + " s ON t.k = s.k WHERE s.k IS NOT NULL LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanContaining("Hash Outer Join")
-                    .withPlanNotContaining("Hash Outer Join Light")
+                    .withPlanContaining("Hash Left Outer Join")
+                    .withPlanNotContaining("Hash Left Outer Join Light")
                     .withPlanContaining("tail-window: true")
                     .returns("id\tk\n7\t10\n8\t12\n");
             assertQuery("SELECT t.id, s.k FROM t LEFT JOIN " + nonRaSlave + " s ON t.k = s.k AND s.k > 10 WHERE s.k IS NOT NULL LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanContaining("Hash Outer Join")
-                    .withPlanNotContaining("Hash Outer Join Light")
+                    .withPlanContaining("Hash Left Outer Join")
+                    .withPlanNotContaining("Hash Left Outer Join Light")
                     .withPlanContaining("tail-window: true")
                     .returns("id\tk\n6\t11\n8\t12\n");
             // Non-deterministic ON filter or RIGHT/FULL non-Light hash joins are excluded.

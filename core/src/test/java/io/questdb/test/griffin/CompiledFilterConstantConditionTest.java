@@ -270,20 +270,15 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                         q -> q.expectSize()
                 );
             }
-            try {
-                for (int mode : JIT_MODES) {
-                    sqlExecutionContext.setJitMode(mode);
-                    final String constTrueQuery = "SELECT k FROM x WHERE '*' IN ('*') OR s = 'a' LATEST ON ts PARTITION BY t";
-                    assertQuery(constTrueQuery).noLeakCheck().expectSize()
-                            .withPlanNotContaining("filter:")
-                            .returns(rows(11, 12));
-                    try (RecordCursorFactory factory = select(constTrueQuery)) {
-                        Assert.assertFalse(factory.usesCompiledFilter());
-                    }
+            final String constTrueQuery = "SELECT k FROM x WHERE '*' IN ('*') OR s = 'a' LATEST ON ts PARTITION BY t";
+            forEachJitMode(JIT_MODES, mode -> {
+                assertQuery(constTrueQuery).noLeakCheck().expectSize()
+                        .withPlanNotContaining("filter:")
+                        .returns(rows(11, 12));
+                try (RecordCursorFactory factory = select(constTrueQuery)) {
+                    Assert.assertFalse(factory.usesCompiledFilter());
                 }
-            } finally {
-                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
-            }
+            });
 
             execute("CREATE TABLE x_idx (k INT, t SYMBOL INDEX, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO x_idx SELECT k, t, s, ts FROM x");
@@ -291,10 +286,10 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanNotContaining("jit: true")
                     .returns(rows(9));
-            assertQuery("SELECT k FROM x_idx WHERE '*' IN ('*') OR s IN ('*') LATEST ON ts PARTITION BY t")
+            final String constTrueIndexedLatestBy = "SELECT k FROM x_idx WHERE '*' IN ('*') OR s IN ('*') LATEST ON ts PARTITION BY t";
+            assertQuery(constTrueIndexedLatestBy)
                     .noLeakCheck().expectSize()
-                    .withPlanNotContaining("LatestByAllIndexed")
-                    .withPlanNotContaining("filter:")
+                    .withPlanNotContaining("LatestByAllIndexed", "filter:")
                     .returns(rows(11, 12));
             final String intervalIndexedLatestBy = "SELECT k FROM x_idx WHERE ts >= '2024-01-01' LATEST ON ts PARTITION BY t";
             assertQuery(intervalIndexedLatestBy)
@@ -306,6 +301,12 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                 assertQuery(intervalIndexedLatestBy)
                         .noLeakCheck().expectSize()
                         .withPlanContaining("LatestByAllIndexed")
+                        .returns(rows(11, 12));
+                // the filter folds to TRUE and is dropped, so the query gets the plan it has without WHERE
+                assertQuery(constTrueIndexedLatestBy)
+                        .noLeakCheck().expectSize()
+                        .withPlanContaining("LatestByAllIndexed")
+                        .withPlanNotContaining("filter:")
                         .returns(rows(11, 12));
             } finally {
                 setProperty(PropertyKey.QUERY_WITHIN_LATEST_BY_OPTIMISATION_ENABLED, "false");
@@ -349,16 +350,11 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
             );
             execute("CREATE TABLE cfg_latest (b BOOLEAN)");
             execute("INSERT INTO cfg_latest VALUES (true)");
-            try {
-                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
-                    sqlExecutionContext.setJitMode(mode);
+            forEachJitMode(new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}, mode ->
                     assertQuery("SELECT k FROM x WHERE '*' IN ('x') OR (SELECT b FROM cfg_latest) LATEST ON ts PARTITION BY s, t")
                             .noLeakCheck().expectSize()
-                            .returns(rows(9, 10, 11, 12));
-                }
-            } finally {
-                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
-            }
+                            .returns(rows(9, 10, 11, 12))
+            );
             assertQuery("SELECT k FROM x WHERE '*' IN ('x') AND s = 'a' LATEST ON ts PARTITION BY t")
                     .noLeakCheck().expectSize()
                     .withPlanContaining("Empty table")
@@ -684,14 +680,12 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                     sqlExecutionContext.setParallelFilterEnabled(false);
                     printSql(query, expected);
                     sqlExecutionContext.setParallelFilterEnabled(true);
-                    for (int mode : JIT_MODES) {
-                        sqlExecutionContext.setJitMode(mode);
+                    forEachJitMode(JIT_MODES, mode -> {
                         final QueryAssertion q = assertQuery(query).noLeakCheck().inferRandomAccess().sizeMayVary();
                         (mode == SqlJitMode.JIT_MODE_DISABLED ? q : q.withPlanNotContaining("Async Filter")).returns(expected);
-                    }
+                    });
                 }
             } finally {
-                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
                 sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
             }
         });
@@ -747,20 +741,14 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
             final String fullJoinTrueOr = "SELECT a.k, b.k FROM x a FULL JOIN x b ON a.k = b.k WHERE a.s = 'a' AND ('*' IN ('*') OR a.q > 50) ORDER BY a.k";
             final String rightJoinCondJit = "SELECT a.k, b.k FROM (SELECT * FROM x) a RIGHT JOIN (SELECT k + 1 k FROM x) b ON a.k = b.k WHERE a.k = $1 AND ('*' IN ('*') OR a.q > 50) ORDER BY b.k";
             try {
-                for (int mode : JIT_MODES) {
-                    sqlExecutionContext.setJitMode(mode);
-                    final boolean isJitOn = mode != SqlJitMode.JIT_MODE_DISABLED;
-                    final QueryAssertion q1 = assertQuery(rightJoinTrueOr).noLeakCheck();
-                    (isJitOn ? q1.withPlanContaining("Async JIT Filter").withPlanNotContaining("Async Filter") : q1).returns(rightJoinTrueOrExpected);
-                    final QueryAssertion q2 = assertQuery(rightJoinSubqueryConst).noLeakCheck();
-                    (isJitOn ? q2.withPlanContaining("Async JIT Filter").withPlanNotContaining("Async Filter") : q2).returns(rightJoinTrueOrExpected);
+                forEachJitMode(JIT_MODES, mode -> {
+                    withJitPlan(assertQuery(rightJoinTrueOr).noLeakCheck(), mode, "Async JIT Filter").returns(rightJoinTrueOrExpected);
+                    withJitPlan(assertQuery(rightJoinSubqueryConst).noLeakCheck(), mode, "Async JIT Filter").returns(rightJoinTrueOrExpected);
                     assertQuery(rightJoinFalseAnd).noLeakCheck().returns("k\tk1\n");
-                    final QueryAssertion q4 = assertQuery(fullJoinTrueOr).noLeakCheck();
-                    (isJitOn ? q4.withPlanContaining("Async JIT Filter").withPlanNotContaining("Async Filter") : q4).returns(rightJoinTrueOrExpected);
+                    withJitPlan(assertQuery(fullJoinTrueOr).noLeakCheck(), mode, "Async JIT Filter").returns(rightJoinTrueOrExpected);
                     bindVariableService.clear();
                     bindVariableService.setInt(0, 5);
-                    final QueryAssertion q5 = assertQuery(rightJoinCondJit).noLeakCheck();
-                    (isJitOn ? q5.withPlanContaining("Conditional Filter", "Async JIT Filter").withPlanNotContaining("Async Filter") : q5).returns("""
+                    withJitPlan(assertQuery(rightJoinCondJit).noLeakCheck(), mode, "Conditional Filter", "Async JIT Filter").returns("""
                             k\tk1
                             5\t5
                             """);
@@ -769,10 +757,9 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                             k\tk1
                             null\t13
                             """);
-                }
+                });
             } finally {
                 bindVariableService.clear();
-                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             }
         });
     }
@@ -829,15 +816,12 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
         return expected.toString();
     }
 
+    private static QueryAssertion withJitPlan(QueryAssertion q, int mode, CharSequence... fragments) {
+        return mode == SqlJitMode.JIT_MODE_DISABLED ? q : q.withPlanContaining(fragments).withPlanNotContaining("Async Filter");
+    }
+
     private void assertDashboardQuery(String query, String reference, String jitPlanFragment) throws Exception {
-        try {
-            for (int mode : JIT_MODES) {
-                sqlExecutionContext.setJitMode(mode);
-                assertSqlCursors(reference, query);
-            }
-        } finally {
-            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
-        }
+        forEachJitMode(JIT_MODES, mode -> assertSqlCursors(reference, query));
         if (jitPlanFragment == null) {
             assertQuery(query).noLeakCheck().assertsPlanNotContaining("Async Filter", "JIT", "jit: true", "filter:");
         } else {
@@ -847,53 +831,39 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
     }
 
     private void assertErrorAt(String query, String offendingToken, String message) throws Exception {
-        try {
-            for (int mode : JIT_MODES) {
-                sqlExecutionContext.setJitMode(mode);
-                assertExceptionNoLeakCheck(query, query.indexOf(offendingToken), message);
-            }
-        } finally {
-            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
-        }
+        forEachJitMode(JIT_MODES, mode -> assertExceptionNoLeakCheck(query, query.indexOf(offendingToken), message));
     }
 
     private void assertFilter(String filter, boolean isJitExpected, int... expectedKeys) throws Exception {
         final String query = "SELECT k FROM x WHERE " + filter;
         final String expected = rows(expectedKeys);
-        try {
-            for (int mode : JIT_MODES) {
-                sqlExecutionContext.setJitMode(mode);
-                assertQuery(query).noLeakCheck().returns(expected);
-                try (RecordCursorFactory factory = select(query)) {
-                    Assert.assertEquals(
-                            filter + ", JIT mode " + mode,
-                            isJitExpected && mode != SqlJitMode.JIT_MODE_DISABLED,
-                            factory.usesCompiledFilter()
-                    );
-                }
+        forEachJitMode(JIT_MODES, mode -> {
+            assertQuery(query).noLeakCheck().returns(expected);
+            try (RecordCursorFactory factory = select(query)) {
+                Assert.assertEquals(
+                        filter + ", JIT mode " + mode,
+                        isJitExpected && mode != SqlJitMode.JIT_MODE_DISABLED,
+                        factory.usesCompiledFilter()
+                );
             }
+        });
+        try {
             sqlExecutionContext.setParallelFilterEnabled(false);
             assertQuery(query).noLeakCheck().returns(expected);
         } finally {
-            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
         }
     }
 
     private void assertQueryUsesJit(String query, String expected, String planFragment, UnaryOperator<QueryAssertion> options) throws Exception {
-        try {
-            for (int mode : JIT_MODES) {
-                sqlExecutionContext.setJitMode(mode);
-                final boolean isJitOn = mode != SqlJitMode.JIT_MODE_DISABLED;
-                final QueryAssertion q = options.apply(assertQuery(query).noLeakCheck());
-                (isJitOn ? q.withPlanContaining(planFragment) : q.withPlanNotContaining(planFragment)).returns(expected);
-                try (RecordCursorFactory factory = select(query)) {
-                    Assert.assertEquals(query + ", JIT mode " + mode, isJitOn, factory.usesCompiledFilter());
-                }
+        forEachJitMode(JIT_MODES, mode -> {
+            final boolean isJitOn = mode != SqlJitMode.JIT_MODE_DISABLED;
+            final QueryAssertion q = options.apply(assertQuery(query).noLeakCheck());
+            (isJitOn ? q.withPlanContaining(planFragment) : q.withPlanNotContaining(planFragment)).returns(expected);
+            try (RecordCursorFactory factory = select(query)) {
+                Assert.assertEquals(query + ", JIT mode " + mode, isJitOn, factory.usesCompiledFilter());
             }
-        } finally {
-            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
-        }
+        });
     }
 
     private void createOrderDashboard() throws SqlException {

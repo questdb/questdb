@@ -510,20 +510,20 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             final boolean isAndOr = argCount == 2
                     && node.type == ExpressionNode.OPERATION
                     && (SqlKeywords.isAndKeyword(node.token) || SqlKeywords.isOrKeyword(node.token));
-            boolean allArgsConst = true;
+            boolean isEveryArgConst = true;
             for (int n = 0; n < argCount; n++) {
                 Function arg = functionStack.poll();
                 final int pos = positionStack.pop();
 
-                boolean argConst = false;
+                boolean isArgConst = false;
                 try {
                     if (arg != null && arg.isConstant()) {
-                        argConst = true;
+                        isArgConst = true;
                         if (arg.extendedOps() == null && !(arg instanceof TypeConstant)) {
                             arg = functionToConstant(arg);
                         }
                     } else {
-                        allArgsConst = false;
+                        isEveryArgConst = false;
                     }
                 } catch (Throwable th) {
                     // these args were already popped from functionStack.
@@ -541,7 +541,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     final byte folded;
                     if (arg instanceof BooleanConstant) {
                         folded = arg.getBool(null) ? ExpressionNode.FOLDED_BOOLEAN_TRUE : ExpressionNode.FOLDED_BOOLEAN_FALSE;
-                    } else if (argConst && arg.getType() == ColumnType.NULL) {
+                    } else if (isArgConst && arg.getType() == ColumnType.NULL) {
                         folded = ExpressionNode.FOLDED_BOOLEAN_FALSE;
                     } else {
                         folded = ExpressionNode.FOLDED_BOOLEAN_NONE;
@@ -561,7 +561,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             final Function fn = createFunction(node, mutableArgs, mutableArgPositions);
             if (!hasRuntimeConst
                     && fn != null
-                    && (allArgsConst || !RuntimeConstFunction.isComposite(fn))
+                    && (isEveryArgConst || !RuntimeConstFunction.isComposite(fn))
                     && fn.isRuntimeConstant()) {
                 hasRuntimeConst = true;
             }

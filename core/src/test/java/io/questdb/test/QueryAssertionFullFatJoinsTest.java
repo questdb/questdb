@@ -116,6 +116,28 @@ public class QueryAssertionFullFatJoinsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRepeatedPlanFragmentCallsAccumulate() throws Exception {
+        assertMemoryLeak(() -> {
+            execute(CREATE_M);
+            execute(CREATE_S);
+            final AssertionError missing = Assert.assertThrows(AssertionError.class, () -> assertQuery(QUERY)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Cross Join")
+                    .withPlanContaining("Hash Join Light")
+                    .returns(EXPECTED));
+            TestUtils.assertContains(missing.getMessage(), "does not contain: Cross Join");
+            final AssertionError present = Assert.assertThrows(AssertionError.class, () -> assertQuery(QUERY)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("Hash Join Light")
+                    .withPlanNotContaining("Cross Join")
+                    .returns(EXPECTED));
+            TestUtils.assertContains(present.getMessage(), "to NOT contain term <Hash Join Light> but it did.");
+        });
+    }
+
+    @Test
     public void testUnsupportedCombinationsFail() throws Exception {
         assertMemoryLeak(() -> {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {

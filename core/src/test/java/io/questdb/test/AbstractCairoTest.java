@@ -1041,6 +1041,22 @@ public abstract class AbstractCairoTest extends AbstractTest {
         }
     }
 
+    /**
+     * Runs {@code code} once with each JIT mode of {@code modes} set on {@link #sqlExecutionContext}, then
+     * restores the JIT mode that was set before.
+     */
+    protected static void forEachJitMode(int[] modes, JitModeCode code) throws Exception {
+        final int prevMode = sqlExecutionContext.getJitMode();
+        try {
+            for (int mode : modes) {
+                sqlExecutionContext.setJitMode(mode);
+                code.run(mode);
+            }
+        } finally {
+            sqlExecutionContext.setJitMode(prevMode);
+        }
+    }
+
     protected static void forEachNode(QuestDBNodeTask task) {
         for (int i = 0; i < nodes.size(); i++) {
             task.run(nodes.get(i));
@@ -1540,6 +1556,11 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     public enum WalMode {
         WITH_WAL, NO_WAL
+    }
+
+    @FunctionalInterface
+    protected interface JitModeCode {
+        void run(int mode) throws Exception;
     }
 
     @FunctionalInterface
