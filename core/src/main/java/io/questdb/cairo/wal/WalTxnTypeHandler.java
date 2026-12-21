@@ -30,6 +30,11 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 
 public interface WalTxnTypeHandler {
+    default void applyDeltaRunWrite(CairoEngine engine, TableWriter writer, long seqTxn) {
+        throw CairoException.critical(0).put("Delta transaction recovery is unavailable [table=")
+                .put(writer.getTableToken()).put(", txn=").put(seqTxn).put(']');
+    }
+
     int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn);
 
     /**
