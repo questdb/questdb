@@ -841,6 +841,54 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testShardingWithTinyMapPageSize() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tab AS (
+                        SELECT
+                            ('k' || (x % 64))::VARCHAR v,
+                            (x % 32)::INT k,
+                            (x % 16)::LONG l,
+                            x,
+                            (x * 10_000_000L)::TIMESTAMP ts
+                        FROM long_sequence(256)
+                    ) TIMESTAMP(ts) PARTITION BY HOUR
+                    """);
+            node1.setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 4);
+            // 8B is the smallest page OrderedMap accepts for a var-size key with an 8B row-id value (-1 + 8 = 7 < 8);
+            // 9B is the exact page size where QueryFuzzTest caught shardPageSize() collapsing to 1B.
+            for (long pageSize : new long[]{8L, 9L}) {
+                node1.setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, pageSize);
+                withPool(ctx -> {
+                    ctx.changePageFrameSizes(1, 32);
+                    final Sequence mergePubSeq = engine.getMessageBus().getGroupByMergeShardPubSeq();
+                    for (String query : new String[]{
+                            "SELECT * FROM tab LATEST ON ts PARTITION BY v, k",
+                            "SELECT * FROM tab WHERE x > 10 LATEST ON ts PARTITION BY v, k"
+                    }) {
+                        final long mergePubBefore = mergePubSeq.current();
+                        assertParallelMatchesSerial(ctx, query);
+                        Assert.assertTrue(
+                                "expected sharding to engage for pageSize=" + pageSize + ": " + query,
+                                mergePubSeq.current() > mergePubBefore
+                        );
+                    }
+                });
+            }
+            // Fixed-size multi-column key (INT + LONG = 12B key + 8B row-id value = 20B -> 21B minimum page).
+            node1.setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 21L);
+            withPool(ctx -> {
+                ctx.changePageFrameSizes(1, 32);
+                final Sequence mergePubSeq = engine.getMessageBus().getGroupByMergeShardPubSeq();
+                final String query = "SELECT * FROM tab LATEST ON ts PARTITION BY k, l";
+                final long mergePubBefore = mergePubSeq.current();
+                assertParallelMatchesSerial(ctx, query);
+                Assert.assertTrue("expected sharding to engage for fixed-size key at 21B page", mergePubSeq.current() > mergePubBefore);
+            });
+        });
+    }
+
+    @Test
     public void testSubQueryFilter() throws Exception {
         assertMemoryLeak(() -> {
             createMatrixTable(1_000);

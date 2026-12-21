@@ -304,17 +304,20 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
      */
     private static long shardPageSize(CairoConfiguration configuration, ColumnTypes keyTypes) {
         final long pageSize = configuration.getSqlSmallMapPageSize();
-        // the key and the row id
-        long entrySize = Long.BYTES;
+        long keySize = 0;
         for (int i = 0, n = keyTypes.getColumnCount(); i < n; i++) {
-            final int keySize = ColumnType.sizeOf(keyTypes.getColumnType(i));
-            if (keySize <= 0) {
-                // a map grows its heap to fit a key of variable size
-                entrySize = 0;
+            final int columnType = keyTypes.getColumnType(i);
+            final int size = ColumnType.sizeOf(columnType);
+            if (size > 0 || columnType == ColumnType.NULL) {
+                keySize += size;
+            } else {
+                // OrderedMap uses keySize = -1 for variable-size keys and requires
+                // initialHeapSize > keySize + valueSize (and > 3).
+                keySize = -1;
                 break;
             }
-            entrySize += keySize;
         }
-        return Math.min(pageSize, Math.max(pageSize / SHARD_SIZE_DIVISOR, entrySize + 1));
+        final long minPageSize = Math.max(4L, keySize + Long.BYTES + 1);
+        return Math.min(pageSize, Math.max(pageSize / SHARD_SIZE_DIVISOR, minPageSize));
     }
 }

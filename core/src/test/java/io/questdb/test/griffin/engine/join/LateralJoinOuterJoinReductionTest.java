@@ -399,7 +399,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             assertQuery(lateral("trades t RIGHT JOIN (SELECT * FROM refunds LATEST ON ts PARTITION BY k) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("LatestByAllFiltered", "condition: l.__qdb_outer_ref__0_k=o.k")
+                    .withPlanContaining("Async Latest By", "condition: l.__qdb_outer_ref__0_k=o.k")
                     .withPlanNotContaining("Cross Join")
                     .returns(BOTH_TRADES);
             assertQuery(lateral(BODY + " WHERE t.id > 0 UNION ALL SELECT k, (row_number() OVER ())::INT FROM xs WHERE k = o.k"))

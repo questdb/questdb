@@ -4980,11 +4980,12 @@ public class PivotTest extends AbstractSqlParserTest {
                                     Hash Join Light
                                       condition: q.sym=t.s
                                       symbolKeyJoin: true
-                                        LatestByAllFiltered
-                                          jit: true
-                                            Row backward scan
-                                              filter: s in [a,b]
-                                            Frame backward scan on: t
+                                        Async JIT Latest By workers: 1
+                                          keys: [g]
+                                          filter: s in [a,b]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -5007,11 +5008,12 @@ public class PivotTest extends AbstractSqlParserTest {
                                     Hash Join Light
                                       condition: q.sym=t.s
                                       symbolKeyJoin: true
-                                        LatestByAllFiltered
-                                          jit: true
-                                            Row backward scan
-                                              filter: 0<v
-                                            Frame backward scan on: t
+                                        Async JIT Latest By workers: 1
+                                          keys: [g]
+                                          filter: 0<v
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
                                         Hash
                                             Async JIT Filter workers: 1
                                               filter: sym in [a,b]
@@ -5041,11 +5043,12 @@ public class PivotTest extends AbstractSqlParserTest {
                                       symbol: s=sym
                                       window lo: 1000000 preceding (include prevailing)
                                       window hi: current row
-                                        LatestByAllFiltered
-                                          jit: true
-                                            Row backward scan
-                                              filter: s in [a,b]
-                                            Frame backward scan on: t
+                                        Async JIT Latest By workers: 1
+                                          keys: [g]
+                                          filter: s in [a,b]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: q
@@ -5067,11 +5070,12 @@ public class PivotTest extends AbstractSqlParserTest {
                                 Horizon Join offsets: 2
                                   keys: [s]
                                   values: [sum(q.px)]
-                                    LatestByAllFiltered
-                                      jit: true
-                                        Row backward scan
-                                          filter: s in [a,b]
-                                        Frame backward scan on: t
+                                    Async JIT Latest By workers: 1
+                                      keys: [g]
+                                      filter: s in [a,b]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: q
@@ -5102,9 +5106,12 @@ public class PivotTest extends AbstractSqlParserTest {
                                       condition: q.sym=t.s
                                       symbolKeyJoin: true
                                         Filter filter: s in [a,b]
-                                            LatestByAllFiltered
-                                                Row backward scan
-                                                Frame backward scan on: t
+                                            Async Latest By workers: 1
+                                              keys: [g]
+                                              filter: null
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
                                         Hash
                                             PageFrame
                                                 Row forward scan

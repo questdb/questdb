@@ -546,8 +546,9 @@ final class ScanFactoryGenerator {
                     table, indexes, shifts, stolenFilter);
             case LATEST_BY_SUBQUERY, LATEST_BY_VALUE, LATEST_BY_VALUES, LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL,
                  LATEST_BY_SYMBOLS, LATEST_BY_ALL,
-                 LATEST_BY_ALL_PARALLEL -> generateLatestByScan(frame, scan, executionContext, scanIntervals, latest, metadata,
-                    table, indexes, shifts);
+                 LATEST_BY_ALL_PARALLEL ->
+                    generateLatestByScan(frame, scan, executionContext, scanIntervals, latest, metadata,
+                            table, indexes, shifts);
             case UPDATE_STUB, POSTING_DISTINCT ->
                     throw new IllegalStateException("access path does not read the table through a reader scan");
         };

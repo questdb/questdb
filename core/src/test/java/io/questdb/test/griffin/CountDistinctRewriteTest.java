@@ -347,19 +347,24 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                         GroupBy vectorized: false
                           keys: [x]
                             Filter filter: x is not null
-                                LatestByAllFiltered
-                                    Row backward scan
-                                    Frame backward scan on: cd_latest_null
+                                Async Latest By workers: 1
+                                  keys: [k]
+                                  filter: null
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: cd_latest_null
                     """);
             assertCountDistinct("SELECT count_distinct(x) c FROM cd_latest_null WHERE k!=3 LATEST ON ts PARTITION BY k", "c\n0\n", """
                     Count
                         GroupBy vectorized: false
                           keys: [x]
                             Filter filter: x is not null
-                                LatestByAllFiltered
-                                    Row backward scan
-                                      filter: k!=3
-                                    Frame backward scan on: cd_latest_null
+                                Async Latest By workers: 1
+                                  keys: [k]
+                                  filter: k!=3
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: cd_latest_null
                     """);
         });
     }
