@@ -1029,22 +1029,70 @@ public class ExpressionParser {
     }
 
     private int processCommaAndPopOpStack(ExpressionParserListener listener, int lastPos, int argStackDepth, int prevBranch) throws SqlException {
-        ExpressionNode node;
         Scope scope1 = scopeStack.peek(1);
-        if (scope1 == Scope.CAST || scope1 == Scope.CAST_AS) {
+        if (scope1 == Scope.CAST || scope1 == Scope.CAST_AS || scope1 == Scope.SUBSTRING_FROM || scope1 == Scope.SUBSTRING_FOR) {
             throw SqlException.$(lastPos, "',' is not expected here");
         }
+        return popArgument(listener, argStackDepth, prevBranch);
+    }
 
-        // The comma is a function argument separator:
-        // Until the token at the top of the stack is a left paren/bracket,
-        // pop operators off the stack onto the output queue. If no left
-        // parens/brackets are encountered, either the separator was misplaced or
-        // paren/bracket was mismatched.
+    // Ends a function argument at its separator: until the token at the top of the stack is a left paren/bracket,
+    // pops operators off the stack onto the output queue. If no left parens/brackets are encountered, either the
+    // separator was misplaced or paren/bracket was mismatched.
+    private int popArgument(ExpressionParserListener listener, int argStackDepth, int prevBranch) throws SqlException {
+        ExpressionNode node;
         while ((node = opStack.pop()) != null && node.type != ExpressionNode.CONTROL) {
             argStackDepth = onNode(listener, node, argStackDepth, prevBranch);
         }
-        assert node != null : "opStack is empty at ','";
+        assert node != null : "opStack is empty at an argument separator";
         opStack.push(node);
+        return argStackDepth;
+    }
+
+    private static boolean isSubstringScope(Scope scope) {
+        return scope == Scope.SUBSTRING || scope == Scope.SUBSTRING_FROM || scope == Scope.SUBSTRING_FOR;
+    }
+
+    /**
+     * Separates the arguments of a substring call written as SQL writes it: {@code substring(s FROM start FOR count)}
+     * reads as {@code substring(s, start, count)}, {@code substring(s FROM start)} as {@code substring(s, start)} and
+     * {@code substring(s FOR count)} as {@code substring(s, 1, count)}. FROM follows the string, FOR follows the string
+     * or the start of a FROM; a call separates its arguments by keywords or by commas, not both. {@code paramCount} counts
+     * the separators the call has passed.
+     */
+    private int processSubstringKeyword(
+            ExpressionParserListener listener,
+            CharSequence tok,
+            int lastPos,
+            int argStackDepth,
+            int prevBranch,
+            int paramCount
+    ) throws SqlException {
+        if (!isCompletedOperand(prevBranch)) {
+            throw missingArgs(lastPos);
+        }
+        final Scope scope = scopeStack.peek(1);
+        if (SqlKeywords.isFromKeyword(tok)) {
+            if (scope != Scope.SUBSTRING || paramCount != 0) {
+                throw SqlException.$(lastPos, "'from' is not expected here");
+            }
+            argStackDepth = popArgument(listener, argStackDepth, prevBranch);
+            scopeStack.update(1, Scope.SUBSTRING_FROM);
+            return argStackDepth;
+        }
+        if (scope == Scope.SUBSTRING && paramCount == 0) {
+            argStackDepth = popArgument(listener, argStackDepth, prevBranch);
+            // the start the call omits is the first character
+            opStack.push(SqlUtil.nextConstant(expressionNodePool, "1", lastPos));
+            argStackDepth = popArgument(listener, argStackDepth, BRANCH_CONSTANT);
+        } else if (scope == Scope.SUBSTRING_FROM) {
+            // a FROM takes no comma, so the string and the start are all the call holds
+            assert paramCount == 1 : "a substring call past its FROM holds more than its string";
+            argStackDepth = popArgument(listener, argStackDepth, prevBranch);
+        } else {
+            throw SqlException.$(lastPos, "'for' is not expected here");
+        }
+        scopeStack.update(1, Scope.SUBSTRING_FOR);
         return argStackDepth;
     }
 
@@ -1514,6 +1562,12 @@ public class ExpressionParser {
                         }
 
                         thisBranch = BRANCH_LEFT_PARENTHESIS;
+                        final ExpressionNode function = opStack.peek();
+                        if (prevBranch == BRANCH_LITERAL && function != null && function.type == ExpressionNode.LITERAL
+                                && SqlKeywords.isSubstringKeyword(function.token)) {
+                            // the call can separate its arguments by FROM and FOR
+                            scopeStack.push(Scope.SUBSTRING);
+                        }
                         // entering parenthesised context, push stuff onto the stacks
                         paramCountStack.push(paramCount);
                         paramCount = 0;
@@ -1551,6 +1605,9 @@ public class ExpressionParser {
                                     throw SqlException.$(lastPos, "'as' missing");
                                 } else {
                                     thisWasCast = false;
+                                    if (isSubstringScope(scopeStack.peek())) {
+                                        scopeStack.pop();
+                                    }
                                 }
 
                                 // Until the token at the top of the stack is a left paren,
@@ -2027,6 +2084,15 @@ public class ExpressionParser {
                         }
                         processDefaultBranch = true;
                         break;
+                }
+
+                if (processDefaultBranch && scopeStack.peek() == Scope.PAREN && isSubstringScope(scopeStack.peek(1))
+                        && (SqlKeywords.isFromKeyword(tok) || SqlKeywords.isForKeyword(tok))) {
+                    argStackDepth = processSubstringKeyword(listener, tok, lastPos, argStackDepth, prevBranch, paramCount);
+                    // the string and the start precede FOR, the string alone precedes FROM
+                    paramCount = scopeStack.peek(1) == Scope.SUBSTRING_FROM ? 1 : 2;
+                    thisBranch = BRANCH_COMMA;
+                    continue;
                 }
 
                 if (processDefaultBranch) {
@@ -2796,8 +2862,10 @@ public class ExpressionParser {
     }
 
     private enum Scope {
-        // CASE_ELSE is a CASE past its ELSE
-        CASE, CASE_ELSE, CAST, CAST_AS, PAREN, BRACKET, ARRAY
+        // CASE_ELSE is a CASE past its ELSE. SUBSTRING sits below the PAREN of a substring call, which separates its
+        // arguments by commas or by the keywords FROM and FOR, see processSubstringKeyword(); SUBSTRING_FROM and
+        // SUBSTRING_FOR are the call past its FROM and past its FOR.
+        CASE, CASE_ELSE, CAST, CAST_AS, PAREN, BRACKET, ARRAY, SUBSTRING, SUBSTRING_FROM, SUBSTRING_FOR
     }
 
     /**

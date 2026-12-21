@@ -1,0 +1,171 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.engine.functions.str;
+
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
+import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.StrFunction;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.std.IntList;
+import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * {@code substring(s, start)}, which {@code substring(s FROM start)} also spells: the characters of {@code s} from the
+ * one at {@code start}, counted from 1, to its end. A start before the first character reads from the first one, as in
+ * PostgreSQL and in {@link SubStringFunctionFactory}; a start past the last character reads the empty string. NULL for
+ * a NULL string or start.
+ */
+public class SubStringFromFunctionFactory implements FunctionFactory {
+
+    public static StringSink slice(StringSink sink, CharSequence str, int rawStart) {
+        sink.clear();
+        final int start = Math.max(0, rawStart - 1);
+        if (start < str.length()) {
+            sink.put(str, start, str.length());
+        }
+        return sink;
+    }
+
+    public static int sliceLength(int chars, int rawStart) {
+        if (chars == TableUtils.NULL_LEN || rawStart == Numbers.INT_NULL) {
+            return TableUtils.NULL_LEN;
+        }
+        return Math.max(0, chars - Math.max(0, rawStart - 1));
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(0) instanceof ConstantExpression s && s.isNull()
+                || args.getQuick(1) instanceof ConstantExpression start && start.getInt() == Numbers.INT_NULL) {
+            return bindContext.nullConstant(ColumnType.STRING, position);
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
+
+    @Override
+    public String getSignature() {
+        return "substring(SI)";
+    }
+
+    @Override
+    public Function newInstance(
+            int position,
+            ObjList<Function> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            SqlExecutionContext sqlExecutionContext
+    ) {
+        final Function strFunc = args.getQuick(0);
+        final Function startFunc = args.getQuick(1);
+        if (strFunc.isNullConstant() || startFunc.isConstant() && startFunc.getInt(null) == Numbers.INT_NULL) {
+            CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
+            return StrConstant.NULL;
+        }
+        return new SubStringFromFunc(strFunc, startFunc);
+    }
+
+    private static class SubStringFromFunc extends StrFunction implements BinaryFunction {
+        private final StringSink sinkA = new StringSink();
+        private final StringSink sinkB = new StringSink();
+        private final Function startFunc;
+        private final Function strFunc;
+
+        SubStringFromFunc(Function strFunc, Function startFunc) {
+            this.strFunc = strFunc;
+            this.startFunc = startFunc;
+        }
+
+        @Override
+        public Function getLeft() {
+            return strFunc;
+        }
+
+        @Override
+        public String getName() {
+            return "substring";
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
+        public Function getRight() {
+            return startFunc;
+        }
+
+        @Override
+        public CharSequence getStrA(Record rec) {
+            return getStr0(rec, sinkA);
+        }
+
+        @Override
+        public CharSequence getStrB(Record rec) {
+            return getStr0(rec, sinkB);
+        }
+
+        @Override
+        public int getStrLen(Record rec) {
+            return sliceLength(strFunc.getStrLen(rec), startFunc.getInt(rec));
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
+        }
+
+        private @Nullable StringSink getStr0(Record rec, StringSink sink) {
+            final CharSequence str = strFunc.getStrA(rec);
+            final int start = startFunc.getInt(rec);
+            return str == null || start == Numbers.INT_NULL ? null : slice(sink, str, start);
+        }
+    }
+}

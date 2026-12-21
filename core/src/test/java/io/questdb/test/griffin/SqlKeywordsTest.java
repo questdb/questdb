@@ -93,6 +93,19 @@ public class SqlKeywordsTest {
     }
 
     @Test
+    public void testIsForKeywordIsCaseInsensitive() {
+        Assert.assertTrue(isForKeyword("for"));
+        Assert.assertTrue(isForKeyword("FOR"));
+        Assert.assertTrue(isForKeyword("fOr"));
+        // each position and the length reject a near miss
+        Assert.assertFalse(isForKeyword("xor"));
+        Assert.assertFalse(isForKeyword("fxr"));
+        Assert.assertFalse(isForKeyword("fox"));
+        Assert.assertFalse(isForKeyword("fo"));
+        Assert.assertFalse(isForKeyword("form"));
+    }
+
+    @Test
     public void testIsFormatKeywordIsCaseInsensitive() {
         Assert.assertTrue(isFormatKeyword("format"));
         Assert.assertTrue(isFormatKeyword("formaT"));
@@ -115,6 +128,20 @@ public class SqlKeywordsTest {
         Assert.assertFalse(isHavingKeyword("havinx"));
         Assert.assertFalse(isHavingKeyword("havin"));
         Assert.assertFalse(isHavingKeyword("havings"));
+    }
+
+    @Test
+    public void testIsSubstringKeywordIsCaseInsensitive() {
+        Assert.assertTrue(isSubstringKeyword("substring"));
+        Assert.assertTrue(isSubstringKeyword("SUBSTRING"));
+        Assert.assertTrue(isSubstringKeyword("SubString"));
+        // each position and the length reject a near miss
+        final String keyword = "substring";
+        for (int i = 0; i < keyword.length(); i++) {
+            Assert.assertFalse(isSubstringKeyword(keyword.substring(0, i) + 'x' + keyword.substring(i + 1)));
+        }
+        Assert.assertFalse(isSubstringKeyword("substrin"));
+        Assert.assertFalse(isSubstringKeyword("substrings"));
     }
 
     @Test

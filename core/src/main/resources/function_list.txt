@@ -790,6 +790,8 @@ io.questdb.griffin.engine.functions.str.RightStrFunctionFactory
 io.questdb.griffin.engine.functions.str.RightVarcharFunctionFactory
 
 # substring()
+io.questdb.griffin.engine.functions.str.SubStringFromFunctionFactory
+io.questdb.griffin.engine.functions.str.SubStringFromVarcharFunctionFactory
 io.questdb.griffin.engine.functions.str.SubStringFunctionFactory
 io.questdb.griffin.engine.functions.str.SubStringVarcharFunctionFactory
 io.questdb.griffin.engine.functions.str.QuoteIdentFunctionFactory

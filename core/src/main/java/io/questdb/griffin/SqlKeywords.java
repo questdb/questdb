@@ -1005,6 +1005,13 @@ public class SqlKeywords {
                 && (tok.charAt(4) | 32) == 'e';
     }
 
+    public static boolean isForKeyword(CharSequence tok) {
+        return tok.length() == 3
+                && (tok.charAt(0) | 32) == 'f'
+                && (tok.charAt(1) | 32) == 'o'
+                && (tok.charAt(2) | 32) == 'r';
+    }
+
     public static boolean isFormatKeyword(CharSequence tok) {
         return tok.length() == 6
                 && (tok.charAt(0) | 32) == 'f'
@@ -2412,6 +2419,19 @@ public class SqlKeywords {
                 && (tok.charAt(2) | 32) == 'a'
                 && (tok.charAt(3) | 32) == 't'
                 && (tok.charAt(4) | 32) == 's';
+    }
+
+    public static boolean isSubstringKeyword(CharSequence tok) {
+        return tok.length() == 9
+                && (tok.charAt(0) | 32) == 's'
+                && (tok.charAt(1) | 32) == 'u'
+                && (tok.charAt(2) | 32) == 'b'
+                && (tok.charAt(3) | 32) == 's'
+                && (tok.charAt(4) | 32) == 't'
+                && (tok.charAt(5) | 32) == 'r'
+                && (tok.charAt(6) | 32) == 'i'
+                && (tok.charAt(7) | 32) == 'n'
+                && (tok.charAt(8) | 32) == 'g';
     }
 
     public static boolean isSumKeyword(CharSequence tok) {
