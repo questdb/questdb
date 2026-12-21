@@ -90,10 +90,10 @@ public class TableUpdateDetails implements Closeable {
     private final long writerTickRowsCountMod;
     protected TableWriterAPI writerAPI;
     private boolean assignedToJob = false;
+    private long deferredCloseDeadlineMillis;
     // Number of rows processed since the last reshuffle, this is an estimate because it is incremented by
     // multiple threads without synchronisation
     private long eventsProcessedSinceReshuffle = 0;
-    private long deferredCloseDeadlineMillis;
     private boolean isDropped;
     private long lastMeasurementMillis = Long.MAX_VALUE;
     private long latestKnownMetadataVersion;
@@ -350,18 +350,6 @@ public class TableUpdateDetails implements Closeable {
         return lastMeasurementMillis;
     }
 
-    SecurityContext getOwnSecurityContext() {
-        return ownSecurityContext;
-    }
-
-    void setLastMeasurementMillis(long lastMeasurementMillis) {
-        this.lastMeasurementMillis = lastMeasurementMillis;
-    }
-
-    void setNextCommitTime(long nextCommitTime) {
-        this.nextCommitTime = nextCommitTime;
-    }
-
     long getDeferredCloseDeadlineMillis() {
         return deferredCloseDeadlineMillis;
     }
@@ -370,8 +358,20 @@ public class TableUpdateDetails implements Closeable {
         return nextDeferredCommitMillis;
     }
 
+    SecurityContext getOwnSecurityContext() {
+        return ownSecurityContext;
+    }
+
     void setDeferredCloseDeadlineMillis(long deferredCloseDeadlineMillis) {
         this.deferredCloseDeadlineMillis = deferredCloseDeadlineMillis;
+    }
+
+    void setLastMeasurementMillis(long lastMeasurementMillis) {
+        this.lastMeasurementMillis = lastMeasurementMillis;
+    }
+
+    void setNextCommitTime(long nextCommitTime) {
+        this.nextCommitTime = nextCommitTime;
     }
 
     void setNextDeferredCommitMillis(long nextDeferredCommitMillis) {

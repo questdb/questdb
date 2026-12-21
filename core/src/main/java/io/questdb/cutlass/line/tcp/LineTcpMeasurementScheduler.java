@@ -676,6 +676,31 @@ public class LineTcpMeasurementScheduler implements Closeable {
         return tud;
     }
 
+    private Throwable closeDeferredClosingWalTuds(Throwable failure) {
+        final ObjList<TableUpdateDetails> toClose;
+        synchronized (deferredClosingLock) {
+            closed = true;
+            if (deferredClosingWalTuds.size() == 0) {
+                deferredClosingCount = 0;
+                return failure;
+            }
+            toClose = new ObjList<>(deferredClosingWalTuds.size());
+            toClose.addAll(deferredClosingWalTuds);
+            deferredClosingWalTuds.clear();
+            deferredClosingCount = 0;
+        }
+        for (int i = 0, n = toClose.size(); i < n; i++) {
+            final TableUpdateDetails tud = toClose.getQuick(i);
+            try {
+                commitOrDropOnShutdown(tud, "scheduler shutting down");
+                tud.close();
+            } catch (Throwable th) {
+                failure = chainFailure(failure, th);
+            }
+        }
+        return failure;
+    }
+
     private void commitOrDropOnShutdown(TableUpdateDetails tud, CharSequence reason) {
         if (tud.getWriter() == null || tud.isWriterInError() || !tud.getWriter().hasPendingDataToCommit()) {
             return;
@@ -691,14 +716,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 return;
             }
         }
-        final TableWriterAPI writer = tud.getWriter();
-        final long droppedRows = writer != null ? writer.getUncommittedRowCount() : 0L;
-        if (droppedRows > 0) {
-            LOG.error().$("dropping uncommitted ILP/TCP rows [table=").$(tud.getTableToken())
-                    .$(", uncommittedRows=").$(droppedRows)
-                    .$(", reason=").$(reason).I$();
-        }
-        tud.releaseWriter(false);
+        logDeferredDropAndRelease(tud, reason);
     }
 
     private boolean deferClosingWalTableUpdateDetails(TableUpdateDetails tud, long retryAfterMillis) {
@@ -740,7 +758,11 @@ public class LineTcpMeasurementScheduler implements Closeable {
         if (deferClosingWalTableUpdateDetails(tud, retryAt)) {
             return CLOSE_TUD_DEFERRED;
         }
-        commitOrDropOnShutdown(tud, closed ? "scheduler shutting down" : "deferred close queue full or expired");
+        if (closed) {
+            commitOrDropOnShutdown(tud, "scheduler shutting down");
+        } else {
+            logDeferredDropAndRelease(tud, "deferred close queue full or expired");
+        }
         return CLOSE_TUD_NOW;
     }
 
@@ -816,29 +838,8 @@ public class LineTcpMeasurementScheduler implements Closeable {
         return deferredClosingCount > 0;
     }
 
-    private Throwable closeDeferredClosingWalTuds(Throwable failure) {
-        final ObjList<TableUpdateDetails> toClose;
-        synchronized (deferredClosingLock) {
-            closed = true;
-            if (deferredClosingWalTuds.size() == 0) {
-                deferredClosingCount = 0;
-                return failure;
-            }
-            toClose = new ObjList<>(deferredClosingWalTuds.size());
-            toClose.addAll(deferredClosingWalTuds);
-            deferredClosingWalTuds.clear();
-            deferredClosingCount = 0;
-        }
-        for (int i = 0, n = toClose.size(); i < n; i++) {
-            final TableUpdateDetails tud = toClose.getQuick(i);
-            try {
-                commitOrDropOnShutdown(tud, "scheduler shutting down");
-                tud.close();
-            } catch (Throwable th) {
-                failure = chainFailure(failure, th);
-            }
-        }
-        return failure;
+    private boolean isOpen() {
+        return pubSeq != null;
     }
 
     private void logDeferredDropAndRelease(TableUpdateDetails tud, CharSequence reason) {
@@ -850,10 +851,6 @@ public class LineTcpMeasurementScheduler implements Closeable {
                     .$(", reason=").$(reason).I$();
         }
         tud.releaseWriter(false);
-    }
-
-    private boolean isOpen() {
-        return pubSeq != null;
     }
 
     @NotNull

@@ -70,13 +70,6 @@ public class LineHttpTudCache implements QuietCloseable {
     private final TableCreateException parseException = new TableCreateException();
     private final Path path = new Path();
     private final StagedTableWriterBatch<WalTableUpdateDetails> stagedBatch = new StagedTableWriterBatch<>();
-    private final StringSink tableNameUtf16 = new StringSink();
-    private final TableStructureAdapter tableStructureAdapter;
-    private final LowerCaseUtf8SequenceObjHashMap<WalTableUpdateDetails> tableUpdateDetails = new LowerCaseUtf8SequenceObjHashMap<>();
-    private final Telemetry<TelemetryTask> telemetry;
-    private boolean committedAnyInLastBatch = false;
-    private boolean distressed = false;
-    private boolean stagedBatchHasWalWriter = false;
     private final StagedTableWriterBatch.CommitCallback<WalTableUpdateDetails> stagedCommitCallback = new StagedTableWriterBatch.CommitCallback<>() {
         @Override
         public @Nullable Throwable afterFinish(StagedTableWriterBatch<WalTableUpdateDetails> batch, @Nullable Throwable primaryFailure) {
@@ -107,6 +100,13 @@ public class LineHttpTudCache implements QuietCloseable {
             commitLoop();
         }
     };
+    private final StringSink tableNameUtf16 = new StringSink();
+    private final TableStructureAdapter tableStructureAdapter;
+    private final LowerCaseUtf8SequenceObjHashMap<WalTableUpdateDetails> tableUpdateDetails = new LowerCaseUtf8SequenceObjHashMap<>();
+    private final Telemetry<TelemetryTask> telemetry;
+    private boolean committedAnyInLastBatch = false;
+    private boolean distressed = false;
+    private boolean stagedBatchHasWalWriter = false;
 
     public LineHttpTudCache(
             CairoEngine engine,
@@ -252,11 +252,12 @@ public class LineHttpTudCache implements QuietCloseable {
         try {
             stagedBatchHasWalWriter = prepareStagedWriters();
         } catch (Throwable th) {
+            th = stagedBatch.abortPrepared(th);
             removeDroppedTuds();
-            stagedBatch.clear();
             throw th;
         }
         if (stagedBatch.size() == 0) {
+            removeDroppedTuds();
             commitLoop();
             return;
         }

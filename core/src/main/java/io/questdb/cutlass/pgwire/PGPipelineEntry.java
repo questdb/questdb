@@ -553,6 +553,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             }
             stagedBatch.execute(engine, false, null, hasNonWalTableWriter, stagedCommitCallback);
         } catch (Throwable th) {
+            if (stagedBatch.size() > 0) {
+                th = stagedBatch.abortPrepared(th);
+            }
             failCommit(pendingWriters, th);
         } finally {
             commitPendingWriters = null;

@@ -59,6 +59,12 @@ public final class StagedTableWriterBatch<T> {
         return primary;
     }
 
+    public @Nullable Throwable abortPrepared(@Nullable Throwable failure) {
+        final Throwable cleanupFailure = finishAll(failure);
+        clear();
+        return chainThrowable(failure, cleanupFailure);
+    }
+
     public void addPrepared(StagedTableWriter writer, TableToken token, T tag) {
         final Entry<T> entry;
         if (count < entries.size()) {

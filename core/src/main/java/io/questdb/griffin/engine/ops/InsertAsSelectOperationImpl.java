@@ -316,9 +316,9 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
     }
 
     private class InsertSelectMethodImpl implements InsertMethod {
+        private final Runnable markIntermediateCommit = () -> committedIntermediateBatch = true;
         private boolean committedIntermediateBatch;
         private boolean intermediateCommitsAllowed;
-        private final Runnable markIntermediateCommit = () -> committedIntermediateBatch = true;
         private TableWriterAPI writer = null;
 
         @Override

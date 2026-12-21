@@ -102,39 +102,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // limit does not bound: one per such table name, until the connection ends.
     private final LowerCaseUtf8SequenceIntHashMap releasedTables = new LowerCaseUtf8SequenceIntHashMap();
     private final StagedTableWriterBatch<WalTableUpdateDetails> stagedBatch = new StagedTableWriterBatch<>();
-    private final StringSink tableNameUtf16 = new StringSink();
-    private final LowerCaseUtf8SequenceObjHashMap<WalTableUpdateDetails> tableUpdateDetails = new LowerCaseUtf8SequenceObjHashMap<>();
-    private final Telemetry<TelemetryTask> telemetry;
-    private CommittedTxnConsumer activeCommitConsumer;
-    private Utf8Sequence activeDiscardedTableName;
-    private volatile int cachedTableCount;
-    // Optional callback mirroring commitAll(consumer)'s: invoked after a
-    // successful salvage commit (see salvageBufferedRows), which bypasses
-    // commitAll/commitIfMaxUncommittedRowsReached. Set by
-    // QwpIngressProcessorState so its durable-ack bookkeeping sees the
-    // salvaged txn; UDP receivers leave it null (no ack channel to update).
-    // QwpWalAppender's internal threshold commit (appendToWalColumnar ->
-    // tud.commitIfMaxUncommittedRowsCountReached()) also has no direct consumer
-    // hook; the commit entry points reconcile that advance through
-    // reportCommittedTxn() before acknowledging the frame.
-    private CommittedTxnConsumer committedTxnConsumer;
-    private MemoryMARW ddlMem;
-    private LowerCaseCharSequenceObjHashMap<String> failedSchemaFeedback;
-    // Latched when any materialized view commits rows on this connection until
-    // QwpIngressProcessorState advances the cumulative ack watermark over them (or
-    // clears/resets the cache). A managed-zone refusal while committed view rows stay
-    // unacked must be terminal so the client does not replay and duplicate those
-    // frozen-zone rows on every retry.
-    private boolean hasCommittedMatViewRows = false;
-    private boolean isDistressed = false;
-    // The entry getCachedTableUpdateDetails() found last, checked before the hash
-    // lookup: null or an entry of the map. onEntryRemoved(), reset() and the
-    // distressed clear() forget it.
-    private WalTableUpdateDetails lastCachedTud;
-    private Path path;
-    // Number of releasedTables entries in state TABLE_RELEASED.
-    private int releasedTableCount;
-    private WeakClosableObjectPool<SymbolCache> symbolCachePool;
     private final StagedTableWriterBatch.CommitCallback<WalTableUpdateDetails> stagedCommitCallback = new StagedTableWriterBatch.CommitCallback<>() {
         @Override
         public @Nullable Throwable afterFinish(StagedTableWriterBatch<WalTableUpdateDetails> batch, @Nullable Throwable primaryFailure) {
@@ -171,6 +138,39 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             commitAllSinglePass(activeCommitConsumer);
         }
     };
+    private final StringSink tableNameUtf16 = new StringSink();
+    private final LowerCaseUtf8SequenceObjHashMap<WalTableUpdateDetails> tableUpdateDetails = new LowerCaseUtf8SequenceObjHashMap<>();
+    private final Telemetry<TelemetryTask> telemetry;
+    private CommittedTxnConsumer activeCommitConsumer;
+    private Utf8Sequence activeDiscardedTableName;
+    private volatile int cachedTableCount;
+    // Optional callback mirroring commitAll(consumer)'s: invoked after a
+    // successful salvage commit (see salvageBufferedRows), which bypasses
+    // commitAll/commitIfMaxUncommittedRowsReached. Set by
+    // QwpIngressProcessorState so its durable-ack bookkeeping sees the
+    // salvaged txn; UDP receivers leave it null (no ack channel to update).
+    // QwpWalAppender's internal threshold commit (appendToWalColumnar ->
+    // tud.commitIfMaxUncommittedRowsCountReached()) also has no direct consumer
+    // hook; the commit entry points reconcile that advance through
+    // reportCommittedTxn() before acknowledging the frame.
+    private CommittedTxnConsumer committedTxnConsumer;
+    private MemoryMARW ddlMem;
+    private LowerCaseCharSequenceObjHashMap<String> failedSchemaFeedback;
+    // Latched when any materialized view commits rows on this connection until
+    // QwpIngressProcessorState advances the cumulative ack watermark over them (or
+    // clears/resets the cache). A managed-zone refusal while committed view rows stay
+    // unacked must be terminal so the client does not replay and duplicate those
+    // frozen-zone rows on every retry.
+    private boolean hasCommittedMatViewRows = false;
+    private boolean isDistressed = false;
+    // The entry getCachedTableUpdateDetails() found last, checked before the hash
+    // lookup: null or an entry of the map. onEntryRemoved(), reset() and the
+    // distressed clear() forget it.
+    private WalTableUpdateDetails lastCachedTud;
+    private Path path;
+    // Number of releasedTables entries in state TABLE_RELEASED.
+    private int releasedTableCount;
+    private WeakClosableObjectPool<SymbolCache> symbolCachePool;
 
     public QwpTudCache(
             CairoEngine engine,
@@ -322,182 +322,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             return;
         }
         commitAllSinglePass(consumer);
-    }
-
-    private void commitAllSinglePass(CommittedTxnConsumer consumer) throws Throwable {
-        ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        Utf8Sequence discardedTableName = activeDiscardedTableName;
-        for (int i = 0; i < keys.size(); ) {
-            Utf8Sequence tableName = keys.getQuick(i);
-            int keyIndex = tableUpdateDetails.keyIndex(tableName);
-            WalTableUpdateDetails tud = tableUpdateDetails.valueAt(keyIndex);
-            // Capture before the commit: a table-dropped commit fails without
-            // committing, and freeing a commitOnClose=false TUD below rolls its
-            // buffered rows back, so we must remember whether rows are about to
-            // be discarded.
-            final boolean hadBufferedRows = !tud.isFirstRow();
-            try {
-                if (!tud.isDropped()) {
-                    tud.commit(false);
-                    advanceStructureCheckGate(tud);
-                    reportCommittedTxn(tud, consumer);
-                }
-            } catch (CommitFailedException e) {
-                if (!e.isTableDropped()) {
-                    recordFailedSchemaFeedback(tud);
-                    throw e.getReason();
-                }
-                tud.setIsDropped();
-            } catch (Throwable th) {
-                recordFailedSchemaFeedback(tud);
-                throw th;
-            }
-
-            if (tud.isDropped()) {
-                tableUpdateDetails.removeAtQuick(keyIndex, i);
-                onEntryRemoved(tud);
-                // The free below rolls back this dropped table's buffered rows.
-                // On the QWP deferred-ack path the caller must NOT clear its
-                // uncommitted-deferred-rows clamp, or the cumulative durable-ack
-                // would cover the discarded rows (a phantom ack -> silent data
-                // loss). Propagate after the loop so the client replays the
-                // group (at-least-once) rather than losing the rows; any other
-                // tables committed above stay durable and are simply re-sent.
-                if (hadBufferedRows) {
-                    recordFailedSchemaFeedback(tud);
-                    if (discardedTableName == null) {
-                        discardedTableName = tableName;
-                    }
-                }
-                Misc.free(tud);
-            } else {
-                i++;
-            }
-        }
-        if (discardedTableName != null) {
-            throw CairoException.nonCritical()
-                    .put("dropped table discarded buffered rows, cannot acknowledge: ")
-                    .put(discardedTableName);
-        }
-    }
-
-    private void commitAllWithStagedWriters(CommittedTxnConsumer consumer) throws Throwable {
-        stagedBatch.clear();
-        droppedTuds.clear();
-        activeCommitConsumer = consumer;
-        activeDiscardedTableName = null;
-        try {
-            prepareStagedWriters();
-            if (stagedBatch.size() == 0) {
-                evictDroppedStagedTuds();
-                commitAllSinglePass(consumer);
-                return;
-            }
-            stagedBatch.execute(engine, true, droppedTuds, false, stagedCommitCallback);
-            // Reconcile any zero-buffered-row tables whose seqTxn advanced earlier (e.g. via
-            // QwpWalAppender's max-uncommitted-rows threshold commit) and clean up pre-dropped entries.
-            commitAllSinglePass(consumer);
-        } finally {
-            activeCommitConsumer = null;
-            activeDiscardedTableName = null;
-        }
-    }
-
-    private void commitNonStagedWritersUnderFence() throws Throwable {
-        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
-            if (tud.isDropped() || tud.isFirstRow()) {
-                continue;
-            }
-            final TableWriterAPI writer = tud.getWriter();
-            if (writer == null || writer instanceof StagedTableWriter) {
-                continue;
-            }
-            try {
-                tud.commitUnderRoleSwitchFence();
-                advanceStructureCheckGate(tud);
-                if (tud.isWal() && tud.getTableToken() != engine.getTableTokenIfExists(tud.getTableToken().getTableName())) {
-                    tud.setWriterInError();
-                }
-                reportCommittedTxn(tud, activeCommitConsumer);
-            } catch (CommitFailedException e) {
-                if (!e.isTableDropped()) {
-                    recordFailedSchemaFeedback(tud);
-                    throw e.getReason();
-                }
-                tud.setIsDropped();
-                droppedTuds.add(tud);
-            } catch (Throwable th) {
-                recordFailedSchemaFeedback(tud);
-                throw th;
-            }
-        }
-    }
-
-    private void evictDroppedStagedTuds() {
-        for (int i = 0, n = droppedTuds.size(); i < n; i++) {
-            final WalTableUpdateDetails tud = droppedTuds.getQuick(i);
-            tud.setIsDropped();
-            recordFailedSchemaFeedback(tud);
-            final Utf8Sequence tableName = tud.getTableNameUtf8();
-            if (activeDiscardedTableName == null) {
-                activeDiscardedTableName = tableName;
-            }
-            final int keyIndex = tableUpdateDetails.keyIndex(tableName);
-            if (keyIndex < 0 && tableUpdateDetails.valueAt(keyIndex) == tud) {
-                tableUpdateDetails.removeAt(keyIndex);
-                onEntryRemoved(tud);
-                Misc.free(tud);
-            }
-        }
-        droppedTuds.clear();
-    }
-
-    private boolean hasMultiTableStagedWriters() {
-        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        int bufferedCount = 0;
-        int stagedCount = 0;
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
-            if (!tud.isDropped() && !tud.isFirstRow()) {
-                bufferedCount++;
-                if (tud.getWriter() instanceof StagedTableWriter) {
-                    stagedCount++;
-                }
-            }
-        }
-        return stagedCount > 0 && bufferedCount > 1;
-    }
-
-    private void prepareStagedWriters() {
-        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
-            if (tud.isDropped() || tud.isFirstRow()) {
-                continue;
-            }
-            final TableWriterAPI writer = tud.getWriter();
-            if (writer instanceof StagedTableWriter dw) {
-                try {
-                    tud.authorizeCommit();
-                    final TableToken currentToken = dw.prepareForStagedCommit();
-                    if (currentToken != null) {
-                        stagedBatch.addPrepared(dw, currentToken, tud);
-                    }
-                } catch (CairoException ex) {
-                    if (!ex.isTableDropped()) {
-                        recordFailedSchemaFeedback(tud);
-                        throw ex;
-                    }
-                    tud.setIsDropped();
-                    droppedTuds.add(tud);
-                } catch (Throwable th) {
-                    recordFailedSchemaFeedback(tud);
-                    throw th;
-                }
-            }
-        }
     }
 
     /**
@@ -1256,6 +1080,142 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         }
     }
 
+    private void commitAllSinglePass(CommittedTxnConsumer consumer) throws Throwable {
+        ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        Utf8Sequence discardedTableName = activeDiscardedTableName;
+        for (int i = 0; i < keys.size(); ) {
+            Utf8Sequence tableName = keys.getQuick(i);
+            int keyIndex = tableUpdateDetails.keyIndex(tableName);
+            WalTableUpdateDetails tud = tableUpdateDetails.valueAt(keyIndex);
+            // Capture before the commit: a table-dropped commit fails without
+            // committing, and freeing a commitOnClose=false TUD below rolls its
+            // buffered rows back, so we must remember whether rows are about to
+            // be discarded.
+            final boolean hadBufferedRows = !tud.isFirstRow();
+            try {
+                if (!tud.isDropped()) {
+                    tud.commit(false);
+                    advanceStructureCheckGate(tud);
+                    reportCommittedTxn(tud, consumer);
+                }
+            } catch (CommitFailedException e) {
+                if (!e.isTableDropped()) {
+                    recordFailedSchemaFeedback(tud);
+                    throw e.getReason();
+                }
+                tud.setIsDropped();
+            } catch (Throwable th) {
+                recordFailedSchemaFeedback(tud);
+                throw th;
+            }
+
+            if (tud.isDropped()) {
+                tableUpdateDetails.removeAtQuick(keyIndex, i);
+                onEntryRemoved(tud);
+                // The free below rolls back this dropped table's buffered rows.
+                // On the QWP deferred-ack path the caller must NOT clear its
+                // uncommitted-deferred-rows clamp, or the cumulative durable-ack
+                // would cover the discarded rows (a phantom ack -> silent data
+                // loss). Propagate after the loop so the client replays the
+                // group (at-least-once) rather than losing the rows; any other
+                // tables committed above stay durable and are simply re-sent.
+                if (hadBufferedRows) {
+                    recordFailedSchemaFeedback(tud);
+                    if (discardedTableName == null) {
+                        discardedTableName = tableName;
+                    }
+                }
+                Misc.free(tud);
+            } else {
+                i++;
+            }
+        }
+        if (discardedTableName != null) {
+            throw CairoException.nonCritical()
+                    .put("dropped table discarded buffered rows, cannot acknowledge: ")
+                    .put(discardedTableName);
+        }
+    }
+
+    private void commitAllWithStagedWriters(CommittedTxnConsumer consumer) throws Throwable {
+        stagedBatch.clear();
+        droppedTuds.clear();
+        activeCommitConsumer = consumer;
+        activeDiscardedTableName = null;
+        try {
+            try {
+                prepareStagedWriters();
+            } catch (Throwable th) {
+                th = stagedBatch.abortPrepared(th);
+                evictDroppedStagedTuds();
+                throw th;
+            }
+            if (stagedBatch.size() == 0) {
+                evictDroppedStagedTuds();
+                commitAllSinglePass(consumer);
+                return;
+            }
+            stagedBatch.execute(engine, true, droppedTuds, false, stagedCommitCallback);
+            // Reconcile any zero-buffered-row tables whose seqTxn advanced earlier (e.g. via
+            // QwpWalAppender's max-uncommitted-rows threshold commit) and clean up pre-dropped entries.
+            commitAllSinglePass(consumer);
+        } finally {
+            activeCommitConsumer = null;
+            activeDiscardedTableName = null;
+        }
+    }
+
+    private void commitNonStagedWritersUnderFence() throws Throwable {
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
+            if (tud.isDropped() || tud.isFirstRow()) {
+                continue;
+            }
+            final TableWriterAPI writer = tud.getWriter();
+            if (writer == null || writer instanceof StagedTableWriter) {
+                continue;
+            }
+            try {
+                tud.commitUnderRoleSwitchFence();
+                advanceStructureCheckGate(tud);
+                if (tud.isWal() && tud.getTableToken() != engine.getTableTokenIfExists(tud.getTableToken().getTableName())) {
+                    tud.setWriterInError();
+                }
+                reportCommittedTxn(tud, activeCommitConsumer);
+            } catch (CommitFailedException e) {
+                if (!e.isTableDropped()) {
+                    recordFailedSchemaFeedback(tud);
+                    throw e.getReason();
+                }
+                tud.setIsDropped();
+                droppedTuds.add(tud);
+            } catch (Throwable th) {
+                recordFailedSchemaFeedback(tud);
+                throw th;
+            }
+        }
+    }
+
+    private void evictDroppedStagedTuds() {
+        for (int i = 0, n = droppedTuds.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = droppedTuds.getQuick(i);
+            tud.setIsDropped();
+            recordFailedSchemaFeedback(tud);
+            final Utf8Sequence tableName = tud.getTableNameUtf8();
+            if (activeDiscardedTableName == null) {
+                activeDiscardedTableName = tableName;
+            }
+            final int keyIndex = tableUpdateDetails.keyIndex(tableName);
+            if (keyIndex < 0 && tableUpdateDetails.valueAt(keyIndex) == tud) {
+                tableUpdateDetails.removeAt(keyIndex);
+                onEntryRemoved(tud);
+                Misc.free(tud);
+            }
+        }
+        droppedTuds.clear();
+    }
+
     // Evicts a stale cached entry (see isTableTokenStale): either the table was
     // DROPped -- its token resolves by neither name nor directory -- or it was
     // RENAMEd and the old name was reused by a new table. A pure rename that
@@ -1406,6 +1366,22 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         return tableToken;
     }
 
+    private boolean hasMultiTableStagedWriters() {
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        int bufferedCount = 0;
+        int stagedCount = 0;
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
+            if (!tud.isDropped() && !tud.isFirstRow()) {
+                bufferedCount++;
+                if (tud.getWriter() instanceof StagedTableWriter) {
+                    stagedCount++;
+                }
+            }
+        }
+        return stagedCount > 0 && bufferedCount > 1;
+    }
+
     private boolean isTableTokenStale(WalTableUpdateDetails tud) {
         final TableToken cachedToken = tud.getTableToken();
         final TableToken byName = engine.getTableTokenIfExists(cachedToken.getTableName());
@@ -1437,6 +1413,36 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         cachedTableCount = tableUpdateDetails.size();
         if (tud == lastCachedTud) {
             lastCachedTud = null;
+        }
+    }
+
+    private void prepareStagedWriters() {
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
+            if (tud.isDropped() || tud.isFirstRow()) {
+                continue;
+            }
+            final TableWriterAPI writer = tud.getWriter();
+            if (writer instanceof StagedTableWriter dw) {
+                try {
+                    tud.authorizeCommit();
+                    final TableToken currentToken = dw.prepareForStagedCommit();
+                    if (currentToken != null) {
+                        stagedBatch.addPrepared(dw, currentToken, tud);
+                    }
+                } catch (CairoException ex) {
+                    if (!ex.isTableDropped()) {
+                        recordFailedSchemaFeedback(tud);
+                        throw ex;
+                    }
+                    tud.setIsDropped();
+                    droppedTuds.add(tud);
+                } catch (Throwable th) {
+                    recordFailedSchemaFeedback(tud);
+                    throw th;
+                }
+            }
         }
     }
 
