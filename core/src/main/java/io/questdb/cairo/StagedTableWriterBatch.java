@@ -25,6 +25,7 @@
 package io.questdb.cairo;
 
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -86,10 +87,33 @@ public final class StagedTableWriterBatch<T> {
      * immediately when {@code ignoreDropped} is true.
      */
     public void acquireAndStage(CairoEngine engine, boolean ignoreDropped, @Nullable ObjList<T> droppedSink) {
+        acquireAndStage(engine, ignoreDropped, droppedSink, false, null);
+    }
+
+    /**
+     * Acquires all exclusive writers (releasing any acquired ones before waiting on a blocker)
+     * and stages every prepared commit outside {@code roleSwitchReadLock}. Evicts dropped tables
+     * immediately when {@code ignoreDropped} is true.
+     *
+     * @param pinCarrierThread   pins the carrier thread while awaiting contention so parked non-WAL
+     *                           {@link TableWriter}s keep their owning OS thread identity
+     * @param beforeAcquireCheck optional callback invoked before each acquire pass (e.g. to validate
+     *                           co-committed WAL writers across retries)
+     */
+    public void acquireAndStage(
+            CairoEngine engine,
+            boolean ignoreDropped,
+            @Nullable ObjList<T> droppedSink,
+            boolean pinCarrierThread,
+            @Nullable Runnable beforeAcquireCheck
+    ) {
         final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
         while (writers.size() > 0) {
             if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();
+            }
+            if (beforeAcquireCheck != null) {
+                beforeAcquireCheck.run();
             }
             StagedTableWriter blocker = null;
             int acquiredCount = 0;
@@ -127,7 +151,7 @@ public final class StagedTableWriterBatch<T> {
                 writers.getQuick(i).releaseAcquiredStagedPublication();
             }
             try {
-                blocker.awaitStagedPublicationRetry(deadline);
+                awaitStagedPublicationRetry(blocker, deadline, pinCarrierThread);
             } catch (CairoException ex) {
                 if (ignoreDropped && ex.isTableDropped()) {
                     final int idx = writers.indexOf(blocker);
@@ -226,6 +250,26 @@ public final class StagedTableWriterBatch<T> {
             if (tokens.getQuick(i).getTableId() == tokens.getQuick(i - 1).getTableId()) {
                 throw TableReferenceOutOfDateException.of(tokens.getQuick(i));
             }
+        }
+    }
+
+    private static void awaitStagedPublicationRetry(
+            StagedTableWriter blocker,
+            long deadlineNanos,
+            boolean pinCarrierThread
+    ) {
+        if (!pinCarrierThread) {
+            blocker.awaitStagedPublicationRetry(deadlineNanos);
+            return;
+        }
+        // WriterPool checks owning OS thread id on close; prevent carrier migration while a non-WAL
+        // TableWriter is parked alongside staged writers.
+        final SuspensionScope.CarrierScope scope = SuspensionScope.scope();
+        final SuspensionScope.Mode previousMode = SuspensionScope.enterBlocking(scope);
+        try {
+            blocker.awaitStagedPublicationRetry(deadlineNanos);
+        } finally {
+            SuspensionScope.restoreMode(scope, previousMode);
         }
     }
 

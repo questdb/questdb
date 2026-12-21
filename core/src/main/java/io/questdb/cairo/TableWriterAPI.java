@@ -101,18 +101,6 @@ public interface TableWriterAPI extends Closeable {
     }
 
     /**
-     * Commits while the caller already holds {@link CairoEngine#getRoleSwitchReadLock()}
-     * and has checked {@link CairoEngine#isReadOnlyMode()}.
-     */
-    default void commitUnderRoleFence(boolean withLag) {
-        if (withLag) {
-            ic();
-        } else {
-            commit();
-        }
-    }
-
-    /**
      * Commits ingress data while excluding a role change. Writers that wait for a
      * mode transition must perform that wait before acquiring the role fence.
      */

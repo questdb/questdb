@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.StagedTableWriter;
+import io.questdb.cairo.StagedTableWriterBatch;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
@@ -67,7 +68,6 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SCSequence;
 import io.questdb.mp.continuation.CancellationBinding;
-import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.network.NoSpaceLeftInResponseBufferException;
 import io.questdb.network.PeerDisconnectedException;
 import io.questdb.std.AssociativeCache;
@@ -156,6 +156,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     @TestOnly
     private static volatile Runnable syncCommitObserver;
     private final ObjectPool<PGNonNullBinaryArrayView> arrayViewPool = new ObjectPool<>(PGNonNullBinaryArrayView::new, 1);
+    private final Runnable checkPendingWalWritersAction = this::checkCurrentPendingWalWriters;
     private final CairoEngine engine;
     private final StringSink errorMessageSink = new StringSink();
     private final int maxRecompileAttempts;
@@ -184,14 +185,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private final IntList pgResultSetColumnTypes;
     private final CancellationBinding queryCancellation = new CancellationBinding();
     private final SelectCacheKey selectCacheKey = new SelectCacheKey();
-    private final ObjList<TableToken> stagedKeys = new ObjList<>();
-    private final ObjList<TableToken> stagedTokens = new ObjList<>();
-    private final ObjList<StagedTableWriter> stagedWriters = new ObjList<>();
+    private final StagedTableWriterBatch<TableToken> stagedBatch = new StagedTableWriterBatch<>();
     private final Utf8StringSink utf8StringSink = new Utf8StringSink();
     private final ObjectPool<PGNonNullVarcharArrayView> varcharArrayViewPool = new ObjectPool<>(PGNonNullVarcharArrayView::new, 1);
     private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
     boolean isCopy;
     private boolean cacheHit = false;    // extended protocol cursor resume callback
+    private ObjObjHashMap<TableToken, TableWriterAPI> commitPendingWriters;
     private CompiledQueryImpl compiledQuery;
     private RecordCursor cursor;
     private boolean empty;
@@ -405,9 +405,8 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         arrayViewPool.clear();
         varcharArrayViewPool.clear();
         utf8StringSink.clear();
-        stagedWriters.clear();
-        stagedTokens.clear();
-        stagedKeys.clear();
+        commitPendingWriters = null;
+        stagedBatch.clear();
         selectIsCacheable = true;
     }
 
@@ -498,10 +497,8 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         // tableId, releasing all acquired writers before parking on contention). Then take one short
         // roleLock to commit non-Delta writers and accept+publish all pre-staged Delta writers
         // atomically against demotion.
-        stagedWriters.clear();
-        stagedTokens.clear();
-        stagedKeys.clear();
-        int acceptedDeltas = 0;
+        stagedBatch.clear();
+        commitPendingWriters = pendingWriters;
         Throwable primaryFailure = null;
         try {
             checkPendingWalWriters(pendingWriters);
@@ -510,15 +507,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                     if (entry.value instanceof StagedTableWriter dw) {
                         final TableToken currentToken = dw.prepareForStagedCommit();
                         if (currentToken != null) {
-                            stagedWriters.add(dw);
-                            stagedTokens.add(currentToken);
-                            stagedKeys.add(entry.key);
+                            stagedBatch.addPrepared(dw, currentToken, entry.key);
                         }
                     }
                 }
-                sortByTableId(stagedWriters, stagedTokens, stagedKeys);
-                if (stagedWriters.size() > 0) {
-                    acquireAndStageDeltas(stagedWriters, pendingWriters, hasNonWalTableWriter);
+                stagedBatch.sortAndCheckDuplicates();
+                if (stagedBatch.size() > 0) {
+                    stagedBatch.acquireAndStage(engine, false, null, hasNonWalTableWriter, checkPendingWalWritersAction);
                 }
             }
 
@@ -532,33 +527,24 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
                     final TableWriterAPI writer = entry.value;
                     if (writer != null && !(writer instanceof StagedTableWriter)) {
-                        writer.commitUnderRoleFence(false);
+                        writer.commit();
                         // Clear the map slot before freeing so rollback() never double-closes a committed writer.
                         pendingWriters.put(entry.key, null);
                         Misc.free(writer);
                     }
                 }
-                for (int i = 0, n = stagedWriters.size(); i < n; i++) {
-                    stagedWriters.getQuick(i).acceptAndPublishStagedCommit();
-                    acceptedDeltas = i + 1;
-                }
+                stagedBatch.acceptAll(false, null);
             } finally {
                 roleLock.unlock();
             }
         } catch (Throwable th) {
             primaryFailure = th;
         } finally {
-            Throwable cleanupFailure = null;
-            for (int i = stagedWriters.size() - 1; i >= 0; i--) {
-                final StagedTableWriter dw = stagedWriters.getQuick(i);
-                final boolean wasAccepted = i < acceptedDeltas;
-                try {
-                    dw.finishStagedCommit(wasAccepted ? null : primaryFailure);
-                } catch (Throwable th) {
-                    cleanupFailure = chainThrowable(cleanupFailure, th);
-                }
-                if (wasAccepted) {
-                    final TableToken key = stagedKeys.getQuick(i);
+            commitPendingWriters = null;
+            Throwable cleanupFailure = stagedBatch.finishAll(primaryFailure);
+            for (int i = stagedBatch.size() - 1; i >= 0; i--) {
+                if (stagedBatch.isAccepted(i)) {
+                    final TableToken key = stagedBatch.getTag(i);
                     final TableWriterAPI writer = pendingWriters.get(key);
                     pendingWriters.put(key, null);
                     try {
@@ -568,9 +554,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                     }
                 }
             }
-            stagedWriters.clear();
-            stagedTokens.clear();
-            stagedKeys.clear();
+            stagedBatch.clear();
             if (cleanupFailure != null) {
                 primaryFailure = chainThrowable(primaryFailure, cleanupFailure);
             }
@@ -591,76 +575,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         pendingWriters.clear();
     }
 
-    private void acquireAndStageDeltas(
-            ObjList<StagedTableWriter> activeDeltas,
-            ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters,
-            boolean hasNonWalTableWriter
-    ) {
-        final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
-        while (true) {
-            if (engine.isReadOnlyMode()) {
-                throw CairoException.readOnlyAccess();
-            }
-            checkPendingWalWriters(pendingWriters);
-            StagedTableWriter blocker = null;
-            int acquiredCount = 0;
-            for (int i = 0, n = activeDeltas.size(); i < n; i++) {
-                final StagedTableWriter dw = activeDeltas.getQuick(i);
-                if (!dw.tryAcquireStagedPublication()) {
-                    blocker = dw;
-                    break;
-                }
-                acquiredCount = i + 1;
-            }
-            if (blocker == null) {
-                break;
-            }
-            // Release every acquired exclusive writer BEFORE waiting so no TableWriter is ever held
-            // across fiber suspension or Run-pressure waits.
-            for (int i = acquiredCount - 1; i >= 0; i--) {
-                activeDeltas.getQuick(i).releaseAcquiredStagedPublication();
-            }
-            awaitStagedPublicationRetry(blocker, deadline, hasNonWalTableWriter);
-        }
-
-        // Stage all Delta writers outside roleLock.
-        for (int i = 0, n = activeDeltas.size(); i < n; i++) {
-            if (engine.isReadOnlyMode()) {
-                throw CairoException.readOnlyAccess();
-            }
-            activeDeltas.getQuick(i).stagePreparedCommit();
-        }
-    }
-
-    private static void sortByTableId(
-            ObjList<StagedTableWriter> writers,
-            ObjList<TableToken> tokens,
-            ObjList<TableToken> keys
-    ) {
-        // Insertion sort by ascending tableId (N is small) for deadlock-free lock acquisition.
-        for (int i = 1, n = writers.size(); i < n; i++) {
-            final StagedTableWriter dw = writers.getQuick(i);
-            final TableToken tok = tokens.getQuick(i);
-            final TableToken key = keys.getQuick(i);
-            final int tableId = tok.getTableId();
-            int j = i - 1;
-            while (j >= 0 && tokens.getQuick(j).getTableId() > tableId) {
-                writers.setQuick(j + 1, writers.getQuick(j));
-                tokens.setQuick(j + 1, tokens.getQuick(j));
-                keys.setQuick(j + 1, keys.getQuick(j));
-                j--;
-            }
-            writers.setQuick(j + 1, dw);
-            tokens.setQuick(j + 1, tok);
-            keys.setQuick(j + 1, key);
-        }
-        for (int i = 1, n = tokens.size(); i < n; i++) {
-            if (tokens.getQuick(i).getTableId() == tokens.getQuick(i - 1).getTableId()) {
-                throw TableReferenceOutOfDateException.of(tokens.getQuick(i));
-            }
-        }
-    }
-
     private static Throwable chainThrowable(Throwable primary, Throwable next) {
         if (primary == null) {
             return next;
@@ -669,6 +583,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             primary.addSuppressed(next);
         }
         return primary;
+    }
+
+    private void checkCurrentPendingWalWriters() {
+        if (commitPendingWriters != null) {
+            checkPendingWalWriters(commitPendingWriters);
+        }
     }
 
     private void failCommit(
@@ -680,26 +600,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             throw e;
         }
         throw kaput().put(failure);
-    }
-
-    private static void awaitStagedPublicationRetry(
-            StagedTableWriter blocker,
-            long deadlineNanos,
-            boolean hasNonWalTableWriter
-    ) {
-        if (!hasNonWalTableWriter) {
-            blocker.awaitStagedPublicationRetry(deadlineNanos);
-            return;
-        }
-        // WriterPool checks owning OS thread id on close; prevent carrier migration while a non-WAL
-        // TableWriter is parked in pendingWriters.
-        final SuspensionScope.CarrierScope scope = SuspensionScope.scope();
-        final SuspensionScope.Mode previousMode = SuspensionScope.enterBlocking(scope);
-        try {
-            blocker.awaitStagedPublicationRetry(deadlineNanos);
-        } finally {
-            SuspensionScope.restoreMode(scope, previousMode);
-        }
     }
 
     private void checkPendingWalWriters(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters) {

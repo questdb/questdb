@@ -34,6 +34,7 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.StagedTableWriter;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -325,9 +326,10 @@ public class TableUpdateDetails implements Closeable {
     public void commitUnderRoleSwitchFence() throws CommitFailedException {
         assert SuspensionScope.hasAnyRoleSwitchLock() : "the caller must hold the role-switch read lock";
         assert writerAPI.getUncommittedRowCount() > 0 : "a fenced commit has no rows to commit";
+        assert !(writerAPI instanceof StagedTableWriter) : "staged writers must use StagedTableWriterBatch";
         try {
             authorizeCommit();
-            writerAPI.commitUnderRoleFence(false);
+            writerAPI.commit();
         } catch (CairoException ex) {
             if (!ex.isTableDropped()) {
                 handleCommitException(ex);
