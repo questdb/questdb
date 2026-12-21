@@ -84,7 +84,7 @@ public class WalApplySuspensionRuleTest extends AbstractLiveViewTest {
             }
 
             @Override
-            public void tableCreated(TableToken tableToken, long timestamp, int partitionBy, int timestampType) {
+            public void tableCreated(TableToken tableToken, long timestamp) {
                 calls.append("tableCreated ").append(tableToken.getTableName()).append('\n');
             }
 

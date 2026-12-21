@@ -321,8 +321,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
     }
 
     /**
-     * Refuses a Delta table when the Delta adapter cannot capture it, as in OSS. Enterprise
-     * checkpoints and backups include Delta tables.
+     * Refuses a Delta table when the Delta adapter cannot capture it.
      */
     private void checkDeltaTableSupported(TableToken tableToken, boolean isDeltaReader) {
         if (deltaCheckpoint.supportsDeltaTables()) {
@@ -698,25 +697,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                 break;
                                             }
 
-                                            final boolean isDeltaTable = reader.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS;
-                                            checkDeltaTableSupported(tableToken, isDeltaTable);
-                                            long lastTxn = -1;
-                                            if (isWalTable) {
-                                                // Fetch the sequencer metadata and its last txn before any checkpoint side
-                                                // effect, so a table that changed after this reader is captured again.
-                                                metadata.clear();
-                                                lastTxn = engine.getTableSequencerAPI().getTableMetadata(tableToken, metadata);
-                                                // A Delta capture also needs the sequencer at the reader's structure version.
-                                                if (isDeltaTable && metadata.getMetadataVersion() != reader.getTxFile().getColumnStructureVersion()) {
-                                                    LOG.info().$("retrying, table changed during capture [table=").$(tableToken).I$();
-                                                    circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
-                                                    continue;
-                                                }
-                                                if (isDeltaTable) {
-                                                    // The captured catalogs hold no Runs for transactions accepted after this reader.
-                                                    lastTxn = reader.getSeqTxn();
-                                                }
-                                            }
+                                            checkDeltaTableSupported(tableToken, reader.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS);
                                             // restore the path
                                             path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken);
 
@@ -732,23 +713,16 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                             // stamp from the files this image ships rather than trusting the bytes dumpTo()
                                             // copied - a pooled reader copy keeps a private _meta snapshot that TableWriter's
                                             // in-place storage version write never reaches, so those bytes can lag their own
-                                            // _txn. A Delta-mode table always carries its own marker.
+                                            // _txn.
                                             final boolean withChecksums = !configuration.isCommitModeAdaptiveDowngrade();
                                             mem.putInt(
                                                     TableUtils.META_OFFSET_VERSION,
-                                                    isDeltaTable
-                                                            ? TableUtils.META_FORMAT_VERSION_DELTA
-                                                            : ColumnType.storageVersion(
+                                                    ColumnType.storageVersion(
                                                             reader.getTxFile().hasCompositePartitions(),
                                                             reader.getTxFile().hasDeltaState(),
                                                             withChecksums
                                                     )
                                             );
-                                            if (isDeltaTable) {
-                                                // A conversion keeps the metadata version, so a pooled reader from before
-                                                // it can still copy the WAL _meta; its Delta token sets the mode.
-                                                mem.putInt(TableUtils.META_OFFSET_WRITE_MODE, TableWriteMode.DELTA_RUNS);
-                                            }
                                             mem.close(false);
                                             // Copy _txn file.
                                             path.trimTo(rootLen).concat(TXN_FILE_NAME);
@@ -797,8 +771,11 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                     seqPartLock.lock(tableToken, seqTxn);
                                                 }
 
-                                                // Dump the sequencer metadata fetched above. lastTxn is stored separately:
-                                                // restore lowers the sequencer to it.
+                                                // Fetch sequencer metadata and the last committed sequencer txn.
+                                                // The metadata will be dumped to the checkpoint, and lastTxn is stored
+                                                // separately to know which sequencer txn the metadata corresponds to.
+                                                metadata.clear();
+                                                long lastTxn = engine.getTableSequencerAPI().getTableMetadata(tableToken, metadata);
                                                 path.trimTo(rootLen).concat(WalUtils.SEQ_DIR);
                                                 metadata.switchTo(path, path.size(), true); // dump sequencer metadata to checkpoint's  "db/tableName/txn_seq/_meta"
                                                 metadata.close(true, Vm.TRUNCATE_TO_POINTER);

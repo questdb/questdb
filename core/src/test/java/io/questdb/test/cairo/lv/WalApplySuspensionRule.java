@@ -131,8 +131,8 @@ class WalApplySuspensionRule implements TestRule {
         }
 
         @Override
-        public void tableCreated(TableToken tableToken, long timestamp, int partitionBy, int timestampType) {
-            delegate.tableCreated(tableToken, timestamp, partitionBy, timestampType);
+        public void tableCreated(TableToken tableToken, long timestamp) {
+            delegate.tableCreated(tableToken, timestamp);
         }
 
         @Override

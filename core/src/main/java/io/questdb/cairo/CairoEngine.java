@@ -6444,13 +6444,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     walWriter.commitRebaseSeed();
                 }
 
-                final TableMetadata sourceMetadata = oldWriter.getMetadata();
-                getWalListener().tableCreated(
-                        newToken,
-                        configuration.getMicrosecondClock().getTicks(),
-                        sourceMetadata.getPartitionBy(),
-                        sourceMetadata.getTimestampIndex() < 0 ? ColumnType.UNDEFINED : sourceMetadata.getTimestampType()
-                );
+                getWalListener().tableCreated(newToken, configuration.getMicrosecondClock().getTicks());
             } catch (Throwable th) {
                 try {
                     // Discard the half-built new dir ONLY while the old table is still intact. Once the swap
