@@ -83,16 +83,19 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
         final double[] v = new double[ROWS];
         final boolean[] vNull = new boolean[ROWS];
         final long[] ts = new long[ROWS];
+        // text the policy of SCALAR_TEXT_WHEN reads as a number: a number, NULL, or text that spells none
+        final String[] s = new String[ROWS];
         for (int i = 0; i < ROWS; i++) {
             id[i] = i;
             k[i] = "K" + rng.nextInt(NUM_KEYS);
-            // top-N null ordering is implementation-defined; keep that mode NULL-free so the oracle is exact.
-            vNull[i] = mode != Mode.TOP_N && rng.nextInt(10) == 0;
+            vNull[i] = rng.nextInt(10) == 0;
             v[i] = rng.nextInt(6); // small range -> ties at the group max/min
             ts[i] = BASE_TS + (long) i * STEP;
+            final int text = rng.nextInt(10);
+            s[i] = text == 0 ? null : text == 1 ? "n/a" + i : Integer.toString(rng.nextInt(6));
         }
 
-        execute("create table " + base + " (id int, k symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
+        execute("create table " + base + " (id int, k symbol, v double, s string, ts timestamp) timestamp(ts) partition by day wal");
         final List<Integer> order = new ArrayList<>();
         for (int i = 0; i < ROWS; i++) {
             order.add(i);
@@ -106,6 +109,7 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
             }
             ins.append('(').append(id[i]).append(",'").append(k[i]).append("',")
                     .append(vNull[i] ? "null" : Double.toString(v[i]))
+                    .append(',').append(s[i] == null ? "null" : "'" + s[i] + "'")
                     .append(",cast(").append(ts[i]).append(" as timestamp))");
         }
         execute(ins.toString());
@@ -113,7 +117,7 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
         execute("create materialized view " + view + " as (select * from " + base + ") " + mode.clause);
         drainWalAndMatViewQueues();
 
-        final String expected = expectedIds(mode, id, k, v, vNull, ts);
+        final String expected = expectedIds(mode, id, k, v, vNull, s, ts);
         final String msg = "seed=" + seed + " mode=" + mode;
         assertQuery("select id from " + view + " order by id").sizeMayVary().noLeakCheck().returns(expected);
 
@@ -137,7 +141,7 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
     /**
      * Independent oracle: the ids the policy keeps, sorted, formatted as an {@code assertSql} block.
      */
-    private static String expectedIds(Mode mode, int[] id, String[] k, double[] v, boolean[] vNull, long[] ts) {
+    private static String expectedIds(Mode mode, int[] id, String[] k, double[] v, boolean[] vNull, String[] s, long[] ts) {
         // INDEPENDENT formulation for the keep-max/min/window modes: compute each group's extreme in a
         // SEPARATE precomputation pass (a plain max/min reduction over the non-null values per group), then
         // keep a row iff (value IS NULL OR value == extreme). This deliberately does NOT reuse the SUT's
@@ -171,7 +175,7 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
                     keep = e != null && v[i] == e;
                 }
             } else {
-                keep = keeps(mode, i, k, v, vNull, ts);
+                keep = keeps(mode, i, k, v, vNull, s, ts);
             }
             if (keep) {
                 kept.add(id[i]);
@@ -208,7 +212,7 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
         return m;
     }
 
-    private static boolean keeps(Mode mode, int i, String[] k, double[] v, boolean[] vNull, long[] ts) {
+    private static boolean keeps(Mode mode, int i, String[] k, double[] v, boolean[] vNull, String[] s, long[] ts) {
         switch (mode) {
             case KEEP_LATEST:
                 // keep the row with the max ts per key (timestamps are unique).
@@ -221,20 +225,31 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
             // KEEP_MAX / WINDOW_WHEN / KEEP_MAX_GLOBAL / KEEP_MIN are handled by the INDEPENDENT
             // precomputed-extreme path in expectedIds (value IS NULL OR value == separately-computed extreme),
             // deliberately NOT by a "no greater j" predicate that would mirror the SUT's v < max(v) rule.
-            case TOP_N: {
-                // keep the top 2 per key by (v desc, ts desc); NULL-free in this mode.
+            case TOP_N:
+            case BOTTOM_N: {
+                // keep the best 2 per key by (v, ts desc). NULL ranks below every value, so it is the
+                // smallest: the worst under TOP_N and the best under BOTTOM_N. A later ts breaks ties.
+                final boolean highest = mode == Mode.TOP_N;
+                final double vi = vNull[i] ? Double.NEGATIVE_INFINITY : v[i];
                 int better = 0;
                 for (int j = 0; j < v.length; j++) {
-                    if (k[j].equals(k[i]) && (v[j] > v[i] || (v[j] == v[i] && ts[j] > ts[i]))) {
+                    if (!k[j].equals(k[i])) {
+                        continue;
+                    }
+                    final double vj = vNull[j] ? Double.NEGATIVE_INFINITY : v[j];
+                    if ((highest ? vj > vi : vj < vi) || (vj == vi && ts[j] > ts[i])) {
                         better++;
                     }
                 }
                 return better < 2;
             }
             case SCALAR_WHEN:
-                // scalar value predicate: a row expires when v < 3; NULL is kept (v < 3 is UNKNOWN). This is
-                // the one keep-set NOT shared with the read filter (cleanup uses buildRowExpiryKeepFilter).
+                // scalar value predicate: a row expires when v < 3; NULL is kept (v < 3 is UNKNOWN).
                 return vNull[i] || v[i] >= 3;
+            case SCALAR_TEXT_WHEN:
+                // a row expires when v < s; text that spells no number reads as NULL, as a NULL s does, and keeps
+                // the row, in a read and in the cleanup sweep alike.
+                return vNull[i] || s[i] == null || s[i].startsWith("n/a") || v[i] >= Integer.parseInt(s[i]);
             default:
                 throw new IllegalStateException();
         }
@@ -247,7 +262,9 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
         KEEP_MIN("expire rows keep lowest on v partition by k"),
         TOP_N("expire rows keep 2 highest on v partition by k"),
         WINDOW_WHEN("expire rows when v < max(v) over (partition by k)"),
-        SCALAR_WHEN("expire rows when v < 3");
+        SCALAR_WHEN("expire rows when v < 3"),
+        SCALAR_TEXT_WHEN("expire rows when v < s"),
+        BOTTOM_N("expire rows keep 2 lowest on v partition by k");
 
         final String clause;
 

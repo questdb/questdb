@@ -25,26 +25,133 @@
 package io.questdb.test.cutlass;
 
 import io.questdb.cutlass.SelectCacheKey;
-import io.questdb.std.str.StringSink;
+import io.questdb.griffin.CompiledQueryImpl;
+import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
-public class SelectCacheKeyTest {
+public class SelectCacheKeyTest extends AbstractCairoTest {
+    private static final String SQL = "SELECT * FROM t";
+
+    @Test
+    public void testBuiltKeyIsTheLastKeyBuilt() {
+        final SelectCacheKey key = new SelectCacheKey().of("alice", false);
+        Assert.assertNull(key.builtKey());
+        final CharSequence selectKey = key.key(SQL);
+        Assert.assertSame(selectKey, key.builtKey());
+        Assert.assertEquals("\u00005:alice" + SQL, key.builtKey().toString());
+        Assert.assertSame(SQL, key.insertKey(SQL));
+        Assert.assertSame(SQL, key.builtKey());
+        final CharSequence keyWithVariables = key.key(SQL, "@a := 1");
+        Assert.assertSame(keyWithVariables, key.builtKey());
+        Assert.assertEquals("\u0000V7:@a := 15:alice" + SQL, key.builtKey().toString());
+        // a key that takes a scope and a planner, those of another key, or none, holds no key built before
+        key.of("alice", false);
+        Assert.assertNull(key.builtKey());
+        key.key(SQL);
+        key.copyOf(new SelectCacheKey().of("alice", false));
+        Assert.assertNull(key.builtKey());
+        key.key(SQL);
+        key.clear();
+        Assert.assertNull(key.builtKey());
+    }
+
+    @Test
+    public void testClearKeysTheSharedScopeOfTheNewPlanner() {
+        final SelectCacheKey key = new SelectCacheKey().of("alice", true);
+        key.clear();
+        Assert.assertSame(SQL, key.key(SQL));
+        Assert.assertSame(SQL, key.insertKey(SQL));
+    }
+
+    @Test
+    public void testCompileByTheLookupPlannerKeepsTheBuiltKey() throws Exception {
+        assertMemoryLeak(() -> {
+            final SelectCacheKey key = new SelectCacheKey().of("alice", false);
+            final CharSequence lookupKey = key.key(SQL);
+            key.ofCompiled(new CompiledQueryImpl(engine, true));
+            Assert.assertSame(lookupKey, key.builtKey());
+            Assert.assertEquals("\u00005:alice" + SQL, key.key(SQL).toString());
+
+            final CharSequence legacyLookupKey = key.of("alice", true).key(SQL);
+            key.ofCompiled(new CompiledQueryImpl(engine, false));
+            Assert.assertSame(legacyLookupKey, key.builtKey());
+            Assert.assertEquals("\u00015:alice" + SQL, key.key(SQL).toString());
+        });
+    }
+
+    @Test
+    public void testCompileByTheOtherPlannerMovesTheKey() throws Exception {
+        // a reload flips the planner between the lookup and the compile, and the statement returns to the key of the
+        // planner that compiled it, which the key the lookup built does not reach
+        assertMemoryLeak(() -> {
+            final SelectCacheKey key = new SelectCacheKey().of(null, false);
+            Assert.assertSame(SQL, key.key(SQL));
+            key.ofCompiled(new CompiledQueryImpl(engine, false));
+            Assert.assertNull(key.builtKey());
+            Assert.assertEquals("\u0001-" + SQL, key.key(SQL).toString());
+            Assert.assertEquals("\u0001-" + SQL, key.insertKey(SQL).toString());
+
+            key.of("alice", true).key(SQL, "@a := 1");
+            key.ofCompiled(new CompiledQueryImpl(engine, true));
+            Assert.assertNull(key.builtKey());
+            Assert.assertEquals("\u0000V7:@a := 15:alice" + SQL, key.key(SQL, "@a := 1").toString());
+            Assert.assertSame(SQL, key.insertKey(SQL));
+        });
+    }
+
+    @Test
+    public void testCopyOfTakesScopeAndPlanner() {
+        final SelectCacheKey key = new SelectCacheKey().of("bob", false);
+        key.copyOf(new SelectCacheKey().of("alice", true));
+        Assert.assertEquals("\u00015:alice" + SQL, key.key(SQL).toString());
+    }
+
+    @Test
+    public void testInsertKeyCarriesThePlannerButNoScope() {
+        Assert.assertEquals("\u0001-" + SQL, new SelectCacheKey().of("alice", true).insertKey(SQL).toString());
+        Assert.assertSame(SQL, new SelectCacheKey().of("alice", false).insertKey(SQL));
+    }
+
+    @Test
+    public void testLegacyPlannerQualifiesTheKey() {
+        // a factory one planner compiled never reaches a query the other plans, in any scope
+        Assert.assertEquals("\u0001-" + SQL, new SelectCacheKey().of(null, true).key(SQL).toString());
+        Assert.assertEquals("\u00015:alice" + SQL, new SelectCacheKey().of("alice", true).key(SQL).toString());
+        Assert.assertEquals("\u00005:alice" + SQL, new SelectCacheKey().of("alice", false).key(SQL).toString());
+    }
+
+    @Test
+    public void testLegacyPlannerQualifiesTheKeyWithVariables() {
+        // a factory one planner compiled with the client's variables never reaches a query the other plans
+        Assert.assertEquals("\u0001V7:@a := 1-" + SQL, new SelectCacheKey().of(null, true).key(SQL, "@a := 1").toString());
+        Assert.assertEquals("\u0001V7:@a := 15:alice" + SQL, new SelectCacheKey().of("alice", true).key(SQL, "@a := 1").toString());
+        Assert.assertEquals("\u0000V7:@a := 1-" + SQL, new SelectCacheKey().of(null, false).key(SQL, "@a := 1").toString());
+        // without variables, the legacy key is the one of the SQL text alone
+        Assert.assertEquals("\u0001-" + SQL, new SelectCacheKey().of(null, true).key(SQL, "").toString());
+    }
+
+    @Test
+    public void testLegacyPlannerSharedScopeCannotSpellAScopedKey() {
+        // the shared scope is a '-', which no scope length starts with
+        final String shared = new SelectCacheKey().of(null, true).key("1:aSELECT 1").toString();
+        final String scoped = new SelectCacheKey().of("a", true).key("SELECT 1").toString();
+        Assert.assertNotEquals(shared, scoped);
+    }
 
     @Test
     public void testNullScopeKeyIsTheSqlText() {
-        final String sql = "SELECT * FROM t";
         // the shared scope keeps the cache keyed by the SQL text alone, as it was before scopes
-        Assert.assertSame(sql, SelectCacheKey.of(null, sql, new StringSink()));
+        Assert.assertSame(SQL, new SelectCacheKey().of(null, false).key(SQL));
         // an empty text included
-        Assert.assertSame("", SelectCacheKey.of(null, "", new StringSink()));
+        Assert.assertSame("", new SelectCacheKey().of(null, false).key(""));
     }
 
     @Test
     public void testScopeAndSqlTextCannotSpellAnotherKey() {
         // the scope is length-prefixed, so moving characters between scope and SQL text changes the key
-        final String keyA = SelectCacheKey.of("ab", "c", new StringSink()).toString();
-        final String keyB = SelectCacheKey.of("a", "bc", new StringSink()).toString();
+        final String keyA = new SelectCacheKey().of("ab", false).key("c").toString();
+        final String keyB = new SelectCacheKey().of("a", false).key("bc").toString();
         Assert.assertNotEquals(keyA, keyB);
         // a qualified key starts with a NUL, and the scope's length follows it
         Assert.assertEquals('\u0000', keyA.charAt(0));
@@ -53,62 +160,70 @@ public class SelectCacheKeyTest {
 
     @Test
     public void testScopeQualifiesTheKey() {
-        final StringSink sinkA = new StringSink();
-        final StringSink sinkB = new StringSink();
-        final String sql = "SELECT * FROM t";
-        final String keyA = SelectCacheKey.of("alice", sql, sinkA).toString();
-        final String keyB = SelectCacheKey.of("bob", sql, sinkB).toString();
+        final SelectCacheKey key = new SelectCacheKey();
+        final String keyA = key.of("alice", false).key(SQL).toString();
+        final String keyB = key.of("bob", false).key(SQL).toString();
         Assert.assertNotEquals(keyA, keyB);
-        Assert.assertNotEquals(sql, keyA);
-        Assert.assertEquals(keyA, SelectCacheKey.of("alice", sql, sinkB).toString());
+        Assert.assertNotEquals(SQL, keyA);
+        Assert.assertEquals(keyA, key.of("alice", false).key(SQL).toString());
+    }
+
+    @Test
+    public void testSqlTextStartingWithSohCannotSpellALegacyPlannerKey() {
+        // A SOH starts the keys of the legacy planner, and an HTTP client can send a SQL text that
+        // starts with one. The text takes the long form of the key, so it never reaches a factory
+        // the legacy planner compiled for another text.
+        final String text = "\u0001-" + SQL;
+        Assert.assertEquals("\u0001-" + SQL, new SelectCacheKey().of(null, true).key(SQL).toString());
+        Assert.assertEquals("\u0000-" + text, new SelectCacheKey().of(null, false).key(text).toString());
+        Assert.assertEquals("\u0000-" + text, new SelectCacheKey().of(null, false).insertKey(text).toString());
+        Assert.assertEquals("\u0000V7:@a := 1-" + text, new SelectCacheKey().of(null, false).key(text, "@a := 1").toString());
     }
 
     @Test
     public void testSqlTextStartingWithNulCannotSpellAnotherKey() {
-        final StringSink sink = new StringSink();
         // An HTTP client can send a SQL text that starts with a NUL, the character the other keys
         // start with. Its key in the shared scope spells neither a scoped key nor the key of a
         // text with variables.
         Assert.assertNotEquals(
-                SelectCacheKey.of("s", "c", sink).toString(),
-                SelectCacheKey.of(null, "\u00001:sc", sink).toString()
+                key("s", "c").toString(),
+                key(null, "\u00001:sc").toString()
         );
         Assert.assertNotEquals(
-                SelectCacheKey.of(null, "c", "@a := 1", sink).toString(),
-                SelectCacheKey.of(null, "\u0000V7:@a := 1-c", sink).toString()
+                key(null, "c", "@a := 1").toString(),
+                key(null, "\u0000V7:@a := 1-c").toString()
         );
         Assert.assertNotEquals(
-                SelectCacheKey.of("s", "c", "@a := 1", sink).toString(),
-                SelectCacheKey.of(null, "\u0000V7:@a := 11:sc", sink).toString()
+                key("s", "c", "@a := 1").toString(),
+                key(null, "\u0000V7:@a := 11:sc").toString()
         );
         // nor the key of another such text
         Assert.assertNotEquals(
-                SelectCacheKey.of(null, "\u0000a", sink).toString(),
-                SelectCacheKey.of(null, "\u0000\u0000a", sink).toString()
+                key(null, "\u0000a").toString(),
+                key(null, "\u0000\u0000a").toString()
         );
         Assert.assertNotEquals(
-                SelectCacheKey.of(null, "\u0000a", sink).toString(),
-                SelectCacheKey.of(null, "\u0000b", sink).toString()
+                key(null, "\u0000a").toString(),
+                key(null, "\u0000b").toString()
         );
         // without variables, the text takes the same key from either method, and a scope qualifies it
         Assert.assertEquals(
-                SelectCacheKey.of(null, "\u0000a", sink).toString(),
-                SelectCacheKey.of(null, "\u0000a", "", sink).toString()
+                key(null, "\u0000a").toString(),
+                key(null, "\u0000a", "").toString()
         );
         Assert.assertNotEquals(
-                SelectCacheKey.of("s", "\u0000a", sink).toString(),
-                SelectCacheKey.of(null, "\u0000a", sink).toString()
+                key("s", "\u0000a").toString(),
+                key(null, "\u0000a").toString()
         );
     }
 
     @Test
     public void testVariablesCannotSpellAnotherKey() {
-        final StringSink sink = new StringSink();
         // moving characters between the variables, the scope and the SQL text changes the key
-        final String keyA = SelectCacheKey.of("s", "c", "@a := 1", sink).toString();
-        final String keyB = SelectCacheKey.of("s", "1c", "@a := ", sink).toString();
-        final String keyC = SelectCacheKey.of(null, "c", "@a := 1", sink).toString();
-        final String keyD = SelectCacheKey.of(null, "1c", "@a := ", sink).toString();
+        final String keyA = key("s", "c", "@a := 1").toString();
+        final String keyB = key("s", "1c", "@a := ").toString();
+        final String keyC = key(null, "c", "@a := 1").toString();
+        final String keyD = key(null, "1c", "@a := ").toString();
         Assert.assertNotEquals(keyA, keyB);
         Assert.assertNotEquals(keyC, keyD);
         Assert.assertNotEquals(keyA, keyC);
@@ -116,55 +231,63 @@ public class SelectCacheKeyTest {
         // tells these apart. Unscoped, "@a := 1-" + "-" + "c" against "@a := 1" + "-" + "-c";
         // scoped, "@a := 11:s" + "1:s" + "c" against "@a := 1" + "1:s" + "1:sc".
         Assert.assertNotEquals(
-                SelectCacheKey.of(null, "c", "@a := 1-", sink).toString(),
-                SelectCacheKey.of(null, "-c", "@a := 1", sink).toString()
+                key(null, "c", "@a := 1-").toString(),
+                key(null, "-c", "@a := 1").toString()
         );
         Assert.assertNotEquals(
-                SelectCacheKey.of("s", "c", "@a := 11:s", sink).toString(),
-                SelectCacheKey.of("s", "1:sc", "@a := 1", sink).toString()
+                key("s", "c", "@a := 11:s").toString(),
+                key("s", "1:sc", "@a := 1").toString()
         );
         // A scope that ends with what follows it in another key: only the scope's length tells
         // these apart, "ab" + "c" against "a" + "bc".
         Assert.assertNotEquals(
-                SelectCacheKey.of("ab", "c", "@a := 1", sink).toString(),
-                SelectCacheKey.of("a", "bc", "@a := 1", sink).toString()
+                key("ab", "c", "@a := 1").toString(),
+                key("a", "bc", "@a := 1").toString()
         );
         // A SQL text that starts with what a scope writes to another key: only the '-' that
         // marks the shared scope tells these apart, "-" + "1:sc" against "1:s" + "c".
         Assert.assertNotEquals(
-                SelectCacheKey.of(null, "1:sc", "@a := 1", sink).toString(),
-                SelectCacheKey.of("s", "c", "@a := 1", sink).toString()
+                key(null, "1:sc", "@a := 1").toString(),
+                key("s", "c", "@a := 1").toString()
         );
         // a key with variables starts with a NUL and a 'V'; a scoped key without them starts with
         // a NUL and the scope's length, even when the scope starts with a 'V'
         Assert.assertEquals('\u0000', keyA.charAt(0));
         Assert.assertEquals('V', keyA.charAt(1));
-        Assert.assertEquals("\u00002:Vxc", SelectCacheKey.of("Vx", "c", sink).toString());
+        Assert.assertEquals("\u00002:Vxc", key("Vx", "c").toString());
     }
 
     @Test
     public void testVariablesQualifyTheKey() {
         final String sql = "SELECT * FROM t WHERE v > @a";
-        final String keyA = SelectCacheKey.of(null, sql, "@a := 1", new StringSink()).toString();
-        final String keyB = SelectCacheKey.of(null, sql, "@a := 2", new StringSink()).toString();
+        final String keyA = key(null, sql, "@a := 1").toString();
+        final String keyB = key(null, sql, "@a := 2").toString();
         Assert.assertNotEquals(keyA, keyB);
         Assert.assertNotEquals(sql, keyA);
         // the same text with the same values takes the same key again, which is the key the cache
         // finds the compiled query by
-        Assert.assertEquals(keyA, SelectCacheKey.of(null, sql, "@a := 1", new StringSink()).toString());
+        Assert.assertEquals(keyA, key(null, sql, "@a := 1").toString());
         Assert.assertEquals(
-                SelectCacheKey.of("alice", sql, "@a := 1", new StringSink()).toString(),
-                SelectCacheKey.of("alice", sql, "@a := 1", new StringSink()).toString()
+                key("alice", sql, "@a := 1").toString(),
+                key("alice", sql, "@a := 1").toString()
         );
         // without variables, the key is the one of the SQL text alone
-        Assert.assertSame(sql, SelectCacheKey.of(null, sql, "", new StringSink()));
+        Assert.assertSame(sql, key(null, sql, ""));
         Assert.assertEquals(
-                SelectCacheKey.of("alice", sql, new StringSink()).toString(),
-                SelectCacheKey.of("alice", sql, "", new StringSink()).toString()
+                key("alice", sql).toString(),
+                key("alice", sql, "").toString()
         );
         Assert.assertNotEquals(
-                SelectCacheKey.of("alice", sql, "@a := 1", new StringSink()).toString(),
-                SelectCacheKey.of("bob", sql, "@a := 1", new StringSink()).toString()
+                key("alice", sql, "@a := 1").toString(),
+                key("bob", sql, "@a := 1").toString()
         );
+    }
+
+    private static CharSequence key(String scope, String sqlText) {
+        return new SelectCacheKey().of(scope, false).key(sqlText);
+    }
+
+    private static CharSequence key(String scope, String sqlText, String variables) {
+        return new SelectCacheKey().of(scope, false).key(sqlText, variables);
     }
 }

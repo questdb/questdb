@@ -90,6 +90,10 @@ public class GroupByFunctionsUpdaterFactoryTest {
             Assert.assertEquals(1 + functionCount, value.getLong(0));
             Assert.assertEquals(43, value.getLong(1));
 
+            updater.updateRetained(value, record, 44);
+            Assert.assertEquals(1 + 3 * functionCount, value.getLong(0));
+            Assert.assertEquals(44, value.getLong(1));
+
             updater.updateEmpty(value);
             Assert.assertEquals(-1, value.getLong(0));
             Assert.assertEquals(-1, value.getLong(1));
@@ -127,6 +131,10 @@ public class GroupByFunctionsUpdaterFactoryTest {
             updater.updateExisting(value, record, 43);
             Assert.assertEquals(1 + functions.size(), value.getLong(0));
             Assert.assertEquals(43, value.getLong(1));
+
+            updater.updateRetained(value, record, 44);
+            Assert.assertEquals(1 + 3 * functions.size(), value.getLong(0));
+            Assert.assertEquals(44, value.getLong(1));
 
             updater.updateEmpty(value);
             Assert.assertEquals(-1, value.getLong(0));
@@ -181,36 +189,23 @@ public class GroupByFunctionsUpdaterFactoryTest {
         });
     }
 
+    @Test
+    public void testUpdateRetainedKeepsGroupOnException() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            assertUpdateRetainedKeepsGroupOnException(1, 0, false);
+            assertUpdateRetainedKeepsGroupOnException(4, 0, false);
+            assertUpdateRetainedKeepsGroupOnException(4, 2, false);
+            assertUpdateRetainedKeepsGroupOnException(34, 2, true);
+            assertUpdateRetainedKeepsGroupOnException(34, 33, true);
+        });
+    }
+
     private static void assertUpdateNewResetsToEmptyOnException(int functionCount, int failingIndex, boolean useFallback) {
-        final CairoConfiguration configuration = new DefaultCairoConfiguration(".");
         final SwitchableVarcharArg validArg = new SwitchableVarcharArg(new Utf8String("42"));
         final SwitchableVarcharArg failingArg = new SwitchableVarcharArg(new Utf8String("s1"));
-
-        final ObjList<GroupByFunction> functions = new ObjList<>();
-        for (int i = 0; i < functionCount; i++) {
-            final SwitchableVarcharArg arg = i == failingIndex ? failingArg : validArg;
-            final GroupByFunction fn = switch (i % 3) {
-                case 0 -> new ApproxCountDistinctLongGroupByFunction(arg);
-                case 1 -> new CountDistinctLongGroupByFunction(arg, 4, 0.5);
-                default -> new ModeLongGroupByFunction(configuration, arg);
-            };
-            functions.add(fn);
-        }
-
-        final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            functions.getQuick(i).initValueTypes(valueTypes);
-        }
-
-        final Class<? extends GroupByFunctionsUpdater> clazz =
-                GroupByFunctionsUpdaterFactory.getInstanceClass(new BytecodeAssembler(), functions.size());
-        if (useFallback) {
-            Assert.assertEquals("SimpleGroupByFunctionUpdater", clazz.getSimpleName());
-        } else {
-            Assert.assertNotEquals("SimpleGroupByFunctionUpdater", clazz.getSimpleName());
-        }
-
-        final GroupByFunctionsUpdater updater = GroupByFunctionsUpdaterFactory.getInstance(clazz, functions);
+        final ObjList<GroupByFunction> functions = newFunctions(functionCount, failingIndex, validArg, failingArg);
+        final ArrayColumnTypes valueTypes = valueTypesOf(functions);
+        final GroupByFunctionsUpdater updater = newUpdater(functions, useFallback);
         try (
                 GroupByAllocator allocator = new FastGroupByAllocator(1024, 1024 * 1024);
                 SimpleMapValue value = new SimpleMapValue(valueTypes.getColumnCount())
@@ -255,6 +250,80 @@ public class GroupByFunctionsUpdaterFactoryTest {
                 Assert.assertEquals(expected, fn.getLong(value));
             }
         }
+    }
+
+    private static void assertUpdateRetainedKeepsGroupOnException(int functionCount, int failingIndex, boolean useFallback) {
+        final SwitchableVarcharArg validArg = new SwitchableVarcharArg(new Utf8String("42"));
+        final SwitchableVarcharArg failingArg = new SwitchableVarcharArg(new Utf8String("42"));
+        final ObjList<GroupByFunction> functions = newFunctions(functionCount, failingIndex, validArg, failingArg);
+        final GroupByFunctionsUpdater updater = newUpdater(functions, useFallback);
+        try (
+                GroupByAllocator allocator = new FastGroupByAllocator(1024, 1024 * 1024);
+                SimpleMapValue value = new SimpleMapValue(valueTypesOf(functions).getColumnCount())
+        ) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                functions.getQuick(i).setAllocator(allocator);
+            }
+            final Record record = new TestRecord();
+            updater.updateNew(value, record, 1);
+
+            failingArg.setValue(new Utf8String("s1"));
+            try {
+                updater.updateRetained(value, record, 2);
+                Assert.fail("expected ImplicitCastException");
+            } catch (ImplicitCastException e) {
+                Assert.assertTrue(e.getMessage().contains("inconvertible value: `s1` [VARCHAR -> LONG]"));
+            }
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                Assert.assertEquals(i % 3 == 2 ? 42L : 1L, functions.getQuick(i).getLong(value));
+            }
+
+            failingArg.setValue(new Utf8String("5"));
+            updater.updateRetained(value, record, 3);
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                final long expected = i % 3 == 2 ? (i == failingIndex ? 5L : 42L) : 1L;
+                Assert.assertEquals(expected, functions.getQuick(i).getLong(value));
+            }
+        }
+    }
+
+    private static ObjList<GroupByFunction> newFunctions(
+            int functionCount,
+            int failingIndex,
+            SwitchableVarcharArg validArg,
+            SwitchableVarcharArg failingArg
+    ) {
+        final CairoConfiguration configuration = new DefaultCairoConfiguration(".");
+        final ObjList<GroupByFunction> functions = new ObjList<>();
+        for (int i = 0; i < functionCount; i++) {
+            final SwitchableVarcharArg arg = i == failingIndex ? failingArg : validArg;
+            final GroupByFunction fn = switch (i % 3) {
+                case 0 -> new ApproxCountDistinctLongGroupByFunction(arg);
+                case 1 -> new CountDistinctLongGroupByFunction(arg, 4, 0.5);
+                default -> new ModeLongGroupByFunction(configuration, arg);
+            };
+            functions.add(fn);
+        }
+        return functions;
+    }
+
+    private static GroupByFunctionsUpdater newUpdater(ObjList<GroupByFunction> functions, boolean useFallback) {
+        final Class<? extends GroupByFunctionsUpdater> clazz =
+                GroupByFunctionsUpdaterFactory.getInstanceClass(new BytecodeAssembler(), functions.size());
+        if (useFallback) {
+            Assert.assertEquals("SimpleGroupByFunctionUpdater", clazz.getSimpleName());
+        } else {
+            Assert.assertNotEquals("SimpleGroupByFunctionUpdater", clazz.getSimpleName());
+        }
+        return GroupByFunctionsUpdaterFactory.getInstance(clazz, functions);
+    }
+
+    private static ArrayColumnTypes valueTypesOf(ObjList<GroupByFunction> functions) {
+        final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            functions.getQuick(i).initValueTypes(valueTypes);
+        }
+        return valueTypes;
     }
 
     private static class SwitchableVarcharArg extends VarcharFunction {
@@ -322,6 +391,12 @@ public class GroupByFunctionsUpdaterFactoryTest {
             long value = srcValue.getLong(0);
             destValue.putLong(0, value);
             destValue.putLong(1, Math.min(srcValue.getLong(1), destValue.getLong(1)));
+        }
+
+        @Override
+        public void recomputeFirst(MapValue mapValue, Record record, long rowId) {
+            mapValue.putLong(0, mapValue.getLong(0) + 2);
+            mapValue.putLong(1, rowId);
         }
 
         @Override

@@ -27,7 +27,6 @@ package io.questdb.griffin.engine.table;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -50,17 +49,25 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
-class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.RecordFreer, RecordCursor {
+/**
+ * Returns the rows the parallel filter keeps, in scan order. A read its reader may stop early, such as one under a
+ * LIMIT, keeps as many page frame tasks in flight as {@link AdaptiveDispatchLimit} allows, and cancels the ones no
+ * worker started when the reader stops. Such a read of a scan that ramps up, see {@link #rampStartRowCount}, filters
+ * its first small frames on the owner thread, so a reader that finds its rows there opens no further partition and
+ * wakes no worker.
+ */
+class AsyncFilteredRecordCursor implements AbstractAsyncFilteredRecordCursorFactory.RecordFreer, RecordCursor {
     private static final Log LOG = LogFactory.getLog(AsyncFilteredRecordCursor.class);
-    // Sizes the in-flight page frame tasks of a read that the reader may stop early.
     private final AdaptiveDispatchLimit dispatchLimit;
-    private final Function filter;
     // Used for random access: we may have to deserialize Parquet page frame.
     private final PageFrameMemoryPool frameMemoryPool;
     private final boolean hasDescendingOrder;
-    // The rows of the first page frame of a limited read whose frames ramp up, 0 when they do not.
-    private final int rampFirstFrameRowCount;
+    // The rows of the first page frame of a read a LIMIT above may stop, whose frames then grow to their regular size,
+    // see PageFrameCursor#rampUpFrameSizes(int), and the most rows the owner thread filters before it dispatches
+    // tasks; 0 when every frame has its regular size.
+    private final int rampStartRowCount;
     private final PageFrameMemoryRecord record;
     private boolean allFramesActive;
     private long cursor = -1;
@@ -69,11 +76,11 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
     private long frameRowCount;
     private long frameRowIndex;
     private PageFrameSequence<?> frameSequence;
+    private boolean hasLimitAbove;
+    // The read returned every row, so the next one is not expected to stop early.
     private boolean isExhausted;
     private boolean isOpen;
-    private boolean isRampingUpLimitedReads;
-    // Unfiltered rows scanned during the lazy local prefix before prepareForDispatch() runs.
-    private long localScannedRows;
+    private long locallyFilteredRowCount;
     // The OG rows remaining, used to reset the counter when re-running cursor from top().
     private long ogRowsRemaining;
     private PageFrameMemoryRecord recordB;
@@ -82,7 +89,16 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
     // It is typically copied from LIMIT clause on SQL statement.
     private long rowsRemaining;
 
-    public AsyncFilteredRecordCursor(@NotNull CairoConfiguration configuration, Function filter, int scanDirection, int workerCount) {
+    /**
+     * {@code rampStartRowCount}: the rows of the first page frame of a read that a LIMIT above may stop, see
+     * {@link #expectLimitedIteration}, 0 for frames of the regular size.
+     */
+    public AsyncFilteredRecordCursor(
+            @NotNull CairoConfiguration configuration,
+            int scanDirection,
+            int workerCount,
+            int rampStartRowCount
+    ) {
         // close() only frees these once isOpen (set in of()), so a ctor failure must free the
         // already-allocated natives here; build them into locals so the catch can release them.
         PageFrameMemoryRecord record = null;
@@ -95,12 +111,11 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
             Misc.free(frameMemoryPool);
             throw th;
         }
-        this.filter = filter;
         this.hasDescendingOrder = scanDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
         this.record = record;
         this.frameMemoryPool = frameMemoryPool;
         this.dispatchLimit = new AdaptiveDispatchLimit(configuration.getSqlParallelFilterDispatchLimit(), workerCount);
-        this.rampFirstFrameRowCount = configuration.getSqlPageFrameRampStartRows();
+        this.rampStartRowCount = rampStartRowCount;
     }
 
     @Override
@@ -172,12 +187,8 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
                             .I$();
 
                     collectCursor(true);
-                    if (frameLimit > -1 || frameSequence.getFrameCount() > 0) {
-                        // The reader may stop ahead of the last frame, as it does under a LIMIT.
-                        // Workers skip the published tasks they have not started instead of
-                        // reducing them for nothing. The frame sequence resets the cancellation
-                        // when the factory reopens it.
-                        frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
+                    cancelTasks();
+                    if (frameSequence.getFrameCount() > 0) {
                         frameSequence.await();
                     }
                     frameSequence.reset();
@@ -196,9 +207,8 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
 
     @Override
     public void expectLimitedIteration() {
-        // The parent may stop early, so the in-flight page frame tasks start at the configured
-        // dispatch limit and grow while the parent keeps reading.
         dispatchLimit.expectLimitedRead();
+        hasLimitAbove = true;
     }
 
     @Override
@@ -264,9 +274,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         if (!allFramesActive) {
             throw buildInterruptionException();
         }
-        if (frameSequence.isReadyToDispatch() && frameLimit > -1 && frameIndex == frameLimit) {
-            isExhausted = true;
-        }
+        isExhausted = isEveryFrameFetched();
         return false;
     }
 
@@ -307,11 +315,9 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
 
     @Override
     public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
-        // The hint cannot clamp the decode of a frame: the filter discards rows, so the
-        // consumer's "max output rows" says nothing about the rows of a frame without
-        // knowing the filter selectivity. It sizes the in-flight tasks of a limited read.
-        final long pendingRowCount = frameRowIndex < frameRowCount ? frameRowCount - frameRowIndex : 0;
-        dispatchLimit.onSkip(pendingRowCount, rowCount.get(), maxRowsAfterSkip);
+        // The hint cannot clamp the decode of a frame, since the filter discards rows, but it bounds the rows the
+        // reader asks for, which sizes the tasks in flight.
+        dispatchLimit.onSkip(Math.max(frameRowCount - frameRowIndex, 0), rowCount.get(), maxRowsAfterSkip);
         if (frameIndex == -1) {
             fetchNextFrame(false);
         }
@@ -354,33 +360,38 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
                 throw buildInterruptionException();
             }
         }
-        if (allFramesActive && frameSequence.isReadyToDispatch() && frameLimit > -1 && frameIndex == frameLimit && rowsRemaining > 0) {
-            isExhausted = true;
-        }
+        isExhausted = isEveryFrameFetched();
     }
 
     @Override
     public void toTop() {
         collectCursor(false);
-        filter.toTop();
-        if (frameLimit > -1 || frameSequence.getFrameCount() > 0) {
-            // The frame sequence resets the cancellation once the workers finish the tasks they started.
-            frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
-        }
+        cancelTasks();
         frameSequence.toTop();
+        ((AsyncFilterAtom) frameSequence.getAtom()).toTop();
         dispatchLimit.toTop(isExhausted);
         isExhausted = false;
+        locallyFilteredRowCount = 0;
         rowsRemaining = ogRowsRemaining;
         // Don't reset frameLimit here since its value is used to prepare frame sequence for dispatch only once.
         frameIndex = -1;
         frameRowIndex = -1;
         frameRowCount = -1;
-        localScannedRows = 0;
         allFramesActive = true;
     }
 
     private CairoException buildInterruptionException() {
         return frameSequence.buildInterruptionException();
+    }
+
+    /**
+     * Has the workers skip the tasks they did not start: the reader asks for no more of their rows. The frame sequence
+     * drops the cancellation when it opens or rewinds.
+     */
+    private void cancelTasks() {
+        if (frameSequence.getFrameCount() > 0) {
+            frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
+        }
     }
 
     private boolean checkLimit() {
@@ -407,54 +418,7 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
     private void fetchNextFrame(boolean countOnly) {
         try {
             do {
-                if (!frameSequence.isReadyToDispatch()) {
-                    if (shouldReadLocally(countOnly)) {
-                        // A parent that stops early, such as a LIMIT above a RIGHT or FULL join,
-                        // may need only the leading rows. Pull and reduce ramped frames locally on
-                        // the owner thread up to rampFirstFrameRowCount scanned rows before listing
-                        // every partition/frame and waking workers via prepareForDispatch().
-                        if (frameSequence.getFrameCount() == 0) {
-                            frameSequence.rampUpFrameSizes(rampFirstFrameRowCount, true);
-                        }
-                        cursor = frameSequence.nextLocal(countOnly);
-                        if (cursor > -1) {
-                            frameLimit = frameSequence.getFrameCount() - 1;
-                        } else {
-                            frameRowIndex = 0;
-                            frameRowCount = 0;
-                            break;
-                        }
-                    } else {
-                        if (isRampingUpLimitedReads
-                                && rampFirstFrameRowCount > 0
-                                && dispatchLimit.isLimitedRead()
-                                && frameSequence.getFrameCount() == 0) {
-                            frameSequence.rampUpFrameSizes(rampFirstFrameRowCount);
-                        }
-                        frameSequence.prepareForDispatch();
-                        frameLimit = frameSequence.getFrameCount() - 1;
-                        if (frameIndex >= frameLimit) {
-                            frameRowIndex = 0;
-                            frameRowCount = 0;
-                            break;
-                        }
-                        cursor = frameSequence.next(
-                                dispatchLimit.get(
-                                        frameSequence.getTaskCount(),
-                                        frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
-                                ),
-                                countOnly
-                        );
-                    }
-                } else {
-                    cursor = frameSequence.next(
-                            dispatchLimit.get(
-                                    frameSequence.getTaskCount(),
-                                    frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
-                            ),
-                            countOnly
-                    );
-                }
+                cursor = nextTask(countOnly);
                 if (cursor > -1) {
                     PageFrameReduceTask task = frameSequence.getTask(cursor);
                     LOG.debug()
@@ -480,32 +444,19 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
                     }
                     frameIndex = task.getFrameIndex();
                     frameRowIndex = 0;
-                    final long scannedFrameRows = frameSequence.getFrameRowCount(frameIndex);
-                    final boolean isLocalFrame = !frameSequence.isReadyToDispatch();
-                    if (isLocalFrame) {
-                        localScannedRows += scannedFrameRows;
-                    }
-                    if (frameRowCount > 0 && frameSequence.isActive()) {
-                        dispatchLimit.onFrameCollected(frameRowCount, scannedFrameRows, isLocalFrame);
-                        final PageFrameMemory frameMemory = task.getFrameMemory();
-                        if (frameMemoryPool.isRecordingKnownDecodedBytes()) {
-                            final long decodedBytes = frameMemory.getFullWindowDecodedBytes();
-                            if (decodedBytes >= 0L) {
-                                frameMemoryPool.recordKnownFrameDecodedBytes(frameIndex, decodedBytes);
-                            }
-                        }
-                        record.init(frameMemory);
-                        break;
-                    } else {
-                        // Force reset frame size if frameSequence was canceled or failed.
+                    if (!frameSequence.isActive()) {
                         frameRowCount = 0;
-                        dispatchLimit.onFrameCollected(0, scannedFrameRows, isLocalFrame);
-                        collectCursor(false);
                     }
+                    onFrameFetched();
+                    if (frameRowCount > 0) {
+                        initRecord(task.getFrameMemory());
+                        break;
+                    }
+                    collectCursor(false);
                 } else if (cursor == -2) {
                     frameRowIndex = 0;
                     frameRowCount = 0;
-                    break; // No frames to filter
+                    break; // no more frames to filter
                 } else {
                     Os.pause();
                 }
@@ -534,26 +485,86 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         return frameIndex < frameLimit || !frameSequence.isReadyToDispatch();
     }
 
+    private void initRecord(PageFrameMemory frameMemory) {
+        if (frameMemoryPool.isRecordingKnownDecodedBytes()) {
+            final long decodedBytes = frameMemory.getFullWindowDecodedBytes();
+            if (decodedBytes > -1) {
+                frameMemoryPool.recordKnownFrameDecodedBytes(frameIndex, decodedBytes);
+            }
+        }
+        record.init(frameMemory);
+    }
+
+    private boolean isEveryFrameFetched() {
+        return frameIndex > -1 && rowsRemaining > 0 && !hasMoreFrames();
+    }
+
+    /**
+     * Whether the owner thread filters the next frame itself, before the frame sequence lists the frames of every
+     * partition and wakes the workers: the rows of a few small frames may be all the LIMIT above needs.
+     */
+    private boolean isFilteredLocally(boolean countOnly) {
+        return isRampedUp()
+                && dispatchLimit.get() < Integer.MAX_VALUE
+                && (!countOnly || rowsRemaining < Long.MAX_VALUE)
+                && locallyFilteredRowCount < rampStartRowCount;
+    }
+
+    private boolean isRampedUp() {
+        return rampStartRowCount > 0 && hasLimitAbove && dispatchLimit.isLimitedRead();
+    }
+
+    /**
+     * Returns the cursor of the next frame's task, -1 to retry, or -2 when no frame is left.
+     */
+    private long nextTask(boolean countOnly) {
+        if (!frameSequence.isReadyToDispatch()) {
+            final boolean isFilteredLocally = isFilteredLocally(countOnly);
+            if (isRampedUp() && frameSequence.getFrameCount() == 0) {
+                frameSequence.rampUpFrameSizes(rampStartRowCount, isFilteredLocally);
+            }
+            if (isFilteredLocally) {
+                final long cursor = frameSequence.nextLocal(countOnly);
+                frameLimit = frameSequence.getFrameCount() - 1;
+                return cursor;
+            }
+            frameSequence.prepareForDispatch();
+            frameLimit = frameSequence.getFrameCount() - 1;
+        }
+        if (frameIndex == frameLimit) {
+            return -2;
+        }
+        return frameSequence.next(
+                dispatchLimit.get(
+                        frameSequence.getTaskCount(),
+                        frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
+                ),
+                countOnly
+        );
+    }
+
+    private void onFrameFetched() {
+        final long scannedRowCount = frameSequence.getFrameRowCount(frameIndex);
+        final boolean isLocal = !frameSequence.isReadyToDispatch();
+        if (isLocal) {
+            locallyFilteredRowCount += scannedRowCount;
+        }
+        dispatchLimit.onFrameCollected(frameRowCount, scannedRowCount, isLocal);
+    }
+
     private long rowIndex() {
         return hasDescendingOrder ? (frameRowCount - frameRowIndex - 1) : frameRowIndex;
     }
 
-    private boolean shouldReadLocally(boolean countOnly) {
-        return isRampingUpLimitedReads
-                && rampFirstFrameRowCount > 0
-                && dispatchLimit.isLimitedRead()
-                && dispatchLimit.get() < Integer.MAX_VALUE
-                && (!countOnly || rowsRemaining < Long.MAX_VALUE)
-                && localScannedRows < rampFirstFrameRowCount;
-    }
-
+    /**
+     * The page frame tasks the cursor may keep in flight when it fetches its next frame.
+     */
+    @TestOnly
     int getDispatchLimit() {
-        return frameSequence != null
-                ? dispatchLimit.get(
+        return dispatchLimit.get(
                 AdaptiveDispatchLimit.UNKNOWN_TASK_COUNT,
                 frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
-        )
-                : dispatchLimit.get();
+        );
     }
 
     void of(PageFrameSequence<?> frameSequence, long rowsRemaining) {
@@ -561,15 +572,15 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         this.frameSequence = frameSequence;
         this.rowsRemaining = rowsRemaining;
         this.ogRowsRemaining = rowsRemaining;
-        // A LIMIT N query may stop early, so it sizes the in-flight page frame tasks to the rows it reads.
         dispatchLimit.of(rowsRemaining);
         this.frameIndex = -1;
         this.frameLimit = -1;
         this.frameRowIndex = -1;
         this.frameRowCount = -1;
-        this.localScannedRows = 0;
         this.allFramesActive = true;
+        this.hasLimitAbove = false;
         this.isExhausted = false;
+        this.locallyFilteredRowCount = 0;
         frameMemoryPool.setMemoryTracker(frameSequence.getMemoryTracker());
         ((AsyncFilterAtom) frameSequence.getAtom()).setParentUsedColumns(null);
         frameMemoryPool.of(frameSequence.getPageFrameAddressCache());
@@ -577,11 +588,5 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
         if (recordB != null) {
             recordB.of(frameSequence.getSymbolTableSource());
         }
-    }
-
-    // Makes the page frames of every read that a parent may stop early start at
-    // cairo.sql.page.frame.ramp.start.rows rows and ramp up, see PageFrameCursor#rampUpFrameSizes(int).
-    void rampUpLimitedReads() {
-        isRampingUpLimitedReads = true;
     }
 }

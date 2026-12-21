@@ -32,7 +32,7 @@ import org.jetbrains.annotations.TestOnly;
 import java.util.Arrays;
 
 
-public class IntHashSet extends AbstractIntHashSet implements Sinkable {
+public class IntHashSet extends AbstractIntHashSet implements Sinkable, Trimmable {
 
     private static final int MIN_INITIAL_CAPACITY = 16;
     private final IntList list;
@@ -92,9 +92,9 @@ public class IntHashSet extends AbstractIntHashSet implements Sinkable {
         }
     }
 
+    @Override
     public final void clear() {
-        free = capacity;
-        Arrays.fill(keys, noEntryKeyValue);
+        super.clear();
         list.clear();
     }
 
@@ -136,6 +136,12 @@ public class IntHashSet extends AbstractIntHashSet implements Sinkable {
             super.removeAt(index);
             list.remove(key);
         }
+    }
+
+    @Override
+    public void restoreInitialCapacity() {
+        restoreInitialKeys();
+        list.restoreInitialCapacity();
     }
 
     @Override

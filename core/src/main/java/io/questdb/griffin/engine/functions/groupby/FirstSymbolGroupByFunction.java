@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -53,7 +54,9 @@ import java.io.Closeable;
 
 public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupByFunction, UnaryFunction {
     protected final SymbolFunction arg;
+    private final NullIncludingSymbolTable.Slot staticSymbolTable = new NullIncludingSymbolTable.Slot();
     protected int valueIndex;
+    // The argument that minted the keys: this function's own, or the primary's for a shared instance, see initSharedFrom().
     private SymbolFunction effectiveArg;
     // A view of its own: first(s) and last(s) would otherwise resolve through the one reader of
     // column s and rebind each other's values inside nullif(first(s), last(s)) and alike.
@@ -105,6 +108,7 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
         final SymbolTable prev = symbolTable;
         symbolTable = null;
         symbolTableOwner = null;
+        staticSymbolTable.clear();
         Throwable failure = Misc.freeBestEffort(null, arg);
         if (prev instanceof Closeable closeable) {
             failure = Misc.freeBestEffort(failure, closeable);
@@ -151,7 +155,8 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
 
     @Override
     public @Nullable StaticSymbolTable getStaticSymbolTable() {
-        return effectiveArg.getStaticSymbolTable();
+        // Empty windows, empty aggregates and SAMPLE BY FILL(NULL) synthesize NULL even when the source has none.
+        return staticSymbolTable.getOrWrap(effectiveArg.getStaticSymbolTable());
     }
 
     @Override
@@ -257,7 +262,8 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     public @Nullable SymbolTable newSymbolTable() {
         // this implementation does not have its own symbol table
         // it fully relies on the argument
-        return effectiveArg.newSymbolTable();
+        final SymbolTable table = effectiveArg.newSymbolTable();
+        return effectiveArg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
     }
 
     @Override

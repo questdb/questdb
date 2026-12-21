@@ -27,7 +27,7 @@ package io.questdb.std;
 import java.util.Arrays;
 
 
-public class IntIntHashMap extends AbstractIntHashSet {
+public class IntIntHashMap extends AbstractIntHashSet implements Trimmable {
     // Sentinel returned by get() / valueAt() for absent keys. Hardcoded to -1
     // unlike the configurable noEntryKeyValue. Callers that may legitimately
     // store -1 as a value cannot distinguish "present with value -1" from
@@ -83,6 +83,12 @@ public class IntIntHashMap extends AbstractIntHashSet {
                 rehash();
             }
         }
+    }
+
+    @Override
+    public void restoreInitialCapacity() {
+        restoreInitialKeys();
+        values = new int[keys.length];
     }
 
     public int valueAt(int index) {

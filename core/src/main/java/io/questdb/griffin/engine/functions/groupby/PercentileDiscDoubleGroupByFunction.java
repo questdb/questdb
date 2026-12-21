@@ -31,7 +31,6 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
@@ -40,7 +39,6 @@ import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByDoubleList;
-import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import org.jetbrains.annotations.NotNull;
 
@@ -70,12 +68,6 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
-    public void close() {
-        Misc.free(arg);
-        Misc.free(percentileFunc);
-    }
-
-    @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
         double value = arg.getDouble(record);
         if (Numbers.isFinite(value)) {
@@ -94,12 +86,6 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
             listA.add(value);
             mapValue.putLong(valueIndex, listA.ptr());
         }
-    }
-
-    @Override
-    public void cursorClosed() {
-        arg.cursorClosed();
-        percentileFunc.cursorClosed();
     }
 
     @Override
@@ -143,13 +129,6 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     @Override
     public int getValueIndex() {
         return valueIndex;
-    }
-
-    @Override
-    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        super.init(symbolTableSource, sqlExecutionContext);
-        arg.init(symbolTableSource, sqlExecutionContext);
-        percentileFunc.init(symbolTableSource, sqlExecutionContext);
     }
 
     @Override
@@ -235,16 +214,6 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     @Override
     public boolean supportsParallelism() {
         return BinaryFunction.super.supportsParallelism();
-    }
-
-    @Override
-    public void toPlan(PlanSink sink) {
-        sink.val("percentile_disc(").val(arg).val(',').val(percentileFunc).val(')');
-    }
-
-    @Override
-    public void toTop() {
-        BinaryFunction.super.toTop();
     }
 
     @Override

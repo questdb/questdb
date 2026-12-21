@@ -33,24 +33,21 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
-import io.questdb.griffin.engine.groupby.SharedCursorOwnership;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
 import io.questdb.std.ObjList;
 
 public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCursor {
     private final ObjList<Function> groupByFunctions;
-    private final SharedCursorOwnership.Holder ownerHolder;
     private final AsyncGroupByNotKeyedRecordCursor primaryCursor;
     private final VirtualRecord record;
     private boolean isExhausted;
+    private boolean isOpen;
 
     AsyncGroupByNotKeyedSharedCursor(
             AsyncGroupByNotKeyedRecordCursor cursor,
             ObjList<Function> functions,
-            SimpleMapValue mapValue,
-            SharedCursorOwnership.Holder ownerHolder
+            SimpleMapValue mapValue
     ) {
-        this.ownerHolder = ownerHolder;
         this.primaryCursor = cursor;
         this.groupByFunctions = functions;
         this.record = new VirtualRecord(functions);
@@ -67,7 +64,15 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
 
     @Override
     public void close() {
-        GroupByUtils.closeSharedCursor(null, groupByFunctions, ownerHolder);
+        if (!isOpen) {
+            return;
+        }
+        isOpen = false;
+        Throwable failure = GroupByUtils.closeSharedFunctions(null, groupByFunctions);
+        if (primaryCursor.getHandover().releaseShared()) {
+            failure = primaryCursor.closeUnderlyingBestEffort(failure);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -111,8 +116,12 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
         GroupByUtils.toTopSharedFunctions(groupByFunctions);
     }
 
+    boolean isOpen() {
+        return isOpen;
+    }
+
     void of() {
         isExhausted = false;
-        ownerHolder.hold();
+        isOpen = true;
     }
 }

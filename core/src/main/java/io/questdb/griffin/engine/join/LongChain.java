@@ -25,7 +25,6 @@
 package io.questdb.griffin.engine.join;
 
 import io.questdb.cairo.Reopenable;
-import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.engine.CompressedOffsets;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.std.MemoryTag;
@@ -33,7 +32,6 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Mutable;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
@@ -49,7 +47,8 @@ import java.io.Closeable;
 public class LongChain implements Closeable, Mutable, Reopenable {
     // Marks the end of a chain. Compressed offsets are unsigned, so callers test this for
     // equality: every offset from the 8GB mark upwards has its top bit set.
-    static final int CHAIN_END = -1;
+    private static final int CHAIN_END = -1;
+    // The bytes a value takes, see put().
     static final long CHAIN_VALUE_SIZE = 12;
     // Upper bound enforced by the compressed-offset encoding (offsets are 4-byte-aligned and
     // stored as 32-bit ints), independent of any user-supplied byte cap.
@@ -66,7 +65,6 @@ public class LongChain implements Closeable, Mutable, Reopenable {
     // Unsafe.{malloc,realloc,free} calls degrade to the global-only overloads.
     @Nullable
     private MemoryTracker memoryTracker;
-    private ReverseExcludingCursor reverseExcludingCursor;
 
     public LongChain(long valuePageSize, int valueMaxPages) {
         this(valuePageSize, valueMaxPages, false);
@@ -88,6 +86,7 @@ public class LongChain implements Closeable, Mutable, Reopenable {
     @Override
     public void clear() {
         heapPos = heapStart;
+        cursor.forgetCount();
     }
 
     @Override
@@ -97,6 +96,7 @@ public class LongChain implements Closeable, Mutable, Reopenable {
             heapLimit = heapPos = 0;
             heapSize = 0;
         }
+        cursor.forgetCount();
     }
 
     public Cursor getCursor(int tailOffset) {
@@ -106,26 +106,10 @@ public class LongChain implements Closeable, Mutable, Reopenable {
 
     /**
      * Bytes currently backing the chain, or 0 while it is closed or has never been opened.
-     * Tests assert on this rather than on the engine-wide memory counter, which moves for
-     * reasons they do not control.
+     * The chain grows to twice this, or to its budget, once the values fill it.
      */
-    @TestOnly
     public long getHeapSize() {
         return heapSize;
-    }
-
-    /**
-     * Returns a cursor that scans all entries in reverse insertion order while skipping the
-     * chain rooted at {@code excludedHead} (or none when {@code excludedHead == CHAIN_END}).
-     * Because links inside a chain always point to strictly smaller offsets, a two-pointer
-     * merge excludes the chain in O(1) extra memory without disturbing bucket links.
-     */
-    public ReverseExcludingCursor getReverseCursorExcluding(int excludedHead) {
-        if (reverseExcludingCursor == null) {
-            reverseExcludingCursor = new ReverseExcludingCursor();
-        }
-        reverseExcludingCursor.of(excludedHead);
-        return reverseExcludingCursor;
     }
 
     public int put(long value, int parentOffset) {
@@ -149,25 +133,24 @@ public class LongChain implements Closeable, Mutable, Reopenable {
     }
 
     public void setMemoryTracker(@Nullable MemoryTracker memoryTracker) {
+        if (memoryTracker != this.memoryTracker && heapStart != 0) {
+            Unsafe.chargeHeldMemory(heapSize, MemoryTag.NATIVE_DEFAULT, memoryTracker);
+        }
         this.memoryTracker = memoryTracker;
     }
 
-    public long size() {
+    /**
+     * The value the chain put {@code index}-th since it was last cleared, whichever chain holds it.
+     */
+    public long valueAt(long index) {
+        return Unsafe.getLong(heapStart + index * CHAIN_VALUE_SIZE);
+    }
+
+    /**
+     * The number of values the chain put since it was last cleared, see {@link #valueAt}.
+     */
+    public long valueCount() {
         return (heapPos - heapStart) / CHAIN_VALUE_SIZE;
-    }
-
-    int getParentAtRawOffset(long rawOffset) {
-        assert heapStart != 0 && rawOffset >= 0 && rawOffset + CHAIN_VALUE_SIZE <= heapPos - heapStart;
-        return Unsafe.getInt(heapStart + rawOffset + 8);
-    }
-
-    long getUsedBytes() {
-        return heapPos - heapStart;
-    }
-
-    long getValueAtRawOffset(long rawOffset) {
-        assert heapStart != 0 && rawOffset >= 0 && rawOffset + CHAIN_VALUE_SIZE <= heapPos - heapStart;
-        return Unsafe.getLong(heapStart + rawOffset);
     }
 
     private void checkCapacity() {
@@ -218,6 +201,11 @@ public class LongChain implements Closeable, Mutable, Reopenable {
     }
 
     public class Cursor {
+        // The position remaining() last counted from and the values it counted there. A value never changes its
+        // parent once put, so the count holds until clear() or close() lets the heap reuse the position, and a
+        // skip() over all of them that follows a count does not walk them again.
+        private int countedOffset = CHAIN_END;
+        private long countedValues;
         private int nextOffset;
 
         public boolean hasNext() {
@@ -233,49 +221,57 @@ public class LongChain implements Closeable, Mutable, Reopenable {
             return value;
         }
 
-        int getNextOffset() {
-            return nextOffset;
+        /**
+         * The index of the value {@link #next} returns, see {@link #valueAt}, or -1 past the last one. A chain returns
+         * its values from the last put to the first, so the index only decreases.
+         */
+        public long nextIndex() {
+            return nextOffset == CHAIN_END ? -1 : CompressedOffsets.uncompressAligned4(nextOffset) / CHAIN_VALUE_SIZE;
+        }
+
+        /**
+         * The values the cursor has not returned, counted without moving the cursor.
+         */
+        public long remaining() {
+            if (nextOffset != countedOffset) {
+                long count = 0;
+                for (int offset = nextOffset; offset != CHAIN_END; count++) {
+                    offset = parentOf(offset);
+                }
+                countedOffset = nextOffset;
+                countedValues = count;
+            }
+            return countedValues;
+        }
+
+        /**
+         * Moves the cursor past at most {@code count} values without reading them.
+         *
+         * @return the number of values the cursor moved past
+         */
+        public long skip(long count) {
+            if (nextOffset == countedOffset && countedValues <= count) {
+                nextOffset = CHAIN_END;
+                return countedValues;
+            }
+            long skipped = 0;
+            for (; skipped < count && nextOffset != CHAIN_END; skipped++) {
+                nextOffset = parentOf(nextOffset);
+            }
+            return skipped;
         }
 
         void of(int startOffset) {
             this.nextOffset = startOffset;
         }
-    }
 
-    public class ReverseExcludingCursor {
-        private long excludedRawOffset;
-        private long nextRawOffset;
-
-        public boolean hasNext(SqlExecutionCircuitBreaker circuitBreaker) {
-            int skipped = 0;
-            while (nextRawOffset >= 0) {
-                if (nextRawOffset == excludedRawOffset) {
-                    final int prev = Unsafe.getInt(heapStart + nextRawOffset + 8);
-                    excludedRawOffset = prev != CHAIN_END
-                            ? CompressedOffsets.uncompressAligned4(prev)
-                            : -1L;
-                    nextRawOffset -= CHAIN_VALUE_SIZE;
-                    if ((++skipped & 1023) == 0) {
-                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                    }
-                    continue;
-                }
-                return true;
-            }
-            return false;
+        private void forgetCount() {
+            countedOffset = CHAIN_END;
+            countedValues = 0;
         }
 
-        public long next() {
-            final long value = Unsafe.getLong(heapStart + nextRawOffset);
-            nextRawOffset -= CHAIN_VALUE_SIZE;
-            return value;
-        }
-
-        void of(int excludedHead) {
-            nextRawOffset = heapPos - heapStart - CHAIN_VALUE_SIZE;
-            excludedRawOffset = excludedHead != CHAIN_END
-                    ? CompressedOffsets.uncompressAligned4(excludedHead)
-                    : -1L;
+        private int parentOf(int offset) {
+            return Unsafe.getInt(heapStart + CompressedOffsets.uncompressAligned4(offset) + 8);
         }
     }
 }

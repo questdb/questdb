@@ -28,6 +28,7 @@ import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.Reopenable;
+import io.questdb.cairo.lv.LiveViewAnchor;
 import io.questdb.cairo.lv.LiveViewCheckpointKeyProjector;
 import io.questdb.cairo.lv.LiveViewCheckpointRangePlan;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
@@ -74,6 +75,9 @@ public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
     // nothing can join a fused group. It only references this factory's functions, so it
     // needs no cleanup.
     private final LiveViewWindowStatePlan checkpointWindowStatePlan;
+    // The live view's compiled ANCHOR clause, or null when the view has none or the legacy planner compiled the
+    // factory. Owned by this factory until a runtime takes its function.
+    private final LiveViewAnchor liveViewAnchor;
     // One entry per window Map group this factory's functions form: the components the
     // group's map value would be made of, and the outputs that read them. Null when the
     // factory is a live-view compile, or when no group forms that removes anything. Holds
@@ -99,7 +103,7 @@ public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
             GenericRecordMetadata metadata,
             ObjList<Function> functions
     ) {
-        this(base, metadata, functions, null, null, null, null, null, null, null);
+        this(base, metadata, functions, null, null, null, null, null, null, null, null);
     }
 
     public WindowRecordCursorFactory(
@@ -108,7 +112,7 @@ public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
             ObjList<Function> functions,
             ObjList<WindowFunction> anchorableWindowFunctions
     ) {
-        this(base, metadata, functions, anchorableWindowFunctions, null, null, null, null, null, null);
+        this(base, metadata, functions, anchorableWindowFunctions, null, null, null, null, null, null, null);
     }
 
     public WindowRecordCursorFactory(
@@ -120,6 +124,7 @@ public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
             LiveViewCheckpointRangePlan checkpointRangePlan,
             LiveViewCheckpointRowsPlan checkpointRowsPlan,
             LiveViewWindowStatePlan checkpointWindowStatePlan,
+            LiveViewAnchor liveViewAnchor,
             ObjList<WindowAccumulatorPlan> windowAccumulatorPlans,
             ObjList<WindowMapState> windowMapStates
     ) {
@@ -131,23 +136,29 @@ public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
         this.checkpointRangePlan = checkpointRangePlan;
         this.checkpointRowsPlan = checkpointRowsPlan;
         this.checkpointWindowStatePlan = checkpointWindowStatePlan;
+        this.liveViewAnchor = liveViewAnchor;
         this.windowAccumulatorPlans = windowAccumulatorPlans;
         this.windowMapStates = windowMapStates;
         this.windowMapStatesCount = windowMapStates == null ? 0 : windowMapStates.size();
 
-        windowFunctions = new ObjList<>();
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            Function func = functions.getQuick(i);
-            if (func instanceof WindowFunction) {
-                windowFunctions.add((WindowFunction) func);
+        try {
+            windowFunctions = new ObjList<>();
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                Function func = functions.getQuick(i);
+                if (func instanceof WindowFunction) {
+                    windowFunctions.add((WindowFunction) func);
+                }
             }
-        }
-        windowFunctionsCount = windowFunctions.size();
+            windowFunctionsCount = windowFunctions.size();
 
-        // random access is not supported because window function value depends on the window/frame
-        // context and can't be computed from single row alone, e.g. even though we might be able
-        // to skip to a rowId, we'd still need to compute values for all the rows in between
-        this.cursor = new WindowRecordCursor(functions, false);
+            // random access is not supported because window function value depends on the window/frame
+            // context and can't be computed from single row alone, e.g. even though we might be able
+            // to skip to a rowId, we'd still need to compute values for all the rows in between
+            this.cursor = new WindowRecordCursor(functions, false);
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override
@@ -215,6 +226,13 @@ public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
      */
     public void openForLiveViewRestore(SqlExecutionContext executionContext) {
         cursor.openForLiveViewRestore(executionContext);
+    }
+
+    /**
+     * The compiled ANCHOR clause of the live view, or null when it has none or the legacy planner compiled the factory.
+     */
+    public @Nullable LiveViewAnchor getLiveViewAnchor() {
+        return liveViewAnchor;
     }
 
     @Override
@@ -328,6 +346,7 @@ public class WindowRecordCursorFactory extends AbstractRecordCursorFactory {
         // own, and the shared one below is the object it would then not be holding.
         failure = Misc.freeBestEffort(failure, checkpointRowsPlan);
         failure = Misc.freeBestEffort(failure, checkpointKeyProjector);
+        failure = Misc.freeBestEffort(failure, liveViewAnchor);
         CairoException.rethrowCleanupFailure(failure);
     }
 

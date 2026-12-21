@@ -106,7 +106,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testExpiryWindowCompositeKeyRequiresEveryKey() throws Exception {
+    public void testExpiryWindowCompositeKeyMovesAnyKeyBelowWindow() throws Exception {
         assertMemoryLeak(() -> {
             createIndexedView("EXPIRE ROWS KEEP HIGHEST ON v PARTITION BY k, region");
 
@@ -118,11 +118,16 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlanContaining("Index forward scan on: k");
 
-            // A predicate on only one component leaves the composite partition identity open. The barrier
-            // keeps the whole-view window plan rather than applying the partial key constraint below it.
+            // A predicate on one component still drops whole partitions, so what the window computes over the
+            // others stays the same and the predicate moves below it.
+            assertQuery("SELECT k, region, v FROM mv WHERE k = 'A' ORDER BY region").noLeakCheck().returns("""
+                    k\tregion\tv
+                    A\tX\t9.0
+                    A\tY\t8.0
+                    """);
             assertQuery("SELECT k, region, v FROM mv WHERE k = 'A'")
                     .noLeakCheck()
-                    .assertsPlanNotContaining("Index forward scan on: k");
+                    .assertsPlanContaining("Index forward scan on: k");
         });
     }
 
@@ -204,11 +209,10 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testExpiryWindowNonKeyEqualityShapesStayOutsideWindow() throws Exception {
-        // Only an equality between a semantic partition key and a constant or bind variable is cloned below
-        // the window. Every other shape has to stay outside it, and an OR is the one that shows why: the
-        // window would see a subset that no longer holds key A's real maximum, and the query would report
-        // A's second-highest row as a survivor.
+    public void testExpiryWindowPredicatesOverKeysOnlyMoveBelowWindow() throws Exception {
+        // Only a predicate that reads nothing but partition keys moves below the window. One that reads another
+        // column has to stay outside it, and an OR is the one that shows why: the window would see a subset that
+        // no longer holds key A's real maximum, and the query would report A's second-highest row as a survivor.
         assertMemoryLeak(() -> {
             createIndexedView("EXPIRE ROWS KEEP HIGHEST ON v PARTITION BY k");
             // Kept rows: (A, X, 9.0) and (B, X, 7.0).
@@ -220,16 +224,16 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlanNotContaining("Index forward scan on: k");
 
-            // An IN list is not an '=' node, so it stays outside even though it names the key.
+            // An IN list over the key drops whole partitions.
             assertQuery("SELECT k, region, v FROM mv WHERE k IN ('A')").noLeakCheck().returns("""
                     k	region	v
                     A	X	9.0
                     """);
             assertQuery("SELECT k, region, v FROM mv WHERE k IN ('A')")
                     .noLeakCheck()
-                    .assertsPlanNotContaining("Index forward scan on: k");
+                    .assertsPlanContaining("Index forward scan on: k");
 
-            // A range leaves the partition identity open.
+            // So does a range over the key, which the index does not serve.
             assertQuery("SELECT k, region, v FROM mv WHERE k > 'A'").noLeakCheck().returns("""
                     k	region	v
                     B	X	7.0
@@ -408,12 +412,13 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testKeepTopNNullsSortFirstWithinN() throws Exception {
-        // Documents top-N NULL handling for a FLOATING-POINT column (v is DOUBLE): QuestDB has no NULLS LAST
-        // and sorts a float NULL (NaN) FIRST under DESC, so under KEEP <N> HIGHEST the NULL takes a leading
-        // rank and is kept while within N, ahead of real values. Here N=2 with one NULL: NULL=rank1,
-        // 9.0=rank2, so 8.0 and 7.0 expire. (An integer/timestamp NULL sorts LAST under DESC and would be
-        // expired first instead -- the position is type-dependent; use KEEP HIGHEST without N to keep all NULLs.)
+    public void testKeepTopNFloatingPointNullSortsLastExpiredFirst() throws Exception {
+        // Documents top-N NULL handling for a FLOATING-POINT column (v is DOUBLE): a float NULL (NaN) ranks
+        // lowest, so it sorts LAST under DESC, as an integer or timestamp NULL does, and under
+        // KEEP <N> HIGHEST the NULL takes a trailing rank and is EXPIRED first. Here N=2 with one NULL:
+        // 9.0=rank1, 8.0=rank2, 7.0=rank3, NULL=rank4, so 7.0 and the NULL expire. KEEP HIGHEST without N
+        // does not sort and keeps the NaN NULL rows, but not a stored infinity (see
+        // testKeepNoNStoredInfinityIsComparedAsANumber).
         assertMemoryLeak(() -> {
             execute("create table base (k symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
             execute("""
@@ -427,19 +432,20 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertQuery("select k, v from mv order by v").noLeakCheck().returns("""
                     k\tv
+                    A\t8.0
                     A\t9.0
-                    A\tnull
                     """);
+            assertQuery("select count() c from mv where v is null").noRandomAccess().expectSize().noLeakCheck().returns("c\n0\n");
         });
     }
 
     @Test
     public void testKeepTopNIntegerNullSortsLastExpiredFirst() throws Exception {
-        // Type-dependent NULL placement under KEEP <N> HIGHEST. RowExpiryUtil's javadoc: QuestDB has no NULLS
-        // LAST and where a NULL sorts is TYPE-DEPENDENT -- an INTEGER NULL (a MIN sentinel) sorts LAST under
-        // DESC, so it takes a TRAILING rank and is EXPIRED first (unlike a DOUBLE NaN which sorts FIRST and is
-        // kept -- see testKeepTopNNullsSortFirstWithinN). N=2 over an INT column with one NULL: 9=rank1,
-        // 8=rank2, 7=rank3, NULL=rank4(last). Kept = {9, 8}; the NULL and 7 expire. Pinned with explicit rows.
+        // NULL placement under KEEP <N> HIGHEST. An INTEGER NULL (a MIN
+        // sentinel) ranks lowest, so it sorts LAST under DESC, takes a TRAILING rank and is EXPIRED first, as a DOUBLE NULL
+        // does (see testKeepTopNFloatingPointNullSortsLastExpiredFirst). N=2 over an INT column with one NULL:
+        // 9=rank1, 8=rank2, 7=rank3, NULL=rank4(last). Kept = {9, 8}; the NULL and 7 expire. Pinned with
+        // explicit rows.
         assertMemoryLeak(() -> {
             execute("create table base (k symbol, n int, ts timestamp) timestamp(ts) partition by day wal");
             execute("""
@@ -457,14 +463,14 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                     A\t8
                     A\t9
                     """);
-            // The NULL row is NOT visible -- integer NULL expired first under KEEP N (opposite of DOUBLE).
+            // The NULL row is NOT visible -- integer NULL expired first under KEEP N (as is a DOUBLE NULL).
             assertQuery("select count() c from mv where n is null").noRandomAccess().expectSize().noLeakCheck().returns("c\n0\n");
         });
     }
 
     @Test
     public void testKeepTopNTimestampNullSortsLastExpiredFirst() throws Exception {
-        // Same type-dependent NULL placement for a TIMESTAMP value column: a TIMESTAMP NULL (also a MIN
+        // Same NULL placement for a TIMESTAMP value column: a TIMESTAMP NULL (also a MIN
         // sentinel) sorts LAST under DESC and is EXPIRED first under KEEP <N> HIGHEST. N=2 over a TIMESTAMP
         // column 'w' with one NULL: the two largest non-null w survive, the NULL expires. Pinned explicitly.
         assertMemoryLeak(() -> {
@@ -485,6 +491,79 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                     """);
             // The NULL-w row is NOT visible -- timestamp NULL expired first under KEEP N.
             assertQuery("select count() c from mv where w is null").noRandomAccess().expectSize().noLeakCheck().returns("c\n0\n");
+        });
+    }
+
+    @Test
+    public void testKeepNNullRankIsTheSameForEveryType() throws Exception {
+        // NULL ranks below every value, whatever the column type: KEEP 2 HIGHEST expires it first and
+        // KEEP 2 LOWEST keeps it first. The rows are 9, 8, 7 and NULL on days 1 to 4.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (k SYMBOL, v DOUBLE, f FLOAT, n INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('A', 9.0, 9.0::FLOAT, 9, '2024-01-01T00:00:00.000000Z'),
+                    ('A', 8.0, 8.0::FLOAT, 8, '2024-01-02T00:00:00.000000Z'),
+                    ('A', 7.0, 7.0::FLOAT, 7, '2024-01-03T00:00:00.000000Z'),
+                    ('A', NULL, NULL, NULL, '2024-01-04T00:00:00.000000Z')""");
+            drainWalAndMatViewQueues();
+            for (String col : new String[]{"n", "v", "f"}) {
+                final String highest = "mv_highest_" + col;
+                final String lowest = "mv_lowest_" + col;
+                execute("CREATE MATERIALIZED VIEW " + highest + " AS (SELECT * FROM base) EXPIRE ROWS KEEP 2 HIGHEST ON " + col + " PARTITION BY k");
+                execute("CREATE MATERIALIZED VIEW " + lowest + " AS (SELECT * FROM base) EXPIRE ROWS KEEP 2 LOWEST ON " + col + " PARTITION BY k");
+                drainWalAndMatViewQueues();
+                assertQuery("SELECT ts FROM " + highest + " ORDER BY ts").timestamp("ts").noLeakCheck().returns("""
+                        ts
+                        2024-01-01T00:00:00.000000Z
+                        2024-01-02T00:00:00.000000Z
+                        """);
+                assertQuery("SELECT ts FROM " + lowest + " ORDER BY ts").timestamp("ts").noLeakCheck().returns("""
+                        ts
+                        2024-01-03T00:00:00.000000Z
+                        2024-01-04T00:00:00.000000Z
+                        """);
+            }
+        });
+    }
+
+    @Test
+    public void testKeepNoNStoredInfinityIsComparedAsANumber() throws Exception {
+        // KEEP HIGHEST and KEEP LOWEST without N do not sort: a row expires when its value is below the
+        // maximum (HIGHEST) or above the minimum (LOWEST), and a NaN NULL row stays because the comparison
+        // is unknown. A stored infinity is a number there, so HIGHEST expires -Infinity and LOWEST expires
+        // Infinity. The bare string stores an infinity; 'Infinity'::DOUBLE would fold to NaN.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE hi (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO hi VALUES
+                    (1.0, '2024-01-01T00:00:00.000000Z'),
+                    (2.0, '2024-01-02T00:00:00.000000Z'),
+                    ('-Infinity', '2024-01-03T00:00:00.000000Z'),
+                    (NULL, '2024-01-04T00:00:00.000000Z')""");
+            execute("CREATE TABLE lo (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO lo VALUES
+                    (1.0, '2024-01-01T00:00:00.000000Z'),
+                    (2.0, '2024-01-02T00:00:00.000000Z'),
+                    ('Infinity', '2024-01-03T00:00:00.000000Z'),
+                    (NULL, '2024-01-04T00:00:00.000000Z')""");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv_hi AS (SELECT * FROM hi) EXPIRE ROWS KEEP HIGHEST ON v");
+            execute("CREATE MATERIALIZED VIEW mv_lo AS (SELECT * FROM lo) EXPIRE ROWS KEEP LOWEST ON v");
+            drainWalAndMatViewQueues();
+            // maximum 2.0: 1.0 and -Infinity are below it and expire, the NaN row stays
+            assertQuery("SELECT ts FROM mv_hi ORDER BY ts").timestamp("ts").noLeakCheck().returns("""
+                    ts
+                    2024-01-02T00:00:00.000000Z
+                    2024-01-04T00:00:00.000000Z
+                    """);
+            // minimum 1.0: 2.0 and Infinity are above it and expire, the NaN row stays
+            assertQuery("SELECT ts FROM mv_lo ORDER BY ts").timestamp("ts").noLeakCheck().returns("""
+                    ts
+                    2024-01-01T00:00:00.000000Z
+                    2024-01-04T00:00:00.000000Z
+                    """);
         });
     }
 
@@ -516,6 +595,53 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                     C\tnull\t2024-01-02T00:00:00.000000Z
                     D\t7.0\t2024-01-01T00:00:00.000000Z
                     """);
+        });
+    }
+
+    @Test
+    public void testRawWindowWhenOrderDependentKeepsScanOrderUnderAnyReadOrder() throws Exception {
+        // A window without ORDER BY reads its input in scan order, so a descending read keeps the rows the plain
+        // read keeps: the first row of each key, in timestamp order.
+        assertMemoryLeak(() -> {
+            execute("create table base (k symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
+            execute("""
+                    insert into base values
+                    ('A', 1.0, '2024-01-01T00:00:00.000000Z'),
+                    ('B', 10.0, '2024-01-01T01:00:00.000000Z'),
+                    ('A', 2.0, '2024-01-01T02:00:00.000000Z'),
+                    ('B', 20.0, '2024-01-01T03:00:00.000000Z'),
+                    ('A', 3.0, '2024-01-02T04:00:00.000000Z'),
+                    ('B', 30.0, '2024-01-02T05:00:00.000000Z')""");
+            final String[] policies = {
+                    "row_number() over (partition by k) > 1",
+                    "lag(v) over (partition by k) is not null",
+                    "v <> first_value(v) over (partition by k)"
+            };
+            for (int i = 0; i < policies.length; i++) {
+                execute("create materialized view mv" + i + " as (select * from base) expire rows when " + policies[i]);
+            }
+            drainWalAndMatViewQueues();
+            for (int i = 0; i < policies.length; i++) {
+                final String view = "mv" + i;
+                assertQuery("select k, v, ts from " + view).noLeakCheck().timestamp("ts").noRandomAccess().returns("""
+                        k\tv\tts
+                        A\t1.0\t2024-01-01T00:00:00.000000Z
+                        B\t10.0\t2024-01-01T01:00:00.000000Z
+                        """);
+                assertQuery("select k, v, ts from " + view + " order by ts desc").noLeakCheck().timestampDesc("ts").returns("""
+                        k\tv\tts
+                        B\t10.0\t2024-01-01T01:00:00.000000Z
+                        A\t1.0\t2024-01-01T00:00:00.000000Z
+                        """);
+                assertQuery("select k, v, ts from " + view + " order by ts desc limit 1").noLeakCheck().timestampDesc("ts").expectSize().returns("""
+                        k\tv\tts
+                        B\t10.0\t2024-01-01T01:00:00.000000Z
+                        """);
+                assertQuery("select max(ts) from " + view).noLeakCheck().noRandomAccess().expectSize().returns("""
+                        max
+                        2024-01-01T01:00:00.000000Z
+                        """);
+            }
         });
     }
 
@@ -743,7 +869,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             createBase();
             assertExceptionNoLeakCheck(
                     "create materialized view mvbad as (select * from base) expire rows keep highest on nope partition by k",
-                    25,
+                    67,
                     "invalid EXPIRE ROWS KEEP column: nope"
             );
         });
@@ -755,12 +881,12 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             createBase();
             assertExceptionNoLeakCheck(
                     "create materialized view mvbad as (select * from base) expire rows keep highest on v partition by nope",
-                    25,
+                    67,
                     "invalid EXPIRE ROWS KEEP HIGHEST PARTITION BY column: nope"
             );
             assertExceptionNoLeakCheck(
                     "create materialized view mvbad as (select * from base) expire rows keep 2 lowest on v partition by k, nope",
-                    25,
+                    67,
                     "invalid EXPIRE ROWS KEEP LOWEST PARTITION BY column: nope"
             );
             execute("CREATE MATERIALIZED VIEW mvalt AS (SELECT * FROM base) PARTITION BY DAY");
@@ -863,7 +989,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
 
             assertExceptionNoLeakCheck(
                     "CREATE MATERIALIZED VIEW mvbad AS (SELECT * FROM l256base) EXPIRE ROWS KEEP HIGHEST ON v PARTITION BY k",
-                    25,
+                    71,
                     "EXPIRE ROWS KEEP HIGHEST/LOWEST requires a BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, DATE,"
                             + " TIMESTAMP or DECIMAL column, but 'v' is LONG256"
                             + "; use KEEP <N> HIGHEST/LOWEST ON <column> to rank an orderable column of any type"
@@ -927,7 +1053,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             createTypedBase();
             assertExceptionNoLeakCheck(
                     "CREATE MATERIALIZED VIEW mvbad AS (SELECT * FROM typed) EXPIRE ROWS KEEP 2 HIGHEST ON bin PARTITION BY k",
-                    25,
+                    68,
                     "EXPIRE ROWS KEEP <N> HIGHEST/LOWEST requires an orderable column, but 'bin' is BINARY"
             );
             Assert.assertNull(engine.getTableTokenIfExists("mvbad"));
@@ -1346,7 +1472,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
     private void assertKeepExtremeRejected(String col, String typeName) throws Exception {
         assertExceptionNoLeakCheck(
                 "CREATE MATERIALIZED VIEW mvbad AS (SELECT * FROM typed) EXPIRE ROWS KEEP HIGHEST ON " + col + " PARTITION BY k",
-                25,
+                68,
                 "EXPIRE ROWS KEEP HIGHEST/LOWEST requires a BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, DATE, TIMESTAMP"
                         + " or DECIMAL column, but '" + col + "' is " + typeName
                         + "; use KEEP <N> HIGHEST/LOWEST ON <column> to rank an orderable column of any type"

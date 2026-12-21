@@ -28,15 +28,18 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
-public class EqDoubleArrayFunctionFactory implements FunctionFactory {
+public class EqDoubleArrayFunctionFactory implements EqualityFunctionFactory {
 
     /**
      * Returns true when '=' finds no array of the one type equal to an array of the other: both
@@ -47,6 +50,20 @@ public class EqDoubleArrayFunctionFactory implements FunctionFactory {
         final int leftDims = ColumnType.decodeWeakArrayDimensionality(leftType);
         final int rightDims = ColumnType.decodeWeakArrayDimensionality(rightType);
         return leftDims > 0 && rightDims > 0 && leftDims != rightDims;
+    }
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (isAlwaysUnequal(args.getQuick(0).getDataType(), args.getQuick(1).getDataType())) {
+            return bindContext.nextConstant().ofBoolean(false, position);
+        }
+        return null;
     }
 
     @Override
