@@ -51,6 +51,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestTimestampType;
+import io.questdb.test.cairo.parquet.ParquetCommitTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -58,7 +59,9 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collection;
 
 /**
@@ -73,6 +76,41 @@ import java.util.Collection;
  */
 @RunWith(Parameterized.class)
 public class MatViewParquetTest extends AbstractCairoTest {
+    private static final String EVERY_TYPE_LONG_TEXT = "long-\u00e9\ud834\udd1e-".repeat(20);
+    // column, type, and the literal of each value class: NULL, zero or empty, the smallest, the largest, other;
+    // BOOLEAN, BYTE, SHORT and CHAR have no NULL
+    private static final String[][] EVERY_TYPE_VALUES = {
+            {"bo", "BOOLEAN", "NULL", "false", "false", "true", "true"},
+            {"bt", "BYTE", "NULL", "0::BYTE", "(-128)::BYTE", "127::BYTE", "7::BYTE"},
+            {"sh", "SHORT", "NULL", "0::SHORT", "(-32768)::SHORT", "32767::SHORT", "300::SHORT"},
+            {"ch", "CHAR", "NULL", "'a'", "'\u042f'", "'z'", "'\u20ac'"},
+            {"i", "INT", "NULL", "0", "-2147483647", "2147483647", "7"},
+            {"l", "LONG", "NULL", "0", "-9223372036854775807", "9223372036854775807", "42"},
+            {"f", "FLOAT", "NULL", "(-0.0)::FLOAT", "(-3.4E38)::FLOAT", "3.4E38::FLOAT", "1.5E-30::FLOAT"},
+            {"d", "DOUBLE", "NULL", "-0.0", "-1.7976931348623157E308", "1.7976931348623157E308", "4.9E-324"},
+            {"dt", "DATE", "NULL", "'1970-01-01'::DATE", "'1969-12-31T23:59:59.999Z'::DATE", "'9999-12-31'::DATE", "'2024-02-29'::DATE"},
+            {"tm", "TIMESTAMP", "NULL", "'1970-01-01T00:00:00.000000Z'::TIMESTAMP", "'1900-01-01T00:00:00.000001Z'::TIMESTAMP", "'2262-01-01T00:00:00.000000Z'::TIMESTAMP", "'2024-02-29T12:00:00.000000Z'::TIMESTAMP"},
+            {"tn", "TIMESTAMP_NS", "NULL", "'1970-01-01T00:00:00.000000000Z'::TIMESTAMP_NS", "'1900-01-01T00:00:00.000000001Z'::TIMESTAMP_NS", "'2262-04-11T00:00:00.000000000Z'::TIMESTAMP_NS", "'2024-02-29T12:00:00.123456789Z'::TIMESTAMP_NS"},
+            {"u", "UUID", "NULL", "'00000000-0000-0000-0000-000000000000'", "'80000000-0000-0000-0000-000000000001'", "'ffffffff-ffff-ffff-ffff-ffffffffffff'", "'11111111-2222-3333-4444-555555555555'"},
+            {"ip", "IPv4", "NULL", "'0.0.0.1'", "'1.2.3.4'", "'255.255.255.255'", "'10.0.0.7'"},
+            {"l256", "LONG256", "NULL", "'0x01'::LONG256", "'0x8000000000000000000000000000000000000000000000000000000000000001'::LONG256", "'0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'::LONG256", "'0x2a'::LONG256"},
+            {"g1", "GEOHASH(1c)", "NULL", "#0", "#z", "#u", "#s"},
+            {"g3", "GEOHASH(3c)", "NULL", "#000", "#zzz", "#u33", "#sp0"},
+            {"g6", "GEOHASH(6c)", "NULL", "#000000", "#zzzzzz", "#u33d8b", "#sp052r"},
+            {"g12", "GEOHASH(12c)", "NULL", "#000000000000", "#zzzzzzzzzzzz", "#u33d8b121234", "#sp052r0h1234"},
+            {"d2", "DECIMAL(2, 1)", "NULL", "'0'::DECIMAL(2, 1)", "'-9.9'::DECIMAL(2, 1)", "'9.9'::DECIMAL(2, 1)", "'1.5'::DECIMAL(2, 1)"},
+            {"d4", "DECIMAL(4, 2)", "NULL", "'0'::DECIMAL(4, 2)", "'-99.99'::DECIMAL(4, 2)", "'99.99'::DECIMAL(4, 2)", "'1.25'::DECIMAL(4, 2)"},
+            {"d9", "DECIMAL(9, 3)", "NULL", "'0'::DECIMAL(9, 3)", "'-999999.999'::DECIMAL(9, 3)", "'999999.999'::DECIMAL(9, 3)", "'1.125'::DECIMAL(9, 3)"},
+            {"d18", "DECIMAL(18, 2)", "NULL", "'0'::DECIMAL(18, 2)", "'-9999999999999999.99'::DECIMAL(18, 2)", "'9999999999999999.99'::DECIMAL(18, 2)", "'1.25'::DECIMAL(18, 2)"},
+            {"d38", "DECIMAL(38, 4)", "NULL", "'0'::DECIMAL(38, 4)", "'-" + "9".repeat(34) + ".9999'::DECIMAL(38, 4)", "'" + "9".repeat(34) + ".9999'::DECIMAL(38, 4)", "'12.3456'::DECIMAL(38, 4)"},
+            {"d76", "DECIMAL(76, 10)", "NULL", "'0'::DECIMAL(76, 10)", "'-" + "9".repeat(66) + "." + "9".repeat(10) + "'::DECIMAL(76, 10)", "'" + "9".repeat(66) + "." + "9".repeat(10) + "'::DECIMAL(76, 10)", "'1.0000000001'::DECIMAL(76, 10)"},
+            {"vc", "VARCHAR", "NULL", "''", "'\u00e9\ud834\udd1e'", "'" + EVERY_TYPE_LONG_TEXT + "'", "'vc'"},
+            {"st", "STRING", "NULL", "''", "'\u042f\ud834\udd1e'", "'" + EVERY_TYPE_LONG_TEXT + "'", "'st'"},
+            {"sy", "SYMBOL", "NULL", "''", "'\u00e9'", "'k1'", "'k2'"},
+            {"bin", "BINARY", "NULL", "from_base64('')", "from_base64('Yg==')", "from_base64('" + Base64.getEncoder().encodeToString(EVERY_TYPE_LONG_TEXT.getBytes(StandardCharsets.UTF_8)) + "')", "from_base64('eHl6')"},
+            {"arr", "DOUBLE[]", "NULL", "ARRAY[0.0]", "ARRAY[-1.5, 2.5]", "ARRAY[1.0, 2.0, 3.0]", "ARRAY[4.5]"},
+            {"arr2", "DOUBLE[][]", "NULL", "ARRAY[[0.0]]", "ARRAY[[1.0, 2.0], [3.0, 4.0]]", "ARRAY[[-1.5]]", "ARRAY[[5.0, 6.0]]"}
+    };
     private static final String FOUR_DAYS = """
             ts\tsym\tprice
             2024-01-01T00:00:00.000000Z\ta\t1.0
@@ -671,6 +709,95 @@ public class MatViewParquetTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFormatParquetEveryColumnType() throws Exception {
+        // Every column type a view holds, in a SAMPLE BY view with last() of each column and in a passthrough view,
+        // which holds BINARY too. Both are FORMAT PARQUET with row groups of 4 rows, so each partition spans several
+        // row groups. Late rows into a past day, new buckets in its middle and rows at the tail reach the views as
+        // replace commits into those row groups, and so do late rows into a day the views converted to native and
+        // back. Each value class of each type passes through: NULL, zero or empty, the smallest and the largest
+        // value, and another one. Both views equal their SQL over the base throughout.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
+        assertMemoryLeak(() -> {
+            final StringBuilder ddl = new StringBuilder("CREATE TABLE base (k SYMBOL, v INT");
+            final StringBuilder lastSql = new StringBuilder("SELECT ts, k");
+            for (int c = 0; c < EVERY_TYPE_VALUES.length; c++) {
+                final String column = EVERY_TYPE_VALUES[c][0];
+                ddl.append(", ").append(column).append(' ').append(EVERY_TYPE_VALUES[c][1]);
+                if (!"BINARY".equals(EVERY_TYPE_VALUES[c][1])) {
+                    lastSql.append(", last(").append(column).append(") AS ").append(column);
+                }
+            }
+            ddl.append(", ts ").append(tsType()).append(") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            lastSql.append(", count() AS n FROM base SAMPLE BY 1h");
+            execute(ddl);
+            execute("CREATE MATERIALIZED VIEW last_1h AS (" + lastSql + ") PARTITION BY DAY FORMAT PARQUET");
+            execute("CREATE MATERIALIZED VIEW pass AS (SELECT * FROM base) PARTITION BY DAY FORMAT PARQUET");
+
+            // 2024-01-01 to 2024-01-03: 4 hours of 2 keys a day, 2 rows per hour and key
+            final StringBuilder rows = new StringBuilder();
+            int v = 0;
+            for (int day = 1; day <= 3; day++) {
+                for (int hour = 0; hour < 4; hour++) {
+                    for (int key = 0; key < 2; key++) {
+                        for (int minute = 10; minute <= 20; minute += 10) {
+                            appendEveryTypeRow(rows, "k" + key, v++, day, hour, minute);
+                        }
+                    }
+                }
+            }
+            insertEveryTypeRows(rows);
+            drainWalAndMatViewQueues();
+            assertEveryTypeViews(lastSql, v);
+            // a day of the SAMPLE BY view holds 8 rows, and of the passthrough view 16
+            for (int partitionIndex = 0; partitionIndex < 3; partitionIndex++) {
+                Assert.assertEquals(2, ParquetCommitTestUtils.parquetRowGroupCount(engine, "last_1h", partitionIndex));
+                Assert.assertEquals(4, ParquetCommitTestUtils.parquetRowGroupCount(engine, "pass", partitionIndex));
+            }
+
+            // late rows into the buckets of 2024-01-02 that sit in its first and its last row group, a key that is
+            // new in a bucket of its first row group, and rows into the last bucket of 2024-01-03 and past it
+            rows.setLength(0);
+            appendEveryTypeRow(rows, "k0", v++, 2, 0, 30);
+            appendEveryTypeRow(rows, "k2", v++, 2, 0, 40);
+            appendEveryTypeRow(rows, "k1", v++, 2, 3, 30);
+            appendEveryTypeRow(rows, "k1", v++, 3, 3, 30);
+            appendEveryTypeRow(rows, "k0", v++, 3, 5, 10);
+            insertEveryTypeRows(rows);
+            drainWalAndMatViewQueues();
+            assertEveryTypeViews(lastSql, v);
+
+            // 2024-01-02 to native, late rows into it, and back to Parquet, and late rows again
+            for (String format : new String[]{"NATIVE", "PARQUET"}) {
+                execute("ALTER MATERIALIZED VIEW last_1h CONVERT PARTITION TO " + format + " LIST '2024-01-02'");
+                execute("ALTER MATERIALIZED VIEW pass CONVERT PARTITION TO " + format + " LIST '2024-01-02'");
+                drainWalQueue();
+                assertEveryTypeViews(lastSql, v);
+                rows.setLength(0);
+                appendEveryTypeRow(rows, "k0", v++, 2, 1, 40);
+                appendEveryTypeRow(rows, "k1", v++, 2, 2, 40);
+                appendEveryTypeRow(rows, "k2", v++, 2, 2, 50);
+                insertEveryTypeRows(rows);
+                drainWalAndMatViewQueues();
+                assertEveryTypeViews(lastSql, v);
+                final String partitions = """
+                        name\tisParquet\treadOnly
+                        2024-01-01\ttrue\tfalse
+                        2024-01-02\t%s\tfalse
+                        2024-01-03\ttrue\tfalse
+                        """.formatted("PARQUET".equals(format));
+                assertPartitions("last_1h", partitions);
+                assertPartitions("pass", partitions);
+            }
+            assertViewValid("last_1h");
+            assertViewValid("pass");
+            assertViewCaughtUp("last_1h");
+            assertViewCaughtUp("pass");
+            assertNotSuspended("last_1h");
+            assertNotSuspended("pass");
+        });
+    }
+
+    @Test
     public void testFormatParquetExpireRowsCleanup() throws Exception {
         // The row expiry cleanup compacts a partly expired Parquet partition and reclaims a fully expired one with
         // replace commits, and leaves the active partition alone.
@@ -923,6 +1050,16 @@ public class MatViewParquetTest extends AbstractCairoTest {
         }
     }
 
+    // Row v of the base holds, in column c, the value class (v + c) % 5 of the column's type.
+    private static void appendEveryTypeRow(StringBuilder rows, String key, int v, int day, int hour, int minute) {
+        rows.append(rows.isEmpty() ? "\n(" : ",\n(").append('\'').append(key).append("', ").append(v);
+        for (int c = 0; c < EVERY_TYPE_VALUES.length; c++) {
+            rows.append(", ").append(EVERY_TYPE_VALUES[c][2 + (v + c) % 5]);
+        }
+        rows.append(", '2024-01-0").append(day).append('T')
+                .append(hour < 10 ? "0" : "").append(hour).append(':').append(minute).append(":00.000000Z')");
+    }
+
     private static void assertNotSuspended(String tableName) {
         Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(tableName)));
     }
@@ -937,6 +1074,10 @@ public class MatViewParquetTest extends AbstractCairoTest {
         // a child view refreshes after its parent's refresh commit applies
         drainWalAndMatViewQueues();
         drainWalAndMatViewQueues();
+    }
+
+    private static void insertEveryTypeRows(StringBuilder rows) throws Exception {
+        execute("INSERT INTO base VALUES" + rows);
     }
 
     private static void insertFourDays() throws Exception {
@@ -973,6 +1114,13 @@ public class MatViewParquetTest extends AbstractCairoTest {
             final long partitionTimestamp = ts(day);
             walWriter.appendCustomEvent(SEAL_TXN_TYPE, mem -> mem.putLong(partitionTimestamp));
         }
+    }
+
+    // Both views of testFormatParquetEveryColumnType() equal their SQL over a base of the given row count.
+    private void assertEveryTypeViews(CharSequence lastSql, int baseRows) throws Exception {
+        assertQuery("SELECT count() FROM pass").noLeakCheck().noRandomAccess().expectSize().returns("count\n" + baseRows + '\n');
+        assertSqlEquals("pass ORDER BY ts, v", "base ORDER BY ts, v");
+        assertSqlEquals("last_1h ORDER BY ts, k", "(" + lastSql + ") ORDER BY ts, k");
     }
 
     private void assertPartitions(String viewName, String expected) throws Exception {
