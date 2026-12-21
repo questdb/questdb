@@ -887,6 +887,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     th.addSuppressed(markerWakeFailure);
                 }
                 throw th;
+            } finally {
+                // The parked range refreshes go on the queue after the INVALIDATE that the marker wake enqueued,
+                // see parkRangeRefresh(). The wake throws only on a defect, which then replaces a wake failure
+                // above.
+                wakeParkedRangeRefreshes(stateStore, viewToken, viewState);
             }
         }
     }
@@ -949,6 +954,42 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     // loseRangeOfSuspendedView(), unless the range reached the cache.
     private static boolean isTableSuspendedError(Throwable th) {
         return th instanceof CairoException ce && ce.isTableSuspended();
+    }
+
+    /**
+     * Parks a user's REFRESH ... RANGE that a pending invalidation stopped on the view, for the next release of the
+     * view lock to enqueue again ({@link #wakeParkedRangeRefreshes}). The invalidation can leave the view valid: the
+     * INVALIDATE handler declines a view that never completed a refresh, and a FULL refresh whose base snapshot covers
+     * the invalidation consumes it. No incremental refresh recomputes the user's range, so without the park the range
+     * refresh would be lost after its statement succeeded, and with it, for example, the rebuild of a view partition
+     * that ALTER MATERIALIZED VIEW ... DROP PARTITION removed. Whoever settles the invalidation holds the view lock,
+     * and its release enqueues the range refresh, which runs on a valid view and finishes without writing on an
+     * invalid one.
+     * <p>
+     * As for an incremental refresh ({@link #requestRefreshAfterInvalidation}), a range refresh that holds the lock
+     * leaves the range to its own release, which wakes the invalidation too, and one that stopped before the lock reads
+     * the marker again after the park and enqueues the range itself when the invalidation was settled meanwhile. A range
+     * refresh that stops before the lock takes no lock and wakes nothing, so it does not cycle with an invalidation
+     * that stays pending, as on a read-only node or a suspended view: it waits parked for the release that follows
+     * the settle.
+     */
+    private static void parkRangeRefresh(
+            MatViewStateStore stateStore,
+            TableToken viewToken,
+            MatViewState viewState,
+            long rangeFrom,
+            long rangeTo,
+            boolean isLockHeld
+    ) {
+        final TimestampDriver driver = viewState.getViewDefinition().getBaseTableTimestampDriver();
+        LOG.info().$("materialized view invalidation is pending, range refresh waits for it [view=").$(viewToken)
+                .$(", from=").$ts(driver, rangeFrom)
+                .$(", to=").$ts(driver, rangeTo)
+                .I$();
+        viewState.parkRangeRefresh(rangeFrom, rangeTo);
+        if (!isLockHeld && !viewState.hasPendingInvalidationReason()) {
+            wakeParkedRangeRefreshes(stateStore, viewToken, viewState);
+        }
     }
 
     // insertAsSelect() ran the refresh to its end. A user RANGE that succeeds clears the error of the one that failed
@@ -1053,6 +1094,19 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         viewState.unlock();
         viewState.tryCloseIfDropped();
         viewState.tryCloseIfClosed();
+    }
+
+    // Enqueues the range refreshes that parkRangeRefresh() parked on the view. A queue growth failure (OutOfMemoryError)
+    // keeps the ranges it did not deliver parked for the next release of the view lock, so the wake logs it and does
+    // not rethrow it. Any other throwable is a defect, and the wake rethrows it.
+    private static void wakeParkedRangeRefreshes(MatViewStateStore stateStore, TableToken viewToken, MatViewState viewState) {
+        try {
+            viewState.enqueueParkedRangeRefreshes(stateStore, viewToken);
+        } catch (OutOfMemoryError e) {
+            LOG.error().$("could not enqueue range refresh, the next release of the view lock delivers it [view=").$(viewToken)
+                    .$(", ex=").$(e)
+                    .I$();
+        }
     }
 
     // An incremental refresh that lost the lock during this hold published its request before its final
@@ -2756,6 +2810,15 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return th instanceof OutOfMemoryError
                 || isRetriableRefreshError(th)
                 || th instanceof CairoException e && (e.isAuthorizationError() || (e.isInterruption() && engine.isClosing()));
+    }
+
+    // Parks a user's REFRESH ... RANGE that a pending invalidation stopped while it held the view lock, see
+    // parkRangeRefresh(). A period refresh, which has no lower bound, parks nothing: it leaves the period the view
+    // reached as it was, so the view's next refresh re-includes the period.
+    private void parkRangeRefreshStoppedUnderLock(TableToken viewToken, MatViewState viewState, long rangeFrom, long rangeTo) {
+        if (rangeFrom != Numbers.LONG_NULL && isStoppedByPendingInvalidation(viewState)) {
+            parkRangeRefresh(stateStore, viewToken, viewState, rangeFrom, rangeTo, true);
+        }
     }
 
     private int preflightMaterialization(
@@ -4578,6 +4641,12 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         final int failureMode = periodRefresh ? FAILURE_MODE_INVALIDATE : FAILURE_MODE_USER_RANGE;
 
         final MatViewState viewState = stateStore.getViewState(viewToken);
+        // A pending invalidation stops a range refresh before the view lock. A user's REFRESH ... RANGE parks its range
+        // for the release of the lock that settles the invalidation, see parkRangeRefresh().
+        if (viewState != null && !periodRefresh && isStoppedByPendingInvalidation(viewState)) {
+            parkRangeRefresh(stateStore, viewToken, viewState, rangeFrom, rangeTo, false);
+            return false;
+        }
         if (viewState == null || viewState.hasPendingInvalidationReason() || viewState.isInvalid() || viewState.isDropped()) {
             return false;
         }
@@ -4618,8 +4687,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
         runBeforeRefreshLockSeamForTesting();
         if (!viewState.tryLock()) {
-            // A range refresh cannot leave its run to the lock holder the way an incremental refresh does.
-            // A user's REFRESH ... RANGE carries bounds that the holder's release cannot wake, and a period
+            // A range refresh does not leave its run to the lock holder the way an incremental refresh does.
+            // The holder's release enqueues one incremental refresh for all the refreshes that lost the lock,
+            // while a user's REFRESH ... RANGE carries bounds of its own, and a period
             // refresh does less than an incremental one: on a view that was never built it does nothing,
             // while an incremental refresh would build the view outside its schedule. So the task goes back
             // on the queue as a deferral. The deferral ends this dispatch pass, so a serial worker does not
@@ -4634,6 +4704,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return false;
         }
         if (!isStillRefreshable(viewState, periodRefresh)) {
+            parkRangeRefreshStoppedUnderLock(viewToken, viewState, rangeFrom, rangeTo);
             finalizeAndUnlock(viewToken, viewState, false);
             return false;
         }
@@ -4681,6 +4752,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
             try (TableReader baseTableReader = engine.getReader(baseTableToken)) {
                 if (isInvalidationPublished(viewState, false)) {
+                    parkRangeRefreshStoppedUnderLock(viewToken, viewState, rangeFrom, rangeTo);
                     return false;
                 }
                 // As in refreshIncremental0(): the reader can hold base rows committed after an ALTER MATERIALIZED
@@ -4718,7 +4790,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                             rangeTo,
                             false
                     );
-                    insertAsSelect(viewDefinition, viewState, walWriter, refreshContext, refreshTriggerTimestamp, refreshTask, true, failureMode);
+                    final boolean refreshed = insertAsSelect(viewDefinition, viewState, walWriter, refreshContext, refreshTriggerTimestamp, refreshTask, true, failureMode);
+                    if (!refreshed) {
+                        // the compile may have stopped on the invalidation
+                        parkRangeRefreshStoppedUnderLock(viewToken, viewState, rangeFrom, rangeTo);
+                    }
                     // Refresh completed without a retriable failure; clear any accumulated retry
                     // backoff and counter so a future transient error starts from a fresh budget.
                     viewState.resetRefreshRetry();

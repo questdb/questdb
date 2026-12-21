@@ -189,6 +189,10 @@ public class MatViewState implements QuietCloseable {
     // release claims the request and enqueues one incremental refresh. See
     // MatViewRefreshJob#tryLockForIncrementalRefresh.
     private final AtomicBoolean pendingIncrementalRefresh = new AtomicBoolean(false);
+    // The [from, to] bounds of the user REFRESH ... RANGE runs that a pending invalidation stopped, which the next
+    // release of the view lock enqueues again. Refresh workers park bounds with or without the view lock, and a lock
+    // holder enqueues them after its release, so the list has its own monitor. See MatViewRefreshJob#parkRangeRefresh.
+    private final LongList parkedRangeRefreshes = new LongList();
     // The sequencer txn of the newest ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT to a non-zero limit that a statement
     // on this node sequenced, or, at boot, of the newest SQL transaction, definition event or unreadable record that the
     // view's WAL held unapplied, any of which may be such an ALTER, or -1. Until this node's WAL apply passes it, see
@@ -292,6 +296,9 @@ public class MatViewState implements QuietCloseable {
     // Set by a refresh that deferred on pendingRefreshWalSeqTxn, cleared by claimDeferredRefreshWal() or
     // clearDeferredRefreshWal(). Written under definitionLock.
     private volatile boolean hasDeferredRefreshWal;
+    // Whether parkedRangeRefreshes holds a range, so that a release of the view lock with none parked, the usual one,
+    // skips its monitor. Written under the monitor.
+    private volatile boolean hasParkedRangeRefreshes;
     private volatile boolean invalid;
     private volatile String invalidationReason;
     // Set under this.latch while REFRESH MATERIALIZED VIEW ... RESUME recovers the view. An invalidation published
@@ -368,6 +375,8 @@ public class MatViewState implements QuietCloseable {
     private volatile Runnable onPendingIncrementalRefreshRequestForTesting;
     @TestOnly
     private volatile Runnable onPendingInvalidationMarkerReadForTesting;
+    @TestOnly
+    private volatile Runnable onRangeRefreshParkForTesting;
     @TestOnly
     private volatile Runnable onRefreshLimitSequencedForTesting;
     @TestOnly
@@ -1055,6 +1064,37 @@ public class MatViewState implements QuietCloseable {
         refreshLimitSequencingCount.decrementAndGet();
     }
 
+    /**
+     * Enqueues a range refresh for each range that {@link #parkRangeRefresh(long, long)} parked, and forgets the ranges
+     * it enqueued. A failed enqueue keeps the ranges it did not deliver parked, for the next release of the view lock,
+     * and throws.
+     */
+    void enqueueParkedRangeRefreshes(MatViewStateStore stateStore, TableToken viewToken) {
+        if (!hasParkedRangeRefreshes) {
+            return;
+        }
+        synchronized (parkedRangeRefreshes) {
+            final int n = parkedRangeRefreshes.size();
+            int enqueued = 0;
+            try {
+                for (; enqueued < n; enqueued += 2) {
+                    stateStore.enqueueRangeRefresh(
+                            viewToken,
+                            parkedRangeRefreshes.getQuick(enqueued),
+                            parkedRangeRefreshes.getQuick(enqueued + 1)
+                    );
+                }
+            } finally {
+                if (enqueued == n) {
+                    parkedRangeRefreshes.clear();
+                    hasParkedRangeRefreshes = false;
+                } else {
+                    parkedRangeRefreshes.removeIndexBlock(0, enqueued);
+                }
+            }
+        }
+    }
+
     public long getAvgCommitNanos() {
         return avgCommitNanos;
     }
@@ -1263,6 +1303,13 @@ public class MatViewState implements QuietCloseable {
      */
     public long getPendingDefinitionSeqTxn() {
         return pendingDefinitionSeqTxn.get();
+    }
+
+    @TestOnly
+    public int getParkedRangeRefreshCountForTesting() {
+        synchronized (parkedRangeRefreshes) {
+            return parkedRangeRefreshes.size() / 2;
+        }
     }
 
     Object getPendingFullRefreshOwner(Object marker) {
@@ -1770,6 +1817,22 @@ public class MatViewState implements QuietCloseable {
     void markBacklogLost(@NotNull String cause) {
         assert latch.get();
         this.backlogLostReason = cause;
+    }
+
+    /**
+     * Parks the bounds of a user REFRESH ... RANGE that a pending invalidation stopped, for the next release of the view
+     * lock to enqueue again, see {@link #enqueueParkedRangeRefreshes(MatViewStateStore, TableToken)}.
+     */
+    void parkRangeRefresh(long rangeFrom, long rangeTo) {
+        final Runnable seam = onRangeRefreshParkForTesting;
+        if (seam != null) {
+            onRangeRefreshParkForTesting = null;
+            seam.run();
+        }
+        synchronized (parkedRangeRefreshes) {
+            parkedRangeRefreshes.add(rangeFrom, rangeTo);
+            hasParkedRangeRefreshes = true;
+        }
     }
 
     /**
@@ -2798,6 +2861,16 @@ public class MatViewState implements QuietCloseable {
     @TestOnly
     public void setOnPendingInvalidationMarkerReadForTesting(Runnable onPendingInvalidationMarkerReadForTesting) {
         this.onPendingInvalidationMarkerReadForTesting = onPendingInvalidationMarkerReadForTesting;
+    }
+
+    /**
+     * Test seam: runs once at the start of {@code parkRangeRefresh}, before the range refresh parks its range. Tests use
+     * it to settle the invalidation between the read of it that stopped a range refresh before the view lock and the
+     * park. One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnRangeRefreshParkForTesting(Runnable onRangeRefreshParkForTesting) {
+        this.onRangeRefreshParkForTesting = onRangeRefreshParkForTesting;
     }
 
     /**
