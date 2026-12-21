@@ -956,7 +956,7 @@ public final class FunctionInstantiator implements Mutable {
         FunctionFactoryDescriptor overload = call.getOverload();
         final boolean hasSharedBound = hasSharedBoundArgument(call, input);
         if (hasSharedBound) {
-            FunctionResolver.wrapRuntimeConstants(frame.functions);
+            resolver.wrapRuntimeConstants(frame.functions);
             overload = sharedBoundOverload(overload);
         } else {
             FunctionResolver.wrapRuntimeConstants(call, frame.functions);
