@@ -8099,6 +8099,78 @@ public class SqlParserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testHavingClauseOrder() throws Exception {
+        final TableModel t = modelOf("t").col("sym", ColumnType.SYMBOL).col("x", ColumnType.INT).timestamp("ts");
+        assertSyntaxError("select sym, count() from t group by sym having count() > 1 having count() > 2", 59, "duplicate HAVING clause", t);
+        assertSyntaxError("select sym, count() from t having count() > 1 group by sym", 46,
+                "unexpected token [group] - HAVING must be placed after the WHERE, LATEST ON, PIVOT, SAMPLE BY and GROUP BY clauses", t);
+        assertSyntaxError("select sym, count() from t having count() > 1 where x > 1", 46,
+                "unexpected token [where] - HAVING must be placed after the WHERE, LATEST ON, PIVOT, SAMPLE BY and GROUP BY clauses", t);
+        assertSyntaxError("select ts, count() from t having count() > 1 sample by 1h", 45,
+                "unexpected token [sample] - HAVING must be placed after the WHERE, LATEST ON, PIVOT, SAMPLE BY and GROUP BY clauses", t);
+        assertSyntaxError("select sym, count() from t having count() > 1 latest on ts partition by sym", 46,
+                "unexpected token [latest] - HAVING must be placed after the WHERE, LATEST ON, PIVOT, SAMPLE BY and GROUP BY clauses", t);
+        assertSyntaxError("select sym, count() from t having count() > 1 pivot (sum(x) for sym in ('a'))", 46,
+                "unexpected token [pivot] - HAVING must be placed after the WHERE, LATEST ON, PIVOT, SAMPLE BY and GROUP BY clauses", t);
+        assertSyntaxError("select sym, count() from t group by sym order by sym having count() > 1", 53,
+                "HAVING must be placed before the WINDOW, SUBSAMPLE, ORDER BY and LIMIT clauses", t);
+        assertSyntaxError("select sym, count() from t group by sym limit 1 having count() > 1", 48,
+                "HAVING must be placed before the WINDOW, SUBSAMPLE, ORDER BY and LIMIT clauses", t);
+        assertSyntaxError("select sym, count() from t group by sym window w as (order by ts) having count() > 1", 66,
+                "HAVING must be placed before the WINDOW, SUBSAMPLE, ORDER BY and LIMIT clauses", t);
+    }
+
+    @Test
+    public void testHavingClauseModel() throws Exception {
+        final TableModel t = modelOf("t").col("sym", ColumnType.SYMBOL).col("x", ColumnType.INT).timestamp("ts");
+        assertQuery("select-choose sym, count() count from (t group by sym having count() > 1)",
+                "select sym, count() from t group by sym having count() > 1", t);
+        assertQuery("select-choose sym from (t having count() > 1 and sym <> 'a')",
+                "select sym from t HAVING count() > 1 and sym <> 'a'", t);
+    }
+
+    @Test
+    public void testHavingClauseSyntax() throws Exception {
+        final TableModel t = modelOf("t").col("sym", ColumnType.SYMBOL).col("x", ColumnType.INT).timestamp("ts");
+        assertSyntaxError("select sym, count() from t group by sym having", 40, "empty having clause", t);
+        assertSyntaxError("select * from t having", 16, "empty having clause", t);
+        assertSyntaxError("select * from t where order by sym", 22,
+                "table and column names that are SQL keywords have to be enclosed in double quotes, such as \"order\"", t);
+        assertSyntaxError("select sym, count() from t group by sym having order by sym", 47,
+                "table and column names that are SQL keywords have to be enclosed in double quotes, such as \"order\"", t);
+        assertSyntaxError("select sym, count() from t group by sym having (count() > 1", 47, "unbalanced (", t);
+        assertSyntaxError("select sym, count() from t group by sym having count() > 1)", 58, "unexpected token [)]", t);
+    }
+
+    @Test
+    public void testHavingKeywordSpelling() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL, \"having\" INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO t VALUES ('a', 1, 0), ('a', 2, 1), ('b', 3, 2)");
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym /* groups */ HaViNg -- of two rows\n count() = 2")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tcount
+                            a\t2
+                            """);
+            assertQuery("SELECT \"having\", count() FROM t \"having\" GROUP BY \"having\" HAVING \"having\".\"having\" > 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            having\tcount
+                            3\t1
+                            """);
+            assertQuery("SELECT sum(\"having\") having FROM t HAVING sum(\"having\") > 5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            having
+                            6
+                            """);
+        });
+    }
+
+    @Test
     public void testHints() throws Exception {
         assertMemoryLeak(() -> {
             // simple smoke test

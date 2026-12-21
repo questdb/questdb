@@ -11277,6 +11277,125 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByHaving() throws Exception {
+        assertMemoryLeak(() -> {
+            createSampleByHavingTable();
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d HAVING count() > 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tcount
+                            2024-01-01T00:00:00.000000Z\t4
+                            """);
+            assertQuery("SELECT ts, sym, count() FROM t SAMPLE BY 1d HAVING count() > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym\tcount
+                            2024-01-01T00:00:00.000000Z\ta\t2
+                            """);
+            assertQuery("SELECT ts, count() c FROM t SAMPLE BY 1d HAVING ts > '2024-01-01T12:00:00Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tc
+                            2024-01-02T00:00:00.000000Z\t2
+                            """);
+            assertQuery("SELECT ts, count() c FROM t SAMPLE BY 1d HAVING c >= 2 ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestampDesc("ts")
+                    .returns("""
+                            ts\tc
+                            2024-01-02T00:00:00.000000Z\t2
+                            2024-01-01T00:00:00.000000Z\t4
+                            """);
+            assertQuery("SELECT ts, sym, count() FROM t SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-05' HAVING count() > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym\tcount
+                            2024-01-01T00:00:00.000000Z\ta\t2
+                            """);
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d FILL(NONE) HAVING count() > 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tcount
+                            2024-01-01T00:00:00.000000Z\t4
+                            """);
+            assertSqlCursors(
+                    "SELECT * FROM (SELECT ts, sym, count() c, sum(x) s FROM t SAMPLE BY 6h) WHERE c > 1 OR s > 4 ORDER BY ts, sym",
+                    "SELECT ts, sym, count() c, sum(x) s FROM t SAMPLE BY 6h HAVING count() > 1 OR sum(x) > 4 ORDER BY ts, sym"
+            );
+        });
+    }
+
+    @Test
+    public void testSampleByHavingAlignToFirstObservation() throws Exception {
+        assertMemoryLeak(() -> {
+            createSampleByHavingTable();
+            // the SAMPLE BY cursor emits its buckets in order, so no sort runs above the filter of its groups
+            assertQuery("SELECT ts, sym, count() FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION HAVING count() > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlan("""
+                            Filter filter: 1<count
+                                Sample By
+                                  keys: [ts,sym]
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                            """)
+                    .returns("""
+                            ts\tsym\tcount
+                            2024-01-01T00:00:00.000000Z\ta\t2
+                            """);
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION HAVING count() > 1 ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .returns("""
+                            ts\tcount
+                            2024-01-02T00:00:00.000000Z\t2
+                            2024-01-01T00:00:00.000000Z\t4
+                            """);
+            assertSqlCursors(
+                    "SELECT * FROM (SELECT ts, sym, count() c, max(x) m FROM t SAMPLE BY 5h ALIGN TO FIRST OBSERVATION) WHERE c > 1 OR m > 4 ORDER BY ts, sym",
+                    "SELECT ts, sym, count() c, max(x) m FROM t SAMPLE BY 5h ALIGN TO FIRST OBSERVATION HAVING count() > 1 OR max(x) > 4 ORDER BY ts, sym"
+            );
+        });
+    }
+
+    @Test
+    public void testSampleByHavingRejectsFill() throws Exception {
+        assertMemoryLeak(() -> {
+            createSampleByHavingTable();
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d FILL(NULL) HAVING count() > 2")
+                    .noLeakCheck()
+                    .fails(50, "HAVING is not supported with SAMPLE BY FILL, use a sub-query");
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d FILL(PREV) HAVING count() > 2")
+                    .noLeakCheck()
+                    .fails(50, "HAVING is not supported with SAMPLE BY FILL, use a sub-query");
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d FILL(LINEAR) HAVING count() > 2")
+                    .noLeakCheck()
+                    .fails(52, "HAVING is not supported with SAMPLE BY FILL, use a sub-query");
+            assertQuery("SELECT ts, count(), sum(x) FROM t SAMPLE BY 1d FILL(NONE, NONE) HAVING count() > 2")
+                    .noLeakCheck()
+                    .fails(64, "HAVING is not supported with SAMPLE BY FILL, use a sub-query");
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d HAVING count() > 2 FILL(NULL)")
+                    .noLeakCheck()
+                    .fails(58, "unexpected token [FILL]");
+        });
+    }
+
+    @Test
     public void testSampleByHourFromAlignToCalendarDSTBerlinFallBack() throws Exception {
         // Europe/Berlin: UTC+2 (CEST) -> UTC+1 (CET)
         // Fall back: Oct 31, 2021 at 3:00 CEST -> 2:00 CET (= Oct 31 01:00 UTC)
@@ -28195,6 +28314,19 @@ public class SampleByTest extends AbstractCairoTest {
                 """);
     }
 
+    private static void createSampleByHavingTable() throws SqlException {
+        execute("CREATE TABLE t (sym SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO t VALUES
+                ('a', 1, '2024-01-01T00:00:00Z'),
+                ('a', 2, '2024-01-01T01:00:00Z'),
+                ('b', 5, '2024-01-01T02:00:00Z'),
+                ('c', null, '2024-01-01T03:00:00Z'),
+                ('b', 7, '2024-01-02T04:00:00Z'),
+                (null, 3, '2024-01-02T05:00:00Z')
+                """);
+    }
+
     // The fill label of the legacy Sample By node: this planner puts a fill in a Sample By Fill node over Sample By,
     // except LINEAR, and labels a fill list by its kinds, so only the Sample By node is checked
     private static boolean isSampleByNodeOnly(String planFill) {
@@ -29368,5 +29500,4 @@ public class SampleByTest extends AbstractCairoTest {
             remainingMmaps = mmapCount;
         }
     }
-
 }

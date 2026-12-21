@@ -1015,11 +1015,12 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     }
 
     /**
-     * The grouping beneath {@code project}, under the sorts, limits and fills between them; null when there is none.
+     * The grouping beneath {@code project}, under the sorts, limits, fills and HAVING filters between them; null when
+     * there is none.
      */
     private static GroupingPlan groupingBelow(ProjectPlan project) {
         LogicalPlan input = project.getChild();
-        while (input instanceof SortPlan || input instanceof LimitPlan || input instanceof FillPlan) {
+        while (input instanceof SortPlan || input instanceof LimitPlan || input instanceof FillPlan || input instanceof FilterPlan) {
             input = input.inputAt(0);
         }
         return input instanceof GroupingPlan grouping ? grouping : null;

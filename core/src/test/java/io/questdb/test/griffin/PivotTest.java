@@ -819,6 +819,30 @@ public class PivotTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testPivotHaving() throws Exception {
+        // HAVING after PIVOT filters the groups of an aggregation over the pivoted rows, as GROUP BY there groups them
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE data (grp SYMBOL, cat SYMBOL, val INT)");
+            execute("INSERT INTO data VALUES ('A', 'in', 10), ('A', 'and', 20), ('B', 'in', 30), ('B', 'and', 40)");
+            assertQuery("SELECT * FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'and') GROUP BY grp) HAVING max(in_s) > 10")
+                    .noLeakCheck()
+                    .returns("""
+                            grp\tin_s\tand_s
+                            B\t30\t40
+                            """);
+            assertQuery("SELECT * FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'and') GROUP BY grp) GROUP BY grp, in_s, and_s HAVING sum(and_s) < 30")
+                    .noLeakCheck()
+                    .returns("""
+                            grp\tin_s\tand_s
+                            A\t10\t20
+                            """);
+            assertQuery("SELECT * FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'and') GROUP BY grp) HAVING val > 0")
+                    .noLeakCheck()
+                    .fails(79, "HAVING requires GROUP BY, SAMPLE BY or an aggregate function");
+        });
+    }
+
+    @Test
     public void testPivotImplicitGroupBy() throws Exception {
         assertQuery("""
                 SELECT *

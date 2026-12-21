@@ -414,6 +414,22 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     /**
+     * {@link #bindPredicate(ExpressionNode, OutputSchema, CharSequence, SqlExecutionContext)} with the subtree
+     * replacements of {@link #bind(ExpressionNode, OutputSchema, CharSequence, ObjList, ObjList, SqlExecutionContext)}.
+     */
+    public BoundExpression bindPredicate(
+            ExpressionNode node,
+            OutputSchema input,
+            CharSequence inputAlias,
+            ObjList<ExpressionNode> replacementNodes,
+            ObjList<? extends BoundExpression> replacementColumns,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        return bind(node, BindingRole.PREDICATE, input, inputAlias, node.type == ExpressionNode.BIND_VARIABLE ? ColumnType.BOOLEAN : ColumnType.UNDEFINED,
+                replacementNodes, replacementColumns, null, executionContext);
+    }
+
+    /**
      * Binds a cursor call that a FROM clause or a SELECT list reads rows from, see {@link BindingRole#TABLE_FUNCTION}:
      * its arguments bind, fold and convert as those of any other call, except a sub-query, which compiles, see
      * {@link #createCompiledCursor}. A call of a SELECT list passes the columns of the input of the SELECT as

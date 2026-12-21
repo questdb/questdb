@@ -37,6 +37,7 @@ import io.questdb.test.griffin.fuzz.types.VarcharType;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -50,6 +51,8 @@ import java.util.regex.Pattern;
  */
 public class GroupByAggregateShapeCoverageTest {
     private static final int CORPUS_SIZE = 2_000;
+    private static final Pattern COUNT_TEST = Pattern.compile("count\\(\\) ([<>=]) (?=\\d+$)");
+    private static final Pattern KEY_ALIAS = Pattern.compile(" AS e\\d+, ");
 
     @Test
     public void testBindFormDrawsTheSameRandomSequence() {
@@ -64,6 +67,23 @@ public class GroupByAggregateShapeCoverageTest {
             Assert.assertEquals("query " + i + ": " + literal.sql(), literalRnd.getSeed0(), bindRnd.getSeed0());
             Assert.assertEquals("query " + i + ": " + literal.sql(), literalRnd.getSeed1(), bindRnd.getSeed1());
         }
+    }
+
+    @Test
+    public void testCorpusCoversHavingShapes() {
+        final String corpus = corpus();
+        assertCorpusMatches(corpus, "an aggregate only HAVING reads", Pattern.compile("HAVING count\\(\\) > \\d"));
+        assertCorpusMatches(corpus, "an upper bound on the group size", Pattern.compile("HAVING count\\(\\) < \\d"));
+        assertCorpusMatches(corpus, "an exact group size", Pattern.compile("HAVING count\\(\\) = \\d"));
+        assertCorpusMatches(corpus, "a group size larger than most", Pattern.compile("count\\(\\) [<>=] 25"));
+        assertCorpusMatches(corpus, "the aggregate by alias", Pattern.compile("HAVING a0 IS (NOT )?NULL"));
+        assertCorpusMatches(corpus, "the aggregate re-emitted", Pattern.compile("HAVING (count|sum|avg|min|max|first|last|count_distinct|approx_count_distinct)\\("));
+        assertCorpusMatches(corpus, "mode() by alias", Pattern.compile("HAVING (NOT )?\\(a0\\)"));
+        assertCorpusMatches(corpus, "mode() re-emitted", Pattern.compile("HAVING (NOT )?\\(mode\\("));
+        assertCorpusMatches(corpus, "a key and an aggregate under AND", Pattern.compile("HAVING e\\d IS (NOT )?NULL AND count\\(\\) [<>=] "));
+        assertCorpusMatches(corpus, "a key and an aggregate under OR", Pattern.compile("HAVING e\\d IS (NOT )?NULL OR count\\(\\) [<>=] "));
+        assertCorpusMatches(corpus, "HAVING without GROUP BY", Pattern.compile("FROM [^\\n]* HAVING (?![^\\n]*GROUP BY)"));
+        assertCorpusMatches(corpus, "HAVING after GROUP BY", Pattern.compile("GROUP BY [^\\n]* HAVING "));
     }
 
     @Test
@@ -97,6 +117,52 @@ public class GroupByAggregateShapeCoverageTest {
         );
     }
 
+    @Test
+    public void testHavingReferenceFiltersTheDerivedGrouping() {
+        // The reference must be the query's own grouping read as a derived table, with the HAVING
+        // condition moved to an outer WHERE over its columns: anything else compares the query
+        // with a different one.
+        final Rnd rnd = new Rnd(0x5eed, 0x60b3);
+        final FuzzSource source = source();
+        int havingCount = 0;
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            final GeneratedQuery query = GroupByClause.generate(rnd, source, null, false);
+            final String sql = query.sql();
+            final int having = sql.indexOf(" HAVING ");
+            final String reference = query.referenceSql();
+            if (having < 0) {
+                Assert.assertNull(sql, reference);
+                continue;
+            }
+            havingCount++;
+            Assert.assertNotNull(sql, reference);
+            final int selectList = sql.indexOf("SELECT ") + "SELECT ".length();
+            final int aggregateHi = sql.indexOf(" AS a0");
+            final Matcher keyAlias = KEY_ALIAS.matcher(sql.substring(0, aggregateHi));
+            int aggregateLo = selectList;
+            int keyCount = 0;
+            while (keyAlias.find()) {
+                aggregateLo = keyAlias.end();
+                keyCount++;
+            }
+            final int tail = tailOf(sql, having);
+            final String condition = sql.substring(having + " HAVING ".length(), tail);
+            final boolean isCount = COUNT_TEST.matcher(condition).find();
+            final StringBuilder expected = new StringBuilder("SELECT ");
+            for (int k = 0; k < keyCount; k++) {
+                expected.append('e').append(k).append(", ");
+            }
+            expected.append("a0 FROM (SELECT ").append(sql, selectList, aggregateHi + " AS a0".length())
+                    .append(isCount ? ", count() AS h0" : "")
+                    .append(sql, aggregateHi + " AS a0".length(), having)
+                    .append(") WHERE ")
+                    .append(isCount ? COUNT_TEST.matcher(condition).replaceFirst("h0 $1 ") : condition.replace(sql.substring(aggregateLo, aggregateHi), "a0"))
+                    .append(sql, tail, sql.length());
+            Assert.assertEquals(sql, expected.toString(), reference);
+        }
+        Assert.assertTrue("only " + havingCount + " of " + CORPUS_SIZE + " queries have HAVING, where a third should", havingCount * 4 > CORPUS_SIZE);
+    }
+
     private static void assertCorpusMatches(String corpus, String what, Pattern pattern) {
         Assert.assertTrue(
                 "the generator produced no query with " + what + " in " + CORPUS_SIZE + " queries",
@@ -123,5 +189,14 @@ public class GroupByAggregateShapeCoverageTest {
         columns.add(new FuzzColumn("c_dbl", DoubleType.INSTANCE));
         columns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
         return FuzzSource.direct(new FuzzTable("t", columns, "ts"));
+    }
+
+    private static int tailOf(String sql, int having) {
+        final int orderBy = sql.indexOf(" ORDER BY ", having);
+        if (orderBy >= 0) {
+            return orderBy;
+        }
+        final int limit = sql.indexOf(" LIMIT ", having);
+        return limit >= 0 ? limit : sql.length();
     }
 }

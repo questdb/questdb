@@ -31,6 +31,8 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
+import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -115,11 +117,12 @@ final class SampleByLowering implements OptimiserPass {
     }
 
     /**
-     * The grouping a sort by the SAMPLE BY bucket orders, under the projection and the fill between them.
+     * The grouping a sort by the SAMPLE BY bucket orders, under the projection, the fill and the HAVING filter between
+     * them.
      */
     private static LogicalPlan sampledGrouping(SortPlan sort) {
         LogicalPlan plan = sort.getChild();
-        while (plan instanceof ProjectPlan || plan instanceof FillPlan) {
+        while (plan instanceof ProjectPlan || plan instanceof FillPlan || plan instanceof FilterPlan) {
             plan = plan.inputAt(0);
         }
         return plan;
@@ -130,6 +133,11 @@ final class SampleByLowering implements OptimiserPass {
             case SampleByPlan sample -> isCursor(sample) ? lowerToCursor(sample) : lowerToAggregate(sample);
             case SortPlan sort when sort.isSampleByBucketOrder() && sampledGrouping(sort) instanceof SampleByPlan ->
                     dropSort(sort);
+            case ForwardingPlan forwarding when forwarding.getChild() instanceof SampleByPlan -> {
+                // The cursor designates its timestamp in place, which no input replacement tells the node above.
+                forwarding.deriveOutput();
+                yield forwarding;
+            }
             default -> plan;
         };
     }

@@ -731,6 +731,44 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testViewReadOnlyInHavingDependencyOrdering() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
+            execute("create table base (ts timestamp, s symbol, v double) timestamp(ts) partition by day wal");
+            // a_view and a_mv read z_view only in a sub-query of their HAVING clause
+            execute("create view z_view as (select s from base where v > 1)");
+            execute("create view a_view as (select s, count() c from base group by s having s in (select s from z_view))");
+            execute("create materialized view a_mv as (select ts, s, count() c from base sample by 1h having s in (select s from z_view)) partition by day");
+            drainWalAndMatViewQueues();
+
+            final ObjList<String> before = dumpDatabase();
+            final String dump = before.toString();
+            final int zIdx = dump.indexOf("CREATE VIEW 'z_view'");
+            final int aIdx = dump.indexOf("CREATE VIEW 'a_view'");
+            final int mvIdx = dump.indexOf("CREATE MATERIALIZED VIEW 'a_mv'");
+            Assert.assertTrue(zIdx >= 0 && aIdx >= 0 && mvIdx >= 0);
+            Assert.assertTrue("dependency z_view must precede dependent a_view", zIdx < aIdx);
+            Assert.assertTrue("dependency z_view must precede dependent a_mv", zIdx < mvIdx);
+
+            execute("drop view a_view");
+            execute("drop materialized view a_mv");
+            execute("drop view z_view");
+            execute("drop table base");
+            drainWalQueue();
+            for (int i = 0, n = before.size(); i < n; i++) {
+                execute(before.getQuick(i));
+            }
+            drainWalQueue();
+
+            final ObjList<String> after = dumpDatabase();
+            Assert.assertEquals(before.size(), after.size());
+            for (int i = 0, n = before.size(); i < n; i++) {
+                Assert.assertEquals("statement " + i + " differs", before.getQuick(i), after.getQuick(i));
+            }
+        });
+    }
+
+    @Test
     public void testMatViewOnViewDependencyOrdering() throws Exception {
         assertMemoryLeak(() -> {
             node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);

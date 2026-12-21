@@ -381,6 +381,85 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHavingReadsRestoredValues() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            assertQuery("SELECT a.k, l.c FROM a, LATERAL (SELECT count() c FROM b WHERE b.k = a.k HAVING count() = 0) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            2\t0
+                            """);
+            assertQuery("SELECT a.k, l.c FROM a, LATERAL (SELECT count() c FROM b WHERE b.k = a.k HAVING c < 2) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            2\t0
+                            3\t1
+                            """);
+            assertQuery("SELECT a.k, l.c FROM a, LATERAL (SELECT count() c FROM b WHERE b.k = a.k HAVING count() > 0) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t2
+                            3\t1
+                            """);
+            assertQuery("SELECT a.k, l.o FROM a, LATERAL (SELECT isOrdered(v) o FROM b WHERE b.k = a.k HAVING isOrdered(v)) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\to
+                            2\ttrue
+                            3\ttrue
+                            """);
+            assertQuery("SELECT a.k, l.s FROM a, LATERAL (SELECT sum(v) s FROM b WHERE b.k = a.k HAVING count() > a.k - 2) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\ts
+                            1\t8
+                            """);
+            assertQuery("SELECT a.k, l.c, l.s FROM a LEFT JOIN LATERAL (SELECT count() c, sum(v) s FROM b WHERE b.k = a.k HAVING sum(v) IS NULL) l ON true ORDER BY a.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc\ts
+                            1\tnull\tnull
+                            2\t0\tnull
+                            3\tnull\tnull
+                            """);
+            assertSqlCursors(
+                    "SELECT a.k, l.c, l.m FROM a, LATERAL (SELECT * FROM (SELECT count() c, max(v) m FROM b WHERE b.k = a.k) WHERE m IS NULL OR c > 1) l ORDER BY a.k",
+                    "SELECT a.k, l.c, l.m FROM a, LATERAL (SELECT count() c, max(v) m FROM b WHERE b.k = a.k HAVING max(v) IS NULL OR count() > 1) l ORDER BY a.k"
+            );
+            // keyed groups keep no row for an outer row without matches
+            assertQuery("SELECT a.k, l.v, l.c FROM a, LATERAL (SELECT v, count() c FROM b WHERE b.k = a.k GROUP BY v HAVING count() = 1) l ORDER BY a.k, l.v")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tv\tc
+                            1\t3\t1
+                            1\t5\t1
+                            3\t7\t1
+                            """);
+            // only HAVING reads the outer row, so the aggregate counts all of b for each of them
+            assertQuery("SELECT a.k, l.c FROM a, LATERAL (SELECT count() c FROM b HAVING count() > a.k) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t3
+                            2\t3
+                            """);
+            assertSqlCursors(
+                    "SELECT a.k, l.c FROM a, LATERAL (SELECT * FROM (SELECT count() c FROM (SELECT * FROM (SELECT count() c FROM b WHERE b.k = a.k) WHERE c = 0)) WHERE c = 1) l ORDER BY a.k",
+                    "SELECT a.k, l.c FROM a, LATERAL (SELECT count() c FROM (SELECT count() c FROM b WHERE b.k = a.k HAVING count() = 0) HAVING count() = 1) l ORDER BY a.k"
+            );
+        });
+    }
+
+    @Test
     public void testHaversineAntipodalStepKeepsItsDistance() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (k INT)");

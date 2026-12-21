@@ -115,6 +115,8 @@ public class LiveViewPlanShapeTest extends AbstractLiveViewTest {
                     "live view select must be a plain windowed scan of the base table; LIMIT over a window function is not supported yet");
             assertRejected("SELECT ts, sym, sum(px - " + W + ") a FROM base", "SELECT",
                     "live view select must be a plain windowed scan of the base table; GROUP BY over a window function is not supported yet");
+            assertRejected("SELECT ts, sym, count() c FROM base GROUP BY ts, sym HAVING count() > 1", "SELECT",
+                    "live view select must contain at least one window function");
             assertRejected("SELECT DISTINCT ts, sym, " + W + " a FROM base", "SELECT",
                     "live view select must be a plain windowed scan of the base table; DISTINCT over a window function is not supported yet");
             assertRejected("SELECT ts, px FROM base SUBSAMPLE lttb(px, 100)", "lttb",

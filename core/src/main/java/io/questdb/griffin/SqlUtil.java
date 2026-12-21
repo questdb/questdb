@@ -198,6 +198,7 @@ public class SqlUtil {
             collectSubQueryModels(m.getLimitHi(), pending);
             collectSubQueryModels(m.getJoinColumns(), pending);
             collectSubQueryModels(m.getGroupBy(), pending);
+            collectSubQueryModels(m.getHavingClause(), pending);
             collectSubQueryModels(m.getOrderBy(), pending);
             collectSubQueryModels(m.getSampleByFill(), pending);
             collectSubQueryModels(m.getLatestBy(), pending);

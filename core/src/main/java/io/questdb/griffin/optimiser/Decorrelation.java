@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter.ConjunctTest;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -366,6 +367,10 @@ final class Decorrelation implements OptimiserPass {
             hasFilter |= node instanceof FilterPlan;
             chain.add(node);
             node = node.inputAt(0);
+        }
+        if (hasFilter && node instanceof AggregatePlan aggregate && isImplicitlyKeyedByOuterColumns(aggregate)
+                && hasMasterOuterColumn(aggregate)) {
+            node = projectScalarAggregate(aggregate, chain.getLast());
         }
         if (isBodyTop && node instanceof JoinPlan join && isLiftableChain(chainBase)) {
             moveMasterConjuncts(join, base);
@@ -1014,6 +1019,30 @@ final class Decorrelation implements OptimiserPass {
             lifted = entry.toImmutable();
         }
         return lifted;
+    }
+
+    /**
+     * Projects every column of a keyless aggregate that a filter of its groups, a HAVING clause, reads, so that the
+     * aggregate tops a block of its own under a projection that restores its values over no rows once decorrelation
+     * keys it, see {@link ScalarCompensation#compensateBlock}, before {@code consumer}, the filter or the node above it,
+     * reads them. The projection defines each column of the aggregate under the id the aggregate defined it under,
+     * which the aggregate gives up for a fresh one.
+     */
+    private ProjectPlan projectScalarAggregate(AggregatePlan aggregate, LogicalPlan consumer) {
+        final int position = aggregate.getPosition();
+        final OutputSchema output = aggregate.getOutput();
+        final ProjectPlan project = planNodes.projects.next().of(aggregate, position);
+        final OutputSchema projected = project.getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final int columnId = output.getColumnId(i);
+            final int aggregateId = context.newColumnId();
+            output.setColumnId(i, aggregateId);
+            project.getExpressions().add(context.column(aggregateId, output.getColumnType(i), position));
+            projected.addColumnAs(output, i, columnId, output.getColumnName(i), output.isVisible(i), output.getColumnQualifier(i));
+        }
+        projected.setTimestampIndex(output.getTimestampIndex());
+        consumer.replaceInput(0, project);
+        return project;
     }
 
     /**

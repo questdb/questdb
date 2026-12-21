@@ -38,7 +38,7 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
 
 /**
  * {@code SELECT keyExpr [, keyExpr2], aggExpr FROM t [WHERE p]
- * [GROUP BY ...] [LIMIT N]}.
+ * [GROUP BY ...] [HAVING c] [ORDER BY ...] [LIMIT N]}.
  * <p>
  * Key slots are {@link FuzzExpr}s of a groupable kind; the aggregate
  * operates on an expression of a kind compatible with the chosen
@@ -47,6 +47,11 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  * {@code GROUP BY} clause is emitted on roughly half the queries and
  * either references projection aliases or re-emits the expression,
  * which exercises different parser paths.
+ * <p>
+ * A third of the queries filter their groups with {@code HAVING}, in one of three forms: an
+ * aggregate that only HAVING reads, the select list's aggregate by alias or re-emitted, and a key
+ * by alias next to an aggregate. Each carries a reference query that reads the same grouping as a
+ * derived table and filters it with {@code WHERE}.
  */
 public final class GroupByClause {
 
@@ -60,6 +65,13 @@ public final class GroupByClause {
             ColumnKind.BOOLEAN, ColumnKind.CHAR, null /* identifier */,
             ColumnKind.DECIMAL
     };
+
+    private static final int HAVING_AGGREGATE = 1;
+    private static final int HAVING_COUNT = 0;
+    // The fuzz tables hold up to 150 rows, so these sizes leave groups on both sides of the test.
+    private static final int[] HAVING_COUNTS = {0, 1, 2, 3, 5, 10, 25};
+    private static final String[] HAVING_COUNT_OPERATORS = {" > ", " < ", " = "};
+    private static final int HAVING_KEY = 2;
 
     private GroupByClause() {
     }
@@ -85,6 +97,7 @@ public final class GroupByClause {
         StringSink sql = new StringSink();
         sql.put(source.getPrefixSql());
         sql.put("SELECT ");
+        final int selectListLo = sql.length();
         for (int i = 0, n = keys.size(); i < n; i++) {
             keys.getQuick(i).appendSql(sql, ctx);
             sql.put(" AS e").put(i);
@@ -92,6 +105,7 @@ public final class GroupByClause {
         }
         agg.appendSql(sql, ctx);
         sql.put(" AS a0");
+        final int selectListHi = sql.length();
 
         sql.put(" FROM ").put(source.getFromSqlWithGarble(rnd));
         if (useAlias) {
@@ -137,6 +151,12 @@ public final class GroupByClause {
             }
         }
 
+        final StringSink reference = rnd.nextInt(3) == 0 ? new StringSink() : null;
+        if (reference != null) {
+            appendHaving(sql, reference, rnd, ctx, keys.size(), agg, source.getPrefixSql(), selectListLo, selectListHi);
+        }
+        final int tailLo = sql.length();
+
         // ORDER BY over the aggregate result set. Every projection slot
         // (keys and aggregate) has a stable alias, so we just pick from
         // {e0..eN-1, a0} and attach ASC/DESC.
@@ -155,7 +175,12 @@ public final class GroupByClause {
         // iterates a hash map, so which row counts as "first" can change
         // between runs and across JIT modes.
         boolean deterministic = !hasLimit && (!agg.isOrderDependent() || source.isOrderStable());
-        return new GeneratedQuery(sql.toString(), deterministic);
+        final GeneratedQuery query = new GeneratedQuery(sql.toString(), deterministic);
+        if (reference == null) {
+            return query;
+        }
+        reference.put(sql, tailLo, sql.length());
+        return query.withReference(reference.toString());
     }
 
     /**
@@ -185,6 +210,71 @@ public final class GroupByClause {
     public static ColumnKind pickGroupableKind(Rnd rnd, ExpressionGenerator exprGen) {
         ColumnKind kind = GROUPABLE_KINDS[rnd.nextInt(GROUPABLE_KINDS.length)];
         return kind != null ? kind : exprGen.pickIdentifierKind();
+    }
+
+    private static void appendCountTest(StringSink sql, StringSink reference, Rnd rnd) {
+        final String operator = HAVING_COUNT_OPERATORS[rnd.nextInt(HAVING_COUNT_OPERATORS.length)];
+        final int count = HAVING_COUNTS[rnd.nextInt(HAVING_COUNTS.length)];
+        sql.put("count()").put(operator).put(count);
+        reference.put("h0").put(operator).put(count);
+    }
+
+    /**
+     * Appends a HAVING clause to {@code sql}, which holds the query up to its GROUP BY, and writes
+     * the reference into {@code reference}: the same select list and FROM, WHERE and GROUP BY in a
+     * derived table, which an outer WHERE filters on the derived table's columns. The derived
+     * table adds {@code count() AS h0} when the condition reads count(). The caller appends the
+     * query's ORDER BY and LIMIT to both.
+     */
+    private static void appendHaving(
+            StringSink sql,
+            StringSink reference,
+            Rnd rnd,
+            BindContext ctx,
+            int keyCount,
+            Aggregate agg,
+            String prefixSql,
+            int selectListLo,
+            int selectListHi
+    ) {
+        final int form = rnd.nextInt(keyCount > 0 ? 3 : 2);
+        final int fromLo = sql.length();
+        reference.put(prefixSql).put("SELECT ");
+        for (int i = 0; i < keyCount; i++) {
+            reference.put('e').put(i).put(", ");
+        }
+        reference.put("a0 FROM (SELECT ").put(sql, selectListLo, selectListHi);
+        if (form != HAVING_AGGREGATE) {
+            reference.put(", count() AS h0");
+        }
+        reference.put(sql, selectListHi, fromLo).put(") WHERE ");
+        sql.put(" HAVING ");
+        switch (form) {
+            case HAVING_COUNT -> appendCountTest(sql, reference, rnd);
+            case HAVING_AGGREGATE -> {
+                // mode() reads as a BOOLEAN, which the condition tests; any other aggregate is
+                // tested for NULL
+                final boolean isNegated = rnd.nextBoolean();
+                final String lo = agg.isNullCheck ? (isNegated ? "NOT (" : "(") : "";
+                final String hi = agg.isNullCheck ? ")" : (isNegated ? " IS NULL" : " IS NOT NULL");
+                sql.put(lo);
+                if (rnd.nextBoolean()) {
+                    sql.put("a0");
+                } else {
+                    agg.appendSql(sql, ctx);
+                }
+                sql.put(hi);
+                reference.put(lo).put("a0").put(hi);
+            }
+            case HAVING_KEY -> {
+                final int key = rnd.nextInt(keyCount);
+                final String test = rnd.nextBoolean() ? " IS NULL" : " IS NOT NULL";
+                final String operator = rnd.nextBoolean() ? " AND " : " OR ";
+                sql.put('e').put(key).put(test).put(operator);
+                reference.put('e').put(key).put(test).put(operator);
+                appendCountTest(sql, reference, rnd);
+            }
+        }
     }
 
     private static void appendOrderBy(StringSink sink, Rnd rnd, int numKeys) {

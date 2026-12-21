@@ -5851,6 +5851,7 @@ public class SqlParser {
                                     && target.getNestedModel() == null
                                     && target.getSampleBy() == null
                                     && target.getGroupBy().size() == 0
+                                    && target.getHavingClause() == null
                                     // GROUPING SETS (()) has no GROUP BY key, so the shorthand
                                     // "(t GROUP BY GROUPING SETS (()))" must keep its sub-query too
                                     && !target.hasGroupingSets()
@@ -6146,6 +6147,21 @@ public class SqlParser {
             tok = parseGroupByColumns(lexer, model, sqlParserCallback);
         }
 
+        // expect [having]
+
+        if (tok != null && isHavingKeyword(tok)) {
+            final int havingPosition = lexer.lastTokenPosition();
+            if (model.isPivot()) {
+                model = pivotParent(model);
+            }
+            final ExpressionNode having = expr(lexer, model, sqlParserCallback, model.getDecls());
+            if (having == null) {
+                throw SqlException.$(lexer.lastTokenPosition(), "empty having clause");
+            }
+            model.setHavingClause(having, havingPosition);
+            tok = optTok(lexer);
+        }
+
         // expect [window]
         // WINDOW clause for named window definitions: WINDOW w AS (PARTITION BY ... ORDER BY ...)
         // SQL standard places WINDOW between HAVING/GROUP BY and ORDER BY.
@@ -6351,8 +6367,34 @@ public class SqlParser {
         } else {
             lexer.unparseLast();
         }
+        assertHavingClauseOrder(lexer, model, tok);
         assertSubsampleClauseOrder(lexer, model, tok);
         return model;
+    }
+
+    /**
+     * Names the required clause order when a HAVING clause, or a clause that must precede it, sits where the SELECT
+     * grammar cannot accept it, instead of the generic "unexpected token" the compiler reports for trailing input.
+     * {@code tok} is the first token the SELECT parser did not consume; it has already been pushed back into the lexer.
+     */
+    private static void assertHavingClauseOrder(GenericLexer lexer, QueryModel model, CharSequence tok) throws SqlException {
+        if (tok == null) {
+            return;
+        }
+        if (isHavingKeyword(tok)) {
+            if (model.getHavingClause() != null) {
+                throw SqlException.$(lexer.lastTokenPosition(), "duplicate HAVING clause");
+            }
+            throw SqlException.$(lexer.lastTokenPosition(), "HAVING must be placed before the WINDOW, SUBSAMPLE, ORDER BY and LIMIT clauses");
+        }
+        if (model.getHavingClause() != null
+                && (isWhereKeyword(tok) || isLatestKeyword(tok) || isPivotKeyword(tok) || isSampleKeyword(tok) || isGroupKeyword(tok))) {
+            throw SqlException.unexpectedToken(
+                    lexer.lastTokenPosition(),
+                    tok,
+                    "HAVING must be placed after the WHERE, LATEST ON, PIVOT, SAMPLE BY and GROUP BY clauses"
+            );
+        }
     }
 
     /**
@@ -10444,6 +10486,7 @@ public class SqlParser {
         tableAliasStop.add(";");
         tableAliasStop.add("union");
         tableAliasStop.add("group");
+        tableAliasStop.add("having");
         tableAliasStop.add("except");
         tableAliasStop.add("intersect");
         tableAliasStop.add("from");
