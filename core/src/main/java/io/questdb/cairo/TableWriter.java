@@ -379,6 +379,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private final ObjList<ColumnIndexer> indexers;
     private final boolean isDebugInvariantCheckEnabled;
     private final boolean isMergeAppendEnabledAtOpen;
+    private final boolean isWalApplySortPlanEnabled;
     private final PostingIndexChainWriter linkPostingIndexChainWriter = new PostingIndexChainWriter();
     private final LongList linkPostingIndexOrphanSealTxns = new LongList();
     // This is the same message bus. When TableWriter instance is created via CairoEngine, message bus is shared
@@ -757,6 +758,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         this.fileOperationRetryCount = configuration.getFileOperationRetryCount();
         this.tableToken = tableToken;
         this.o3QuickSortEnabled = configuration.isO3QuickSortEnabled();
+        this.isWalApplySortPlanEnabled = configuration.isWalApplySortPlanEnabled();
         this.downgradeLocked = !configuration.isCommitModeAdaptiveDowngrade();
         this.engine = cairoEngine;
         this.lastWalCommitTimestampMicros = configuration.getMicrosecondClock().getTicks();
@@ -2445,6 +2447,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     } else {
                         throw e;
                     }
+                } finally {
+                    // The pooled writer must not keep the memory of a large block
+                    segmentCopyInfo.resetCapacity();
                 }
             }
         } catch (CairoException e) {
@@ -17869,21 +17874,27 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
             // calculateInsertTransactionBlock() caps every block that reaches this sort to fit the sort key
             assert !WalTxnDetails.isTxnBlockSortKeyOverflow(minTs, maxTs, segmentCopyInfo.getTxnCount());
-            long indexFormat = Vect.radixSortManySegmentsIndexAsc(
-                    timestampAddr,
-                    o3TimestampMemCpy.addressOf(0),
-                    tsAddresses.getAddress(),
-                    (int) tsAddresses.size(),
-                    segmentCopyInfo.getTxnInfoAddress(),
-                    segmentCopyInfo.getTxnCount(),
-                    segmentCopyInfo.getMaxTxRowCount(),
-                    0,
-                    0,
-                    minTs,
-                    maxTs,
-                    totalRows,
-                    needsDedup ? Vect.DEDUP_INDEX_FORMAT : Vect.SHUFFLE_INDEX_FORMAT
-            );
+            long indexFormat = needsDedup || !isWalApplySortPlanEnabled
+                    ? -1
+                    : processWalCommitBlock_sortWalSegmentTimestamps_sortByPlan(timestampAddr, tsAddresses.getAddress());
+
+            if (!Vect.isIndexSuccess(indexFormat)) {
+                indexFormat = Vect.radixSortManySegmentsIndexAsc(
+                        timestampAddr,
+                        o3TimestampMemCpy.addressOf(0),
+                        tsAddresses.getAddress(),
+                        (int) tsAddresses.size(),
+                        segmentCopyInfo.getTxnInfoAddress(),
+                        segmentCopyInfo.getTxnCount(),
+                        segmentCopyInfo.getMaxTxRowCount(),
+                        0,
+                        0,
+                        minTs,
+                        maxTs,
+                        totalRows,
+                        needsDedup ? Vect.DEDUP_INDEX_FORMAT : Vect.SHUFFLE_INDEX_FORMAT
+                );
+            }
 
             // the result of the sort is sort index. The format of the index is different
             // if the dedup is needed. See comments on Vect.DEDUP_INDEX_FORMAT and Vect.SHUFFLE_INDEX_FORMAT
@@ -18377,6 +18388,44 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     th
             );
         }
+    }
+
+    // Builds the shuffle index by copying the sorted, non-overlapping transactions and sorting only the
+    // overlapping ones. Returns a failed index format when the plan is not worth it or cannot be used,
+    // the caller sorts all the rows then.
+    private long processWalCommitBlock_sortWalSegmentTimestamps_sortByPlan(long timestampAddr, long tsAddresses) {
+        if (!segmentCopyInfo.buildSortPlan()) {
+            return -1;
+        }
+        final long totalRows = segmentCopyInfo.getTotalRows();
+        final long indexFormat = Vect.sortManySegmentsIndexByPlan(
+                timestampAddr,
+                o3TimestampMemCpy.addressOf(0),
+                tsAddresses,
+                segmentCopyInfo.getSegmentsAddress(),
+                segmentCopyInfo.getSegmentCount(),
+                segmentCopyInfo.getTxnInfoAddress(),
+                segmentCopyInfo.getTxnCount(),
+                segmentCopyInfo.getMaxTxRowCount(),
+                segmentCopyInfo.getSortPlanItemsAddress(),
+                segmentCopyInfo.getSortPlanItemCount(),
+                segmentCopyInfo.getSortPlanTxnsAddress(),
+                segmentCopyInfo.getSortPlanTxnCount(),
+                totalRows
+        );
+        if (Vect.isIndexSuccess(indexFormat)) {
+            LOG.info().$("sorted by plan [table=").$(tableToken)
+                    .$(", rows=").$(totalRows)
+                    .$(", copiedRows=").$(segmentCopyInfo.getSortPlanCopyRows())
+                    .$(", planItems=").$(segmentCopyInfo.getSortPlanItemCount())
+                    .I$();
+        } else {
+            LOG.info().$("could not sort by plan, sorting all rows [table=").$(tableToken)
+                    .$(", rows=").$(totalRows)
+                    .$(", indexFormat=").$(indexFormat)
+                    .I$();
+        }
+        return indexFormat;
     }
 
     private void processWalCommitDedupReplace(
