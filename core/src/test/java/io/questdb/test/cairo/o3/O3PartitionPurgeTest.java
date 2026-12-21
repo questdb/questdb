@@ -4124,7 +4124,6 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
         }
     }
 
-    // The partition directories on disk now whose names sort before the given partition.
     private static void dropPurgeTasks() {
         final MCSequence subSeq = engine.getMessageBus().getO3PurgeDiscoverySubSeq();
         long cursor;
@@ -4133,6 +4132,7 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
         }
     }
 
+    // The partition directories on disk now whose names sort before the given partition.
     private static ObjList<String> partitionDirsBefore(TableToken tt, String partitionName) throws Exception {
         final ObjList<String> dirs = new ObjList<>();
         try (java.util.stream.Stream<java.nio.file.Path> s = java.nio.file.Files.list(java.nio.file.Path.of(configuration.getDbRoot(), tt.getDirName()))) {
