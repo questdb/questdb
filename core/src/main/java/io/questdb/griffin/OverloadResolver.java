@@ -41,6 +41,12 @@ final class OverloadResolver {
      */
     static final int ARG_CONSTANT = 1;
     /**
+     * The argument is a DOUBLE constant that SQL reads as an exact number: a literal spelled as a plain decimal
+     * number, such as {@code 0.05}, or a fold of exact numbers with {@code +}, {@code -} and {@code *}. It also matches
+     * a DECIMAL parameter, which reads the exact value.
+     */
+    static final int ARG_EXACT_NUMBER = 32;
+    /**
      * The argument is a constant STRING or VARCHAR whose text an implicit cast to CHAR rejects: more than one
      * character.
      */
@@ -52,6 +58,10 @@ final class OverloadResolver {
      */
     static final int ARG_NULL_CHAR_ORDERED = 16;
     static final int ARG_UNTYPED_EMPTY_ARRAY = 8;
+    // The distance of an exact number to a DECIMAL parameter: greater than the distances of all the arguments of any
+    // other conversion together, so an overload that reads the number as a DOUBLE wins whenever it applies and the
+    // number reads as a DECIMAL only to meet a DECIMAL operand.
+    private static final int EXACT_NUMBER_DISTANCE = 1_000;
     private static final int MATCH_EXACT_MATCH = 3;
     private static final int MATCH_FUZZY_MATCH = 1;
     // order of values matters here, partial match must have greater value than fuzzy match
@@ -263,6 +273,8 @@ final class OverloadResolver {
                             }
                         } else if (argTypeTag == ColumnType.CHAR && sigArgTypeTag == ColumnType.STRING && !factory.supportImplicitCastCharToStr()) {
                             overloadDistance = ColumnType.OVERLOAD_NONE;
+                        } else if (sigArgTypeTag == ColumnType.DECIMAL && (argTraitBits & ARG_EXACT_NUMBER) != 0) {
+                            overloadDistance = EXACT_NUMBER_DISTANCE;
                         } else if (sigArgTypeTag == ColumnType.LONG256 && argTypeTag != ColumnType.NULL && !hasLong256Argument) {
                             // An integer widens to LONG256 only to meet a LONG256 operand: byte = 'abc'
                             // must keep binding to =(BB), not to =(HS).

@@ -130,6 +130,7 @@ public final class BuiltinFunctionLowerings {
         SCALAR.put(io.questdb.griffin.engine.functions.bool.BetweenTimestampCursorFunctionFactory.class, ScalarLowering.Operation.BETWEEN);
         SCALAR.put(io.questdb.griffin.engine.functions.bool.BetweenTimestampCursorHiFunctionFactory.class, ScalarLowering.Operation.BETWEEN);
         SCALAR.put(io.questdb.griffin.engine.functions.bool.BetweenTimestampCursorLoFunctionFactory.class, ScalarLowering.Operation.BETWEEN);
+        SCALAR.put(io.questdb.griffin.engine.functions.bool.BetweenDecimalFunctionFactory.class, ScalarLowering.Operation.BETWEEN_DECIMAL);
         SCALAR.put(io.questdb.griffin.engine.functions.bool.BetweenTimestampFunctionFactory.class, ScalarLowering.Operation.BETWEEN);
         SCALAR.put(io.questdb.griffin.engine.functions.bool.InCharFunctionFactory.class, ScalarLowering.Operation.IN_CHAR);
         SCALAR.put(io.questdb.griffin.engine.functions.bool.InDoubleFunctionFactory.class, ScalarLowering.Operation.IN_DOUBLE);

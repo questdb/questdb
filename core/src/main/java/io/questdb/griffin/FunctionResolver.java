@@ -151,6 +151,7 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
+import io.questdb.std.DecimalParser;
 import io.questdb.std.Decimals;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.IntList;
@@ -205,6 +206,8 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private final Resolution equalityResolution = new Resolution();
     private final FunctionArguments functionArguments = new FunctionArguments();
     private final IntList equalityPositions = new IntList();
+    // the operands an exact number's evaluation holds, one per depth of its fold, see exactDecimal()
+    private final ObjList<Decimal256> exactOperands = new ObjList<>();
     private final SqlExecutionRequirements executionRequirements = new SqlExecutionRequirements();
     private final FunctionFactoryCache functionFactoryCache;
     private final Long256Impl long256Sink = new Long256Impl();
@@ -841,6 +844,72 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
+     * The DECIMAL constant an {@link #isExactDouble exact number} computes in DECIMAL arithmetic, with the scale the
+     * arithmetic gives and the least precision that holds the value: a literal reads as a literal spelled with the
+     * {@code m} suffix reads.
+     */
+    private ConstantExpression exactDecimal(ConstantExpression number, PlanNodePools planNodes) throws SqlException {
+        final Decimal256 value = exactOperand(0);
+        exactValue(number, 0, value);
+        // Decimal256 arithmetic throws rather than leave Decimals.MAX_PRECISION digits, so the loop stops by then
+        int precision = Math.max(1, value.getScale());
+        while (!value.comparePrecision(precision)) {
+            precision++;
+        }
+        assert precision <= Decimals.MAX_PRECISION;
+        final ConstantFunction decimal = DecimalUtil.createDecimalConstant(value, precision, value.getScale());
+        try {
+            return copyConstantSource(decimalConstantExpression(decimal, number.getPosition(), planNodes), number);
+        } finally {
+            Misc.free(decimal);
+        }
+    }
+
+    private Decimal256 exactOperand(int depth) {
+        while (exactOperands.size() <= depth) {
+            exactOperands.add(new Decimal256());
+        }
+        return exactOperands.getQuick(depth);
+    }
+
+    // Writes the value of an exact number, see isExactNumber(), to sink, which is the operand of its depth. A literal
+    // holds at most Decimals.MAX_PRECISION digits, so only an operation can overflow, and its error points at it.
+    private void exactValue(BoundExpression expression, int depth, Decimal256 sink) throws SqlException {
+        final ConstantExpression constant = (ConstantExpression) expression;
+        switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.BYTE -> sink.ofLong(constant.getByteValue(), 0);
+            case ColumnType.SHORT -> sink.ofLong(constant.getShortValue(), 0);
+            case ColumnType.INT -> sink.ofLong(constant.getIntValue(), 0);
+            case ColumnType.LONG -> sink.ofLong(constant.getLongValue(), 0);
+            default -> {
+                final CharSequence text = constant.getLiteralText();
+                if (text != null) {
+                    DecimalParser.parse(sink, text, 0, text.length(), -1, -1, false, false);
+                    return;
+                }
+                final FunctionExpression call = constant.getSource();
+                exactValue(call.argumentAt(0), depth, sink);
+                if (call.getArgumentCount() == 1) {
+                    sink.negate();
+                    return;
+                }
+                final Decimal256 right = exactOperand(depth + 1);
+                exactValue(call.argumentAt(1), depth + 1, right);
+                try {
+                    switch (call.getIntrinsicName().charAt(0)) {
+                        case '+' -> sink.add(right);
+                        case '-' -> sink.subtract(right);
+                        default -> sink.multiply(right);
+                    }
+                } catch (NumericException e) {
+                    throw SqlException.position(constant.getPosition()).put("decimal overflow: the exact value of the constant needs more than ")
+                            .put(Decimals.MAX_PRECISION).put(" digits");
+                }
+            }
+        }
+    }
+
+    /**
      * Applies the selected overload's argument coercions over bound expressions in place without constructing
      * {@link Function} instances. Records implicit conversions and their target types on {@code resolution}.
      */
@@ -963,6 +1032,8 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                 recordConversion(resolution, k, castConversion(CastIPv4ToVarcharFunctionFactory.class), ColumnType.VARCHAR);
             } else if (argTypeTag == ColumnType.INTERVAL && sigArgTypeTag == ColumnType.STRING) {
                 recordConversion(resolution, k, castConversion(CastIntervalToStrFunctionFactory.class), ColumnType.STRING);
+            } else if (sigArgTypeTag == ColumnType.DECIMAL && isExactDouble(arg)) {
+                args.setQuick(k, exactDecimal((ConstantExpression) arg, planNodes));
             } else if (argTypeTag == ColumnType.INT && sigArgTypeTag == ColumnType.DECIMAL) {
                 final int precision = arg instanceof ConstantExpression constant
                         ? Math.max(Numbers.getPrecision(constant.getIntValue()), 1)
@@ -2003,7 +2074,8 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     | (isOrdering && isConstant && isNullCharOrderedAgainstNullOrCharBound(arg, args.getQuick(1 - i))
                     ? OverloadResolver.ARG_NULL_CHAR_ORDERED : 0)
                     | (isUntypedEmptyArrayLiteral(arg) ? OverloadResolver.ARG_UNTYPED_EMPTY_ARRAY : 0)
-                    | (isMultiCharTextConstant(arg) ? OverloadResolver.ARG_MULTI_CHAR : 0));
+                    | (isMultiCharTextConstant(arg) ? OverloadResolver.ARG_MULTI_CHAR : 0)
+                    | (isExactDouble(arg) ? OverloadResolver.ARG_EXACT_NUMBER : 0));
         }
         return OverloadResolver.resolve(overload, argTypes, argTraits, SqlKeywords.isCastKeyword(name), isWindowContext, argDistancesA, argDistancesB);
     }
@@ -2081,6 +2153,61 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             default ->
                     throw new IllegalStateException("unexpected decimal constant type: " + ColumnType.nameOf(decimalType));
         };
+    }
+
+    /**
+     * Whether the argument is an exact number: a DOUBLE literal spelled as a plain decimal number, such as
+     * {@code 0.05}, or a DOUBLE constant folded from exact numbers and integer constants with {@code +}, {@code -} and
+     * {@code *}, such as {@code 0.06 - 0.01} or {@code -100.00}. SQL reads an exact number as exact, so where it meets a
+     * DECIMAL it reads as the DECIMAL its spelling computes, see {@link #exactDecimal}, not as the double the fold
+     * computed. A literal with an exponent, such as {@code 1e2}, is approximate and stays a DOUBLE, as does a quotient.
+     */
+    private static boolean isExactDouble(BoundExpression arg) {
+        return arg instanceof ConstantExpression constant && ColumnType.tagOf(constant.getDataType()) == ColumnType.DOUBLE
+                && isExactNumber(constant);
+    }
+
+    // a fold computes over constants only
+    private static boolean isExactNumber(BoundExpression expression) {
+        assert expression instanceof ConstantExpression : "a fold reads constants";
+        final ConstantExpression constant = (ConstantExpression) expression;
+        return switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> !constant.isNull();
+            case ColumnType.DOUBLE -> {
+                final CharSequence text = constant.getLiteralText();
+                if (text != null) {
+                    yield isExactNumericText(text);
+                }
+                yield constant.getSource() != null && isExactArithmetic(constant.getSource());
+            }
+            default -> false;
+        };
+    }
+
+    // a fold of exact numbers that DECIMAL arithmetic computes exactly
+    private static boolean isExactArithmetic(FunctionExpression call) {
+        final CharSequence name = call.getIntrinsicName();
+        return switch (call.getArgumentCount()) {
+            case 1 -> Chars.equals(name, '-') && isExactNumber(call.argumentAt(0));
+            case 2 -> (Chars.equals(name, '+') || Chars.equals(name, '-') || Chars.equals(name, '*'))
+                    && isExactNumber(call.argumentAt(0)) && isExactNumber(call.argumentAt(1));
+            default -> false;
+        };
+    }
+
+    // The lexer spells a DOUBLE literal with digits, at most one point and possibly an exponent or a suffix; a
+    // spelling of digits and a point is exact.
+    private static boolean isExactNumericText(CharSequence text) {
+        int digits = 0;
+        for (int i = 0, n = text.length(); i < n; i++) {
+            final char c = text.charAt(i);
+            if (c >= '0' && c <= '9') {
+                digits++;
+            } else if (c != '.') {
+                return false;
+            }
+        }
+        return digits <= Decimals.MAX_PRECISION;
     }
 
     private static boolean isMultiCharTextConstant(BoundExpression arg) {

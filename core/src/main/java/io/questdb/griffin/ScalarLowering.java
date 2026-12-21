@@ -87,6 +87,7 @@ public final class ScalarLowering {
         BAR,
         BASE64,
         BETWEEN,
+        BETWEEN_DECIMAL,
         BITWISE_AND_INT,
         BITWISE_AND_IPV4,
         BITWISE_AND_LONG,

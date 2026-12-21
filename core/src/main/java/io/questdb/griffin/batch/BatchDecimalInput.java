@@ -66,6 +66,34 @@ final class BatchDecimalInput {
         };
     }
 
+    /**
+     * {@code x BETWEEN a AND b} over decimals, as {@code BetweenDecimalFunctionFactory} reads it: the bounds in either
+     * order, both included, and no match when any of the three is NULL.
+     */
+    static FixedWidthKernel between(FunctionExpression call, OutputSchema input, BatchExpressionCompiler owner) throws SqlException {
+        final DecimalKernel value = owner.decimal(call.argumentAt(0), input);
+        final DecimalKernel from = owner.decimal(call.argumentAt(1), input);
+        final DecimalKernel to = owner.decimal(call.argumentAt(2), input);
+        final Decimal256 v = new Decimal256();
+        final Decimal256 a = new Decimal256();
+        final Decimal256 b = new Decimal256();
+        return row -> {
+            value.load(row, v);
+            if (v.isNull()) {
+                return 0;
+            }
+            from.load(row, a);
+            to.load(row, b);
+            if (a.isNull() || b.isNull()) {
+                return 0;
+            }
+            final boolean isAscending = a.compareTo(b) <= 0;
+            final Decimal256 lo = isAscending ? a : b;
+            final Decimal256 hi = isAscending ? b : a;
+            return lo.compareTo(v) <= 0 && v.compareTo(hi) <= 0 ? 1 : 0;
+        };
+    }
+
     static FixedWidthKernel compare(FunctionExpression call, OutputSchema input, BatchExpressionCompiler owner) throws SqlException {
         final BatchExpressionCompiler.Operands operands = owner.operands(call);
         final boolean ordering = call.getOverload().getScalarLowering() == ScalarLowering.Operation.LT_DECIMAL;
