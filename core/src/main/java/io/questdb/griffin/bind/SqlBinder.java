@@ -1716,6 +1716,7 @@ public final class SqlBinder implements Mutable {
      */
     void bindScanColumns(ScanPlan scan, PlanTable table) {
         scan.setNativeTimestampUpperBound(table.getTimestampUpperBound());
+        scan.getStorageOrder().copyFrom(table.getStorageOrder());
         for (int i = 0, n = table.getColumnCount(); i < n; i++) {
             bindScanColumn(scan, i, table.getColumnName(i), table.getColumnType(i), table.isSymbolTableStatic(i), table.isIndexed(i),
                     i == table.getTimestampIndex());
@@ -1727,6 +1728,7 @@ public final class SqlBinder implements Mutable {
      * {@link #bindScanColumns(ScanPlan, PlanTable)}.
      */
     void bindScanColumns(ScanPlan scan, RecordMetadata metadata) {
+        scan.getStorageOrder().ofDesignatedTimestamp(metadata.getTimestampIndex());
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             bindScanColumn(scan, i, metadata.getColumnName(i), metadata.getColumnType(i), metadata.isSymbolTableStatic(i),
                     metadata.isColumnIndexed(i), i == metadata.getTimestampIndex());

@@ -81,7 +81,7 @@ public final class PhysicalProperties {
      * The algorithm of a sort whose input already delivers the sort's order, null when it does not: the input delivers
      * the order advice the sort gave its scans, see {@link #isOrderAdviceDelivered}, the markout join the sort's hint
      * asks for runs, see {@link #isMarkoutHorizonDelivered}, or the input emits its rows in the order of the sort's
-     * only key, see {@link #isKeyOrdered}. The sort keeps the input's order, see {@link SortPlan.Algorithm#INPUT_ORDER},
+     * keys, see {@link #isSortOrderDelivered}. The sort keeps the input's order, see {@link SortPlan.Algorithm#INPUT_ORDER},
      * under the advice and where it designates no other timestamp than the input, and declares its own designated
      * timestamp over the input otherwise, see {@link SortPlan.Algorithm#TIMESTAMP_DECLARATION}, unless the markout join
      * delivers the order to a consumer that does not require the timestamp, {@code isTimestampRequired}. No input
@@ -97,7 +97,7 @@ public final class PhysicalProperties {
             return SortPlan.Algorithm.INPUT_ORDER;
         }
         final boolean isMarkout = isMarkoutHorizonDelivered(sort, proof);
-        if (!isMarkout && (sort.getColumnIds().size() != 1 || !isKeyOrdered(sort, proof))) {
+        if (!isMarkout && !isSortOrderDelivered(sort, proof)) {
             return null;
         }
         final int sortedIndex = sort.getOutput().getTimestampIndex();
@@ -207,6 +207,26 @@ public final class PhysicalProperties {
         final LogicalPlan input = sort.getChild();
         return isOrdered(input, input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)),
                 ScanDirection.of(sort.getDirections().getQuick(0)), proof);
+    }
+
+    /**
+     * True when the input of the sort emits its rows in the order of all the sort's keys: the order of its only key, see
+     * {@link #isKeyOrdered}, or, lexicographically, the order of several keys that a scan delivers from the order its
+     * table keeps its rows in, read through filters, LIMITs, projections and sorts that keep their input's order, see
+     * {@link StorageOrderProof#isStoredOrder}. Adds to {@code proof}, when true, the steps the proof relies on.
+     */
+    public static boolean isSortOrderDelivered(SortPlan sort, OrderProof proof) {
+        if (sort.getColumnIds().size() == 1) {
+            return isKeyOrdered(sort, proof);
+        }
+        final LogicalPlan input = sort.getChild();
+        final ScanPlan scan = StorageOrderProof.orderBase(input);
+        if (scan == null) {
+            return false;
+        }
+        final ScanDirection read = ordered(scanDirection(scan));
+        return read != ScanDirection.OTHER
+                && StorageOrderProof.isStoredOrder(input, scan, sort.getColumnIds(), sort.getDirections(), read == ScanDirection.BACKWARD);
     }
 
     /**
@@ -487,10 +507,12 @@ public final class PhysicalProperties {
      * {@link ScanDirection#OTHER} otherwise. {@link #scanDirection} is the direction the factory reports for its
      * designated timestamp instead, which only a consumer that requires a designated timestamp trusts.
      * <p>
-     * A table's own designated timestamp, in the direction the scan reports for it, a column a source function declares
-     * ordered, the key of a stream GROUP BY, the first key of a sort, which sorts or proved its input delivers that
-     * order, and the column a UNION ALL merges by start an order. A LATEST BY that scans a table keeps the order of the
-     * table's timestamp, and a SAMPLE BY bucket and a fill that does not sort the order of their timestamp. A projection
+     * A key of the order a table keeps its rows in, whose earlier keys the filters over the scan pin, in the direction
+     * the scan reads that order in, see {@link StorageOrderProof}, such as a table's own designated timestamp, a column
+     * a source function declares ordered, the key of a stream GROUP BY, the first key of a sort, which sorts or proved
+     * its input delivers that order, and the column a UNION ALL merges by start an order. A LATEST BY that scans a
+     * table keeps the order of the table's stored keys, and a SAMPLE BY bucket and a fill that does not sort the order
+     * of their timestamp. A projection
      * column keeps the order of the input column its calls keep the order of, see {@link LogicalPlans#orderSourceColumnId},
      * and any other plan the order of its ordered input, see {@link #orderedInput}. A TIMESTAMP clause starts none: it
      * only designates the column.
@@ -1557,12 +1579,13 @@ public final class PhysicalProperties {
     }
 
     private static ScanDirection provedOrder(LogicalPlan plan, int columnIndex, OrderProof proof) {
+        final LogicalPlan root = plan;
         while (columnIndex >= 0) {
             final LogicalPlan input;
             switch (plan) {
                 case ScanPlan scan -> {
-                    return columnIndex == scanTimestampIndex(scan) && scan.getOutput().getTimestampColumnId() == scan.getNativeTimestampColumnId()
-                            ? ordered(scanDirection(scan)) : ScanDirection.OTHER;
+                    // the filters between the root and the scan pin the keys they compare for equality
+                    return storedOrder(StorageOrderProof.orderBase(root) == scan ? root : scan, scan, columnIndex, scanDirection(scan));
                 }
                 case FunctionSourcePlan source -> {
                     return source.getRecordName() == null && source.getOrderedColumnIndex() >= 0
@@ -1595,10 +1618,12 @@ public final class PhysicalProperties {
                             ? ScanDirection.of(operation.getRequestedOrderDirection()) : ScanDirection.OTHER;
                 }
                 case LatestByPlan latest when PlanToFactoryRules.latestByScan(latest) != null -> {
+                    // the latest row of each key comes in the order of the leading stored key alone: the timestamp; the LATEST
+                    // ON and the filter under it pass on the scan's columns
                     final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
-                    return scan.getOutput().getColumnIndexById(latest.getOutput().getColumnId(columnIndex)) == scanTimestampIndex(scan)
-                            && scan.getOutput().getTimestampColumnId() == scan.getNativeTimestampColumnId()
-                            ? ordered(scanDirection(latest)) : ScanDirection.OTHER;
+                    final int scanIndex = scan.getOutput().getColumnIndexById(latest.getOutput().getColumnId(columnIndex));
+                    return scan.getStorageOrder().indexOf(scan.getSourceColumnIndexes().getQuick(scanIndex)) == 0
+                            ? storedOrder(scan, scan, scanIndex, scanDirection(latest)) : ScanDirection.OTHER;
                 }
                 case SampleByPlan sample -> {
                     if (columnIndex != sample.getOutput().getTimestampIndex()) {
@@ -1834,6 +1859,24 @@ public final class PhysicalProperties {
      */
     private static int scanTimestampIndex(ScanPlan scan) {
         return scan.getAccessPath() != null && scan.isTimestampDropped() ? -1 : scan.getOutput().getTimestampIndex();
+    }
+
+    /**
+     * The order in which the scan, reading the table in {@code read}, emits the values of its column at
+     * {@code columnIndex}: the order of the column's key in the order the table keeps its rows in, see
+     * {@link StorageOrderProof#storedDirection}, with the keys before it pinned between {@code top} and the scan.
+     */
+    private static ScanDirection storedOrder(LogicalPlan top, ScanPlan scan, int columnIndex, ScanDirection read) {
+        assert columnIndex >= 0 : "the order of a column the scan emits";
+        final SortDirection stored = StorageOrderProof.storedDirection(top, scan, scan.getSourceColumnIndexes().getQuick(columnIndex));
+        final ScanDirection order = ordered(read);
+        if (stored == null || order == ScanDirection.OTHER) {
+            return ScanDirection.OTHER;
+        }
+        if (stored == SortDirection.ASCENDING) {
+            return order;
+        }
+        return order == ScanDirection.FORWARD ? ScanDirection.BACKWARD : ScanDirection.FORWARD;
     }
 
     private static int setOperation(SetOperationPlan operation) {

@@ -26,6 +26,7 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.sql.StorageOrder;
 import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.cairo.view.ViewRead;
 import io.questdb.std.IntIntHashMap;
@@ -66,6 +67,8 @@ public final class ScanPlan extends LeafPlan {
     private final IntList referencedColumnPositions = new IntList();
     private final SortKeys requestedOrder = new SortKeys();
     private final IntList sourceColumnIndexes = new IntList();
+    // the order the table keeps its rows in, see StorageOrder
+    private final StorageOrder storageOrder = new StorageOrder();
     private final LongList staticIntervals = new LongList();
     private AccessPath accessPath;
     private UnnestSpec countedUnnest;
@@ -133,6 +136,7 @@ public final class ScanPlan extends LeafPlan {
         referencedColumnPositions.clear();
         requestedOrder.clear();
         sourceColumnIndexes.clear();
+        storageOrder.clear();
         limitHi = null;
         limitLo = null;
         metadataVersion = -1;
@@ -236,16 +240,16 @@ public final class ScanPlan extends LeafPlan {
 
     /**
      * The row count the filter over a covering index or symbol pattern access path may stop after: the plain LIMIT
-     * count of the consumers when they request no order or ascending designated timestamp order, which both access
-     * paths keep, otherwise null.
+     * count of the consumers when they request no order, or the order of a single column that a forward read of the
+     * rows in the order the scan is declared to read them in delivers, which both access paths keep, see
+     * {@link StorageOrderProof#declaredReadDirection}; otherwise null.
      */
     public BoundExpression getCoveredFilterLimit() {
         if (limitHi != null) {
             return null;
         }
-        return requestedOrder.isEmpty() || requestedOrder.size() == 1
-                && requestedOrder.getColumnIds().getQuick(0) == getOutput().getTimestampColumnId()
-                && requestedOrder.getDirections().getQuick(0) == SortDirection.ASCENDING ? limitLo : null;
+        return requestedOrder.isEmpty() || requestedOrder.size() == 1 && StorageOrderProof.declaredReadDirection(this, this,
+                requestedOrder.getColumnIds().getQuick(0), requestedOrder.getDirections().getQuick(0)) == SortDirection.ASCENDING ? limitLo : null;
     }
 
     /**
@@ -286,8 +290,7 @@ public final class ScanPlan extends LeafPlan {
         if (limitHi != null) {
             return null;
         }
-        return requestedOrder.isEmpty() || isNativeTimestampOrderRequested()
-                && requestedOrder.getDirections().getQuick(0) == scanDirection ? limitLo : null;
+        return requestedOrder.isEmpty() || getStoredReadDirection() == scanDirection ? limitLo : null;
     }
 
     public int getHints() {
@@ -523,10 +526,31 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
-     * The direction the scan reads the table in, by designated timestamp.
+     * The direction the scan reads the table in, relative to the order the table keeps its rows in, see
+     * {@link #getStorageOrder()}.
      */
     public SortDirection getScanDirection() {
         return scanDirection;
+    }
+
+    /**
+     * The order the table keeps its rows in: a scan reading forward emits its rows in it and one reading backward in
+     * its reverse, see {@link #getScanDirection()}, unless its access path emits them out of it, see
+     * {@link #isTimestampDropped()}.
+     */
+    public StorageOrder getStorageOrder() {
+        return storageOrder;
+    }
+
+    /**
+     * The direction in which to read the table, in the order it keeps its rows in, to deliver the order the consumers
+     * request of a single column, see {@link StorageOrderProof#readDirection}; null when they request no single column
+     * or no read of the stored order delivers its order.
+     */
+    public @Nullable SortDirection getStoredReadDirection() {
+        return requestedOrder.size() == 1
+                ? StorageOrderProof.readDirection(this, this, requestedOrder.getColumnIds().getQuick(0), requestedOrder.getDirections().getQuick(0))
+                : null;
     }
 
     public IntList getSourceColumnIndexes() {
@@ -636,10 +660,11 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
-     * Whether the consumers request the order of the native designated timestamp alone, in either direction.
+     * Whether the consumers request the order of a single column that a read of the table in the order it keeps its
+     * rows in delivers, in either direction, see {@link #getStoredReadDirection()}.
      */
-    public boolean isNativeTimestampOrderRequested() {
-        return requestedOrder.size() == 1 && requestedOrder.getColumnIds().getQuick(0) == nativeTimestampColumnId;
+    public boolean isStoredOrderRequested() {
+        return getStoredReadDirection() != null;
     }
 
     public boolean isRandomAccess() {
@@ -718,7 +743,8 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
-     * Whether the access path emits rows out of designated timestamp order, so its metadata declares no timestamp.
+     * Whether the access path emits rows out of the order the table keeps them in, see {@link #getStorageOrder()}, so
+     * its metadata declares no timestamp.
      */
     public boolean isTimestampDropped() {
         checkAccessPath("ScanPlan.isTimestampDropped");
@@ -1011,6 +1037,8 @@ public final class ScanPlan extends LeafPlan {
         visitor.fact("rowIdFrameReader", rowIdFrameReader);
         visitor.fact("scanDirection", scanDirection);
         visitor.facts("staticIntervals", staticIntervals);
+        visitor.facts("storageOrderKeys", storageOrder.getPackedKeys());
+        visitor.fact("isStorageOrderGlobal", storageOrder.isGlobal());
         visitor.fact("tableToken", tableToken);
         visitor.fact("isExpiringRead", isExpiringRead);
         visitor.fact("viewRead", viewRead);

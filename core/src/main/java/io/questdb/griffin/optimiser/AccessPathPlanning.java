@@ -62,6 +62,7 @@ import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortKeys;
+import io.questdb.griffin.plan.logical.StorageOrderProof;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
@@ -70,6 +71,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Decides how every scan of a query level, and of each sub-query it reads, reads its table, once
@@ -261,6 +263,16 @@ final class AccessPathPlanning implements Mutable {
     }
 
     /**
+     * The direction in which to read the rows of each index key, which the index keeps in the order the table keeps
+     * them in, so that they come out in the order the consumers request of their key at {@code position}, as the scan
+     * is declared to read them, see {@link StorageOrderProof#declaredKeyRowsReadDirection}; null when no such read
+     * delivers it.
+     */
+    private static @Nullable SortDirection keyRowsReadDirection(ScanPlan scan, SortKeys order, int position) {
+        return StorageOrderProof.declaredKeyRowsReadDirection(scan, order.getColumnIds().getQuick(position), order.getDirections().getQuick(position));
+    }
+
+    /**
      * The row count a filter over the scan may stop after, when the consumer's LIMIT is a plain count.
      */
     private static BoundExpression limitCount(ScanPlan scan) {
@@ -357,8 +369,9 @@ final class AccessPathPlanning implements Mutable {
 
     /**
      * True when the consumers of the scan stop after a short prefix of its rows in table order: they order the rows by
-     * the native designated timestamp ascending first and keep a positive constant count of them, so that a sort over
-     * the scan stops once the timestamp passes the last row it keeps, and the count is short enough that a row by row
+     * the order the table keeps its rows in, read forward, first, and keep a positive constant count of them, so that
+     * a sort over the scan stops once the stored order passes the last row it keeps, and the count is short enough
+     * that a row by row
      * merge of {@code keyCount} keys reads it faster than a merge of whole page frames.
      * <p>
      * The frame merge drains every posting of a page frame into a bit set before it returns the frame's first row. The
@@ -373,8 +386,8 @@ final class AccessPathPlanning implements Mutable {
      */
     private boolean isTableOrderPrefixRead(ScanPlan scan, int keyCount) {
         final SortKeys order = scan.getRequestedOrder();
-        if (order.size() == 0 || order.getColumnIds().getQuick(0) != scan.getNativeTimestampColumnId()
-                || order.getDirections().getQuick(0) != SortDirection.ASCENDING
+        if (order.size() == 0
+                || StorageOrderProof.readDirection(scan, scan, order.getColumnIds().getQuick(0), order.getDirections().getQuick(0)) != SortDirection.ASCENDING
                 || !OperatorPlanning.isTopKCount(scan.getLimitLo(), scan.getLimitHi())) {
             return false;
         }
@@ -411,7 +424,6 @@ final class AccessPathPlanning implements Mutable {
                 ? intervals.allIntervalsHitOnePartition(table.getPartitionedBy()) : table.getPartitionedBy() == PartitionBy.NONE;
         final SortKeys order = scan.getRequestedOrder();
         final int orderCount = order.size();
-        final int timestampId = output.getTimestampColumnId();
         IndexOrder indexOrder = IndexOrder.NONE;
         SortDirection indexDirection = keyCount == 1 ? scan.getScanDirection() : SortDirection.ASCENDING;
         boolean isTimestampDropped = false;
@@ -422,18 +434,21 @@ final class AccessPathPlanning implements Mutable {
             isTimestampDropped = true;
             if (orderCount == 1) {
                 indexOrder = IndexOrder.KEY;
-            } else if (order.getColumnIds().getQuick(1) == timestampId) {
-                indexOrder = IndexOrder.KEY;
-                indexDirection = order.getDirections().getQuick(1);
-                scan.setScanDirection(indexDirection);
+            } else {
+                // each key's rows come in the order the table keeps them in
+                final SortDirection read = keyRowsReadDirection(scan, order, 1);
+                if (read != null) {
+                    indexOrder = IndexOrder.KEY;
+                    indexDirection = read;
+                    scan.setScanDirection(indexDirection);
+                }
             }
         }
-        if (indexOrder == IndexOrder.NONE && orderCount == 1 && order.getColumnIds().getQuick(0) == timestampId) {
-            final boolean isDescending = order.getDirections().getQuick(0) == SortDirection.DESCENDING;
-            if (keyCount == 1 || !isDescending) {
-                indexOrder = IndexOrder.TIMESTAMP;
-                indexDirection = order.getDirections().getQuick(0);
-            }
+        final SortDirection storedRead = indexOrder == IndexOrder.NONE && orderCount == 1
+                ? StorageOrderProof.declaredReadDirection(scan, scan, order.getColumnIds().getQuick(0), order.getDirections().getQuick(0)) : null;
+        if (storedRead != null && (keyCount == 1 || storedRead == SortDirection.ASCENDING)) {
+            indexOrder = IndexOrder.STORED;
+            indexDirection = storedRead;
         }
         if (indexOrder == IndexOrder.NONE && keyCount != 1) {
             // a read of excluded keys merges the other keys of the symbol table
@@ -557,11 +572,12 @@ final class AccessPathPlanning implements Mutable {
 
     /**
      * Plans the indexed SYMBOL pattern access path and returns true, or returns false, recording nothing, when no
-     * pattern conjunct can drive the scan, or when a backward scan serves a descending timestamp order: the order has
+     * pattern conjunct can drive the scan, or when only a backward read of the table's stored order serves the order the
+     * consumers request: the order has
      * no LIMIT, or a parallel top-K would implement its LIMIT over every page frame of the table.
      */
     private boolean planPattern(ScanPlan scan, BoundExpression residual) throws SqlException {
-        if (scan.isNativeTimestampOrderRequested() && scan.getRequestedOrder().getDirections().getQuick(0) == SortDirection.DESCENDING
+        if (scan.getStoredReadDirection() == SortDirection.DESCENDING
                 && (scan.getLimitLo() == null || context.isParallelTopKEnabled()
                 && OperatorPlanning.isTopKCount(scan.getLimitLo(), scan.getLimitHi()))) {
             return false;
@@ -590,7 +606,7 @@ final class AccessPathPlanning implements Mutable {
         final int keyId = ((ColumnExpression) MatchSymbolFunctionFactory.positivePattern(pattern).argumentAt(0)).getColumnId();
         final int symbolCount = table.getSymbolCount(tableColumnIndex(output, keyId));
         scan.setKeyPattern(pattern);
-        scan.setIndexOrder(scan.isNativeTimestampOrderRequested() ? IndexOrder.TABLE
+        scan.setIndexOrder(scan.isStoredOrderRequested() ? IndexOrder.TABLE
                 : unrequestedIndexOrder(scan, symbolCount), SortDirection.ASCENDING);
         scan.setAccessPath(ScanPlan.AccessPath.SYMBOL_PATTERN, residual);
         final boolean isCovering = context.getExecutionContext().isCoveringIndexEnabled() && !scan.hasHint(ScanPlan.HINT_NO_COVERING)
@@ -839,7 +855,7 @@ final class AccessPathPlanning implements Mutable {
             scan.setTimestampDropped(true);
             scan.setIndex(output.getColumnId(sortedKeyIndex), ScanPlan.IndexRead.INDEX);
             final SortDirection indexDirection = scan.getRequestedOrder().size() == 2
-                    ? scan.getRequestedOrder().getDirections().getQuick(1) : SortDirection.ASCENDING;
+                    ? keyRowsReadDirection(scan, scan.getRequestedOrder(), 1) : SortDirection.ASCENDING;
             scan.setScanDirection(indexDirection);
             scan.setIndexOrder(IndexOrder.KEY, indexDirection);
             scan.setAccessPath(ScanPlan.AccessPath.SORTED_SYMBOL_INDEX, isLiveView ? frameResidual : null);
@@ -869,7 +885,8 @@ final class AccessPathPlanning implements Mutable {
             return -1;
         }
         final int count = order.getColumnIds().size();
-        if (count > 2 || count == 2 && order.getColumnIds().getQuick(1) != scan.getOutput().getTimestampColumnId()) {
+        // each key's rows come in the order the table keeps them in
+        if (count > 2 || count == 2 && keyRowsReadDirection(scan, order, 1) == null) {
             return -1;
         }
         final int index = scan.getOutput().getColumnIndexById(order.getColumnIds().getQuick(0));

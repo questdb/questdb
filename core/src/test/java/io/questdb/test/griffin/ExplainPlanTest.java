@@ -5692,10 +5692,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
     // Then a SAMPLE BY clause or an ASOF JOIN clause above this query uses ts and not ts2.
     @Test
     public void testLatestOnRedesignatedTimestampBaseColumnSubqueryStaysLight() throws Exception {
+        // the scan reads the rows in the table's own timestamp order, which the sub-query's TIMESTAMP clause does
+        // not change, so the LATEST ON keeps the last row of each key without comparing timestamps
         assertQuery("select a, s, ts, ts2 from (select * from a2 timestamp(ts2)) latest on ts partition by s")
                 .ddl("create table a2 ( a int, s symbol index, ts timestamp, ts2 timestamp) timestamp(ts);")
                 .assertsPlan("""
-                        LatestBy light order_by_timestamp: false
+                        LatestBy light order_by_timestamp: true
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: a2

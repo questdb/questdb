@@ -66,6 +66,7 @@ import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.StorageOrderProof;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
@@ -866,7 +867,6 @@ final class BatchOperatorLowering {
     boolean indexOrdersLeadingKey(SortPlan sort, @Nullable ScanPlan scan) {
         if (scan == null || !isIndexRead(scan.getAccessPath()) || scan.getIndexOrder() == IndexOrder.KEY
                 || scan.getResidual() != null || !sort.requiresSort() || sort.getColumnIds().size() != 1 || sortLimit(sort) == null
-                || sort.getDirections().getQuick(0) != scan.getScanDirection()
                 || sort.getNullPlacement(0) != null) {
             return false;
         }
@@ -876,8 +876,9 @@ final class BatchOperatorLowering {
             key = ((ColumnExpression) project.getExpressions().getQuick(project.getOutput().getColumnIndexById(key))).getColumnId();
             input = project.getChild();
         }
+        // the index reads each key's rows in the order the table keeps them in, in the scan's direction
         return (input == scan || input instanceof FilterPlan filter && isScanResidual(filter, scan))
-                && key == scan.getNativeTimestampColumnId();
+                && StorageOrderProof.keyRowsReadDirection(scan, scan, key, sort.getDirections().getQuick(0)) == scan.getScanDirection();
     }
 
     boolean supportsTopKCandidates(SortPlan sort) {

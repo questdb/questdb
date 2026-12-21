@@ -28,7 +28,8 @@ import io.questdb.cairo.IndexType;
 import io.questdb.std.IntList;
 
 /**
- * What a planner needs to know about a table to choose how to read it: its indexes, symbol tables and partitioning.
+ * What a planner needs to know about a table to choose how to read it: its indexes, symbol tables, partitioning and the
+ * order its storage keeps its rows in.
  * A column index is the column's position in the table's metadata.
  */
 public interface TableAccessInfo {
@@ -54,6 +55,11 @@ public interface TableAccessInfo {
      * The number of rows the table holds at the transaction the access facts were read at.
      */
     long getRowCount();
+
+    /**
+     * The order in which the storage keeps the rows of the table, see {@link StorageOrder}.
+     */
+    StorageOrder getStorageOrder();
 
     int getSymbolCapacity(int columnIndex);
 

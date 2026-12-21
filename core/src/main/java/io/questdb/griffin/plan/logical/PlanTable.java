@@ -30,6 +30,8 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.sql.StorageOrder;
+import io.questdb.cairo.sql.StorageOrderOverride;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.std.IntList;
@@ -49,6 +51,7 @@ import org.jetbrains.annotations.TestOnly;
 public final class PlanTable implements Mutable, TableAccessInfo {
     private final ObjList<Column> columns = new ObjList<>();
     private final RetainedCapacity retainedColumnCapacity = new RetainedCapacity(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final StorageOrder storageOrder = new StorageOrder();
     private final IntList symbolColumnIndexes = new IntList();
     private int columnCount;
     private LowerCaseCharSequenceIntHashMap columnIndexes = new LowerCaseCharSequenceIntHashMap();
@@ -154,6 +157,11 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     }
 
     @Override
+    public StorageOrder getStorageOrder() {
+        return storageOrder;
+    }
+
+    @Override
     public int getSymbolCapacity(int columnIndex) {
         return columns.getQuick(columnIndex).symbolCapacity;
     }
@@ -247,6 +255,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         }
         columnCount = 0;
         descriptor = null;
+        storageOrder.clear();
         hasConvertedColumns = false;
         hasDelta = false;
         hasParquetConvertedColumns = false;
@@ -290,6 +299,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         partitionBy = readerMetadata.getPartitionBy();
         timestampIndex = readerMetadata.getTimestampIndex();
         timestampType = readerMetadata.getTimestampType();
+        storageOrder.ofDesignatedTimestamp(timestampIndex);
         if (timestampIndex >= 0) {
             // Older writers admitted nanosecond values beyond the current limit. Include those rows
             // and everything a writer can append while a cached plan remains in use.
@@ -312,6 +322,19 @@ public final class PlanTable implements Mutable, TableAccessInfo {
             }
         }
         readFacts(reader);
+    }
+
+    /**
+     * Lets {@code override}, a test hook, replace the order the table's metadata declares for its storage, see
+     * {@link StorageOrderOverride}, with an order its designated timestamp allows, see
+     * {@link StorageOrder#isTimeSeriesOrder}.
+     */
+    void overrideStorageOrder(StorageOrderOverride override) {
+        override.override(tableToken, this, storageOrder);
+        if (!storageOrder.isTimeSeriesOrder(timestampIndex)) {
+            throw new IllegalStateException("a table with a designated timestamp keeps its rows ascending by it first [table="
+                    + tableToken.getTableName() + ']');
+        }
     }
 
     /**

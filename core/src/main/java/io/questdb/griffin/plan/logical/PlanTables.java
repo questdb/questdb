@@ -30,6 +30,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.pool.ex.EntryLockedException;
+import io.questdb.cairo.sql.StorageOrderOverride;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -74,6 +75,10 @@ public final class PlanTables implements Mutable {
         final PlanTable table = tables.getQuick(tableCount);
         try (TableReader reader = getReader(token, metadataVersion, position, executionContext)) {
             table.of(token, position, reader);
+            final StorageOrderOverride override = executionContext.getCairoEngine().getStorageOrderOverride();
+            if (override != null) {
+                table.overrideStorageOrder(override);
+            }
         } catch (Throwable th) {
             table.reset();
             throw th;

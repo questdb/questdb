@@ -85,6 +85,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.StorageOrderOverride;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
@@ -364,6 +365,8 @@ public class CairoEngine implements Closeable, WriterSource {
     private final SimpleWaitingLock walPurgeJobLock = new SimpleWaitingLock();
     private final WalWriterPool walWriterPool;
     private final WriterPool writerPool;
+    // a test hook, see StorageOrderOverride
+    private volatile @Nullable StorageOrderOverride storageOrderOverride;
     private volatile boolean closing;
     // volatile: configReloader is reassigned by EntCairoEngine.switchRole on the lifecycle
     // thread and read by SqlCompilerImpl, GenericDropOperation, WriterPool, WalWriterPool,
@@ -2518,6 +2521,14 @@ public class CairoEngine implements Closeable, WriterSource {
         return batchTestHooks;
     }
 
+    /**
+     * The test hook that declares the order the storage keeps the rows of a table in, see
+     * {@link StorageOrderOverride}, or null.
+     */
+    public @Nullable StorageOrderOverride getStorageOrderOverride() {
+        return storageOrderOverride;
+    }
+
     @TestOnly
     public int getBusyReaderCount() {
         return readerPool.getBusyCount();
@@ -4464,6 +4475,16 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public void setRecentWriteTrackerHydrationCallback(Runnable callback) {
         this.recentWriteTrackerHydrationCallback = callback;
+    }
+
+    /**
+     * Declares, for the tables {@code override} knows, an order the storage keeps their rows in other than the one
+     * their metadata declares, or, with null, the declared order again. Plans compiled before the call keep the order
+     * they were compiled with.
+     */
+    @TestOnly
+    public void setStorageOrderOverride(@Nullable StorageOrderOverride override) {
+        this.storageOrderOverride = override;
     }
 
     @TestOnly

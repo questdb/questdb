@@ -33,13 +33,14 @@ public enum IndexOrder {
      */
     NONE,
     /**
-     * Ordered by the index key, then by designated timestamp in the index direction, as the consumers request.
+     * Ordered by the index key, then as the table keeps its rows, read in the index direction, as the consumers
+     * request.
      */
     KEY,
     /**
-     * Ordered by designated timestamp, as the consumers request, merging the keys row by row.
+     * Ordered as the table keeps its rows, read in the direction the consumers request, merging the keys row by row.
      */
-    TIMESTAMP,
+    STORED,
     /**
      * In table order, merging the keys row by row, so that the consumers may stop at any row.
      */
@@ -57,13 +58,13 @@ public enum IndexOrder {
      * Whether the order is the one the consumers request.
      */
     public boolean isRequested() {
-        return this == KEY || this == TIMESTAMP;
+        return this == KEY || this == STORED;
     }
 
     /**
      * Whether each page frame emits its rows in table order.
      */
     public boolean isTableOrder() {
-        return this == TIMESTAMP || this == TABLE || this == TABLE_PER_FRAME;
+        return this == STORED || this == TABLE || this == TABLE_PER_FRAME;
     }
 }

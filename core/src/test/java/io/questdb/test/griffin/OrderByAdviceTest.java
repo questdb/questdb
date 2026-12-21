@@ -70,6 +70,9 @@ public class OrderByAdviceTest extends AbstractCairoTest {
             "SELECT id, s, ts FROM (" + NESTED_LOOP_KEYS + " ORDER BY s, ts)",
             "SELECT id, s, ts FROM (" + NESTED_LOOP_KEYS + " ORDER BY s, ts) WHERE id > 1"
     };
+    // the sorts of each input: s = 'a' pins s, so the index reads the rows of a in the order of (s, ts), as it reads
+    // them for ORDER BY ts, and sorts nothing
+    private static final int[] NESTED_LOOP_INPUT_SORTS = {1, 1, 1, 0, 1, 1, 1, 1, 1, 1};
     private static final String[] NESTED_LOOPS = {
             "SELECT m.x, t.id, t.s FROM long_sequence(3) m CROSS JOIN (%s) t",
             "SELECT m.x, t.id, t.s FROM long_sequence(3) m LEFT JOIN (%s) t ON m.x > 0",
@@ -3926,9 +3929,9 @@ public class OrderByAdviceTest extends AbstractCairoTest {
 
     private static void assertNestedLoopInputs() throws Exception {
         for (String loop : NESTED_LOOPS) {
-            for (String input : NESTED_LOOP_INPUTS) {
-                final String sql = String.format(loop, input);
-                assertNestedLoopSorted(sql, 1);
+            for (int i = 0; i < NESTED_LOOP_INPUTS.length; i++) {
+                final String sql = String.format(loop, NESTED_LOOP_INPUTS[i]);
+                assertNestedLoopSorted(sql, NESTED_LOOP_INPUT_SORTS[i]);
                 assertSqlCursors(nestedLoopReference(sql), sql);
             }
         }

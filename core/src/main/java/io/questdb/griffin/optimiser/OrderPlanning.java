@@ -58,11 +58,13 @@ import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.StorageOrderProof;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 
@@ -327,8 +329,33 @@ final class OrderPlanning implements OptimiserPass {
         return plan;
     }
 
-    private static SortDirection scanDirection(ScanPlan scan, int orderColumnId, SortDirection direction) {
-        return orderColumnId == scan.getOutput().getTimestampColumnId() && direction == SortDirection.DESCENDING
+    /**
+     * The position of the key of the sort whose order the sort asks its input for: its only key, or, where a read of
+     * the order the table under the sort keeps its rows in delivers all the sort's keys, see
+     * {@link StorageOrderProof#readDirection(LogicalPlan, ScanPlan, IntList, ObjList)}, the first key that the
+     * predicates on the way to the scan leave unpinned, whose order decides the direction of that read; -1 otherwise,
+     * and when every key is pinned. A sort that moves the NULLs of a key gets no input in its order, see
+     * {@link #requireSortInput}.
+     */
+    private static int requestedKey(SortPlan sort) {
+        final IntList columnIds = sort.getColumnIds();
+        if (columnIds.size() == 1) {
+            return 0;
+        }
+        final LogicalPlan input = sort.getChild();
+        final ScanPlan scan = sort.hasNullPlacement() ? null : StorageOrderProof.orderBase(input);
+        return scan != null && StorageOrderProof.readDirection(input, scan, columnIds, sort.getDirections()) != null
+                ? StorageOrderProof.firstUnpinnedKey(input, scan, columnIds) : -1;
+    }
+
+    /**
+     * The direction in which the scan reads the table to deliver the order {@code direction} of the column
+     * {@code orderColumnId} of {@code top}'s output: the reverse of the order the scan is declared to read its rows in
+     * where only that read delivers it, see {@link StorageOrderProof#declaredReadDirection}, and that order otherwise.
+     * {@code top} is the scan or the filter over it.
+     */
+    private static SortDirection scanDirection(LogicalPlan top, ScanPlan scan, int orderColumnId, SortDirection direction) {
+        return StorageOrderProof.declaredReadDirection(top, scan, orderColumnId, direction) == SortDirection.DESCENDING
                 ? SortDirection.DESCENDING : SortDirection.ASCENDING;
     }
 
@@ -533,7 +560,7 @@ final class OrderPlanning implements OptimiserPass {
                         .randomAccessRequired(isReadByRowId(fill, 0), null));
             }
             case ScanPlan scan -> requireUnfilteredScan(scan, requirement.getOrderColumnId() >= 0
-                    ? scanDirection(scan, requirement.getOrderColumnId(), requirement.getDirection())
+                    ? scanDirection(scan, scan, requirement.getOrderColumnId(), requirement.getDirection())
                     : SortDirection.ASCENDING, requirement);
             case FunctionSourcePlan _, ReadPlan _ -> {
             }
@@ -713,9 +740,11 @@ final class OrderPlanning implements OptimiserPass {
             return;
         }
         final SortPlan sort = (SortPlan) plan;
-        final int orderColumnId = sort.getColumnIds().size() == 1 || limit.getHi() == null
-                && !(limit.getLo() instanceof ConstantExpression lo && lo.getLongValue() < 0) ? sort.getColumnIds().getQuick(0) : -1;
-        requireSortInput(sort, orderColumnId, sort.getDirections().getQuick(0), limit, requirement);
+        final int requestedKey = requestedKey(sort);
+        // a sort that stops early by its first key asks for that key's order
+        final int key = requestedKey >= 0 || limit.getHi() == null
+                && !(limit.getLo() instanceof ConstantExpression lo && lo.getLongValue() < 0) ? Math.max(requestedKey, 0) : -1;
+        requireSortInput(sort, key < 0 ? -1 : sort.getColumnIds().getQuick(key), sort.getDirections().getQuick(Math.max(key, 0)), limit, requirement);
     }
 
     private void requireUnary(LogicalPlan plan, OrderRequirement requirement) {
@@ -766,9 +795,10 @@ final class OrderPlanning implements OptimiserPass {
             case SortPlan sort -> {
                 isInputRowOrderRequired = false;
                 inputLimit = limit;
-                if (sort.getColumnIds().size() == 1) {
-                    inputOrderColumnId = sort.getColumnIds().getQuick(0);
-                    inputDirection = sort.getDirections().getQuick(0);
+                final int key = requestedKey(sort);
+                if (key >= 0) {
+                    inputOrderColumnId = sort.getColumnIds().getQuick(key);
+                    inputDirection = sort.getDirections().getQuick(key);
                 }
             }
             case LimitPlan limitPlan -> {
@@ -781,7 +811,7 @@ final class OrderPlanning implements OptimiserPass {
         final LogicalPlan child = plan.inputAt(0);
         switch (plan) {
             case FilterPlan filter when filter.getPredicate() != null && child instanceof ScanPlan scan ->
-                    requireScan(scan, scanDirection(scan, inputOrderColumnId, inputDirection), input.limit(inputLimit).rowOrderRequired(isInputRowOrderRequired));
+                    requireScan(scan, scanDirection(filter, scan, inputOrderColumnId, inputDirection), input.limit(inputLimit).rowOrderRequired(isInputRowOrderRequired));
             case LimitPlan _ when child instanceof DistinctPlan distinct ->
                     requireNothing(distinct.getChild(), requirement);
             case SortPlan sort -> requireSortInput(sort, inputOrderColumnId, inputDirection, inputLimit, requirement);
