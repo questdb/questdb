@@ -714,7 +714,8 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     }
 
     /**
-     * True when the open build scan knows that it has no rows, see {@link PageFrameCursor#isKnownEmpty()}.
+     * True when the open build scan knows that it has no rows, see
+     * {@link HashJoinBuildFrames#isKnownEmpty(PageFrameCursor)}.
      */
     public boolean isBuildKnownEmpty() {
         return buildFrames.isKnownEmpty();

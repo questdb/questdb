@@ -122,20 +122,24 @@ public class AsyncHashJoinPerformancePropertiesTest extends AbstractCairoTest {
                 Assert.assertEquals(ordinary(left, sqlExecutionContext), result(factory, sqlExecutionContext));
                 Assert.assertEquals(passes, stage.getChainLengthIndexCount());
             }
-            // An INNER join over an empty build builds once, and dispatches no probe task.
-            execute("CREATE TABLE e (k INT, w LONG)");
-            try (RecordCursorFactory factory = select("SELECT t.k, e.w FROM t JOIN e ON t.k = e.k WHERE t.ts IN '2024-01-01'")) {
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
-                Assert.assertNotNull(join);
-                final HashJoinBuildStage stage = join.getAtom().getStage(0);
-                final long builds = stage.getBuildCount();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertFalse(cursor.hasNext());
-                    cursor.toTop();
-                    Assert.assertFalse(cursor.hasNext());
-                    Assert.assertEquals(0, join.getProbeFrameCount());
+            // An INNER join over a build that finds no row in its interval, which its scan cannot
+            // size, builds once, and dispatches no probe task. A build over the empty table knows
+            // that it holds no row when it opens, and builds nothing.
+            execute("CREATE TABLE e (k INT, w LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            for (String build : new String[]{"(SELECT * FROM e WHERE ts IN '2024') e", "e"}) {
+                try (RecordCursorFactory factory = select("SELECT t.k, e.w FROM t JOIN " + build + " ON t.k = e.k WHERE t.ts IN '2024-01-01'")) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(build, join);
+                    final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                    final long builds = stage.getBuildCount();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertFalse(build, cursor.hasNext());
+                        cursor.toTop();
+                        Assert.assertFalse(build, cursor.hasNext());
+                        Assert.assertEquals(build, 0, join.getProbeFrameCount());
+                    }
+                    Assert.assertEquals(build, builds + ("e".equals(build) ? 0 : 1), stage.getBuildCount());
                 }
-                Assert.assertEquals(builds + 1, stage.getBuildCount());
             }
             // The fused GROUP BY's lone count over a partitioned build counts its key rows in a
             // third round.

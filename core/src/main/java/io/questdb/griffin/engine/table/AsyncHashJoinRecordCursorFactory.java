@@ -279,11 +279,12 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
             final boolean isSwapped = spec.isInputSwapPossible() && isLeftInputBuilt(leftInput, leftCursor, rightInput, rightCursor);
             final HashJoinInput probeInput = isSwapped ? rightInput : leftInput;
             final PageFrameCursor probeCursor = atom.ofOrientation(isSwapped);
-            final boolean isProbeKnownEmpty = probeCursor.isKnownEmpty();
             // The sequence owns the probe scan from here on, whether this returns or throws.
             frameSequence.of(probeCursor, probeInput.getMetadata(), executionContext, null);
-            // Without a probe row, or a build row of an INNER join, the join returns no row.
-            final boolean isKnownEmpty = isProbeKnownEmpty || atom.isInnerBuildKnownEmpty();
+            // Without a probe row, or a build row of an INNER join, the join returns no row, and an
+            // input that knows so before it reads a frame leaves every build unread, as the serial
+            // joins over an input that knows it is empty read none of the others.
+            final boolean isKnownEmpty = HashJoinBuildFrames.isKnownEmpty(probeCursor) || atom.isInnerBuildKnownEmpty();
             cursor.of(frameSequence, buildRounds, circuitBreaker, limitRows, isFirstReadLimited, isKnownEmpty);
             return cursor;
         } catch (Throwable th) {

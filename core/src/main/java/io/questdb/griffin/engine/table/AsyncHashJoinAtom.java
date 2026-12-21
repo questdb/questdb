@@ -764,11 +764,13 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
      * on first demand for a row, on the thread that then dispatches the probes and before it
      * dispatches any; nothing here runs when the cursor merely opens. Returns false when the build of
      * any INNER join has no row, so that the join returns no row and needs no probe task. A build scan
-     * that holds no row at all ends the builds before any stage builds, as the serial join over an
-     * empty slave reads no row of its master; a build whose filter keeps no row is found once every
-     * stage built, as every serial join of a stack builds its map before it reads its master, so that
-     * a build that fails fails in both plans. On failure the caller closes the cursor, whose clear()
-     * closes the builds.
+     * that holds no row at all, which its frames tell even when the scan cannot size itself, such as
+     * an interval scan, ends the builds before any stage builds. A build whose filter keeps no row is
+     * found once every stage built, as the stages build at once. The serial joins of a stack build one
+     * at a time instead, the last join first, and a join whose slave has no row reads no row of its
+     * master, which holds the joins before it. A build that fails, such as a filter whose cast
+     * overflows, may therefore fail one plan and not the other, which then returns no row. On failure
+     * the caller closes the cursor, whose clear() closes the builds.
      * <p>
      * Every stage first loads its build's frames, which tells a large build, one that runs in rounds
      * of its own, see {@link HashJoinBuildStage#prepareBuild()}, from a small one: a large build
@@ -804,8 +806,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                 smallCount++;
             }
         }
-        // An INNER join whose build scan holds no row returns none, so no stage needs to build, as the serial joins,
-        // which hash their slaves before they read their masters, read no row of the other inputs either.
+        // An INNER join whose build scan holds no row returns none, so no stage needs to build.
         for (int k = 0; k < stageCount; k++) {
             if (!specs.getQuick(k).isOuter() && executionStages.getQuick(k).isBuildInputEmpty()) {
                 return false;
@@ -1015,7 +1016,8 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
 
     /**
      * True when the build scan of an INNER join knows that it has no rows, see
-     * {@link PageFrameCursor#isKnownEmpty()}, so that the join returns none. Reads no frame.
+     * {@link HashJoinBuildFrames#isKnownEmpty(PageFrameCursor)}, so that the join returns none.
+     * Reads no frame.
      */
     boolean isInnerBuildKnownEmpty() {
         for (int k = 0, n = executionStages.size(); k < n; k++) {

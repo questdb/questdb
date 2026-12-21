@@ -252,8 +252,10 @@ public class AsyncHashJoinDynamicWindowTest extends AbstractCairoTest {
             final String single = "SELECT t1.v, d.w FROM t1 LEFT JOIN d ON t1.k = d.k AND d.w > t1.v";
             assertParallelHashJoin(single, sqlExecutionContext);
             assertFirstWindow(single, 2, 1);
-            // Without probe frames the budget bounds nothing: the window is the dispatch limit.
-            final String empty = "SELECT e.v, d.w FROM e LEFT JOIN d ON e.k = d.k AND d.w > e.v";
+            // Without probe frames the budget bounds nothing: the window is the dispatch limit. A scan
+            // of the empty table e knows that it holds no row and leaves the build and the window
+            // unread, so the probe reads an interval of e, which cannot size itself.
+            final String empty = "SELECT e.v, d.w FROM e LEFT JOIN d ON e.k = d.k AND d.w > e.v WHERE e.ts IN '2024'";
             assertParallelHashJoin(empty, sqlExecutionContext);
             try (RecordCursorFactory factory = select(empty)) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);

@@ -317,6 +317,16 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
     }
 
     /**
+     * True when the scan knows, before it reads a frame, that it has no rows: it says so itself, see
+     * {@link PageFrameCursor#isKnownEmpty()}, or it sizes itself at no rows, as the record cursor
+     * over a serial join's input does, see {@link PageFrameRecordCursorImpl#isKnownEmpty()}. A scan
+     * that may serve custom frames is not asked for its size, which may read a catalog.
+     */
+    static boolean isKnownEmpty(PageFrameCursor cursor) {
+        return cursor.isKnownEmpty() || !cursor.hasCustomFrames() && cursor.size() == 0;
+    }
+
+    /**
      * The times that a reader bound its page frame record to another frame, for a read that the
      * reader's address table cannot serve: a read of a Parquet frame, or of a wide decimal or a
      * LONG256 that the reader does not copy. Every other read of a native frame, var-size columns
@@ -566,10 +576,10 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
     }
 
     /**
-     * True when the open build scan knows that it has no rows, see {@link PageFrameCursor#isKnownEmpty()}.
+     * True when the open build scan knows that it has no rows, see {@link #isKnownEmpty(PageFrameCursor)}.
      */
     public boolean isKnownEmpty() {
-        return frameCursor.isKnownEmpty();
+        return isKnownEmpty(frameCursor);
     }
 
     /**

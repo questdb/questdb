@@ -498,6 +498,67 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEmptyInputsSkipEveryBuild() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE e (k INT, lk LONG, w LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // d2.w2 * 1000 does not fit DECIMAL(4,0) from w2 = 10 on, so x's build fails on its first
+            // row whenever it runs.
+            final String x = "(SELECT * FROM d2 WHERE (w2 * 1000)::DECIMAL(4,0) > 0) x ON t.lk = x.lk";
+            final String overflow = "inconvertible value: 10000 [LONG -> DECIMAL(4,0)]";
+            final String eFirst = "SELECT t.v, e.w, x.w2 FROM t JOIN e ON t.k = e.k LEFT JOIN " + x + " WHERE t.v > 0";
+            final String eLast = "SELECT t.v, x.w2, e.w FROM t LEFT JOIN " + x + " JOIN e ON t.k = e.k";
+            final String eProbe = "SELECT t.w, x.w2 FROM e t LEFT JOIN " + x;
+
+            // The scan of the empty table e sizes itself at no rows when it opens, whether it is the
+            // probe or the build of an INNER join, first or last. The join then knows that it is
+            // empty, builds no stage and reads no probe frame, so x's build never runs, as in the
+            // ordinary plan, whose joins over an input that knows it is empty read no other input.
+            for (String sql : new String[]{eFirst, eLast, eProbe}) {
+                assertParallelHashJoin(sql, sqlExecutionContext);
+                assertBuildsNothing(sql, true);
+            }
+
+            // Once e holds a row, its scans have rows: every stage builds, and x's build fails the
+            // operator as it fails the ordinary plan. So does a probe over an interval that holds no
+            // row of t, as an interval scan cannot size itself and the joins build before they read
+            // their probes.
+            execute("INSERT INTO e VALUES (1, 1, 5, '2024-01-01')");
+            for (String sql : new String[]{eFirst, eLast, eProbe, "SELECT t.v, x.w2 FROM t LEFT JOIN " + x + " WHERE t.ts IN '2100'"}) {
+                assertSameBuildFailure(sql, overflow);
+            }
+
+            // An INNER join's build over an interval that holds no row of e does not know that it is
+            // empty when it opens, but its frames hold no row, which ends the builds before any stage
+            // builds. The ordinary plan builds its last join first, as its interval scan cannot size
+            // itself either: it fails on x's build when x is last, and returns no row without
+            // building x when e is last.
+            final String eInterval = "JOIN (SELECT * FROM e WHERE ts IN '2100') e ON";
+            final String eIntervalFirst = eFirst.replace("JOIN e ON", eInterval);
+            final String eIntervalLast = eLast.replace("JOIN e ON", eInterval);
+            TestUtils.assertContains(error(eIntervalFirst, false, sqlExecutionContext), overflow);
+            assertStack(eIntervalLast, 2);
+            for (String sql : new String[]{eIntervalFirst, eIntervalLast}) {
+                assertBuildsNothing(sql, false);
+            }
+
+            // A filter that keeps no row of e leaves the scan of e with rows, so every stage builds
+            // and x's build fails the operator in either order. The ordinary plan fails when x is
+            // last, and when e is last finds e's build empty first and never builds x.
+            final String eFiltered = "JOIN (SELECT * FROM e WHERE w < 0) e ON";
+            final String eFilteredFirst = eFirst.replace("JOIN e ON", eFiltered);
+            final String eFilteredLast = eLast.replace("JOIN e ON", eFiltered);
+            assertSameBuildFailure(eFilteredFirst, overflow);
+            Assert.assertEquals("timestamp: -1\nv\tw2\tw\n", ordinary(eFilteredLast, sqlExecutionContext));
+            TestUtils.assertContains(error(eFilteredLast, true, sqlExecutionContext), overflow);
+
+            // The tables still work.
+            execute("INSERT INTO e VALUES (2, 3, 6, '2024-01-01')");
+            assertStack("SELECT t.v, x.w2, e.w FROM t LEFT JOIN d2 x ON t.lk = x.lk JOIN e ON t.k = e.k", 2);
+        });
+    }
+
+    @Test
     public void testFanOutAboveCapAheadOfDeferredStages() throws Exception {
         assertMemoryLeak(() -> {
             createNestingTables();
@@ -1190,6 +1251,34 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
         });
     }
 
+    // The query returns no row, in two executions of one factory, and its operator builds no stage and
+    // reads no probe frame; the operator's cursor knows that it is empty when it opens, or finds out
+    // on its first read.
+    private static void assertBuildsNothing(String sql, boolean isKnownEmpty) throws SqlException {
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            for (int run = 0; run < 2; run++) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertFalse(sql, cursor.hasNext());
+                    assertBuildsNothing(sql, join);
+                }
+                try (RecordCursor cursor = join.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(sql, isKnownEmpty, cursor.isKnownEmpty());
+                    Assert.assertFalse(sql, cursor.hasNext());
+                    assertBuildsNothing(sql, join);
+                }
+            }
+        }
+    }
+
+    private static void assertBuildsNothing(String sql, AsyncHashJoinRecordCursorFactory join) {
+        Assert.assertEquals(sql, 0, join.getProbeFrameCount());
+        for (int k = 0, n = join.getSpec().getStageCount(); k < n; k++) {
+            Assert.assertNull(sql, join.getAtom().getStage(k).getFrozenBuild());
+        }
+    }
+
     private static void assertCancelled(RecordCursorFactory factory, SqlExecutionCircuitBreaker breaker, String label) throws SqlException {
         final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
         ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
@@ -1238,6 +1327,27 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
             }
         }
         assertStack(sql, tupleStride - 1);
+    }
+
+    // A build fails the operator with the error, at the position, that it fails the ordinary plan
+    // with, and the failure releases every stage.
+    private static void assertSameBuildFailure(String sql, String message) throws SqlException {
+        final String expected = error(sql, false, sqlExecutionContext);
+        TestUtils.assertContains(expected, message);
+        Assert.assertEquals(sql, expected, error(sql, true, sqlExecutionContext));
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                //noinspection StatementWithEmptyBody
+                while (cursor.hasNext()) {
+                }
+                Assert.fail("expected a build to fail: " + sql);
+            } catch (CairoException | ImplicitCastException e) {
+                Assert.assertEquals(sql, expected, e.getPosition() + ": " + e.getFlyweightMessage());
+            }
+            assertReleased(join, join.getSpec().getStageCount());
+        }
     }
 
     // The query runs a stack of the given stages, whose rows equal the ordinary plan's, in order;
