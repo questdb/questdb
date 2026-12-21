@@ -598,10 +598,8 @@ final class BatchSegmentPlanner {
     /**
      * {@code frames}: the frames of the first execution over the scan's runtime intervals, which carry their template,
      * or null for a scan without runtime intervals; {@code keys}: the sub-query of the keys of the scan's index read
-     * that the planner generated, or null. Where the planner built either, it builds the scan of the first execution
-     * over them as it describes the plan, when the read path keeps the scan on mapped frames whatever reads it: a scan
-     * that may read explicitly reads as what reads it requires once the plan is described, and the first execution
-     * builds its scan over the frames then. Takes them, also on failure.
+     * that the planner generated, or null. The descriptor owns them until the first execution builds its scan over
+     * them, once the plan settles how its scans split frames and read the table. Takes them, also on failure.
      */
     private ScanDescriptor describeScan(ScanPlan scan, @Nullable RuntimeFrames frames, @Nullable KeySubquery keys) throws SqlException {
         final ScanPlan.AccessPath accessPath = scan.getAccessPath();
@@ -628,14 +626,6 @@ final class BatchSegmentPlanner {
             }
             Misc.free(keys, th);
             throw th;
-        }
-        if ((frames != null || keys != null) && !described.getReadPath().isExplicit()) {
-            try {
-                described.describe(state.scope());
-            } catch (Throwable th) {
-                Misc.free(described, th);
-                throw th;
-            }
         }
         return described;
     }

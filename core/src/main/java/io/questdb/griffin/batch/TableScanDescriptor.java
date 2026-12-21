@@ -64,9 +64,10 @@ abstract class TableScanDescriptor extends Described<MorselScan> {
      * Makes the scans the descriptor builds split each partition into frames as for one driver, whatever the drivers
      * of an execution, so that their morsels do not depend on the drivers: a consumer that combines a state per morsel
      * in the scan order then gives the same result for every number of drivers, see {@link BatchPartialAggregate}. The
-     * frames of a table function come from its provider.
+     * frames of a table function come from its provider. The plan fixes them before it builds any scan.
      */
     final void fixFrames() {
+        assert !isDescribed() : "a scan built before the plan fixed its frames";
         isFrameSplitFixed = true;
     }
 

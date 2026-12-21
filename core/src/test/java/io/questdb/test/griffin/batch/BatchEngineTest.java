@@ -31099,6 +31099,47 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAggregateParKeylessMorselStatesOverRuntimeIntervalsGiveOneResultForEveryDriverCount() throws Exception {
+        // D1 over a scan whose intervals each execution evaluates: the frames of the plan's first execution, which the
+        // planning extracts, and those of every later execution split into the same morsels whatever the drivers the
+        // plan was compiled or opened with, so all of them return the bits of the same rows read without intervals,
+        // which every driver count agrees on. Intervals of a function the template cannot build again generate the plan
+        // for each execution, as its first; those of a bind variable build from the template of the plan.
+        runParallel(8, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE am AS (" + aggregateParTableQuery(400_000) + ") TIMESTAMP(ts) PARTITION BY HOUR", context);
+            final String calls = "SELECT sum(d) s, avg(d) a, ksum(d) ks, stddev(d) sd, var_pop(d) vp, skewness(d) sk, kurtosis_samp(d) ku FROM am ";
+            // 3000-01-01, after every row
+            context.getBindVariableService().setTimestamp(0, 32_503_680_000_000_000L);
+            final long[] expectedBits;
+            try (SqlExecutionContextImpl planning = aggregateParContext(engine, context, 1)) {
+                planning.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = compiler.compile(calls + "WHERE id % 7 <> 3", planning).getRecordCursorFactory()) {
+                    expectedBits = aggregateParKeylessBits(factory, planning);
+                }
+            }
+            for (String interval : new String[]{"ts < $1", "ts < dateadd('y', 1_000, now())"}) {
+                final String sql = calls + "WHERE " + interval + " AND id % 7 <> 3";
+                for (int drivers : new int[]{1, 2, 4, 8}) {
+                    try (SqlExecutionContextImpl planning = aggregateParContext(engine, context, drivers)) {
+                        TestUtils.assertContains(sql, explainBatch(compiler, planning, sql), "merges the partial states of the morsels in scan order");
+                        planning.setQueryEngine(QueryEngine.BATCH);
+                        try (RecordCursorFactory factory = compiler.compile(sql, planning).getRecordCursorFactory()) {
+                            Assert.assertArrayEquals(sql + ": first execution of the plan of drivers " + drivers, expectedBits,
+                                    aggregateParKeylessBits(factory, planning));
+                            for (int executing : new int[]{1, 2, 4, 8}) {
+                                try (SqlExecutionContextImpl opening = aggregateParContext(engine, context, executing)) {
+                                    Assert.assertArrayEquals(sql + ": plan of drivers " + drivers + " opened with " + executing, expectedBits,
+                                            aggregateParKeylessBits(factory, opening));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testAggregateParKeysOfEveryTypeRunPartitioned() throws Exception {
         // a key of every type, alone or with another, and computed keys, partition the groups of sum(DOUBLE), whose merge
         // depends on the order of the partial states, over a UNION ALL or a join: the owner hashes each key as the maps of
