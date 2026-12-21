@@ -2568,7 +2568,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (!baseTableToken.isWal()) {
             throw SqlException.$(position, "base table has to be WAL enabled");
         }
-        if (baseTableToken.isDelta()) {
+        if (engine.getTableModeState(baseTableToken).isDeltaOrSwitchPending()) {
             throw SqlException.$(position, "Delta tables are not allowed as base tables [name=").put(baseTableToken.getTableName()).put(']');
         }
         if (Chars.equalsIgnoreCase(baseTableToken.getTableName(), matViewToken.getTableName())) {
@@ -3565,7 +3565,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         // so no refusal stands in its way.
         // Delta uses the WAL sequencer but is a distinct table type. SET TYPE WAL/BYPASS WAL
         // must not be mistaken for cancelling a pending ordinary WAL conversion.
-        final boolean isCancel = !tableToken.isDelta()
+        final boolean isCancel = !engine.getTableModeState(tableToken).isDeltaOrSwitchPending()
                 && (walFlag == TableUtils.TABLE_TYPE_WAL) == tableToken.isWal();
         try {
             try (TableReader reader = isCancel ? null : engine.getReader(tableToken)) {
@@ -3581,7 +3581,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Converting a WAL table to non-WAL is allowed with parquet partitions: the conversion does
                 // not rewrite them, so they stay parquet and remain readable either way.
             }
-            if (engine.verifyTableToken(tableToken).isDelta()) {
+            if (engine.getTableModeState(engine.verifyTableToken(tableToken)).isDeltaOrSwitchPending()) {
                 throw SqlException.$(pos, "cannot change table type of a Delta table");
             }
             if (!isCancel) {
@@ -6201,7 +6201,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (baseTableToken == null) {
             return;
         }
-        CharSequence refusal = MatViewRefreshJob.getBaseTableKindRefusal(matViewToken, baseTableToken);
+        CharSequence refusal = MatViewRefreshJob.getBaseTableKindRefusal(engine, matViewToken, baseTableToken);
         if (refusal == null) {
             final int viewTimestampType;
             try (TableMetadata viewMetadata = engine.getTableMetadata(matViewToken)) {

@@ -327,8 +327,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         if (deltaCheckpoint.supportsDeltaTables()) {
             return;
         }
-        final TableToken current = engine.getUpdatedTableToken(tableToken);
-        if (isDeltaReader || tableToken.isDelta() || (current != null && !engine.isTableDropped(current) && current.isDelta())) {
+        if (isDeltaReader || engine.getTableModeState(tableToken).isDeltaOrSwitchPending()) {
             throw CairoException.nonCritical().put("checkpoint and backup are not supported for Delta tables [table=").put(tableToken).put(']');
         }
     }
@@ -786,7 +785,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
 
                                             if (isWalTable) {
                                                 // Add entry to table name registry copy.
-                                                tableNameRegistryStore.logAddTable(tableToken);
+                                                tableNameRegistryStore.logAddTable(tableToken, isDeltaTable);
 
                                                 // Record the seqTxn for this table (may be a base table for mat views)
                                                 baseTableSeqTxns.put(tableToken.getTableName(), seqTxn);
@@ -994,7 +993,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
 
     private boolean isMatViewBaseOutOfOrder(MatViewDefinition matViewDefinition, ObjHashSet<TableToken> remainingTables) {
         final TableToken baseTableToken = engine.getTableTokenIfExists(matViewDefinition.getBaseTableName());
-        if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || baseTableToken.isDelta() || baseTableToken.isView()) {
+        if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || engine.getTableModeState(baseTableToken).isDeltaOrSwitchPending() || baseTableToken.isView()) {
             return false;
         }
         if (remainingTables.contains(baseTableToken)) {
@@ -1119,7 +1118,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                 continue;
             }
 
-            if (isBacklog && !MatViewBacklog.isSameBaseTable(matViewStateReader.getBaseTableId(), engine.getTableTokenIfExists(baseTableName))) {
+            if (isBacklog && !MatViewBacklog.isSameBaseTable(engine, matViewStateReader.getBaseTableId(), engine.getTableTokenIfExists(baseTableName))) {
                 // The backlog belongs to one base table. A table under the base's name with another id replaced it, and
                 // the backlog's transaction numbers are not that table's: the backlog is lost, also when the view's
                 // position is not behind the replacing table's last transaction.

@@ -56,12 +56,16 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
     }
 
     public synchronized void logAddTable(final TableToken tableToken) {
-        writeEntry(tableToken, OPERATION_ADD);
+        logAddTable(tableToken, false);
+    }
+
+    public synchronized void logAddTable(final TableToken tableToken, boolean isDelta) {
+        writeEntry(tableToken, OPERATION_ADD, isDelta);
         tableNameMemory.sync(false);
     }
 
     public synchronized void logDropTable(final TableToken tableToken) {
-        writeEntry(tableToken, OPERATION_REMOVE);
+        writeEntry(tableToken, OPERATION_REMOVE, false);
         tableNameMemory.sync(false);
     }
 
@@ -72,8 +76,12 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
      * {@code reloadFromTablesFile}'s same-name repoint order.
      */
     public synchronized void logSwapTable(final TableToken oldToken, final TableToken newToken) {
-        writeEntry(oldToken, OPERATION_REMOVE);
-        writeEntry(newToken, OPERATION_ADD);
+        logSwapTable(oldToken, newToken, false);
+    }
+
+    public synchronized void logSwapTable(final TableToken oldToken, final TableToken newToken, boolean isNewDelta) {
+        writeEntry(oldToken, OPERATION_REMOVE, false);
+        writeEntry(newToken, OPERATION_ADD, isNewDelta);
         tableNameMemory.sync(false);
     }
 
@@ -85,20 +93,27 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
     }
 
     protected void writeEntry(TableToken tableToken, int operation) {
-        tableNameMemory.putInt(operation);
-        tableNameMemory.putStr(tableToken.getTableName());
-        tableNameMemory.putStr(tableToken.getDirName());
-        tableNameMemory.putInt(tableToken.getTableId());
+        writeEntry(tableToken, operation, false);
+    }
+
+    protected void writeEntry(TableToken tableToken, int operation, boolean isDelta) {
         final int tableType =
                 tableToken.isLiveView() ? TABLE_TYPE_LIVE_VIEW
                         : tableToken.isView() ? TABLE_TYPE_VIEW
                           : tableToken.isMatView() ? TABLE_TYPE_MAT
                             : tableToken.isWal() ? TABLE_TYPE_WAL
                               : TABLE_TYPE_NON_WAL;
+        if (isDelta && tableType != TABLE_TYPE_WAL) {
+            throw new IllegalArgumentException("Delta registry flag requires a regular WAL table [table=" + tableToken + ']');
+        }
+        tableNameMemory.putInt(operation);
+        tableNameMemory.putStr(tableToken.getTableName());
+        tableNameMemory.putStr(tableToken.getDirName());
+        tableNameMemory.putInt(tableToken.getTableId());
         tableNameMemory.putInt(tableType);
 
         if (operation != OPERATION_REMOVE) {
-            tableNameMemory.putLong(TABLE_NAME_ENTRY_FLAGS_VERSION | (tableToken.isDelta() ? TABLE_NAME_ENTRY_FLAG_DELTA : 0));
+            tableNameMemory.putLong(TABLE_NAME_ENTRY_FLAGS_VERSION | (isDelta ? TABLE_NAME_ENTRY_FLAG_DELTA : 0));
             for (int i = 1; i < TABLE_NAME_ENTRY_RESERVED_LONGS; i++) {
                 tableNameMemory.putLong(0);
             }

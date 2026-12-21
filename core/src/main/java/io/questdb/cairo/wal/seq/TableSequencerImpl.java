@@ -487,7 +487,7 @@ public class TableSequencerImpl implements TableSequencer {
         checkHardSuspended();
         if (reservedTxn == 0) {
             checkNoDeltaPublication();
-        } else if (deltaReservedTxn != reservedTxn || lastTxn() + 1 != reservedTxn || !tableToken.isDelta()
+        } else if (deltaReservedTxn != reservedTxn || lastTxn() + 1 != reservedTxn || !engine.getTableModeState(tableToken).isDelta()
                 || metadata.getMetadataVersion() != expectedStructureVersion) {
             throw CairoException.critical(0).put("Delta metadata reservation changed [table=").put(tableToken)
                     .put(", txn=").put(reservedTxn).put(']');
@@ -965,7 +965,7 @@ public class TableSequencerImpl implements TableSequencer {
         checkDropped();
         checkHardSuspended();
         // Reservations are admitted only for Delta tables; revalidate the mode with the publication fence.
-        if (deltaReservedTxn != txn || lastTxn() + 1 != txn || !tableToken.isDelta()
+        if (deltaReservedTxn != txn || lastTxn() + 1 != txn || !engine.getTableModeState(tableToken).isDelta()
                 || metadata.getMetadataVersion() != structureVersion) {
             throw CairoException.critical(0).put("Delta transaction reservation changed [table=").put(tableToken).put(", txn=").put(txn).put(']');
         }
@@ -1045,7 +1045,7 @@ public class TableSequencerImpl implements TableSequencer {
         checkDropped();
         checkHardSuspended();
         checkNoDeltaPublication();
-        if (!tableToken.isDelta() || metadata.getMetadataVersion() != structureVersion) {
+        if (!engine.getTableModeState(tableToken).isDelta() || metadata.getMetadataVersion() != structureVersion) {
             throw TableReferenceOutOfDateException.of(tableToken);
         }
         if (lastTxn() != appliedTxn) {
@@ -1059,7 +1059,7 @@ public class TableSequencerImpl implements TableSequencer {
         checkDropped();
         checkHardSuspended();
         checkNoDeltaPublication();
-        if (!tableToken.isDelta()) {
+        if (!engine.getTableModeState(tableToken).isDelta()) {
             throw CairoException.nonCritical().put("pack transport requires a Delta table");
         }
         PackTransport.checkBoundary(getPackStartTxn(), packStartTxn, lastTxn());

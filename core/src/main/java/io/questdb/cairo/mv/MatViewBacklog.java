@@ -91,6 +91,7 @@ public final class MatViewBacklog {
      * @param appliedTxn     the base table's latest applied transaction
      */
     public static @Nullable String findLostCause(
+            @NotNull CairoEngine engine,
             @NotNull MatViewState viewState,
             @Nullable TableToken baseTableToken,
             long appliedTxn
@@ -99,7 +100,7 @@ public final class MatViewBacklog {
         if (baseTableId == MatViewState.BASE_TABLE_ID_UNKNOWN) {
             return LOST_NO_BASE_TABLE_ID;
         }
-        if (!isSameBaseTable(baseTableId, baseTableToken)) {
+        if (!isSameBaseTable(engine, baseTableId, baseTableToken)) {
             return LOST_BASE_TABLE_REPLACED;
         }
         if (getCachePosition(viewState) > appliedTxn) {
@@ -124,8 +125,8 @@ public final class MatViewBacklog {
      * @param baseTableId    the base table id that the view's state persists
      * @param baseTableToken the table under the base table's name now, or null when there is none
      */
-    public static boolean isSameBaseTable(int baseTableId, @Nullable TableToken baseTableToken) {
-        return baseTableToken != null && !isUnusableBase(baseTableToken) && baseTableToken.getTableId() == baseTableId;
+    public static boolean isSameBaseTable(@NotNull CairoEngine engine, int baseTableId, @Nullable TableToken baseTableToken) {
+        return baseTableToken != null && !isUnusableBase(engine, baseTableToken) && baseTableToken.getTableId() == baseTableId;
     }
 
     /**
@@ -237,7 +238,7 @@ public final class MatViewBacklog {
             return false;
         }
         final TableToken viewToken = viewState.getViewDefinition().getMatViewToken();
-        String cause = findLostCause(viewState, baseTableToken, appliedTxn);
+        String cause = findLostCause(engine, viewState, baseTableToken, appliedTxn);
         if (cause == null) {
             // findLostCause() found the base table
             assert baseTableToken != null;
@@ -332,7 +333,7 @@ public final class MatViewBacklog {
     }
 
     // A base table the view cannot refresh from: not a WAL table, a Delta table, or a regular or live view.
-    static boolean isUnusableBase(TableToken baseTableToken) {
-        return !baseTableToken.isWal() || baseTableToken.isDelta() || baseTableToken.isView() || baseTableToken.isLiveView();
+    static boolean isUnusableBase(@NotNull CairoEngine engine, TableToken baseTableToken) {
+        return !baseTableToken.isWal() || engine.getTableModeState(baseTableToken).isDeltaOrSwitchPending() || baseTableToken.isView() || baseTableToken.isLiveView();
     }
 }

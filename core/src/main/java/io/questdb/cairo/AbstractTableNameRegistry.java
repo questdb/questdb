@@ -36,8 +36,9 @@ public abstract class AbstractTableNameRegistry implements TableNameRegistry {
     // drop marker must contain special symbols to avoid a table created by the same name
     protected final TableNameRegistryStore nameStore;
     protected final TableFlagResolver tableFlagResolver;
-    protected ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap;
-    protected ConcurrentHashMap<TableToken> tableNameToTableTokenMap;
+    protected volatile ConcurrentHashMap<TableModeState> dirNameToModeStateMap;
+    protected volatile ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap;
+    protected volatile ConcurrentHashMap<TableToken> tableNameToTableTokenMap;
 
     public AbstractTableNameRegistry(CairoEngine engine, TableFlagResolver tableFlagResolver) {
         this.engine = engine;
@@ -49,12 +50,27 @@ public abstract class AbstractTableNameRegistry implements TableNameRegistry {
     public synchronized void close() {
         tableNameToTableTokenMap.clear();
         dirNameToTableTokenMap.clear();
+        dirNameToModeStateMap.clear();
         Misc.free(nameStore);
     }
 
     @Override
     public @Nullable ReverseTableMapItem getReverseMapItemByDirName(CharSequence dirName) {
         return dirNameToTableTokenMap.get(dirName);
+    }
+
+    @Override
+    public TableModeState getTableModeState(@Nullable TableToken tableToken) {
+        return tableToken == null ? TableModeState.WalSegments.INSTANCE : getTableModeStateByDirName(tableToken.getDirName());
+    }
+
+    @Override
+    public TableModeState getTableModeStateByDirName(@Nullable CharSequence dirName) {
+        if (dirName == null) {
+            return TableModeState.WalSegments.INSTANCE;
+        }
+        final TableModeState state = dirNameToModeStateMap.get(dirName);
+        return state != null ? state : TableModeState.WalSegments.INSTANCE;
     }
 
     @Override
@@ -156,6 +172,11 @@ public abstract class AbstractTableNameRegistry implements TableNameRegistry {
                 }
             }
         }
+        for (CharSequence dirName : dirNameToModeStateMap.keySet()) {
+            if (!dirNameToTableTokenMap.containsKey(dirName)) {
+                throw new IllegalStateException("table mode state leaked for unknown dir " + dirName);
+            }
+        }
     }
 
     @Override
@@ -165,9 +186,11 @@ public abstract class AbstractTableNameRegistry implements TableNameRegistry {
 
     void setNameMaps(
             ConcurrentHashMap<TableToken> tableNameToTableTokenMap,
-            ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap
+            ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap,
+            ConcurrentHashMap<TableModeState> dirNameToModeStateMap
     ) {
-        this.tableNameToTableTokenMap = tableNameToTableTokenMap;
+        this.dirNameToModeStateMap = dirNameToModeStateMap;
         this.dirNameToTableTokenMap = dirNameToTableTokenMap;
+        this.tableNameToTableTokenMap = tableNameToTableTokenMap;
     }
 }

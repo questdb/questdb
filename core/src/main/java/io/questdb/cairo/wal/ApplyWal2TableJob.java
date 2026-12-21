@@ -1369,7 +1369,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 if (info.isBaseTableChange()) {
                     final String targetBaseName = Chars.toString(info.getBaseTableName());
                     final TableToken targetBaseToken = engine.getTableTokenIfExists(targetBaseName);
-                    if (targetBaseToken != null && targetBaseToken.isDelta()) {
+                    if (targetBaseToken != null && engine.getTableModeState(targetBaseToken).isDeltaOrSwitchPending()) {
                         appliedDefinition = false;
                         if (state != null) {
                             state.recordSkippedColumnMappingDefinition(seqTxn);
@@ -1998,7 +1998,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // normal one: the request is asked again at a later purge pass.
                 final boolean idleRunOnly = txnTracker.isIdleEpochRequested() && txnTracker.getSeqTxn() <= txnTracker.getWriterTxn();
                 TableWriterPressureControlImpl pressureControl = txnTracker.getMemPressureControl();
-                final boolean isDeltaReady = updatedToken.isDelta();
+                final boolean isDeltaReady = engine.getTableModeState(updatedToken).isDelta();
                 if (isDeltaReady) {
                     final TableSequencerAPI sequencer = engine.getTableSequencerAPI();
                     if (txnTracker.isSuspended() || (!txnTracker.isInitialised() && sequencer.isSuspended(updatedToken))) {

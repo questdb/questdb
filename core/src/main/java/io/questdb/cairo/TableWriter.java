@@ -4499,6 +4499,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return walBlockCopyRatioRewrite;
     }
 
+    @Override
+    public int getWriteMode() {
+        return metadata.getWriteMode();
+    }
+
     public long getWriterId() {
         return writerId;
     }

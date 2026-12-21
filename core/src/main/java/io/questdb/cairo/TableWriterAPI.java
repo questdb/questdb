@@ -198,6 +198,10 @@ public interface TableWriterAPI extends Closeable {
         return -1;
     }
 
+    default int getWriteMode() {
+        return TableWriteMode.WAL_SEGMENTS;
+    }
+
     TableRecordMetadata getMetadata();
 
     /**

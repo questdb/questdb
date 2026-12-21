@@ -1993,7 +1993,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             TableToken tableToken,
             int position
     ) throws SqlException {
-        if (tableToken.isDelta()
+        if (executionContext.getCairoEngine().getTableModeState(tableToken).isDeltaOrSwitchPending()
                 && !executionContext.isWalApplication()
                 && !executionContext.getCairoEngine().isReadOnlyMode()) {
             throw SqlException.position(position)
@@ -2528,7 +2528,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (!baseTableToken.isWal()) {
             throw SqlException.$(position, "base table has to be WAL enabled");
         }
-        DeltaTableCoordinator.checkSupportedViewBase(baseTableToken);
+        engine.getDeltaTableCoordinator().checkSupportedViewBase(baseTableToken);
         if (Chars.equalsIgnoreCase(baseTableToken.getTableName(), matViewToken.getTableName())) {
             throw SqlException.$(position, "circular dependency detected for materialized view [view=")
                     .put(matViewToken.getTableName()).put(", baseTable=").put(baseTableToken.getTableName()).put(']');
@@ -3526,7 +3526,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         // so no refusal stands in its way.
         // Delta uses the WAL sequencer but is a distinct table type. SET TYPE WAL/BYPASS WAL
         // must not be mistaken for cancelling a pending ordinary WAL conversion.
-        final boolean isCancel = !tableToken.isDelta()
+        final boolean isCancel = !engine.getTableModeState(tableToken).isDeltaOrSwitchPending()
                 && (walFlag == TableUtils.TABLE_TYPE_WAL) == tableToken.isWal();
         try {
             try (TableReader reader = isCancel ? null : engine.getReader(tableToken)) {
@@ -3542,7 +3542,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Converting a WAL table to non-WAL is allowed with parquet partitions: the conversion does
                 // not rewrite them, so they stay parquet and remain readable either way.
             }
-            if (engine.verifyTableToken(tableToken).isDelta()) {
+            if (engine.getTableModeState(engine.verifyTableToken(tableToken)).isDeltaOrSwitchPending()) {
                 throw SqlException.$(pos, "cannot change table type of a Delta table");
             }
             if (!isCancel) {
@@ -6190,7 +6190,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (baseTableToken == null) {
             return;
         }
-        CharSequence refusal = MatViewRefreshJob.getBaseTableKindRefusal(matViewToken, baseTableToken);
+        CharSequence refusal = MatViewRefreshJob.getBaseTableKindRefusal(engine, matViewToken, baseTableToken);
         if (refusal == null) {
             final int viewTimestampType;
             try (TableMetadata viewMetadata = engine.getTableMetadata(matViewToken)) {
@@ -6916,7 +6916,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             for (int i = 0, n = writerMetadata.getColumnCount(); i < n; i++) {
                 writerIndexes.add(writerMetadata.getColumnMetadata(i).getOriginalWriterIndex());
             }
-            if (pageFrameCursor != null && writerAPI.getColumnarRowAppender() != null && writerAPI.getTableToken().isDelta()
+            if (pageFrameCursor != null && writerAPI.getColumnarRowAppender() != null && writerAPI.getWriteMode() == TableWriteMode.DELTA_RUNS
                     && InsertAsSelectOperationImpl.haveMatchingBatchTypes(cursorMetadata, writerMetadata, writerIndexes)) {
                 reporter.onProgress(CopyDataProgressReporter.Stage.Start, pageFrameCursor.size());
                 final long insertCount = InsertAsSelectOperationImpl.copyPageFrames(context, writerAPI, factory, pageFrameCursor,
@@ -7026,7 +7026,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (!engine.isWalTable(baseTableToken)) {
                 throw SqlException.$(op.getBaseTableNamePosition(), "base table must be a WAL table [name=").put(op.getBaseTableName()).put(']');
             }
-            DeltaTableCoordinator.checkSupportedViewBase(baseTableToken);
+            engine.getDeltaTableCoordinator().checkSupportedViewBase(baseTableToken);
             if (baseTableToken.isLiveView()) {
                 // Live-on-live composition is not supported; live views may
                 // become composable once the apply pipeline supports LV-as-base.

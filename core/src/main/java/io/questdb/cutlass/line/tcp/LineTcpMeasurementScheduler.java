@@ -36,6 +36,7 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
@@ -753,8 +754,9 @@ public class LineTcpMeasurementScheduler implements Closeable {
         if (!disconnect) {
             return CLOSE_TUD_KEEP;
         }
-        final TableToken token = tud.getTableToken();
-        final long retryAt = token != null && token.isDelta() ? clock.getTicks() + DEFERRED_CLOSE_RETRY_DELAY_MS : 0L;
+        final long retryAt = tud.getWriter().getWriteMode() == TableWriteMode.DELTA_RUNS
+                ? clock.getTicks() + DEFERRED_CLOSE_RETRY_DELAY_MS
+                : 0L;
         if (deferClosingWalTableUpdateDetails(tud, retryAt)) {
             return CLOSE_TUD_DEFERRED;
         }

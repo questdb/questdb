@@ -42,6 +42,7 @@ import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableModeState;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableStructure;
@@ -1792,9 +1793,6 @@ public final class TestUtils {
         if (token == null) {
             throw new RuntimeException("table already exists: " + tableName);
         }
-        if (structure.getWriteMode() == TableWriteMode.DELTA_RUNS) {
-            token = token.withDelta();
-        }
         path.of(engine.getConfiguration().getDbRoot()).concat(token);
         TableUtils.createTable(engine.getConfiguration(), memory, engine.getTelemetry(), path, structure, ColumnType.VERSION, tableId, token.getDirName());
         // Publish the generation-zero epoch anchor, as CairoEngine's create path does before it registers
@@ -1818,7 +1816,10 @@ public final class TestUtils {
             engine.getTableSequencerAPI().registerTable(tableId, structure, token);
         }
         // Last, as in CairoEngine: once the name resolves, the WAL apply job can open the table and its sequencer.
-        engine.registerTableToken(token);
+        engine.registerTableToken(
+                token,
+                structure.getWriteMode() == TableWriteMode.DELTA_RUNS ? TableModeState.DeltaRuns.INSTANCE : TableModeState.WalSegments.INSTANCE
+        );
         return token;
     }
 

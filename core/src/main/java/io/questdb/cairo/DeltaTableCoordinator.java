@@ -49,15 +49,6 @@ public final class DeltaTableCoordinator {
         this.engine = engine;
     }
 
-    public static void checkSupportedViewBase(@Nullable TableToken baseTableToken) {
-        if (baseTableToken != null && baseTableToken.isDelta()) {
-            throw CairoException.nonCritical()
-                    .put("Delta tables are not allowed as base tables; live and materialized views are not supported for Delta tables [table=")
-                    .put(baseTableToken.getTableName())
-                    .put(']');
-        }
-    }
-
     public static boolean isPublicationRetry(Throwable th) {
         return th == PublicationRetry.INSTANCE;
     }
@@ -69,6 +60,15 @@ public final class DeltaTableCoordinator {
      */
     public static RuntimeException publicationRetry() {
         return PublicationRetry.INSTANCE;
+    }
+
+    public void checkSupportedViewBase(@Nullable TableToken baseTableToken) {
+        if (baseTableToken != null && engine.getTableModeState(baseTableToken).isDeltaOrSwitchPending()) {
+            throw CairoException.nonCritical()
+                    .put("Delta tables are not allowed as base tables; live and materialized views are not supported for Delta tables [table=")
+                    .put(baseTableToken.getTableName())
+                    .put(']');
+        }
     }
 
     /**

@@ -111,6 +111,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
 
     @Override
     public void close() {
+        tableNameRoMemory.close();
         super.close();
         if (lockFd != -1) {
             configuration.getFilesFacade().close(lockFd);
@@ -140,10 +141,11 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
     public boolean reload(
             ConcurrentHashMap<TableToken> tableNameToTokenMap,
             ConcurrentHashMap<ReverseTableMapItem> dirNameToTokenMap,
+            @Nullable ConcurrentHashMap<TableModeState> dirNameToModeStateMap,
             @Nullable ObjList<TableToken> convertedTables
     ) {
-        boolean consistent = reloadFromTablesFile(tableNameToTokenMap, dirNameToTokenMap, convertedTables);
-        reloadFromRootDirectory(tableNameToTokenMap, dirNameToTokenMap);
+        boolean consistent = reloadFromTablesFile(tableNameToTokenMap, dirNameToTokenMap, dirNameToModeStateMap, convertedTables);
+        reloadFromRootDirectory(tableNameToTokenMap, dirNameToTokenMap, dirNameToModeStateMap);
         return consistent;
     }
 
@@ -165,10 +167,29 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
 
     @Override
     public void writeEntry(TableToken tableToken, int operation) {
+        writeEntry(tableToken, operation, false);
+    }
+
+    @Override
+    public void writeEntry(TableToken tableToken, int operation, boolean isDelta) {
         if (!isLocked()) {
             throw CairoException.critical(0).put("table registry is not locked");
         }
-        super.writeEntry(tableToken, operation);
+        super.writeEntry(tableToken, operation, isDelta);
+    }
+
+    private static boolean isDelta(@Nullable ConcurrentHashMap<TableModeState> dirNameToModeStateMap, TableToken token) {
+        if (dirNameToModeStateMap == null) {
+            return false;
+        }
+        final TableModeState state = dirNameToModeStateMap.get(token.getDirName());
+        return state != null && state.isDelta();
+    }
+
+    private static void putModeState(@Nullable ConcurrentHashMap<TableModeState> dirNameToModeStateMap, CharSequence dirName, boolean isDelta) {
+        if (dirNameToModeStateMap != null) {
+            dirNameToModeStateMap.put(dirName, isDelta ? TableModeState.DeltaRuns.INSTANCE : TableModeState.WalSegments.INSTANCE);
+        }
     }
 
     private boolean checkWalTableInPendingDropState(TableToken tableToken, FilesFacade ff, Path path, int plimit) {
@@ -201,6 +222,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
     private void clearRegistryToReloadFromFileSystem(
             ConcurrentHashMap<TableToken> tableNameToTableTokenMap,
             ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap,
+            @Nullable ConcurrentHashMap<TableModeState> dirNameToModeStateMap,
             int lastFileVersion,
             String errorTableName,
             String errorDirName,
@@ -218,11 +240,15 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
         }
         tableNameToTableTokenMap.clear();
         dirNameToTableTokenMap.clear();
+        if (dirNameToModeStateMap != null) {
+            dirNameToModeStateMap.clear();
+        }
     }
 
     private boolean compactTableNameFile(
             Map<CharSequence, TableToken> nameTableTokenMap,
             Map<CharSequence, ReverseTableMapItem> reverseNameMap,
+            @Nullable ConcurrentHashMap<TableModeState> dirNameToModeStateMap,
             int lastFileVersion,
             FilesFacade ff,
             Path path
@@ -239,13 +265,14 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
             // Save tables not fully deleted yet to complete the deletion.
             for (ReverseTableMapItem reverseMapItem : reverseNameMap.values()) {
                 if (reverseMapItem.isDropped()) {
-                    writeEntry(reverseMapItem.getToken(), OPERATION_ADD);
-                    writeEntry(reverseMapItem.getToken(), OPERATION_REMOVE);
+                    final TableToken dropped = reverseMapItem.getToken();
+                    writeEntry(dropped, OPERATION_ADD, isDelta(dirNameToModeStateMap, dropped));
+                    writeEntry(dropped, OPERATION_REMOVE, false);
                 }
             }
 
             for (TableToken token : nameTableTokenMap.values()) {
-                writeEntry(token, OPERATION_ADD);
+                writeEntry(token, OPERATION_ADD, isDelta(dirNameToModeStateMap, token));
             }
 
             tableNameMemory.sync(false);
@@ -367,7 +394,8 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
 
     private void reloadFromRootDirectory(
             ConcurrentHashMap<TableToken> tableNameToTableTokenMap,
-            ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap
+            ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap,
+            @Nullable ConcurrentHashMap<TableModeState> dirNameToModeStateMap
     ) {
         Path path = Path.getThreadLocal(configuration.getDbRoot());
         int plimit = path.size();
@@ -420,9 +448,10 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                             boolean isWal = isWalTable || type.isImplicitlyWal();
                             String dbLogName = configuration.getDbLogName();
                             TableToken token = new TableToken(tableName, dirName, dbLogName, tableId, type, isWal, isSystem, isProtected, isPublic);
+                            boolean effectiveDelta = false;
                             if (isDeltaTable) {
                                 if (type == TableToken.Type.TABLE && isWal) {
-                                    token = token.withDelta();
+                                    effectiveDelta = true;
                                 } else {
                                     LOG.advisoryW().$("ignoring delta write mode on non-WAL or non-table entry [dirName=").$(dirNameSink)
                                             .$(", type=").$(type)
@@ -433,7 +462,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
 
                             if (existingTableToken != null) {
                                 // One of the tables can be in pending drop state.
-                                if (!resolveTableNameConflict(tableNameToTableTokenMap, dirNameToTableTokenMap, token, existingTableToken, ff, path, plimit)) {
+                                if (!resolveTableNameConflict(tableNameToTableTokenMap, dirNameToTableTokenMap, dirNameToModeStateMap, token, effectiveDelta, existingTableToken, ff, path, plimit)) {
                                     // evaluate before acquiring the log ring slot: conflict resolution may have
                                     // removed the mapping, and a throwing argument would leak the slot
                                     TableToken conflictingToken = tableNameToTableTokenMap.get(tableName);
@@ -449,6 +478,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                                 continue;
                             }
 
+                            putModeState(dirNameToModeStateMap, dirName, effectiveDelta);
                             tableNameToTableTokenMap.put(tableName, token);
                             dirNameToTableTokenMap.put(dirName, ReverseTableMapItem.of(token));
                         }
@@ -466,6 +496,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
     private boolean reloadFromTablesFile(
             ConcurrentHashMap<TableToken> tableNameToTableTokenMap,
             ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap,
+            @Nullable ConcurrentHashMap<TableModeState> dirNameToModeStateMap,
             @Nullable ObjList<TableToken> convertedTables
     ) {
         int lastFileVersion;
@@ -488,6 +519,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                 }
             } catch (CairoException e) {
                 if (!isLocked()) {
+                    tableNameRoMemory.close();
                     if (e.isFileCannotRead()) {
                         if (lastFileVersion == 0) {
                             // This is RO mode and file and tables.d.0 does not exist.
@@ -502,199 +534,215 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
             }
         } while (true);
 
-        long mapMem = memory.getLong(0);
-        long currentOffset = Long.BYTES;
-        memory.extend(mapMem);
-        int forceCompact = Integer.MAX_VALUE / 2;
+        try {
+            long mapMem = memory.getLong(0);
+            long currentOffset = Long.BYTES;
+            memory.extend(mapMem);
+            int forceCompact = Integer.MAX_VALUE / 2;
 
-        int tableToCompact = 0;
-        ObjList<TableToken> legacyWalTokens = new ObjList<>();
-        while (currentOffset < mapMem) {
-            int operation = memory.getInt(currentOffset);
-            currentOffset += Integer.BYTES;
-            String tableName = Chars.toString(memory.getStrA(currentOffset));
-            currentOffset += Vm.getStorageLength(tableName);
-            String dirName = Chars.toString(memory.getStrA(currentOffset));
-            currentOffset += Vm.getStorageLength(dirName);
-            int tableId = memory.getInt(currentOffset);
-            currentOffset += Integer.BYTES;
-            int tableType = memory.getInt(currentOffset);
-            currentOffset += Integer.BYTES;
+            int tableToCompact = 0;
+            ObjList<TableToken> legacyWalTokens = new ObjList<>();
+            while (currentOffset < mapMem) {
+                int operation = memory.getInt(currentOffset);
+                currentOffset += Integer.BYTES;
+                String tableName = Chars.toString(memory.getStrA(currentOffset));
+                currentOffset += Vm.getStorageLength(tableName);
+                String dirName = Chars.toString(memory.getStrA(currentOffset));
+                currentOffset += Vm.getStorageLength(dirName);
+                int tableId = memory.getInt(currentOffset);
+                currentOffset += Integer.BYTES;
+                int tableType = memory.getInt(currentOffset);
+                currentOffset += Integer.BYTES;
 
-            if (operation == OPERATION_REMOVE) {
-                // Release the logical name only if it still resolves to THIS dropped dir. A table rebase
-                // (ALTER TABLE ... REBASE WAL) logs DROP(oldDir) before ADD(newDir) under the SAME logical
-                // name (rebaseWalTable0 calls dropTable then registerName). A clean full replay therefore
-                // sees DROP(oldDir) while the name still maps to oldDir and releases it correctly; but if a
-                // reload observes the name already repointed to a different live dir (records split across an
-                // incremental reload, or a recreate under the same name), an unconditional remove(tableName)
-                // here would clobber that live dir's mapping and leave the forward/reverse maps inconsistent
-                // (reloadFromRootDirectory then skips the dir because it is already in the reverse map, so
-                // the name is never restored).
-                TableToken token = tableNameToTableTokenMap.get(tableName);
-                if (token != null && Chars.equals(token.getDirName(), dirName)) {
-                    tableNameToTableTokenMap.remove(tableName);
+                if (operation == OPERATION_REMOVE) {
+                    // Release the logical name only if it still resolves to THIS dropped dir. A table rebase
+                    // (ALTER TABLE ... REBASE WAL) logs DROP(oldDir) before ADD(newDir) under the SAME logical
+                    // name (rebaseWalTable0 calls dropTable then registerName). A clean full replay therefore
+                    // sees DROP(oldDir) while the name still maps to oldDir and releases it correctly; but if a
+                    // reload observes the name already repointed to a different live dir (records split across an
+                    // incremental reload, or a recreate under the same name), an unconditional remove(tableName)
+                    // here would clobber that live dir's mapping and leave the forward/reverse maps inconsistent
+                    // (reloadFromRootDirectory then skips the dir because it is already in the reverse map, so
+                    // the name is never restored).
+                    TableToken token = tableNameToTableTokenMap.get(tableName);
+                    if (token != null && Chars.equals(token.getDirName(), dirName)) {
+                        tableNameToTableTokenMap.remove(tableName);
+                    } else {
+                        token = null;
+                    }
+                    if (!ff.exists(path.trimTo(plimit).concat(dirName).$())) {
+                        // table already fully removed
+                        tableToCompact++;
+                        dirNameToTableTokenMap.remove(dirName);
+                        if (dirNameToModeStateMap != null) {
+                            dirNameToModeStateMap.remove(dirName);
+                        }
+                    } else {
+                        if (token == null) {
+                            boolean isProtected = tableFlagResolver.isProtected(tableName);
+                            boolean isSystem = tableFlagResolver.isSystem(tableName);
+                            boolean isPublic = tableFlagResolver.isPublic(tableName);
+                            TableToken.Type type = tableTypeOf(tableType);
+                            boolean isWal = tableType == TABLE_TYPE_WAL || type.isImplicitlyWal();
+                            String dbLogName = configuration.getDbLogName();
+                            token = new TableToken(tableName, dirName, dbLogName, tableId, type, isWal, isSystem, isProtected, isPublic);
+                        }
+                        dirNameToTableTokenMap.put(dirName, ReverseTableMapItem.ofDropped(token));
+                    }
                 } else {
-                    token = null;
-                }
-                if (!ff.exists(path.trimTo(plimit).concat(dirName).$())) {
-                    // table already fully removed
-                    tableToCompact++;
-                    dirNameToTableTokenMap.remove(dirName);
-                } else {
-                    if (token == null) {
+                    assert operation == OPERATION_ADD;
+                    long flags = memory.getLong(currentOffset);
+                    if (flags != 0 && ((flags & ~TABLE_NAME_ENTRY_FLAG_DELTA) != TABLE_NAME_ENTRY_FLAGS_VERSION
+                            || ((flags & TABLE_NAME_ENTRY_FLAG_DELTA) != 0 && tableType != TABLE_TYPE_WAL))) {
+                        throw CairoException.critical(0).put("invalid table registry flags [table=").put(tableName).put(", flags=").put(flags).put(']');
+                    }
+                    if (TableUtils.exists(ff, path, configuration.getDbRoot(), dirName) != TABLE_EXISTS) {
+                        // This can be BAU, remove record will follow
+                        tableToCompact++;
+                    } else {
+                        final TableToken existing = tableNameToTableTokenMap.get(tableName);
+                        if (existing != null) {
+                            clearRegistryToReloadFromFileSystem(
+                                    tableNameToTableTokenMap,
+                                    dirNameToTableTokenMap,
+                                    dirNameToModeStateMap,
+                                    lastFileVersion,
+                                    tableName,
+                                    dirName,
+                                    existing
+                            );
+                            return false;
+                        }
+
                         boolean isProtected = tableFlagResolver.isProtected(tableName);
                         boolean isSystem = tableFlagResolver.isSystem(tableName);
                         boolean isPublic = tableFlagResolver.isPublic(tableName);
                         TableToken.Type type = tableTypeOf(tableType);
                         boolean isWal = tableType == TABLE_TYPE_WAL || type.isImplicitlyWal();
                         String dbLogName = configuration.getDbLogName();
-                        token = new TableToken(tableName, dirName, dbLogName, tableId, type, isWal, isSystem, isProtected, isPublic);
-                    }
-                    dirNameToTableTokenMap.put(dirName, ReverseTableMapItem.ofDropped(token));
-                }
-            } else {
-                assert operation == OPERATION_ADD;
-                long flags = memory.getLong(currentOffset);
-                if (flags != 0 && ((flags & ~TABLE_NAME_ENTRY_FLAG_DELTA) != TABLE_NAME_ENTRY_FLAGS_VERSION
-                        || ((flags & TABLE_NAME_ENTRY_FLAG_DELTA) != 0 && tableType != TABLE_TYPE_WAL))) {
-                    throw CairoException.critical(0).put("invalid table registry flags [table=").put(tableName).put(", flags=").put(flags).put(']');
-                }
-                if (TableUtils.exists(ff, path, configuration.getDbRoot(), dirName) != TABLE_EXISTS) {
-                    // This can be BAU, remove record will follow
-                    tableToCompact++;
-                } else {
-                    final TableToken existing = tableNameToTableTokenMap.get(tableName);
-                    if (existing != null) {
-                        clearRegistryToReloadFromFileSystem(
-                                tableNameToTableTokenMap,
-                                dirNameToTableTokenMap,
-                                lastFileVersion,
-                                tableName,
-                                dirName,
-                                existing
-                        );
-                        return false;
-                    }
-
-                    boolean isProtected = tableFlagResolver.isProtected(tableName);
-                    boolean isSystem = tableFlagResolver.isSystem(tableName);
-                    boolean isPublic = tableFlagResolver.isPublic(tableName);
-                    TableToken.Type type = tableTypeOf(tableType);
-                    boolean isWal = tableType == TABLE_TYPE_WAL || type.isImplicitlyWal();
-                    String dbLogName = configuration.getDbLogName();
-                    TableToken token = new TableToken(tableName, dirName, dbLogName, tableId, type, isWal, isSystem, isProtected, isPublic);
-                    boolean isDelta = (flags & TABLE_NAME_ENTRY_FLAG_DELTA) != 0;
-                    if (flags == 0) {
-                        if (tableType == TABLE_TYPE_WAL) {
-                            legacyWalTokens.add(token);
+                        TableToken token = new TableToken(tableName, dirName, dbLogName, tableId, type, isWal, isSystem, isProtected, isPublic);
+                        boolean isDelta = (flags & TABLE_NAME_ENTRY_FLAG_DELTA) != 0;
+                        if (flags == 0) {
+                            if (tableType == TABLE_TYPE_WAL) {
+                                legacyWalTokens.add(token);
+                            }
+                            tableToCompact = forceCompact;
                         }
+                        putModeState(dirNameToModeStateMap, token.getDirName(), isDelta);
+                        tableNameToTableTokenMap.put(tableName, token);
+                        if (!Chars.startsWith(token.getDirName(), token.getTableName())) {
+                            // This table is renamed, log system to real table name mapping
+                            LOG.debug().$("table dir name does not match logical name [table=").$safe(tableName).$(", dirName=").$safe(dirName).I$();
+                        }
+                        dirNameToTableTokenMap.put(token.getDirName(), ReverseTableMapItem.of(token));
+                    }
+                    currentOffset += TABLE_NAME_ENTRY_RESERVED_LONGS * Long.BYTES;
+                }
+            }
+
+            if (isLocked()) {
+                tableNameMemory.jumpTo(currentOffset);
+                if (convertedTables != null) {
+                    for (int i = 0, n = convertedTables.size(); i < n; i++) {
+                        final TableToken token = convertedTables.get(i);
+                        final TableToken existing = tableNameToTableTokenMap.get(token.getTableName());
+
+                        if (existing != null && !Chars.equals(existing.getDirName(), token.getDirName())) {
+                            // Table with different directory already exists pointing to the same name
+                            clearRegistryToReloadFromFileSystem(
+                                    tableNameToTableTokenMap,
+                                    dirNameToTableTokenMap,
+                                    dirNameToModeStateMap,
+                                    lastFileVersion,
+                                    token.getTableName(),
+                                    token.getDirName(),
+                                    existing
+                            );
+                            return false;
+                        }
+
+                        if (token.isWal()) {
+                            putModeState(dirNameToModeStateMap, token.getDirName(), false);
+                            tableNameToTableTokenMap.put(token.getTableName(), token);
+                            dirNameToTableTokenMap.put(token.getDirName(), ReverseTableMapItem.of(token));
+                        } else {
+                            tableNameToTableTokenMap.remove(token.getTableName());
+                            dirNameToTableTokenMap.remove(token.getDirName());
+                            if (dirNameToModeStateMap != null) {
+                                dirNameToModeStateMap.remove(token.getDirName());
+                            }
+                        }
+
+                        // Force the compaction
                         tableToCompact = forceCompact;
                     }
-                    if (isDelta) {
-                        token = token.withDelta();
-                    }
-                    tableNameToTableTokenMap.put(tableName, token);
-                    if (!Chars.startsWith(token.getDirName(), token.getTableName())) {
-                        // This table is renamed, log system to real table name mapping
-                        LOG.debug().$("table dir name does not match logical name [table=").$safe(tableName).$(", dirName=").$safe(dirName).I$();
-                    }
-                    dirNameToTableTokenMap.put(token.getDirName(), ReverseTableMapItem.of(token));
-                }
-                currentOffset += TABLE_NAME_ENTRY_RESERVED_LONGS * Long.BYTES;
-            }
-        }
-
-        if (isLocked()) {
-            tableNameMemory.jumpTo(currentOffset);
-            if (convertedTables != null) {
-                for (int i = 0, n = convertedTables.size(); i < n; i++) {
-                    final TableToken token = convertedTables.get(i);
-                    final TableToken existing = tableNameToTableTokenMap.get(token.getTableName());
-
-                    if (existing != null && !Chars.equals(existing.getDirName(), token.getDirName())) {
-                        // Table with different directory already exists pointing to the same name
-                        clearRegistryToReloadFromFileSystem(
-                                tableNameToTableTokenMap,
-                                dirNameToTableTokenMap,
-                                lastFileVersion,
-                                token.getTableName(),
-                                token.getDirName(),
-                                existing
-                        );
-                        return false;
-                    }
-
-                    if (token.isWal()) {
-                        tableNameToTableTokenMap.put(token.getTableName(), token);
-                        dirNameToTableTokenMap.put(token.getDirName(), ReverseTableMapItem.of(token));
-                    } else {
-                        tableNameToTableTokenMap.remove(token.getTableName());
-                        dirNameToTableTokenMap.remove(token.getDirName());
-                    }
-
-                    // Force the compaction
-                    tableToCompact = forceCompact;
                 }
             }
-        }
 
-        // Legacy entries (including files compacted by older binaries) have no write mode.
-        // Rebuild only live entries after replay: historical DROP records may have no _meta left.
-        for (int i = 0, n = legacyWalTokens.size(); i < n; i++) {
-            TableToken token = legacyWalTokens.getQuick(i);
-            if (tableNameToTableTokenMap.get(token.getTableName()) == token) {
-                final long tableIdAndFlags;
-                try {
-                    tableIdAndFlags = readTableIdAndFlags(path, token.getDirName(), ff);
-                } catch (CairoException e) {
-                    // Unreadable or unknown-version _meta on a legacy entry must not take the whole
-                    // server down on upgrade; keep the WAL token so startup/writer repair can handle it.
-                    LOG.advisoryW().$("cannot inspect legacy table metadata during registry reload, keeping WAL token [table=")
-                            .$safe(token.getTableName()).$(", dirName=").$safe(token.getDirName())
-                            .$(", error=").$safe(e.getFlyweightMessage()).I$();
-                    continue;
-                }
-                final int tableId = (int) tableIdAndFlags;
-                if (tableId <= 0) {
-                    // Missing, short, or zeroed _meta (e.g. crash during _meta swap or NOSYNC power loss):
-                    // keep the legacy WAL token so startup/writer repair can recover the table.
-                    LOG.advisoryW().$("missing or unreadable legacy table metadata during registry reload, keeping WAL token [table=")
-                            .$safe(token.getTableName()).$(", dirName=").$safe(token.getDirName()).I$();
-                    continue;
-                }
-                if (tableId != token.getTableId()) {
-                    throw CairoException.critical(0).put("invalid legacy table registry identity [table=").put(token.getTableName()).put(']');
-                }
-                // A legacy WAL-to-BYPASS conversion may already have changed the WAL bit;
-                // TableConverter reconciles that separately. Only recover the Delta mode here.
-                if ((tableIdAndFlags & TABLE_ID_FLAG_DELTA) != 0) {
-                    token = token.withDelta();
-                    tableNameToTableTokenMap.put(token.getTableName(), token);
-                    dirNameToTableTokenMap.put(token.getDirName(), ReverseTableMapItem.of(token));
+            // Legacy entries (including files compacted by older binaries) have no write mode.
+            // Rebuild only live entries after replay: historical DROP records may have no _meta left.
+            boolean hasUnverifiedLegacy = false;
+            for (int i = 0, n = legacyWalTokens.size(); i < n; i++) {
+                TableToken token = legacyWalTokens.getQuick(i);
+                if (tableNameToTableTokenMap.get(token.getTableName()) == token) {
+                    final long tableIdAndFlags;
+                    try {
+                        tableIdAndFlags = readTableIdAndFlags(path, token.getDirName(), ff);
+                    } catch (CairoException e) {
+                        // Unreadable or unknown-version _meta on a legacy entry must not take the whole
+                        // server down on upgrade; keep the WAL mode and skip forced compaction so a
+                        // subsequent reload after _meta repair re-inspects the table.
+                        hasUnverifiedLegacy = true;
+                        LOG.advisoryW().$("cannot inspect legacy table metadata during registry reload, keeping WAL token [table=")
+                                .$safe(token.getTableName()).$(", dirName=").$safe(token.getDirName())
+                                .$(", error=").$safe(e.getFlyweightMessage()).I$();
+                        continue;
+                    }
+                    final int tableId = (int) tableIdAndFlags;
+                    if (tableId <= 0) {
+                        // Missing, short, or zeroed _meta (e.g. crash during _meta swap or NOSYNC power loss):
+                        // keep the legacy WAL mode and skip forced compaction so next reload re-inspects _meta.
+                        hasUnverifiedLegacy = true;
+                        LOG.advisoryW().$("missing or unreadable legacy table metadata during registry reload, keeping WAL token [table=")
+                                .$safe(token.getTableName()).$(", dirName=").$safe(token.getDirName()).I$();
+                        continue;
+                    }
+                    if (tableId != token.getTableId()) {
+                        throw CairoException.critical(0).put("invalid legacy table registry identity [table=").put(token.getTableName()).put(']');
+                    }
+                    // A legacy WAL-to-BYPASS conversion may already have changed the WAL bit;
+                    // TableConverter reconciles that separately. Only recover the Delta mode here.
+                    if ((tableIdAndFlags & TABLE_ID_FLAG_DELTA) != 0) {
+                        putModeState(dirNameToModeStateMap, token.getDirName(), true);
+                    }
                 }
             }
-        }
 
-        if (isLocked()) {
-            final int tableRegistryCompactionThreshold = configuration.getTableRegistryCompactionThreshold();
-            if ((tableRegistryCompactionThreshold > -1 && tableToCompact > tableRegistryCompactionThreshold) || tableToCompact >= forceCompact) {
-                path.trimTo(plimit);
-                LOG.info().$("compacting tables file").$();
-                compactTableNameFile(tableNameToTableTokenMap, dirNameToTableTokenMap, lastFileVersion, ff, path);
-            } else {
-                tableNameMemory.jumpTo(currentOffset);
+            if (isLocked()) {
+                final int tableRegistryCompactionThreshold = configuration.getTableRegistryCompactionThreshold();
+                if (!hasUnverifiedLegacy
+                        && ((tableRegistryCompactionThreshold > -1 && tableToCompact > tableRegistryCompactionThreshold) || tableToCompact >= forceCompact)) {
+                    path.trimTo(plimit);
+                    LOG.info().$("compacting tables file").$();
+                    compactTableNameFile(tableNameToTableTokenMap, dirNameToTableTokenMap, dirNameToModeStateMap, lastFileVersion, ff, path);
+                } else {
+                    tableNameMemory.jumpTo(currentOffset);
+                }
             }
-        } else {
-            tableNameRoMemory.close();
+            return true;
+        } finally {
+            if (!isLocked()) {
+                tableNameRoMemory.close();
+            }
         }
-        return true;
     }
 
     private boolean resolveTableNameConflict(
             ConcurrentHashMap<TableToken> tableNameToTableTokenMap,
             ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap,
+            @Nullable ConcurrentHashMap<TableModeState> dirNameToModeStateMap,
             TableToken newToken,
+            boolean newIsDelta,
             TableToken existingTableToken,
             FilesFacade ff,
             Path path,
@@ -721,6 +769,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
             dirNameToTableTokenMap.put(existingTableToken.getDirName(), ReverseTableMapItem.ofDropped(existingTableToken));
 
             // add new table
+            putModeState(dirNameToModeStateMap, newToken.getDirName(), newIsDelta);
             tableNameToTableTokenMap.put(newToken.getTableName(), newToken);
             dirNameToTableTokenMap.put(newToken.getDirName(), ReverseTableMapItem.of(newToken));
 

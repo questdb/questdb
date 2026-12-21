@@ -78,6 +78,10 @@ public interface TableNameRegistry extends Closeable {
      */
     @Nullable ReverseTableMapItem getReverseMapItemByDirName(CharSequence dirName);
 
+    TableModeState getTableModeState(@Nullable TableToken tableToken);
+
+    TableModeState getTableModeStateByDirName(@Nullable CharSequence dirName);
+
     /**
      * Returns table token by table name. If table does not exist, returns null.
      *
@@ -117,6 +121,10 @@ public interface TableNameRegistry extends Closeable {
      */
     @Nullable TableToken getTokenByDirName(CharSequence dirName);
 
+    default boolean isDeltaTable(@Nullable TableToken tableToken) {
+        return getTableModeState(tableToken).isDelta();
+    }
+
     /**
      * Checks that table token does not belong to a dropped table.
      *
@@ -150,6 +158,8 @@ public interface TableNameRegistry extends Closeable {
 
     TableToken lockTableName(String tableName, String dirName, int tableId, boolean isView, boolean isMatView, boolean isLiveView, boolean isWal);
 
+    void persistDeltaFlag(TableToken tableToken);
+
     /**
      * Purges token from registry after table, and it's WAL segments have been removed on disk. This method is
      * part of async directory purging job.
@@ -169,6 +179,8 @@ public interface TableNameRegistry extends Closeable {
      * @param tableToken table token returned by {@link #lockTableName(String, String, int, boolean, boolean, boolean)}
      */
     void registerName(TableToken tableToken);
+
+    void registerName(TableToken tableToken, TableModeState modeState);
 
     /**
      * Replaces {@code oldToken} with a new token for the same name that points at
@@ -220,6 +232,8 @@ public interface TableNameRegistry extends Closeable {
      */
     @TestOnly
     void resetMemory();
+
+    void setTableModeState(TableToken tableToken, TableModeState modeState);
 
     /**
      * Unlocks table name. This method must be called after {@link #lockTableName(String, String, int, boolean, boolean, boolean)}.

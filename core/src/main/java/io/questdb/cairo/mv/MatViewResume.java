@@ -242,9 +242,9 @@ public final class MatViewResume {
 
     // The cause of a lost backlog that RESUME SKIP BACKLOG reports in its telemetry event without a WAL scan: the
     // marker, or a condition that the view's state and the base table give away.
-    private static @Nullable String findKnownLostCause(MatViewState viewState, TableToken baseTableToken, long baseTableTxn) {
+    private static @Nullable String findKnownLostCause(CairoEngine engine, MatViewState viewState, TableToken baseTableToken, long baseTableTxn) {
         final String cause = viewState.getBacklogLostReason();
-        return cause != null ? cause : MatViewBacklog.findLostCause(viewState, baseTableToken, baseTableTxn);
+        return cause != null ? cause : MatViewBacklog.findLostCause(engine, viewState, baseTableToken, baseTableTxn);
     }
 
     // Returns the bare select-list name of the SQL that RESUME compiled, as the SQL writes it, whose meaning a column
@@ -421,7 +421,7 @@ public final class MatViewResume {
                     throw SqlException.$(viewNamePosition, "base table does not exist [view=").put(viewToken.getTableName())
                             .put(", baseTable=").put(viewDefinition.getBaseTableName()).put(']');
                 }
-                CharSequence refusal = MatViewRefreshJob.getBaseTableKindRefusal(viewToken, baseTableToken);
+                CharSequence refusal = MatViewRefreshJob.getBaseTableKindRefusal(engine, viewToken, baseTableToken);
                 if (refusal != null) {
                     throw SqlException.$(viewNamePosition, refusal);
                 }
@@ -461,7 +461,7 @@ public final class MatViewResume {
                 final boolean isCatchUp = !isSkipBacklog;
                 final CharSequence mode;
                 if (isSkipBacklog) {
-                    final String lostCause = isNeverRefreshed ? null : findKnownLostCause(viewState, baseTableToken, baseTableTxn);
+                    final String lostCause = isNeverRefreshed ? null : findKnownLostCause(engine, viewState, baseTableToken, baseTableTxn);
                     mode = lostCause == null ? MODE_SKIP_BACKLOG : MODE_SKIP_BACKLOG + " (lost: " + lostCause + ')';
                 } else {
                     if (!isNeverRefreshed) {

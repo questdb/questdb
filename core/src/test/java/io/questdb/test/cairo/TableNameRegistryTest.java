@@ -962,7 +962,7 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                     new TableFlagResolverImpl(configuration.getSystemTableNamePrefix().toString())
             )) {
                 store.lock();
-                store.reload(new ConcurrentHashMap<>(1), new ConcurrentHashMap<>(1), null);
+                store.reload(new ConcurrentHashMap<>(1), new ConcurrentHashMap<>(1), null, null);
                 store.writeEntry(new TableToken("tab1", "tab1~1", null, 1, true, false, false), OPERATION_ADD);
             }
 

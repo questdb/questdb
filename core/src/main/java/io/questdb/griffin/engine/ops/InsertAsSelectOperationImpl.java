@@ -31,6 +31,7 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.NativeFrameBatchAppender;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.pool.WriterSource;
 import io.questdb.cairo.sql.InsertMethod;
@@ -354,7 +355,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             // and the rows an earlier statement of the transaction left in the writer must survive its retry.
             try {
                 if (writer.getColumnarRowAppender() != null
-                        && writer.getTableToken().isDelta()
+                        && writer.getWriteMode() == TableWriteMode.DELTA_RUNS
                         && canCopyPageFrames(executionContext, factory)
                         && haveMatchingBatchTypes(factory.getMetadata(), writer.getMetadata(), destinationWriterIndexes)) {
                     try (PageFrameCursor cursor = factory.getPageFrameCursor(executionContext, ORDER_ASC)) {

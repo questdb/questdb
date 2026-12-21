@@ -32,6 +32,8 @@ import org.jetbrains.annotations.Nullable;
 public class TableNameRegistryRO extends AbstractTableNameRegistry {
     private final long autoReloadTimeout;
     private final MillisecondClock clockMs;
+    private ConcurrentHashMap<TableModeState> dirNameToModeStateMap1 = new ConcurrentHashMap<>();
+    private ConcurrentHashMap<TableModeState> dirNameToModeStateMap2 = new ConcurrentHashMap<>();
     private ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap1 = new ConcurrentHashMap<>();
     private ConcurrentHashMap<ReverseTableMapItem> dirNameToTableTokenMap2 = new ConcurrentHashMap<>();
     private volatile long lastReloadTimestampMs = 0;
@@ -43,7 +45,7 @@ public class TableNameRegistryRO extends AbstractTableNameRegistry {
         this.clockMs = engine.getConfiguration().getMillisecondClock();
         long timeout = engine.getConfiguration().getTableRegistryAutoReloadFrequency();
         this.autoReloadTimeout = timeout > 0 ? timeout : Long.MAX_VALUE;
-        setNameMaps(tableNameToTableTokenMap1, dirNameToTableTokenMap1);
+        setNameMaps(tableNameToTableTokenMap1, dirNameToTableTokenMap1, dirNameToModeStateMap1);
     }
 
     @Override
@@ -77,12 +79,22 @@ public class TableNameRegistryRO extends AbstractTableNameRegistry {
     }
 
     @Override
+    public void persistDeltaFlag(TableToken tableToken) {
+        throw CairoException.critical(0).put("instance is read only");
+    }
+
+    @Override
     public void purgeToken(TableToken token) {
         throw CairoException.critical(0).put("instance is read only");
     }
 
     @Override
     public void registerName(TableToken tableToken) {
+        throw CairoException.critical(0).put("instance is read only");
+    }
+
+    @Override
+    public void registerName(TableToken tableToken, TableModeState modeState) {
         throw CairoException.critical(0).put("instance is read only");
     }
 
@@ -95,10 +107,11 @@ public class TableNameRegistryRO extends AbstractTableNameRegistry {
     public synchronized boolean reload(@Nullable ObjList<TableToken> convertedTables) {
         tableNameToTableTokenMap2.clear();
         dirNameToTableTokenMap2.clear();
-        boolean consistent = nameStore.reload(tableNameToTableTokenMap2, dirNameToTableTokenMap2, convertedTables);
+        dirNameToModeStateMap2.clear();
+        boolean consistent = nameStore.reload(tableNameToTableTokenMap2, dirNameToTableTokenMap2, dirNameToModeStateMap2, convertedTables);
 
         // Swap the maps
-        setNameMaps(tableNameToTableTokenMap2, dirNameToTableTokenMap2);
+        setNameMaps(tableNameToTableTokenMap2, dirNameToTableTokenMap2, dirNameToModeStateMap2);
 
         ConcurrentHashMap<TableToken> tmp = tableNameToTableTokenMap2;
         tableNameToTableTokenMap2 = tableNameToTableTokenMap1;
@@ -107,6 +120,10 @@ public class TableNameRegistryRO extends AbstractTableNameRegistry {
         ConcurrentHashMap<ReverseTableMapItem> tmp2 = dirNameToTableTokenMap2;
         dirNameToTableTokenMap2 = dirNameToTableTokenMap1;
         dirNameToTableTokenMap1 = tmp2;
+
+        ConcurrentHashMap<TableModeState> tmp3 = dirNameToModeStateMap2;
+        dirNameToModeStateMap2 = dirNameToModeStateMap1;
+        dirNameToModeStateMap1 = tmp3;
 
         // a reload is the only way a dropped table leaves a read-only instance
         engine.getTableDiskSizeCache().evictDroppedTables();
@@ -126,6 +143,11 @@ public class TableNameRegistryRO extends AbstractTableNameRegistry {
 
     @Override
     public void rename(TableToken alias, TableToken replaceWith) {
+        throw CairoException.critical(0).put("instance is read only");
+    }
+
+    @Override
+    public void setTableModeState(TableToken tableToken, TableModeState modeState) {
         throw CairoException.critical(0).put("instance is read only");
     }
 

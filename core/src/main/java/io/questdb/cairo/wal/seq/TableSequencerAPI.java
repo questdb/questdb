@@ -33,6 +33,7 @@ import io.questdb.cairo.DeltaTableCoordinator;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.TableStructure;
+import io.questdb.cairo.TableModeState;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
@@ -277,9 +278,7 @@ public class TableSequencerAPI implements QuietCloseable {
 
     public int getNextWalId(final TableToken tableToken) {
         // Resolve by directory so a rename still reaches the original sequencer, but reject a
-        // token that names a different physical table before applying the current Delta mode.
-        // Delta itself is deliberately absent from TableToken.equals(): stale mode projections
-        // must be routed using the authoritative registry entry.
+        // token that names a different physical table before applying the current mode state.
         final TableToken current = engine.getUpdatedTableToken(tableToken);
         if (current == null) {
             // A name another table holds makes the token out of date. A purged table's token
@@ -290,7 +289,7 @@ public class TableSequencerAPI implements QuietCloseable {
         } else if (!current.renamed(tableToken.getTableName()).equals(tableToken)) {
             throw TableReferenceOutOfDateException.of(tableToken);
         }
-        if (current != null && current.isDelta()) {
+        if (current != null && engine.getTableModeState(current).isDeltaOrSwitchPending()) {
             if (engine.isTableDropped(tableToken)) {
                 throw CairoException.tableDropped(tableToken);
             }
@@ -497,8 +496,9 @@ public class TableSequencerAPI implements QuietCloseable {
                 if (delta && !tableSequencer.getTableToken().equals(tableToken)) {
                     throw TableReferenceOutOfDateException.of(tableToken);
                 }
-                final boolean deltaTable = isDeltaTable(tableToken);
-                if (delta != deltaTable) {
+                final TableToken current = engine.getUpdatedTableToken(tableToken);
+                final TableModeState modeState = current != null ? engine.getTableModeState(current) : TableModeState.WalSegments.INSTANCE;
+                if (delta ? !modeState.isDelta() : modeState.isDeltaOrSwitchPending()) {
                     if (delta) {
                         throw CairoException.nonCritical().put("Delta schema changes require a Delta table");
                     }
@@ -525,7 +525,7 @@ public class TableSequencerAPI implements QuietCloseable {
                 if (!tableSequencer.getTableToken().equals(tableToken)) {
                     throw TableReferenceOutOfDateException.of(tableToken);
                 }
-                if (tableSequencer.getTableToken().isDelta()) {
+                if (engine.getTableModeState(tableSequencer.getTableToken()).isDeltaOrSwitchPending()) {
                     throw CairoException.nonCritical().put("WAL writes are not supported for Delta tables");
                 }
                 txn = tableSequencer.nextTxn(expectedSchemaVersion, walId, segmentId, segmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
@@ -550,7 +550,7 @@ public class TableSequencerAPI implements QuietCloseable {
                 if (!tableSequencer.getTableToken().equals(tableToken)) {
                     throw TableReferenceOutOfDateException.of(tableToken);
                 }
-                if (tableSequencer.getTableToken().isDelta()) {
+                if (engine.getTableModeState(tableSequencer.getTableToken()).isDeltaOrSwitchPending()) {
                     throw CairoException.nonCritical().put("WAL writes are not supported for Delta tables");
                 }
                 txn = tableSequencer.nextTxnIfLastTxn(expectedLastTxn, expectedSchemaVersion, walId, segmentId, segmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
@@ -727,7 +727,7 @@ public class TableSequencerAPI implements QuietCloseable {
         final SeqTxnTracker tracker = getTxnTracker(tableToken);
         try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
             try {
-                if (resumeFromTxn > 0 && sequencer.getTableToken().isDelta()) {
+                if (resumeFromTxn > 0 && engine.getTableModeState(sequencer.getTableToken()).isDeltaOrSwitchPending()) {
                     throw CairoException.nonCritical().put("cannot use WAL skip on a Delta table");
                 }
                 // A replica keeps no save point, so the boot arm owes nothing there.
@@ -977,12 +977,6 @@ public class TableSequencerAPI implements QuietCloseable {
             }
         }
         throw CairoException.critical(0).put("sequencer is distressed [table=").put(tableToken.getDirName()).put(']');
-    }
-
-    // Resolves by directory, so a stale name (rename, drop) keeps the sequencer's own WAL errors.
-    private boolean isDeltaTable(TableToken tableToken) {
-        final TableToken current = engine.getUpdatedTableToken(tableToken);
-        return current != null && current.isDelta();
     }
 
     // An unreadable log has no publication to wait for: release the name, as the DROP of a WAL table does, and
