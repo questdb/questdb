@@ -181,7 +181,8 @@ public final class BatchPlanGenerator {
     public void compileLiveViewStages(WindowPlan window, @Nullable ProjectPlan output, BatchLiveViewWindowFactory stage,
                                       SqlExecutionContext context) throws SqlException {
         // the stages belong to no plan: they build the operators of the live view at once
-        state.begin(new ExecutionScope(executionDriverCount(context), null, asm, functionInstantiator, context, new ObjList<>(), new ObjList<>()));
+        state.begin(new ExecutionScope(executionDriverCount(context), null, asm, compiledPredicates, functionInstantiator, context, new ObjList<>(),
+                new ObjList<>()));
         try {
             liveViews.compile(window, output, stage);
         } finally {
@@ -354,8 +355,8 @@ public final class BatchPlanGenerator {
         final boolean ownsSnapshots = parent == null || parent.tableScans == null;
         tableScans = ownsSnapshots ? new ObjList<>() : parent.state.scope().getTableScans();
         emptyReads = ownsSnapshots ? new ObjList<>() : parent.state.scope().getEmptyReads();
-        state.begin(new ExecutionScope(executionDriverCount(executionContext), artifacts, asm, functionInstantiator, executionContext, tableScans,
-                emptyReads));
+        state.begin(new ExecutionScope(executionDriverCount(executionContext), artifacts, asm, compiledPredicates, functionInstantiator, executionContext,
+                tableScans, emptyReads));
         return ownsSnapshots;
     }
 
@@ -367,6 +368,11 @@ public final class BatchPlanGenerator {
         Throwable failure = primary;
         try {
             state.end();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        try {
+            compiledPredicates.clear();
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
@@ -434,7 +440,6 @@ public final class BatchPlanGenerator {
             deferredResultStage = null;
             requiredRowIdScan = null;
             deliveries.clear();
-            compiledPredicates.clear();
             sharedResults.clear();
         }
         final RecordMetadata metadata = subplan.metadata();
@@ -825,8 +830,10 @@ public final class BatchPlanGenerator {
                                     RecordMetadata rowMetadata, @Nullable Handle<ObjList<BatchFilter>> sharedKeys,
                                     @Nullable Handle<ExpressionPlanData.ScalarResults> sharedScalars, @Nullable IntHashSet lateColumns)
             throws SqlException {
-        final FilterDescriptor descriptor = new FilterDescriptor(configuration, predicate, isGate(algorithm), input, metadata, rowMetadata, sharedKeys,
-                sharedScalars, lateColumns, compiledPredicates);
+        // the filter of a non-WAL UPDATE runs no compiled filter
+        final boolean isJitAllowed = updateTable == null || state.context().isWalApplication();
+        final FilterDescriptor descriptor = new FilterDescriptor(predicate, isGate(algorithm), isJitAllowed, input, metadata, rowMetadata, sharedKeys,
+                sharedScalars, lateColumns);
         try {
             descriptor.describe(state.scope());
             return descriptor;

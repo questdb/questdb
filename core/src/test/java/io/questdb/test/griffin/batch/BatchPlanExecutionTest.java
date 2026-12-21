@@ -2388,8 +2388,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         final Handle<String> segment = new Handle<>("driver segment");
         final Handle<String> other = new Handle<>("driver segment");
         try (BatchArtifactCache artifacts = new BatchArtifactCache()) {
-            final ExecutionScope first = new ExecutionScope(4, artifacts, null, null, sqlExecutionContext, new ObjList<>(), new ObjList<>());
-            final ExecutionScope second = new ExecutionScope(1, null, null, null, sqlExecutionContext, new ObjList<>(), new ObjList<>());
+            final ExecutionScope first = new ExecutionScope(4, artifacts, null, null, null, sqlExecutionContext, new ObjList<>(), new ObjList<>());
+            final ExecutionScope second = new ExecutionScope(1, null, null, null, null, sqlExecutionContext, new ObjList<>(), new ObjList<>());
             first.put(segment, "first");
             second.put(segment, "second");
             Assert.assertEquals("first", first.get(segment));

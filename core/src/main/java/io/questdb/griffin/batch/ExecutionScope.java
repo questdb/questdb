@@ -28,9 +28,12 @@ package io.questdb.griffin.batch;
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -64,6 +67,7 @@ public final class ExecutionScope implements QuietCloseable {
     private final int driverCount;
     private final SqlExecutionContext executionContext;
     private final FunctionInstantiator functionInstantiator;
+    private final @Nullable FilterDescriptor.JitSource jitSource;
     // the objects of the execution that the planners built as they described the plan, by the descriptor of each, with
     // the reads of tables each build added
     private final ObjList<Described<?>> keptDescriptors = new ObjList<>();
@@ -78,16 +82,19 @@ public final class ExecutionScope implements QuietCloseable {
     /**
      * {@code artifacts}: the code of the plan, null for the stages of a live view, which belong to no plan.
      * {@code assembler}: the assembler of the compiler the instantiation runs in, which defines the classes of the
-     * plan's bytecode through {@code artifacts}, or null for a scope whose descriptors define none. {@code tableScans}
-     * and {@code emptyReads}: the lists the frames of the execution's table scans and of its reads of tables the plan
-     * proves empty join, see {@link #addTableScan} and {@link #addEmptyRead}.
+     * plan's bytecode through {@code artifacts}, or null for a scope whose descriptors define none. {@code jitSource}:
+     * compiles the predicates of the plan's filters, or null for a scope whose filters run no compiled filter, see
+     * {@link #compileFilter}. {@code tableScans} and {@code emptyReads}: the lists the frames of the execution's table
+     * scans and of its reads of tables the plan proves empty join, see {@link #addTableScan} and {@link #addEmptyRead}.
      */
-    public ExecutionScope(int driverCount, @Nullable BatchArtifactCache artifacts, @Nullable BytecodeAssembler assembler, FunctionInstantiator functionInstantiator,
+    public ExecutionScope(int driverCount, @Nullable BatchArtifactCache artifacts, @Nullable BytecodeAssembler assembler,
+                          @Nullable FilterDescriptor.JitSource jitSource, FunctionInstantiator functionInstantiator,
                           SqlExecutionContext executionContext, ObjList<AbstractPartitionFrameCursorFactory> tableScans,
                           ObjList<PartitionFrameCursorFactory> emptyReads) {
         this.driverCount = driverCount;
         this.artifacts = artifacts;
         this.assembler = assembler;
+        this.jitSource = jitSource;
         this.functionInstantiator = functionInstantiator;
         this.executionContext = executionContext;
         this.reads = new Reads(tableScans, emptyReads, null);
@@ -116,6 +123,15 @@ public final class ExecutionScope implements QuietCloseable {
             throw new IllegalStateException("execution has no " + handle + " yet");
         }
         return (T) object;
+    }
+
+    /**
+     * The compiled filter of {@code predicate} over rows of {@code metadata}, whose leading columns {@code input}
+     * describes, which the caller owns, or null when the predicate does not compile or the scope compiles no filter: a
+     * filter's descriptor asks once, and every build of the filter shares the result, see {@link FilterDescriptor}.
+     */
+    @Nullable BatchCompiledFilter.Template compileFilter(BoundExpression predicate, OutputSchema input, RecordMetadata metadata) throws SqlException {
+        return jitSource != null ? jitSource.compile(predicate, input, metadata) : null;
     }
 
     /**

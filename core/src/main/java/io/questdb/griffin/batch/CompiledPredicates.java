@@ -59,9 +59,6 @@ final class CompiledPredicates implements FilterDescriptor.JitSource {
     @Override
     public @Nullable BatchCompiledFilter.Template compile(BoundExpression predicate, OutputSchema input, RecordMetadata metadata) throws SqlException {
         final SqlExecutionContext context = state.context();
-        if (generator.updateTable != null && !context.isWalApplication()) {
-            return null;
-        }
         for (int i = 0, n = compiledPredicates.size(); i < n; i++) {
             final CompiledPredicate compiled = compiledPredicates.getQuick(i);
             if (compiled.predicate == predicate && compiled.input == input && compiled.metadata == metadata) {

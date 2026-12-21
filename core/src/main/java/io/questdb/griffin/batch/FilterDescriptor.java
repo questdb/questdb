@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.batch;
 
-import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionInstantiator;
@@ -41,59 +40,62 @@ import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * The description of a {@link BatchFilter}: its predicate over the input it reads, and what the build of the plan's
- * first execution found out as the plan was described, the filter's traits, the overloads its kernel selects and the
- * compiled filter of the predicate, which that build compiles and of whose native code the descriptor holds one
- * reference. Each execution builds
- * the filter of each driver from them: the kernel or the function of the predicate, and a compiled filter over the
- * plan's code with bindings of its own. The filters of the drivers of a segment list themselves by driver under
- * {@code sharedKeys}, and the filter of a driver after the first reads the symbol keys that the first driver's filter
- * matches, which the segment opens first, whichever the execution builds first; the drivers of a predicate that
- * compares with a scalar sub-query read the value that the first driver's loads, through the scalar results they share
- * under {@code sharedScalars}, see {@link ExecutionScope#shared}.
+ * The description of a {@link BatchFilter}: its predicate over the input it reads, how the filter evaluates it and
+ * whether the plan may run it through a compiled filter. Each execution builds the filter of each driver from them: the
+ * kernel or the function of the predicate, and a compiled filter over the plan's code with bindings of its own. The
+ * filters of the drivers of a segment list themselves by driver under {@code sharedKeys}, and the filter of a driver
+ * after the first reads the symbol keys that the first driver's filter matches, which the segment opens first,
+ * whichever the execution builds first; the drivers of a predicate that compares with a scalar sub-query read the value
+ * that the first driver's loads, through the scalar results they share under {@code sharedScalars}, see
+ * {@link ExecutionScope#shared}.
+ * <p>
+ * The compiled filter of the predicate is a cache of the descriptor: the first build that lowers the predicate to
+ * kernels alone compiles it, see {@link ExecutionScope#compileFilter}, and every later build, of any execution on any
+ * thread, builds its filter from the same code. The descriptor holds one reference on that code until it closes.
  */
 final class FilterDescriptor extends OperatorDescriptor<BatchFilter> {
     private final BatchFilter.Config config;
-    private final CairoConfiguration configuration;
     private final OutputSchema input;
+    // the plan may run the predicate through a compiled filter, see #compiledFilter
+    private final boolean isJitAllowed;
     private final RecordMetadata metadata;
     private final BoundExpression predicate;
     private final @Nullable Handle<ObjList<BatchFilter>> sharedKeys;
     private final @Nullable Handle<ExpressionPlanData.ScalarResults> sharedScalars;
+    // guarded by this: the compiled filter of the predicate once a build resolved it, null when it does not compile
     private @Nullable BatchCompiledFilter.Template jit;
-    // compiles the predicate in the first build, null after it
-    private @Nullable JitSource jitSource;
+    private boolean isJitResolved;
 
     /**
      * A filter of rows of {@code rowMetadata}, whose leading columns {@code metadata} describes the predicate over. With
      * {@code isGate}, the plan proves that the predicate has one value for the execution, which the filter evaluates
-     * once when it opens. {@code lateColumns}: the input columns the filter reads to choose its rows, which its input
-     * may read before its other columns, see {@link LateFilterSource}, or null. {@code sharedKeys} and
-     * {@code sharedScalars}: the handles under which the filters of the drivers of a segment list themselves and share
-     * their scalar copies, or null. {@code jitSource} compiles the predicate in the first build.
+     * once when it opens. {@code isJitAllowed}: the plan may run the predicate through a compiled filter.
+     * {@code lateColumns}: the input columns the filter reads to choose its rows, which its input may read before its
+     * other columns, see {@link LateFilterSource}, or null. {@code sharedKeys} and {@code sharedScalars}: the handles
+     * under which the filters of the drivers of a segment list themselves and share their scalar copies, or null.
      */
-    FilterDescriptor(CairoConfiguration configuration, BoundExpression predicate, boolean isGate, OutputSchema input, RecordMetadata metadata,
+    FilterDescriptor(BoundExpression predicate, boolean isGate, boolean isJitAllowed, OutputSchema input, RecordMetadata metadata,
                      RecordMetadata rowMetadata, @Nullable Handle<ObjList<BatchFilter>> sharedKeys,
-                     @Nullable Handle<ExpressionPlanData.ScalarResults> sharedScalars,
-                     @Nullable IntHashSet lateColumns, JitSource jitSource) {
+                     @Nullable Handle<ExpressionPlanData.ScalarResults> sharedScalars, @Nullable IntHashSet lateColumns) {
         super(null);
         // a gate ends its input, which no driver's copy does
         assert !isGate || sharedKeys == null && sharedScalars == null;
-        this.jitSource = jitSource;
         this.sharedScalars = sharedScalars;
-        this.configuration = configuration;
         this.predicate = predicate;
         this.input = input;
         this.metadata = metadata;
         this.sharedKeys = sharedKeys;
+        // a BOOLEAN column writes matching indexes directly; the compiled filter would copy them through a long scratch buffer
+        this.isJitAllowed = isJitAllowed && !(predicate instanceof ColumnExpression);
         this.config = new BatchFilter.Config(rowMetadata.getColumnCount(), isGate,
                 SqlExecutionRequirements.requiresLiveWalProgress(predicate) || PlanRules.isParallelScalarPredicate(predicate),
                 BatchOpen.canSuspend(predicate, null), lateColumns);
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         jit = Misc.free(jit);
+        isJitResolved = true;
     }
 
     /**
@@ -134,12 +136,10 @@ final class FilterDescriptor extends OperatorDescriptor<BatchFilter> {
         final BatchExpression kernel = BatchExpression.compilePredicate(predicate, input, metadata, instantiator, context);
         BatchCompiledFilter compiled = null;
         try {
-            // a BOOLEAN column writes matching indexes directly; the compiled filter would copy them through a long scratch buffer
-            if (jitSource != null && !(predicate instanceof ColumnExpression) && !kernel.hasBoundInputs()) {
-                jit = jitSource.compile(predicate, input, metadata);
-            }
-            if (jit != null) {
-                compiled = jit.newFilter(configuration);
+            // a kernel that reads the value of a function row by row evaluates the predicate itself
+            final BatchCompiledFilter.Template template = isJitAllowed && !kernel.hasBoundInputs() ? compiledFilter(scope) : null;
+            if (template != null) {
+                compiled = template.newFilter(context.getCairoEngine().getConfiguration());
             }
             final BatchFilter filter = new BatchFilter(config, kernel, compiled);
             if (sharedKeys != null) {
@@ -153,10 +153,16 @@ final class FilterDescriptor extends OperatorDescriptor<BatchFilter> {
         }
     }
 
-    @Override
-    void learn(BatchFilter first) {
-        super.learn(first);
-        jitSource = null;
+    /**
+     * The compiled filter of the predicate, which the first build that asks compiles in the scope it builds in, or null
+     * when the predicate does not compile; builds on several threads compile it once.
+     */
+    private synchronized @Nullable BatchCompiledFilter.Template compiledFilter(ExecutionScope scope) throws SqlException {
+        if (!isJitResolved) {
+            jit = scope.compileFilter(predicate, input, metadata);
+            isJitResolved = true;
+        }
+        return jit;
     }
 
     /**
@@ -194,8 +200,8 @@ final class FilterDescriptor extends OperatorDescriptor<BatchFilter> {
     }
 
     /**
-     * Compiles the predicate of a filter as the plan is described, returning the compiled filter, which the caller owns,
-     * or null when the predicate does not compile.
+     * The compiled filter of {@code predicate} over rows of {@code metadata}, whose leading columns {@code input}
+     * describes, which the caller owns, or null when the predicate does not compile, see {@link CompiledPredicates}.
      */
     @FunctionalInterface
     interface JitSource {
