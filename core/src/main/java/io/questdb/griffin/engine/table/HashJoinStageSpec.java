@@ -105,18 +105,14 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class HashJoinStageSpec implements Plannable, QuietCloseable {
     private final HashJoinInput buildInput;
-    // The leading conjuncts of the ON residual that an execution may run over the build's rows, and
-    // the rest of the residual; null when the residual leads with no conjunct of the build alone.
-    @Nullable
-    private BuildOnFilter buildOnFilter;
-    // What getBuildOnFilterWithCopies() returns without a build ON filter: no function, no copies.
-    private final ClonedFunction noBuildOnFilter = new ClonedFunction();
     // The keys as the serial plan's EXPLAIN prints them.
     private final String condition;
     private final boolean isOuter;
     // The joined rows' metadata, which the filters compiled against and print with; borrowed.
     private final RecordMetadata joinMetadata;
     private final HashJoinKeyLayout keyLayout;
+    // What getBuildOnFilterWithCopies() returns without a build ON filter: no function, no copies.
+    private final ClonedFunction noBuildOnFilter = new ClonedFunction();
     // Every build column, in build order.
     private final IntList payloadColumns = new IntList();
     // The keys with the inputs' roles swapped, which a first join that may swap its inputs builds its
@@ -134,6 +130,10 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
     private final HashJoinStageStepper swapTemplateStepper;
     // The shared template's instance that the query's orientation runs while the operator warms up.
     private final HashJoinStageStepper templateStepper = new HashJoinStageStepperTemplate();
+    // The leading conjuncts of the ON residual that an execution may run over the build's rows, and
+    // the rest of the residual; null when the residual leads with no conjunct of the build alone.
+    @Nullable
+    private BuildOnFilter buildOnFilter;
     // True when the stage, the first join of a swap candidate, may swap its inputs; see
     // AsyncHashJoinSpec.isInputSwapPossible().
     private boolean isInputSwapPossible;

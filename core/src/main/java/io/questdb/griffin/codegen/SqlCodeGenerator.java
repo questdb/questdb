@@ -353,6 +353,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     @TestOnly
+    public int getLimitBoundedInputCount() {
+        return limitBoundedInputs.size();
+    }
+
+    @TestOnly
     public int getMaxFrameColumnRefCountCapacity() {
         int max = 0;
         for (int i = 0, n = generationFrames.size(); i < n; i++) {

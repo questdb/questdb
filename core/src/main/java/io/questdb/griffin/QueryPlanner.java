@@ -496,6 +496,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         return capacity;
     }
 
+    @TestOnly
+    int getLimitBoundedInputCount() {
+        return codeGenerator.getLimitBoundedInputCount();
+    }
+
     /**
      * The position in the SQL text of each output column of the statement's plan, see
      * {@link SqlBinder#getOutputColumnPositions}.
