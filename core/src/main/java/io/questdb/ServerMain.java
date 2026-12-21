@@ -194,6 +194,31 @@ public class ServerMain implements Closeable {
         return "QDB_" + propertyPath.replace('.', '_').toUpperCase();
     }
 
+    private static void cleanupFailedTelemetrySendPool(
+            @Nullable WorkerPool pool,
+            @Nullable TelemetrySendJob unownedJob,
+            @Nullable Throwable primary
+    ) {
+        if (pool != null) {
+            try {
+                pool.halt();
+            } catch (Throwable suppressed) {
+                if (primary != null && primary != suppressed) {
+                    primary.addSuppressed(suppressed);
+                }
+            }
+        }
+        if (unownedJob != null) {
+            try {
+                unownedJob.close();
+            } catch (Throwable suppressed) {
+                if (primary != null && primary != suppressed) {
+                    primary.addSuppressed(suppressed);
+                }
+            }
+        }
+    }
+
     private static void printStackTraceSafely(Throwable th) {
         try {
             //noinspection CallToPrintStackTrace
@@ -637,32 +662,8 @@ public class ServerMain implements Closeable {
             throw e;
         } catch (Throwable th) {
             // Telemetry is best-effort and must never fail server boot or orphan an already-running orchestrator.
+            bootstrap.getLog().debug().$("could not start telemetry sender [error=").$(th).I$();
             cleanupFailedTelemetrySendPool(pool, isJobOwnedByPool ? null : job, null);
-        }
-    }
-
-    private static void cleanupFailedTelemetrySendPool(
-            @Nullable WorkerPool pool,
-            @Nullable TelemetrySendJob unownedJob,
-            @Nullable Throwable primary
-    ) {
-        if (pool != null) {
-            try {
-                pool.halt();
-            } catch (Throwable suppressed) {
-                if (primary != null && primary != suppressed) {
-                    primary.addSuppressed(suppressed);
-                }
-            }
-        }
-        if (unownedJob != null) {
-            try {
-                unownedJob.close();
-            } catch (Throwable suppressed) {
-                if (primary != null && primary != suppressed) {
-                    primary.addSuppressed(suppressed);
-                }
-            }
         }
     }
 

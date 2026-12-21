@@ -26,7 +26,6 @@ package io.questdb.test.cutlass.http.client;
 
 import io.questdb.DefaultHttpClientConfiguration;
 import io.questdb.HttpClientConfiguration;
-import io.questdb.cutlass.http.client.Fragment;
 import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.http.client.HttpClientException;
 import io.questdb.cutlass.http.client.HttpClientFactory;
@@ -107,7 +106,7 @@ public class HttpClientReconnectTest {
             );
 
             // Undrained non-empty response body forces a fresh connection on the next request
-            // (both via !isResponseComplete and via isConnectionCloseRequired in canReuseConnection()).
+            // (both via !isResponseComplete and via isConnectionCloseRequired in isConnectionReusable()).
             assertResponseForcesNewConnection(
                     "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
                     "",
@@ -657,7 +656,7 @@ public class HttpClientReconnectTest {
                     Assert.assertTrue(Utf8s.equalsAscii(padValue, h1.getHeader(new Utf8String("X-Pad"))));
                     Assert.assertFalse(h1.isChunked());
                     h1.await(2_000);
-                    readAll(h1.getResponse(), body);
+                    TestUtils.drainHttpResponse(h1.getResponse(), body);
                     Assert.assertEquals("hello", Utf8s.toString(body));
 
                     // Chunked response reports isChunked() == true.
@@ -665,7 +664,7 @@ public class HttpClientReconnectTest {
                     final HttpClient.ResponseHeaders h2 = client.newRequest("localhost", port).GET().url("/chunked").send(2_000);
                     h2.await(2_000);
                     Assert.assertTrue(h2.isChunked());
-                    readAll(h2.getResponse(), body);
+                    TestUtils.drainHttpResponse(h2.getResponse(), body);
                     Assert.assertEquals("world", Utf8s.toString(body));
 
                     // 3. Post-failure await(), getResponse(), and isChunked() fail with "not available".
@@ -756,10 +755,10 @@ public class HttpClientReconnectTest {
 
                     final HttpClient.ResponseHeaders h2 = client.newRequest("localhost", port).GET().url("/after").send(2_000);
                     h2.await(2_000);
-                    readAll(h2.getResponse(), body);
+                    TestUtils.drainHttpResponse(h2.getResponse(), body);
                     Assert.assertEquals("ok", Utf8s.toString(body));
                     Assert.assertEquals(2, accepted.get());
-                    Assert.assertFalse(client.wasConnectionReused());
+                    Assert.assertFalse(client.isConnectionReused());
                 } finally {
                     releaseConn1.countDown();
                     server.close();
@@ -926,42 +925,42 @@ public class HttpClientReconnectTest {
                 // Fresh two-step connect(addrInfo) + send().
                 Assert.assertEquals("ok1", exchangeWithAddrInfo(client, port1, addrInfo1, body));
                 Assert.assertEquals(1, accepted1.get());
-                Assert.assertFalse(client.wasConnectionReused());
+                Assert.assertFalse(client.isConnectionReused());
 
                 // Second keep-alive request reuses conn 1.
                 Assert.assertEquals("ok1b", exchangeWithAddrInfo(client, port1, addrInfo1, body));
                 Assert.assertEquals(1, accepted1.get());
-                Assert.assertTrue(client.wasConnectionReused());
+                Assert.assertTrue(client.isConnectionReused());
 
                 // Host mismatch on open connection via connect(otherHost, port1, addrInfo1, ...).
                 body.clear();
                 client.connect("127.0.0.1", port1, addrInfo1, 2_000, 2_000);
                 final HttpClient.ResponseHeaders hHost = client.newRequest("127.0.0.1", port1).GET().url("/host").send(2_000);
                 hHost.await(2_000);
-                readAll(hHost.getResponse(), body);
+                TestUtils.drainHttpResponse(hHost.getResponse(), body);
                 Assert.assertEquals("ok1c", Utf8s.toString(body));
                 Assert.assertEquals(2, accepted1.get());
-                Assert.assertFalse(client.wasConnectionReused());
+                Assert.assertFalse(client.isConnectionReused());
 
                 // Port mismatch on open connection via connect("127.0.0.1", port2, addrInfo2, ...).
                 body.clear();
                 client.connect("127.0.0.1", port2, addrInfo2, 2_000, 2_000);
                 final HttpClient.ResponseHeaders hPort = client.newRequest("127.0.0.1", port2).GET().url("/port").send(2_000);
                 hPort.await(2_000);
-                readAll(hPort.getResponse(), body);
+                TestUtils.drainHttpResponse(hPort.getResponse(), body);
                 Assert.assertEquals("ok2a", Utf8s.toString(body));
                 Assert.assertEquals(1, accepted2.get());
-                Assert.assertFalse(client.wasConnectionReused());
+                Assert.assertFalse(client.isConnectionReused());
 
                 // Port mismatch via 3-arg request.send("127.0.0.1", port1, timeout) while connected to port2.
                 body.clear();
                 final HttpClient.Request switchReq = client.newRequest("127.0.0.1", port2).GET().url("/send-switch");
                 final HttpClient.ResponseHeaders hSendSwitch = switchReq.send("127.0.0.1", port1, 2_000);
                 hSendSwitch.await(2_000);
-                readAll(hSendSwitch.getResponse(), body);
+                TestUtils.drainHttpResponse(hSendSwitch.getResponse(), body);
                 Assert.assertEquals("ok1d", Utf8s.toString(body));
                 Assert.assertEquals(3, accepted1.get());
-                Assert.assertFalse(client.wasConnectionReused());
+                Assert.assertFalse(client.isConnectionReused());
 
                 // sendPartialContent() marks response incomplete so next request opens a fresh connection.
                 client.disconnect();
@@ -972,19 +971,19 @@ public class HttpClientReconnectTest {
                 body.clear();
                 final HttpClient.ResponseHeaders hAfterPartial = client.newRequest("127.0.0.1", port1).GET().url("/after-partial").send(2_000);
                 hAfterPartial.await(2_000);
-                readAll(hAfterPartial.getResponse(), body);
+                TestUtils.drainHttpResponse(hAfterPartial.getResponse(), body);
                 Assert.assertEquals("ok1e", Utf8s.toString(body));
                 Assert.assertEquals(5, accepted1.get());
-                Assert.assertFalse(client.wasConnectionReused());
+                Assert.assertFalse(client.isConnectionReused());
 
                 // Host/port switch via newRequest() resets connection state.
                 body.clear();
                 final HttpClient.ResponseHeaders hNewReq = client.newRequest("localhost", port2).GET().url("/newreq").send(2_000);
                 hNewReq.await(2_000);
-                readAll(hNewReq.getResponse(), body);
+                TestUtils.drainHttpResponse(hNewReq.getResponse(), body);
                 Assert.assertEquals("ok2b", Utf8s.toString(body));
                 Assert.assertEquals(2, accepted2.get());
-                Assert.assertFalse(client.wasConnectionReused());
+                Assert.assertFalse(client.isConnectionReused());
 
                 // Reconnect after peer FIN.
                 closeServer2Conn2.countDown();
@@ -994,10 +993,10 @@ public class HttpClientReconnectTest {
                 body.clear();
                 final HttpClient.ResponseHeaders hReconnect = client.newRequest("localhost", port2).GET().url("/reconn").send(2_000);
                 hReconnect.await(2_000);
-                readAll(hReconnect.getResponse(), body);
+                TestUtils.drainHttpResponse(hReconnect.getResponse(), body);
                 Assert.assertEquals("ok2c", Utf8s.toString(body));
                 Assert.assertEquals(3, accepted2.get());
-                Assert.assertFalse(client.wasConnectionReused());
+                Assert.assertFalse(client.isConnectionReused());
 
                 // Peer disconnect exception vs timeout exception.
                 client.disconnect();
@@ -1232,7 +1231,7 @@ public class HttpClientReconnectTest {
                 final HttpClient.ResponseHeaders h1 = client.newRequest("localhost", port).GET().url("/one").send(2_000);
                 h1.await(2_000);
                 if (isDrainFirstBody) {
-                    readAll(h1.getResponse(), body);
+                    TestUtils.drainHttpResponse(h1.getResponse(), body);
                     Assert.assertEquals(expectedFirstBody, Utf8s.toString(body));
                 } else if (isAssertNullFirstRecv) {
                     Assert.assertNull(h1.getResponse().recv(2_000));
@@ -1245,10 +1244,10 @@ public class HttpClientReconnectTest {
                 }
                 final HttpClient.ResponseHeaders h2 = client.newRequest("localhost", port).GET().url("/two").send(2_000);
                 h2.await(2_000);
-                readAll(h2.getResponse(), body);
+                TestUtils.drainHttpResponse(h2.getResponse(), body);
                 Assert.assertEquals("ok2", Utf8s.toString(body));
                 Assert.assertEquals(2, accepted.get());
-                Assert.assertFalse(client.wasConnectionReused());
+                Assert.assertFalse(client.isConnectionReused());
             } finally {
                 releaseConn1.countDown();
                 Net.freeAddrInfo(addrInfo);
@@ -1291,15 +1290,8 @@ public class HttpClientReconnectTest {
         client.connect("localhost", port, addrInfo, 2_000, 2_000);
         final HttpClient.ResponseHeaders headers = client.newRequest("localhost", port).GET().url("/test").send(2_000);
         headers.await(2_000);
-        readAll(headers.getResponse(), body);
+        TestUtils.drainHttpResponse(headers.getResponse(), body);
         return Utf8s.toString(body);
-    }
-
-    private static void readAll(Response response, DirectUtf8Sink sink) {
-        Fragment fragment;
-        while ((fragment = response.recv(2_000)) != null) {
-            sink.putNonAscii(fragment.lo(), fragment.hi());
-        }
     }
 
     private static void readRequest(InputStream in) throws Exception {

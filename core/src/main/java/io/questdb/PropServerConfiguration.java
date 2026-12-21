@@ -2332,8 +2332,8 @@ public class PropServerConfiguration implements ServerConfiguration {
             final String swVersion = buildInformation.getSwVersion();
             final boolean isReleaseBuild = swVersion != null
                     && !Chars.isBlank(swVersion)
-                    && !"[DEVELOPMENT]".equals(swVersion)
-                    && !"unknown".equals(swVersion)
+                    && !BuildInformationHolder.DEVELOPMENT_VERSION.equals(swVersion)
+                    && !BuildInformationHolder.UNKNOWN.equals(swVersion)
                     && !Chars.endsWithLowerCase(swVersion, "-snapshot");
             final String telemetrySendEndpointUrl = getString(
                     properties,

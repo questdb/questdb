@@ -117,7 +117,6 @@ public interface ServerConfiguration {
     }
 
     default boolean isTelemetryHeartbeatRequired() {
-        final String releaseType = getReleaseType();
-        return releaseType != null && !OSS.equals(releaseType);
+        return false;
     }
 }

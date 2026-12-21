@@ -35,7 +35,6 @@ import org.jetbrains.annotations.Nullable;
 public class HttpClientException extends RuntimeException implements Sinkable, FlyweightMessageContainer {
     private static final FiberLocal<HttpClientException> tlInstance = new FiberLocal<>(HttpClientException::new);
     private final StringSink message = new StringSink(256);
-    private int errno = Integer.MIN_VALUE;
     private boolean isPeerDisconnect;
     private boolean isStopped;
     private boolean isTimeout;
@@ -52,16 +51,10 @@ public class HttpClientException extends RuntimeException implements Sinkable, F
         final HttpClientException ex = tlInstance.get();
         ex.message.clear();
         ex.message.put(message);
-        ex.errno = Integer.MIN_VALUE;
         ex.isPeerDisconnect = false;
         ex.isTimeout = false;
         ex.isStopped = false;
         return ex;
-    }
-
-    public HttpClientException errno(int errno) {
-        this.errno = errno;
-        return this;
     }
 
     public HttpClientException flagAsPeerDisconnect() {
@@ -86,14 +79,7 @@ public class HttpClientException extends RuntimeException implements Sinkable, F
 
     @Override
     public String getMessage() {
-        if (errno == Integer.MIN_VALUE) {
-            return message.toString();
-        }
-        String errNoRender = "[" + errno + "]";
-        if (message.length() == 0) {
-            return errNoRender;
-        }
-        return errNoRender + " " + message;
+        return message.toString();
     }
 
     public boolean isPeerDisconnect() {
@@ -135,11 +121,6 @@ public class HttpClientException extends RuntimeException implements Sinkable, F
 
     @Override
     public void toSink(@NotNull CharSink<?> sink) {
-        if (errno != Integer.MIN_VALUE) {
-            sink.put('[');
-            sink.put(errno);
-            sink.put("] ");
-        }
         sink.put((CharSequence) message);
     }
 }

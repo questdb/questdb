@@ -27,7 +27,6 @@ package io.questdb.test.network;
 import io.questdb.ClientTlsConfiguration;
 import io.questdb.DefaultHttpClientConfiguration;
 import io.questdb.HttpClientConfiguration;
-import io.questdb.cutlass.http.client.Fragment;
 import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.http.client.HttpClientException;
 import io.questdb.cutlass.http.client.HttpClientFactory;
@@ -46,6 +45,7 @@ import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8s;
+import io.questdb.test.cutlass.qwp.QwpWireTestFixtures;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -390,7 +390,7 @@ public class JavaTlsClientSocketTest {
                 final Thread tlsThread = new Thread(() -> {
                     try {
                         try (SSLSocket s = (SSLSocket) tlsServer.accept()) {
-                            readHttpHeaders(s.getInputStream());
+                            QwpWireTestFixtures.readHttpHeaders(s.getInputStream());
                             final OutputStream out = s.getOutputStream();
                             out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + largeBody.length() + "\r\n\r\n" + largeBody).getBytes(StandardCharsets.US_ASCII));
                             out.flush();
@@ -398,7 +398,7 @@ public class JavaTlsClientSocketTest {
                         tlsServer.setEnabledProtocols(new String[]{"TLSv1.2"});
                         try (SSLSocket s = (SSLSocket) tlsServer.accept()) {
                             s.startHandshake();
-                            readHttpHeaders(s.getInputStream());
+                            QwpWireTestFixtures.readHttpHeaders(s.getInputStream());
                             s.startHandshake();
                             final OutputStream out = s.getOutputStream();
                             out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".getBytes(StandardCharsets.US_ASCII));
@@ -424,11 +424,7 @@ public class JavaTlsClientSocketTest {
                     client.connect("localhost", port, addrInfo, 2_000, 2_000);
                     final HttpClient.ResponseHeaders headers = client.newRequest("localhost", port).GET().url("/big").send(2_000);
                     headers.await(2_000);
-                    final Response rsp = headers.getResponse();
-                    Fragment f;
-                    while ((f = rsp.recv(2_000)) != null) {
-                        body.putNonAscii(f.lo(), f.hi());
-                    }
+                    TestUtils.drainHttpResponse(headers.getResponse(), body);
                     Assert.assertEquals(largeBody, Utf8s.toString(body));
                     client.disconnect();
 
@@ -744,7 +740,7 @@ public class JavaTlsClientSocketTest {
                     HttpClient.ResponseHeaders headers = req.send(5_000);
                     headers.await(5_000);
                     reply.clear();
-                    readAll(headers.getResponse(), reply);
+                    TestUtils.drainHttpResponse(headers.getResponse(), reply);
                     Assert.assertEquals("200", Utf8s.toString(headers.getStatusCode()));
                     Assert.assertEquals("OK", Utf8s.toString(reply));
                     Assert.assertEquals(expectedBody, lastReceivedBody.get());
@@ -758,7 +754,7 @@ public class JavaTlsClientSocketTest {
                     headers = req.send(-1);
                     headers.await(5_000);
                     reply.clear();
-                    readAll(headers.getResponse(), reply);
+                    TestUtils.drainHttpResponse(headers.getResponse(), reply);
                     Assert.assertEquals("200", Utf8s.toString(headers.getStatusCode()));
                     Assert.assertEquals("OK", Utf8s.toString(reply));
                     Assert.assertEquals(expectedBody, lastReceivedBody.get());
@@ -1145,7 +1141,7 @@ public class JavaTlsClientSocketTest {
                 client.connect("localhost", port, addrInfo, 2_000, 2_000);
                 final HttpClient.ResponseHeaders h1 = client.newRequest("localhost", port).GET().url("/one").send(2_000);
                 h1.await(2_000);
-                readAll(h1.getResponse(), body);
+                TestUtils.drainHttpResponse(h1.getResponse(), body);
                 Assert.assertEquals("ok", Utf8s.toString(body));
                 Assert.assertEquals(1, accepted.get());
                 firstResponseConsumed.countDown();
@@ -1158,10 +1154,10 @@ public class JavaTlsClientSocketTest {
                 client.connect("localhost", port, addrInfo, 2_000, 2_000);
                 final HttpClient.ResponseHeaders h2 = client.newRequest("localhost", port).GET().url("/two").send(2_000);
                 h2.await(2_000);
-                readAll(h2.getResponse(), body);
+                TestUtils.drainHttpResponse(h2.getResponse(), body);
                 Assert.assertEquals("ok2", Utf8s.toString(body));
                 Assert.assertEquals(2, accepted.get());
-                Assert.assertFalse(client.wasConnectionReused());
+                Assert.assertFalse(client.isConnectionReused());
 
                 capture.drain();
                 if (isErrorLoggingEnabled) {
@@ -1966,7 +1962,7 @@ public class JavaTlsClientSocketTest {
                     }
                     final HttpClient.ResponseHeaders h1 = client.newRequest("localhost", port).GET().url("/one").send(2_000);
                     h1.await(2_000);
-                    readAll(h1.getResponse(), body);
+                    TestUtils.drainHttpResponse(h1.getResponse(), body);
                     Assert.assertEquals("ok", Utf8s.toString(body));
                     Assert.assertEquals(1, accepted.get());
                     Assert.assertFalse(Net.isPeerDisconnected(firstFd.get()));
@@ -1984,10 +1980,10 @@ public class JavaTlsClientSocketTest {
                     }
                     final HttpClient.ResponseHeaders h2 = client.newRequest("localhost", port).GET().url("/two").send(2_000);
                     h2.await(2_000);
-                    readAll(h2.getResponse(), body);
+                    TestUtils.drainHttpResponse(h2.getResponse(), body);
                     Assert.assertEquals("ok2", Utf8s.toString(body));
                     Assert.assertEquals(2, accepted.get());
-                    Assert.assertFalse(client.wasConnectionReused());
+                    Assert.assertFalse(client.isConnectionReused());
                     if (isCoalesced) {
                         Assert.assertEquals(0, testConnCalls.get());
                     } else {
@@ -2297,7 +2293,7 @@ public class JavaTlsClientSocketTest {
                 client.connect("localhost", port, addrInfo, 2_000, 2_000);
                 final HttpClient.ResponseHeaders h1 = client.newRequest("localhost", port).GET().url("/one").send(2_000);
                 h1.await(2_000);
-                readAll(h1.getResponse(), body);
+                TestUtils.drainHttpResponse(h1.getResponse(), body);
                 Assert.assertEquals("ok", Utf8s.toString(body));
                 Assert.assertEquals(1, accepted.get());
                 firstResponseConsumed.countDown();
@@ -2310,10 +2306,10 @@ public class JavaTlsClientSocketTest {
                 client.connect("localhost", port, addrInfo, 2_000, 2_000);
                 final HttpClient.ResponseHeaders h2 = client.newRequest("localhost", port).GET().url("/two").send(2_000);
                 h2.await(2_000);
-                readAll(h2.getResponse(), body);
+                TestUtils.drainHttpResponse(h2.getResponse(), body);
                 Assert.assertEquals("ok2", Utf8s.toString(body));
                 Assert.assertEquals(2, accepted.get());
-                Assert.assertFalse(client.wasConnectionReused());
+                Assert.assertFalse(client.isConnectionReused());
             } finally {
                 firstResponseConsumed.countDown();
                 releaseConn1.countDown();
@@ -2465,7 +2461,7 @@ public class JavaTlsClientSocketTest {
                 client.connect("localhost", port, addrInfo, 2_000, 2_000);
                 final HttpClient.ResponseHeaders h1 = client.newRequest("localhost", port).GET().url("/one").send(2_000);
                 h1.await(2_000);
-                readAll(h1.getResponse(), body);
+                TestUtils.drainHttpResponse(h1.getResponse(), body);
                 Assert.assertEquals("ok", Utf8s.toString(body));
                 Assert.assertEquals(1, accepted.get());
                 firstResponseConsumed.countDown();
@@ -2488,10 +2484,10 @@ public class JavaTlsClientSocketTest {
                 }
                 final HttpClient.ResponseHeaders h2 = client.newRequest("localhost", port).GET().url("/two").send(2_000);
                 h2.await(2_000);
-                readAll(h2.getResponse(), body);
+                TestUtils.drainHttpResponse(h2.getResponse(), body);
                 Assert.assertEquals("ok2", Utf8s.toString(body));
                 Assert.assertEquals(isExpectingReconnect ? 2 : 1, accepted.get());
-                Assert.assertEquals(!isExpectingReconnect, client.wasConnectionReused());
+                Assert.assertEquals(!isExpectingReconnect, client.isConnectionReused());
             } finally {
                 firstResponseConsumed.countDown();
                 releaseConn1.countDown();
@@ -2608,19 +2604,19 @@ public class JavaTlsClientSocketTest {
 
                 // Probe drains the TLS 1.3 NewSessionTicket without reconnecting.
                 client.connect("localhost", port, addrInfo, 2_000, 2_000);
-                Assert.assertFalse(client.wasConnectionReused());
+                Assert.assertFalse(client.isConnectionReused());
                 final HttpClient.ResponseHeaders h1 = client.newRequest("localhost", port).GET().url("/one").send(2_000);
                 h1.await(2_000);
-                readAll(h1.getResponse(), body);
+                TestUtils.drainHttpResponse(h1.getResponse(), body);
                 Assert.assertEquals("ok", Utf8s.toString(body));
                 Assert.assertEquals(1, accepted.get());
 
                 body.clear();
                 client.connect("localhost", port, addrInfo, 2_000, 2_000);
-                Assert.assertTrue(client.wasConnectionReused());
+                Assert.assertTrue(client.isConnectionReused());
                 final HttpClient.ResponseHeaders h2 = client.newRequest("localhost", port).GET().url("/two").send(2_000);
                 h2.await(2_000);
-                readAll(h2.getResponse(), body);
+                TestUtils.drainHttpResponse(h2.getResponse(), body);
                 Assert.assertEquals("ok2", Utf8s.toString(body));
                 Assert.assertEquals(1, accepted.get());
             } finally {
@@ -2805,7 +2801,7 @@ public class JavaTlsClientSocketTest {
                 client.connect("localhost", port, addrInfo, 2_000, 2_000);
                 final HttpClient.ResponseHeaders h1 = client.newRequest("localhost", port).GET().url("/one").send(2_000);
                 h1.await(2_000);
-                readAll(h1.getResponse(), body);
+                TestUtils.drainHttpResponse(h1.getResponse(), body);
                 Assert.assertEquals("ok", Utf8s.toString(body));
                 Assert.assertEquals(1, accepted.get());
                 firstResponseConsumed.countDown();
@@ -2819,10 +2815,10 @@ public class JavaTlsClientSocketTest {
                 final HttpClient.ResponseHeaders h2 = client.newRequest("localhost", port).GET().url("/two").send(2_000);
                 h2.await(2_000);
                 Assert.assertTrue(Utf8s.equalsAscii("200", h2.getStatusCode()));
-                readAll(h2.getResponse(), body);
+                TestUtils.drainHttpResponse(h2.getResponse(), body);
                 Assert.assertEquals("ok2", Utf8s.toString(body));
                 Assert.assertEquals(2, accepted.get());
-                Assert.assertFalse(client.wasConnectionReused());
+                Assert.assertFalse(client.isConnectionReused());
             } finally {
                 firstResponseConsumed.countDown();
                 releaseConn1.countDown();
@@ -2947,30 +2943,6 @@ public class JavaTlsClientSocketTest {
         }
         final int recordLen = ((header[3] & 0xFF) << 8) | (header[4] & 0xFF);
         in.readNBytes(recordLen);
-    }
-
-    private static void readAll(Response response, DirectUtf8Sink sink) {
-        Fragment f;
-        while ((f = response.recv(2_000)) != null) {
-            sink.putNonAscii(f.lo(), f.hi());
-        }
-    }
-
-    private static void readHttpHeaders(InputStream in) throws Exception {
-        int matched = 0;
-        int b;
-        while ((b = in.read()) != -1) {
-            if ((matched == 0 || matched == 2) && b == '\r') {
-                matched++;
-            } else if ((matched == 1 || matched == 3) && b == '\n') {
-                matched++;
-                if (matched == 4) {
-                    return;
-                }
-            } else {
-                matched = b == '\r' ? 1 : 0;
-            }
-        }
     }
 
     private static void readTlsHttpHeaders(SSLEngine engine, InputStream in, ByteBuffer netIn, ByteBuffer appIn) throws Exception {

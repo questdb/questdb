@@ -64,11 +64,11 @@ import java.util.function.BooleanSupplier;
 import static io.questdb.cutlass.http.HttpConstants.*;
 
 public abstract class HttpClient implements QuietCloseable {
+    private static final int EINPROGRESS_DARWIN = 36;
+    private static final int EINPROGRESS_LINUX = 115;
     private static final String HEADER_CONTENT_LENGTH = "Content-Length: ";
     private static final String HTTP_NOT_MODIFIED = String.valueOf(HttpURLConnection.HTTP_NOT_MODIFIED);
     private static final String HTTP_NO_CONTENT = String.valueOf(HttpURLConnection.HTTP_NO_CONTENT);
-    private static final int EINPROGRESS_DARWIN = 36;
-    private static final int EINPROGRESS_LINUX = 115;
     private static final Log LOG = LogFactory.getLog(HttpClient.class);
     private static final int MAX_POLL_SLICE_MILLIS = 60_000;
     protected final NetworkFacade nf;
@@ -190,6 +190,10 @@ public abstract class HttpClient implements QuietCloseable {
         return responseHeaders;
     }
 
+    public boolean isConnectionReused() {
+        return isConnectionReused;
+    }
+
     public Request newRequest(CharSequence host, int port) {
         if (!Chars.equalsIgnoreCaseNc(host, this.host) || port != this.port) {
             // Can't reuse the existing connection, if any.
@@ -202,10 +206,6 @@ public abstract class HttpClient implements QuietCloseable {
         request.contentLengthHeaderReserved = 0;
         request.state = Request.STATE_REQUEST;
         return request;
-    }
-
-    public boolean wasConnectionReused() {
-        return isConnectionReused;
     }
 
     private static long deadlineNanos(int timeoutMillis) {
@@ -230,17 +230,6 @@ public abstract class HttpClient implements QuietCloseable {
             return a;
         }
         return a - b <= 0L ? a : b;
-    }
-
-    private boolean canReuseConnection(CharSequence host, int port, boolean isProbeEnabled) {
-        if (!Chars.equalsIgnoreCaseNc(host, this.host) || port != this.port
-                || isConnectionCloseRequired || !isResponseComplete) {
-            return false;
-        }
-        if (!isProbeEnabled) {
-            return true;
-        }
-        return !socket.isPeerClosed() && !socket.isMorePlaintextBuffered() && !socket.wantsTlsWrite();
     }
 
     private void checkCapacity(long capacity) {
@@ -293,7 +282,7 @@ public abstract class HttpClient implements QuietCloseable {
     ) {
         checkStopped();
         if (!socket.isClosed()) {
-            if (canReuseConnection(host, port, true)) {
+            if (isConnectionReusable(host, port, true)) {
                 isConnectionReused = hasSentRequestOnConnection;
                 return;
             }
@@ -306,7 +295,7 @@ public abstract class HttpClient implements QuietCloseable {
     private void connect(CharSequence host, int port, int connectTimeout, int tlsTimeout) {
         checkStopped();
         if (!socket.isClosed()) {
-            if (canReuseConnection(host, port, fixBrokenConnection)) {
+            if (isConnectionReusable(host, port, fixBrokenConnection)) {
                 isConnectionReused = hasSentRequestOnConnection;
                 return;
             }
@@ -463,6 +452,17 @@ public abstract class HttpClient implements QuietCloseable {
                 throw HttpClientException.instance("queue error [errno=").put(nf.errno()).put(']');
             }
         }
+    }
+
+    private boolean isConnectionReusable(CharSequence host, int port, boolean isProbeEnabled) {
+        if (!Chars.equalsIgnoreCaseNc(host, this.host) || port != this.port
+                || isConnectionCloseRequired || !isResponseComplete) {
+            return false;
+        }
+        if (!isProbeEnabled) {
+            return true;
+        }
+        return !socket.isPeerClosed() && !socket.isMorePlaintextBuffered() && !socket.wantsTlsWrite();
     }
 
     private void markResponseComplete(boolean hasTrailingBytes) {

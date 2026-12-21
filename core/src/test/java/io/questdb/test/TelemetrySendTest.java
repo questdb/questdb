@@ -74,6 +74,9 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.tools.LogCapture;
+import io.questdb.test.tools.TelemetryWireCollector;
+import io.questdb.test.tools.TelemetryWireCollector.WireReply;
+import io.questdb.test.tools.TelemetryWireCollector.WireRequest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
@@ -82,13 +85,10 @@ import org.junit.Test;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 import java.io.BufferedInputStream;
-import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -96,8 +96,6 @@ import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
-import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -158,7 +156,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
         );
         assertMemoryLeak(() -> {
             assertWorkerSpawns(new ServerMain(getServerMainArgs()), false, false);
-            try (ServerMain eeServer = new ServerMain(new Bootstrap(new ReleaseTypeBootstrapConfiguration("EE"), getServerMainArgs()))) {
+            try (ServerMain eeServer = new ServerMain(new Bootstrap(new EnterpriseBootstrapConfiguration(), getServerMainArgs()))) {
                 Assert.assertTrue(eeServer.getConfiguration().isTelemetryHeartbeatRequired());
                 assertWorkerSpawns(eeServer, true, true);
             }
@@ -170,7 +168,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                 PropertyKey.TELEMETRY_DISABLE_COMPLETELY + "=true"
         );
         assertMemoryLeak(() -> assertWorkerSpawns(
-                new ServerMain(new Bootstrap(new ReleaseTypeBootstrapConfiguration("EE"), getServerMainArgs())),
+                new ServerMain(new Bootstrap(new EnterpriseBootstrapConfiguration(), getServerMainArgs())),
                 false,
                 false
         ));
@@ -183,15 +181,15 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                 try (ServerMain serverMain = new ServerMain(getServerMainArgs())) {
                     final LifecycleStartupException startFailure = Assert.assertThrows(LifecycleStartupException.class, serverMain::start);
                     TestUtils.assertContains(startFailure.getMessage(), "could not bind socket");
-                    Assert.assertNull(findThread(WORKER_THREAD));
-                    Assert.assertNull(findThread(DNS_THREAD));
+                    Assert.assertNull(TestUtils.findThread(WORKER_THREAD));
+                    Assert.assertNull(TestUtils.findThread(DNS_THREAD));
                 }
             }
         });
 
         assertMemoryLeak(() -> {
             final CountDownLatch configReceived = new CountDownLatch(1);
-            try (WireCollector collector = new WireCollector(null, req -> {
+            try (TelemetryWireCollector collector = new TelemetryWireCollector(null, req -> {
                 if ("/v1/telemetry/config".equals(req.path)) {
                     configReceived.countDown();
                 }
@@ -220,9 +218,12 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                         );
                     }
                 };
+                final LogCapture logCapture = new LogCapture();
+                logCapture.start();
                 try (serverMain) {
                     serverMain.start();
-                    final Thread worker = findThread(WORKER_THREAD);
+                    logCapture.waitFor("telemetry sender started [host=127.0.0.1, heartbeatOnly=false, firstRunInSec=0]");
+                    final Thread worker = TestUtils.findThread(WORKER_THREAD);
                     Assert.assertNotNull("telemetry-send worker not found", worker);
                     Assert.assertTrue(worker.isDaemon());
                     Assert.assertEquals(Thread.MIN_PRIORITY, worker.getPriority());
@@ -239,9 +240,12 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     Assert.assertTrue(activity.getLastDeliveryMicros() > 0L);
 
                     Assert.assertTrue(serverMain.closeBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(10)));
+                    logCapture.waitFor("telemetry sender stopped");
+                } finally {
+                    logCapture.stop();
                 }
-                Assert.assertNull(findThread(DNS_THREAD));
-                TestUtils.assertEventually(() -> Assert.assertNull(findThread(WORKER_THREAD)));
+                Assert.assertNull(TestUtils.findThread(DNS_THREAD));
+                TestUtils.assertEventually(() -> Assert.assertNull(TestUtils.findThread(WORKER_THREAD)));
                 collector.assertNoError();
                 Assert.assertTrue(collector.requests.size() >= 2);
                 Assert.assertEquals("/v1/telemetry/add-ent", collector.requests.get(0).path);
@@ -849,7 +853,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
             final AtomicLong monoNanos = new AtomicLong(1_000_000_000L);
             final AtomicReference<Function<WireRequest, WireReply>> handlerRef = new AtomicReference<>(req -> WireReply.ok("{}"));
 
-            try (WireCollector collector = new WireCollector(null, req -> handlerRef.get().apply(req));
+            try (TelemetryWireCollector collector = new TelemetryWireCollector(null, req -> handlerRef.get().apply(req));
                  CairoEngine engine = new CairoEngine(new DefaultCairoConfiguration(root) {
                      @Override
                      public @NotNull MicrosecondClock getMicrosecondClock() {
@@ -1061,7 +1065,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                         Assert.assertNotEquals(TestSendJob.UNRESOLVED, warm);
                         Net.freeAddrInfo(warm);
                     }
-                    final Thread dnsThread = findThread(DNS_THREAD);
+                    final Thread dnsThread = TestUtils.findThread(DNS_THREAD);
                     Assert.assertNotNull(dnsThread);
                     Assert.assertTrue(dnsThread.isDaemon());
                     Assert.assertEquals(Thread.MIN_PRIORITY, dnsThread.getPriority());
@@ -1093,7 +1097,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     job.close();
                     Assert.assertEquals(TestSendJob.PENDING, job.resolve(timeout, Job.RUNNING_STATUS));
                 }
-                Assert.assertNull(findThread(DNS_THREAD));
+                Assert.assertNull(TestUtils.findThread(DNS_THREAD));
                 assertDnsHelperLifecycleAndLeakCleanup(collector.port());
 
                 engine.execute(TELEMETRY_DDL, sqlCtx);
@@ -1217,7 +1221,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     Assert.assertFalse(collector.requests.get(reqBeforeDrop + 3).body.contains("[\"" + (baseHour - 30L * Micros.MINUTE_MICROS) + "\",12,1]"));
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                 }
-                Assert.assertNull(findThread(DNS_THREAD));
+                Assert.assertNull(TestUtils.findThread(DNS_THREAD));
                 collector.assertNoError();
             }
         });
@@ -1232,7 +1236,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     .withTimeouts(2_000, 2_000, 2_000, 20)
                     .withBodyLimits(4096, 128);
 
-            try (WireCollector collector = new WireCollector(null, req -> handlerRef.get().apply(req));
+            try (TelemetryWireCollector collector = new TelemetryWireCollector(null, req -> handlerRef.get().apply(req));
                  DirectUtf8Sink body = new DirectUtf8Sink(256)) {
                 body.putAscii("{\"id\":\"0x1\"}");
                 final TelemetryEndpoint ep = TelemetryEndpoint.parse("http://127.0.0.1:" + collector.port() + "/v1");
@@ -1499,7 +1503,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
             );
 
             final AtomicReference<Function<WireRequest, WireReply>> httpsHandler = new AtomicReference<>(req -> WireReply.ok("{}"));
-            try (WireCollector tlsCollector = new WireCollector(serverSsl, req -> httpsHandler.get().apply(req));
+            try (TelemetryWireCollector tlsCollector = new TelemetryWireCollector(serverSsl, req -> httpsHandler.get().apply(req));
                  DirectUtf8Sink body = new DirectUtf8Sink(256)) {
                 body.putAscii("{\"id\":\"0x1\"}");
                 final TelemetryEndpoint ep = TelemetryEndpoint.parse("https://localhost:" + tlsCollector.port());
@@ -1527,13 +1531,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     Assert.assertEquals(0, tlsCollector.reusedClosedConnections.get());
 
                     // Wire-flight stale-reuse retry over HTTPS: server holds conn 2 open until Request 2 arrives, then closes without headers.
-                    final AtomicInteger tlsRetryAttempts = new AtomicInteger();
-                    httpsHandler.set(req -> tlsRetryAttempts.getAndIncrement() == 0
-                            ? WireReply.raw(null, true, false)
-                            : WireReply.ok("{\"lastUpdated\":\"2026-04-01T00:00:00Z\"}"));
-                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
-                    Assert.assertEquals("{\"lastUpdated\":\"2026-04-01T00:00:00Z\"}", Utf8s.toString(uploader.getReplyBody()));
-                    Assert.assertEquals(2, tlsRetryAttempts.get());
+                    assertStaleReuseRetriedOnce(tlsCollector, httpsHandler, uploader, addrInfo, body, "2026-04-01T00:00:00Z");
                     Assert.assertEquals(3, tlsCollector.connectionsAccepted.get());
 
                     uploader.disconnect();
@@ -1575,11 +1573,11 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                             ssl1.setUseClientMode(false);
                             ssl1.startHandshake();
                             final BufferedInputStream in1 = new BufferedInputStream(ssl1.getInputStream());
-                            WireCollector.readRequest(in1);
+                            TelemetryWireCollector.readRequest(in1);
                             ssl1.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".getBytes(StandardCharsets.US_ASCII));
                             ssl1.getOutputStream().flush();
                             // Read Request 2 on reused connection, then close without headers to force a retry.
-                            WireCollector.readRequest(in1);
+                            TelemetryWireCollector.readRequest(in1);
                         }
                         try (Socket raw2 = stallRetryServer.accept()) {
                             stallRetryAccepted.countDown();
@@ -1631,7 +1629,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                         final SSLSocket ssl = (SSLSocket) serverSsl.getSocketFactory().createSocket(raw, null, raw.getPort(), false);
                         ssl.setUseClientMode(false);
                         ssl.startHandshake();
-                        WireCollector.readRequest(new BufferedInputStream(ssl.getInputStream()));
+                        TelemetryWireCollector.readRequest(new BufferedInputStream(ssl.getInputStream()));
                         raw.getOutputStream().write(new byte[]{
                                 0x17, 0x03, 0x03, 0x00, 0x10,
                                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
@@ -1670,17 +1668,6 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                 }
             }
         });
-    }
-
-    private static void assertHttpOk(String url) throws Exception {
-        final HttpURLConnection conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
-        conn.setConnectTimeout(5_000);
-        conn.setReadTimeout(5_000);
-        try {
-            Assert.assertEquals(200, conn.getResponseCode());
-        } finally {
-            conn.disconnect();
-        }
     }
 
     private static void assertDnsHelperLifecycleAndLeakCleanup(int port) throws Exception {
@@ -1738,7 +1725,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
             Assert.assertEquals(TelemetryDnsHelper.PENDING, earlyExit.resolve(TimeUnit.SECONDS.toNanos(5), () -> checkCalls.incrementAndGet() >= 2));
             earlyExit.close();
             Assert.assertEquals(TelemetryDnsHelper.PENDING, earlyExit.resolve(TimeUnit.SECONDS.toNanos(5), () -> false));
-            Assert.assertNull(findThread(DNS_THREAD));
+            Assert.assertNull(TestUtils.findThread(DNS_THREAD));
             Assert.assertEquals(0, lookupCalls.get());
         }
 
@@ -1816,7 +1803,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
             isFlippingStopOnLookup.set(false);
             isDynamicStop.set(false);
         }
-        Assert.assertNull(findThread(DNS_THREAD));
+        Assert.assertNull(TestUtils.findThread(DNS_THREAD));
 
         // close() while in native lookup returns immediately without stalling, and run() frees the late addrInfo.
         final CountDownLatch closeEntered = new CountDownLatch(1);
@@ -1836,12 +1823,44 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
         }
         TestUtils.assertEventually(() -> {
             Assert.assertEquals(freesBeforeClose + 1, freeCalls.get());
-            Assert.assertNull(findThread(DNS_THREAD));
+            Assert.assertNull(TestUtils.findThread(DNS_THREAD));
         });
     }
 
+    private static void assertHttpOk(String url) throws Exception {
+        final HttpURLConnection conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
+        conn.setConnectTimeout(5_000);
+        conn.setReadTimeout(5_000);
+        try {
+            Assert.assertEquals(200, conn.getResponseCode());
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static void assertStaleReuseRetriedOnce(
+            TelemetryWireCollector collector,
+            AtomicReference<Function<WireRequest, WireReply>> handlerRef,
+            TelemetryUploader uploader,
+            long addrInfo,
+            DirectUtf8Sink body,
+            String lastUpdated
+    ) {
+        // Warm a keep-alive connection, then let the server close it on the next request without sending headers.
+        handlerRef.set(req -> WireReply.ok("{}"));
+        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+        final int connsAfterWarm = collector.connectionsAccepted.get();
+        final String reply = "{\"lastUpdated\":\"" + lastUpdated + "\"}";
+        final AtomicInteger attempts = new AtomicInteger();
+        handlerRef.set(req -> attempts.getAndIncrement() == 0 ? WireReply.raw(null, true, false) : WireReply.ok(reply));
+        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+        Assert.assertEquals(reply, Utf8s.toString(uploader.getReplyBody()));
+        Assert.assertEquals(2, attempts.get());
+        Assert.assertEquals(connsAfterWarm + 1, collector.connectionsAccepted.get());
+    }
+
     private static void assertUploaderStaleReuseRetryAndGuards(
-            WireCollector collector,
+            TelemetryWireCollector collector,
             TelemetryEndpoint ep,
             TestTelemetryConfig cfg,
             long addrInfo,
@@ -1850,17 +1869,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
             AtomicReference<Function<WireRequest, WireReply>> handlerRef
     ) throws Exception {
         // Wire-flight stale-reuse single retry (bounded timeouts, configuredMillis >= 0 in capTimeoutMillis).
-        handlerRef.set(req -> WireReply.ok("{}"));
-        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
-        final int connsAfterHttpWarm = collector.connectionsAccepted.get();
-        final AtomicInteger httpRetryAttempts = new AtomicInteger();
-        handlerRef.set(req -> httpRetryAttempts.getAndIncrement() == 0
-                ? WireReply.raw(null, true, false)
-                : WireReply.ok("{\"lastUpdated\":\"2026-04-01T00:00:00Z\"}"));
-        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
-        Assert.assertEquals("{\"lastUpdated\":\"2026-04-01T00:00:00Z\"}", Utf8s.toString(uploader.getReplyBody()));
-        Assert.assertEquals(2, httpRetryAttempts.get());
-        Assert.assertEquals(connsAfterHttpWarm + 1, collector.connectionsAccepted.get());
+        assertStaleReuseRetriedOnce(collector, handlerRef, uploader, addrInfo, body, "2026-04-01T00:00:00Z");
 
         // Release collector before scoped uploaders cover negative connect/TLS and unbounded request timeout retries.
         uploader.disconnect();
@@ -1871,15 +1880,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                 "10.3.1",
                 () -> false
         )) {
-            handlerRef.set(req -> WireReply.ok("{}"));
-            Assert.assertEquals(TelemetryUploader.SendResult.OK, negConnectUploader.sendConfig(addrInfo, body));
-            final AtomicInteger negConnectAttempts = new AtomicInteger();
-            handlerRef.set(req -> negConnectAttempts.getAndIncrement() == 0
-                    ? WireReply.raw(null, true, false)
-                    : WireReply.ok("{\"lastUpdated\":\"2026-04-02T00:00:00Z\"}"));
-            Assert.assertEquals(TelemetryUploader.SendResult.OK, negConnectUploader.sendConfig(addrInfo, body));
-            Assert.assertEquals("{\"lastUpdated\":\"2026-04-02T00:00:00Z\"}", Utf8s.toString(negConnectUploader.getReplyBody()));
-            Assert.assertEquals(2, negConnectAttempts.get());
+            assertStaleReuseRetriedOnce(collector, handlerRef, negConnectUploader, addrInfo, body, "2026-04-02T00:00:00Z");
             Assert.assertEquals(connsBeforeNegConnect + 2, collector.connectionsAccepted.get());
         }
 
@@ -1890,15 +1891,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                 "10.3.1",
                 () -> false
         )) {
-            handlerRef.set(req -> WireReply.ok("{}"));
-            Assert.assertEquals(TelemetryUploader.SendResult.OK, unboundedUploader.sendConfig(addrInfo, body));
-            final AtomicInteger unboundedAttempts = new AtomicInteger();
-            handlerRef.set(req -> unboundedAttempts.getAndIncrement() == 0
-                    ? WireReply.raw(null, true, false)
-                    : WireReply.ok("{\"lastUpdated\":\"2026-04-03T00:00:00Z\"}"));
-            Assert.assertEquals(TelemetryUploader.SendResult.OK, unboundedUploader.sendConfig(addrInfo, body));
-            Assert.assertEquals("{\"lastUpdated\":\"2026-04-03T00:00:00Z\"}", Utf8s.toString(unboundedUploader.getReplyBody()));
-            Assert.assertEquals(2, unboundedAttempts.get());
+            assertStaleReuseRetriedOnce(collector, handlerRef, unboundedUploader, addrInfo, body, "2026-04-03T00:00:00Z");
             Assert.assertEquals(connsBeforeUnbounded + 2, collector.connectionsAccepted.get());
         }
 
@@ -2145,11 +2138,11 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
         try (serverMain) {
             serverMain.start();
             if (isExpected) {
-                Assert.assertNotNull(findThread(WORKER_THREAD));
+                Assert.assertNotNull(TestUtils.findThread(WORKER_THREAD));
             } else {
-                Assert.assertNull(findThread(WORKER_THREAD));
+                Assert.assertNull(TestUtils.findThread(WORKER_THREAD));
             }
-            Assert.assertNull(findThread(DNS_THREAD));
+            Assert.assertNull(TestUtils.findThread(DNS_THREAD));
             if (isUnboundedClose) {
                 serverMain.close();
                 Assert.assertTrue(serverMain.isCloseComplete());
@@ -2158,7 +2151,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
             }
         }
         if (isExpected) {
-            TestUtils.assertEventually(() -> Assert.assertNull(findThread(WORKER_THREAD)));
+            TestUtils.assertEventually(() -> Assert.assertNull(TestUtils.findThread(WORKER_THREAD)));
         }
     }
 
@@ -2181,22 +2174,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
         }
     }
 
-    private static Thread findThread(String name) {
-        for (Thread t : Thread.getAllStackTraces().keySet()) {
-            if (name.equals(t.getName()) && t.isAlive()) {
-                return t;
-            }
-        }
-        return null;
-    }
-
-    private static final class ReleaseTypeBootstrapConfiguration extends PropBootstrapConfiguration {
-        private final String releaseType;
-
-        ReleaseTypeBootstrapConfiguration(String releaseType) {
-            this.releaseType = releaseType;
-        }
-
+    private static final class EnterpriseBootstrapConfiguration extends PropBootstrapConfiguration {
         @Override
         public ServerConfiguration getServerConfiguration(Bootstrap bootstrap) throws Exception {
             return new DynamicPropServerConfiguration(
@@ -2211,7 +2189,12 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
             ) {
                 @Override
                 public String getReleaseType() {
-                    return releaseType;
+                    return "EE";
+                }
+
+                @Override
+                public boolean isTelemetryHeartbeatRequired() {
+                    return true;
                 }
             };
         }
@@ -2425,198 +2408,5 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
             this.stopCheckIntervalMillis = stopCheckMs;
             return this;
         }
-    }
-
-    private static final class WireCollector implements Closeable {
-        final AtomicInteger connectionsAccepted = new AtomicInteger();
-        final List<WireRequest> requests = new CopyOnWriteArrayList<>();
-        final AtomicInteger reusedClosedConnections = new AtomicInteger();
-        private final AtomicReference<Throwable> error = new AtomicReference<>();
-        private final Function<WireRequest, WireReply> handler;
-        private final ServerSocket server;
-        private final Thread thread;
-        private volatile Socket activeSocket;
-
-        WireCollector(SSLContext sslContext, Function<WireRequest, WireReply> handler) throws IOException {
-            this.handler = handler;
-            if (sslContext != null) {
-                final SSLServerSocket sslServer = (SSLServerSocket) sslContext.getServerSocketFactory().createServerSocket();
-                sslServer.setReuseAddress(true);
-                sslServer.bind(new InetSocketAddress("127.0.0.1", 0));
-                this.server = sslServer;
-            } else {
-                final ServerSocket plainServer = new ServerSocket();
-                plainServer.setReuseAddress(true);
-                plainServer.bind(new InetSocketAddress("127.0.0.1", 0));
-                this.server = plainServer;
-            }
-            this.thread = new Thread(this::serve, "telemetry-wire-collector");
-            this.thread.setDaemon(true);
-            this.thread.start();
-        }
-
-        void assertNoError() {
-            final Throwable th = error.get();
-            if (th != null) {
-                throw new AssertionError("wire collector failed", th);
-            }
-        }
-
-        @Override
-        public void close() throws IOException {
-            try {
-                server.close();
-            } finally {
-                final Socket s = activeSocket;
-                if (s != null) {
-                    try {
-                        s.close();
-                    } catch (IOException ignored) {
-                    }
-                }
-            }
-            try {
-                thread.join(5_000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            Assert.assertFalse(thread.isAlive());
-        }
-
-        int port() {
-            return server.getLocalPort();
-        }
-
-        void resetActiveSocketOnClose() {
-            final Socket s = activeSocket;
-            Assert.assertNotNull("expected active socket for RST", s);
-            try {
-                s.setSoLinger(true, 0);
-            } catch (IOException e) {
-                error.compareAndSet(null, e);
-            }
-        }
-
-        private static WireRequest readRequest(InputStream in) throws IOException {
-            final StringBuilder head = new StringBuilder();
-            while (head.length() < 4 || head.lastIndexOf("\r\n\r\n") != head.length() - 4) {
-                final int b = in.read();
-                if (b == -1) {
-                    return null;
-                }
-                head.append((char) b);
-            }
-            final String headStr = head.toString();
-            final int firstLineEnd = headStr.indexOf("\r\n");
-            final String requestLine = headStr.substring(0, firstLineEnd);
-            final int pathLo = requestLine.indexOf(' ') + 1;
-            final int pathHi = requestLine.indexOf(' ', pathLo);
-            final String path = requestLine.substring(pathLo, pathHi);
-            int contentLength = 0;
-            for (String line : headStr.split("\r\n")) {
-                if (line.regionMatches(true, 0, "Content-Length:", 0, 15)) {
-                    contentLength = Integer.parseInt(line.substring(15).trim());
-                }
-            }
-            final byte[] bodyBytes = new byte[contentLength];
-            int offset = 0;
-            while (offset < contentLength) {
-                final int n = in.read(bodyBytes, offset, contentLength - offset);
-                if (n == -1) {
-                    return null;
-                }
-                offset += n;
-            }
-            return new WireRequest(path, headStr.toLowerCase(), new String(bodyBytes, StandardCharsets.UTF_8));
-        }
-
-        private void serve() {
-            while (!server.isClosed()) {
-                final Socket socket;
-                try {
-                    socket = server.accept();
-                } catch (IOException closed) {
-                    return;
-                }
-                connectionsAccepted.incrementAndGet();
-                activeSocket = socket;
-                CountDownLatch afterClose = null;
-                try (socket) {
-                    final InputStream in = new BufferedInputStream(socket.getInputStream());
-                    final OutputStream out = socket.getOutputStream();
-                    WireRequest req;
-                    while ((req = readRequest(in)) != null) {
-                        requests.add(req);
-                        final WireReply reply = handler.apply(req);
-                        afterClose = reply.afterClose;
-                        if (reply.beforeWrite != null) {
-                            reply.beforeWrite.run();
-                        }
-                        if (reply.rawResponse != null) {
-                            out.write(reply.rawResponse.getBytes(StandardCharsets.UTF_8));
-                            out.flush();
-                        }
-                        if (reply.afterWrite != null) {
-                            reply.afterWrite.run();
-                        }
-                        if (reply.isServerClosing) {
-                            break;
-                        }
-                        if (reply.isClientCloseExpected) {
-                            if (in.read() != -1) {
-                                reusedClosedConnections.incrementAndGet();
-                            }
-                            break;
-                        }
-                    }
-                } catch (IOException ignored) {
-                } catch (Throwable th) {
-                    error.compareAndSet(null, th);
-                } finally {
-                    activeSocket = null;
-                    if (afterClose != null) {
-                        afterClose.countDown();
-                    }
-                }
-            }
-        }
-    }
-
-    private record WireReply(
-            String rawResponse,
-            boolean isServerClosing,
-            boolean isClientCloseExpected,
-            CountDownLatch afterClose,
-            Runnable beforeWrite,
-            Runnable afterWrite
-    ) {
-        WireReply(
-                String rawResponse,
-                boolean isServerClosing,
-                boolean isClientCloseExpected,
-                CountDownLatch afterClose,
-                Runnable beforeWrite
-        ) {
-            this(rawResponse, isServerClosing, isClientCloseExpected, afterClose, beforeWrite, null);
-        }
-
-        static WireReply ok(String body) {
-            return status(200, "", body);
-        }
-
-        static WireReply raw(String rawResponse, boolean isServerClosing, boolean isClientCloseExpected) {
-            return new WireReply(rawResponse, isServerClosing, isClientCloseExpected, null, null, null);
-        }
-
-        static WireReply status(int code, String extraHeaders, String body) {
-            final byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-            final String response = "HTTP/1.1 " + code + " Status\r\n"
-                    + extraHeaders
-                    + "Content-Type: application/json\r\nContent-Length: " + bytes.length + "\r\n\r\n" + body;
-            return new WireReply(response, false, false, null, null, null);
-        }
-    }
-
-    private record WireRequest(String path, String headersLower, String body) {
     }
 }

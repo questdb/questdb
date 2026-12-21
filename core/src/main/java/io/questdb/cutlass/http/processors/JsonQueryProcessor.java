@@ -165,13 +165,6 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
         }
     }
 
-    private static void recordConsoleDelivery(HttpRequestHeader header, ConsoleActivity consoleActivity) {
-        if (HttpKeywords.isDelivered(header.getUrlParam(URL_PARAM_TELEMETRY))
-                && HttpKeywords.isCon(header.getUrlParam(URL_PARAM_SRC))) {
-            consoleActivity.recordDelivery();
-        }
-    }
-
     @Override
     public void close() {
         Misc.free(path);
@@ -454,6 +447,13 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 .$(", lastRequestBytesSent=").$(context.getLastRequestBytesSent())
                 .$(", nCompletedRequests=").$(context.getNCompletedRequests() + 1)
                 .$(", totalBytesSent=").$(context.getTotalBytesSent()).I$();
+    }
+
+    private static void recordConsoleDelivery(HttpRequestHeader header, ConsoleActivity consoleActivity) {
+        if (HttpKeywords.isDelivered(header.getUrlParam(URL_PARAM_TELEMETRY))
+                && HttpKeywords.isCon(header.getUrlParam(URL_PARAM_SRC))) {
+            consoleActivity.recordDelivery();
+        }
     }
 
     private static void sendConfirmation(

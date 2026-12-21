@@ -28,7 +28,6 @@ import io.questdb.BuildInformation;
 import io.questdb.BuildInformationHolder;
 import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
-import io.questdb.ServerConfiguration;
 import io.questdb.ServerConfigurationException;
 import io.questdb.TelemetryConfiguration;
 import io.questdb.TelemetryConfigurationWrapper;
@@ -4439,7 +4438,6 @@ public class PropServerConfigurationTest {
         );
         final TelemetryConfiguration releaseTelemetry = releaseConfig.getCairoConfiguration().getTelemetryConfiguration();
         Assert.assertEquals(TelemetryEndpoint.parse(TelemetryConfiguration.DEFAULT_SEND_ENDPOINT), releaseTelemetry.getSendEndpoint());
-        Assert.assertEquals(!ServerConfiguration.OSS.equals(releaseConfig.getReleaseType()), releaseConfig.isTelemetryHeartbeatRequired());
 
         // Wrap a stub with distinct non-default values so deleting any TelemetryConfigurationWrapper
         // forwarding override falls back to TelemetryConfiguration's interface default and fails.

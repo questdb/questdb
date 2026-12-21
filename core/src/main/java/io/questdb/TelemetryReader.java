@@ -57,7 +57,6 @@ import io.questdb.tasks.TelemetryTask;
 import io.questdb.tasks.TelemetryWalTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 public final class TelemetryReader implements QuietCloseable {
     private static final String INSTANCE_SQL = "SELECT id, enabled, version, os, package, instance_name, instance_type, instance_desc FROM "
@@ -130,7 +129,6 @@ public final class TelemetryReader implements QuietCloseable {
         );
     }
 
-    @TestOnly
     public static String buildUsageSql(CharSequence systemTableNamePrefix) {
         final String walTable = "\"" + systemTableNamePrefix + TelemetryWalTask.TABLE_NAME + "\"";
         // Put the SAMPLE BY subquery on the left of CROSS JOIN so long_sequence(3) rewinds in memory
@@ -368,6 +366,19 @@ public final class TelemetryReader implements QuietCloseable {
         return activeCursor = base.getCursor(executionContext);
     }
 
+    public enum ReadStatus {
+        OK,
+        EMPTY,
+        TABLE_UNAVAILABLE,
+        TIMED_OUT,
+        CLOSING
+    }
+
+    @FunctionalInterface
+    public interface UsageRowSink {
+        boolean onRow(long createdMicros, short code, short value);
+    }
+
     public static final class InstanceRow implements Mutable {
         public final Long256Impl id = new Long256Impl();
         private final StringSink instanceDesc = new StringSink();
@@ -448,18 +459,5 @@ public final class TelemetryReader implements QuietCloseable {
         public @Nullable CharSequence getVersion() {
             return hasVersion ? version : null;
         }
-    }
-
-    public enum ReadStatus {
-        OK,
-        EMPTY,
-        TABLE_UNAVAILABLE,
-        TIMED_OUT,
-        CLOSING
-    }
-
-    @FunctionalInterface
-    public interface UsageRowSink {
-        boolean onRow(long createdMicros, short code, short value);
     }
 }

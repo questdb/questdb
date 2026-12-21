@@ -27,6 +27,8 @@ package io.questdb;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
 import io.questdb.mp.Job;
 import io.questdb.network.Net;
 import io.questdb.std.Misc;
@@ -44,6 +46,7 @@ public class TelemetrySendJob implements Job, QuietCloseable {
     protected static final long DNS_UNRESOLVED = TelemetryDnsHelper.UNRESOLVED;
 
     private static final long DEFAULT_DNS_TIMEOUT_NANOS = 10_000L * 1_000_000L;
+    private static final Log LOG = LogFactory.getLog(TelemetrySendJob.class);
     private static final int MAX_BACKOFF_SHIFT = 30;
 
     private final MicrosecondClock clock;
@@ -52,6 +55,7 @@ public class TelemetrySendJob implements Job, QuietCloseable {
     private final ConsoleActivity consoleActivity;
     private final TelemetryReader.InstanceRow currentInstanceRow = new TelemetryReader.InstanceRow();
     private final TelemetryDnsHelper dns;
+    private final TelemetryEndpoint endpoint;
     private final CairoEngine engine;
     private final TelemetryReader.InstanceRow lastSentInstanceRow = new TelemetryReader.InstanceRow();
     private final NanosecondClock nanoClock;
@@ -86,6 +90,7 @@ public class TelemetrySendJob implements Job, QuietCloseable {
             @NotNull TelemetryConfiguration configuration
     ) {
         this.engine = engine;
+        this.endpoint = endpoint;
         this.releaseType = releaseType;
         this.configuration = configuration;
         final CairoConfiguration cairoConfig = engine.getConfiguration();
@@ -118,6 +123,9 @@ public class TelemetrySendJob implements Job, QuietCloseable {
 
     @Override
     public void close() {
+        if (isFirstDelayScheduled) {
+            LOG.info().$("telemetry sender stopped").$();
+        }
         Throwable failure = Misc.freeBestEffort(null, uploader);
         failure = Misc.freeBestEffort(failure, reader);
         failure = Misc.freeBestEffort(failure, codec);
@@ -133,7 +141,14 @@ public class TelemetrySendJob implements Job, QuietCloseable {
         final long nowNanos = nanoClock.getTicks();
         if (!isFirstDelayScheduled) {
             isFirstDelayScheduled = true;
-            nextRunNanos = nowNanos + microsToNanos(nextFirstDelayMicros());
+            final long firstDelayMicros = nextFirstDelayMicros();
+            nextRunNanos = nowNanos + microsToNanos(firstDelayMicros);
+            final String host = endpoint.getHost();
+            final boolean isHeartbeatOnly = !configuration.getEnabled();
+            LOG.info().$("telemetry sender started [host=").$(host)
+                    .$(", heartbeatOnly=").$(isHeartbeatOnly)
+                    .$(", firstRunInSec=").$(firstDelayMicros / Micros.SECOND_MICROS)
+                    .I$();
         }
         if (nowNanos - nextRunNanos < 0L) {
             return false;
@@ -150,144 +165,11 @@ public class TelemetrySendJob implements Job, QuietCloseable {
             throw e;
         } catch (Throwable th) {
             if (!isStopping(workerContext)) {
+                LOG.debug().$("telemetry send cycle failed [error=").$(th).I$();
                 failCycle(-1L);
             }
         }
         return false;
-    }
-
-    protected long resolveHost(long timeoutNanos, @NotNull WorkerContext workerContext) {
-        final WorkerContext prev = activeWorkerContext;
-        activeWorkerContext = workerContext;
-        try {
-            return dns.resolve(timeoutNanos, stopCheck);
-        } finally {
-            activeWorkerContext = prev;
-        }
-    }
-
-    protected void runCycle(
-            long nowNanos,
-            long nowMicros,
-            long deliveryAtCycleStart,
-            @NotNull WorkerContext workerContext
-    ) {
-        if (!endCycleUnlessOk(reader.readInstanceConfig(currentInstanceRow, workerContext))) {
-            return;
-        }
-        final WorkerContext prevWorkerContext = activeWorkerContext;
-        activeWorkerContext = workerContext;
-        long addrInfo = 0L;
-        try {
-            if (isHeartbeatDue(nowNanos, !currentInstanceRow.equalsRow(lastSentInstanceRow))) {
-                if (!codec.encodeAddEnt(currentInstanceRow, releaseType)) {
-                    failCycle(-1L);
-                    return;
-                }
-                addrInfo = resolveCycleAddress(addrInfo, workerContext);
-                if (addrInfo == 0L) {
-                    return;
-                }
-                final TelemetryUploader.SendResult addEntResult = uploader.sendAddEnt(addrInfo, codec.getBody());
-                if (addEntResult != TelemetryUploader.SendResult.OK) {
-                    if (addEntResult == TelemetryUploader.SendResult.FAILED) {
-                        failCycle(uploader.getLastRetryAfterMillis());
-                    }
-                    return;
-                }
-                lastSentInstanceRow.copyFrom(currentInstanceRow);
-                hasSentAddEnt = true;
-                lastAddEntSentNanos = nowNanos;
-                if (isStopping(workerContext)) {
-                    return;
-                }
-            }
-
-            if (!configuration.getEnabled()) {
-                succeedCycle();
-                return;
-            }
-
-            boolean cycleHasCursor = hasCursor;
-            long cycleCursorMicros = cursorMicros;
-            if (needsConfigSync(deliveryAtCycleStart)) {
-                if (!codec.encodeConfig(currentInstanceRow)) {
-                    failCycle(-1L);
-                    return;
-                }
-                addrInfo = resolveCycleAddress(addrInfo, workerContext);
-                if (addrInfo == 0L) {
-                    return;
-                }
-                final TelemetryUploader.SendResult configResult = uploader.sendConfig(addrInfo, codec.getBody());
-                if (configResult != TelemetryUploader.SendResult.OK) {
-                    if (configResult == TelemetryUploader.SendResult.FAILED) {
-                        failCycle(uploader.getLastRetryAfterMillis());
-                    }
-                    return;
-                }
-                if (!codec.parseConfigReply(uploader.getReplyBody())) {
-                    failCycle(-1L);
-                    return;
-                }
-                cycleHasCursor = codec.hasParsedCursor();
-                cycleCursorMicros = cycleHasCursor ? nextHourBoundary(codec.getParsedCursorMicros()) : Long.MIN_VALUE;
-                if (isStopping(workerContext)) {
-                    return;
-                }
-            }
-
-            final long upperBoundMicros = Micros.floorHH(nowMicros);
-            final long bindCursor = cycleHasCursor ? cycleCursorMicros : Long.MIN_VALUE + 1L;
-            codec.beginAddBody();
-            final TelemetryReader.ReadStatus usageStatus = reader.readUsageRows(
-                    bindCursor,
-                    upperBoundMicros,
-                    codec.getUsageRowSink(),
-                    workerContext
-            );
-            if (usageStatus == TelemetryReader.ReadStatus.EMPTY) {
-                updateSyncCursor(cycleHasCursor, cycleCursorMicros, deliveryAtCycleStart);
-                succeedCycle();
-                return;
-            }
-            if (!endCycleUnlessOk(usageStatus)) {
-                return;
-            }
-            if (!codec.finishAddBody(currentInstanceRow)) {
-                failCycle(-1L);
-                return;
-            }
-            if (isStopping(workerContext)) {
-                return;
-            }
-            addrInfo = resolveCycleAddress(addrInfo, workerContext);
-            if (addrInfo == 0L) {
-                return;
-            }
-            final TelemetryUploader.SendResult addResult = uploader.sendAdd(addrInfo, codec.getBody());
-            if (addResult != TelemetryUploader.SendResult.OK) {
-                if (addResult == TelemetryUploader.SendResult.FAILED) {
-                    failCycle(uploader.getLastRetryAfterMillis());
-                }
-                return;
-            }
-            updateSyncCursor(true, upperBoundMicros, deliveryAtCycleStart);
-            succeedCycle();
-        } finally {
-            activeWorkerContext = prevWorkerContext;
-            try {
-                uploader.disconnect();
-            } finally {
-                try {
-                    codec.resetCapacity();
-                } finally {
-                    if (addrInfo != 0L) {
-                        Net.freeAddrInfo(addrInfo);
-                    }
-                }
-            }
-        }
     }
 
     private static long microsToNanos(long micros) {
@@ -332,6 +214,13 @@ public class TelemetrySendJob implements Job, QuietCloseable {
             waitMicros = Math.min(maxBackoff, Math.max(backoffMicros, retryAfterMicros));
         }
         nextRunNanos = nanoClock.getTicks() + microsToNanos(waitMicros);
+        LOG.debug().$("telemetry send failed, backing off [consecutiveFailures=").$(consecutiveFailures)
+                .$(", waitSec=").$(waitMicros / Micros.SECOND_MICROS)
+                .I$();
+    }
+
+    private boolean isConfigSyncNeeded(long deliveryAtCycleStart) {
+        return !hasCursor || deliveryAtCycleStart != lastDeliveryAtLastSync || hasPreviousCycleFailed;
     }
 
     private boolean isHeartbeatDue(long nowNanos, boolean isInstanceChanged) {
@@ -346,10 +235,6 @@ public class TelemetrySendJob implements Job, QuietCloseable {
 
     private boolean isStopping(@NotNull WorkerContext workerContext) {
         return workerContext.isTerminating() || engine.isClosing();
-    }
-
-    private boolean needsConfigSync(long deliveryAtCycleStart) {
-        return !hasCursor || deliveryAtCycleStart != lastDeliveryAtLastSync || hasPreviousCycleFailed;
     }
 
     private long nextFirstDelayMicros() {
@@ -408,5 +293,139 @@ public class TelemetrySendJob implements Job, QuietCloseable {
         this.hasCursor = hasCursor;
         this.cursorMicros = cursorMicros;
         this.lastDeliveryAtLastSync = deliveryAtCycleStart;
+    }
+
+    protected long resolveHost(long timeoutNanos, @NotNull WorkerContext workerContext) {
+        final WorkerContext prev = activeWorkerContext;
+        activeWorkerContext = workerContext;
+        try {
+            return dns.resolve(timeoutNanos, stopCheck);
+        } finally {
+            activeWorkerContext = prev;
+        }
+    }
+
+    protected void runCycle(
+            long nowNanos,
+            long nowMicros,
+            long deliveryAtCycleStart,
+            @NotNull WorkerContext workerContext
+    ) {
+        if (!endCycleUnlessOk(reader.readInstanceConfig(currentInstanceRow, workerContext))) {
+            return;
+        }
+        final WorkerContext prevWorkerContext = activeWorkerContext;
+        activeWorkerContext = workerContext;
+        long addrInfo = 0L;
+        try {
+            if (isHeartbeatDue(nowNanos, !currentInstanceRow.equalsRow(lastSentInstanceRow))) {
+                if (!codec.encodeAddEnt(currentInstanceRow, releaseType)) {
+                    failCycle(-1L);
+                    return;
+                }
+                addrInfo = resolveCycleAddress(addrInfo, workerContext);
+                if (addrInfo == 0L) {
+                    return;
+                }
+                final TelemetryUploader.SendResult addEntResult = uploader.sendAddEnt(addrInfo, codec.getBody());
+                if (addEntResult != TelemetryUploader.SendResult.OK) {
+                    if (addEntResult == TelemetryUploader.SendResult.FAILED) {
+                        failCycle(uploader.getLastRetryAfterMillis());
+                    }
+                    return;
+                }
+                lastSentInstanceRow.copyFrom(currentInstanceRow);
+                hasSentAddEnt = true;
+                lastAddEntSentNanos = nowNanos;
+                if (isStopping(workerContext)) {
+                    return;
+                }
+            }
+
+            if (!configuration.getEnabled()) {
+                succeedCycle();
+                return;
+            }
+
+            boolean hasCycleCursor = hasCursor;
+            long cycleCursorMicros = cursorMicros;
+            if (isConfigSyncNeeded(deliveryAtCycleStart)) {
+                if (!codec.encodeConfig(currentInstanceRow)) {
+                    failCycle(-1L);
+                    return;
+                }
+                addrInfo = resolveCycleAddress(addrInfo, workerContext);
+                if (addrInfo == 0L) {
+                    return;
+                }
+                final TelemetryUploader.SendResult configResult = uploader.sendConfig(addrInfo, codec.getBody());
+                if (configResult != TelemetryUploader.SendResult.OK) {
+                    if (configResult == TelemetryUploader.SendResult.FAILED) {
+                        failCycle(uploader.getLastRetryAfterMillis());
+                    }
+                    return;
+                }
+                if (!codec.parseConfigReply(uploader.getReplyBody())) {
+                    failCycle(-1L);
+                    return;
+                }
+                hasCycleCursor = codec.hasParsedCursor();
+                cycleCursorMicros = hasCycleCursor ? nextHourBoundary(codec.getParsedCursorMicros()) : Long.MIN_VALUE;
+                if (isStopping(workerContext)) {
+                    return;
+                }
+            }
+
+            final long upperBoundMicros = Micros.floorHH(nowMicros);
+            final long bindCursor = hasCycleCursor ? cycleCursorMicros : Long.MIN_VALUE + 1L;
+            codec.beginAddBody();
+            final TelemetryReader.ReadStatus usageStatus = reader.readUsageRows(
+                    bindCursor,
+                    upperBoundMicros,
+                    codec.getUsageRowSink(),
+                    workerContext
+            );
+            if (usageStatus == TelemetryReader.ReadStatus.EMPTY) {
+                updateSyncCursor(hasCycleCursor, cycleCursorMicros, deliveryAtCycleStart);
+                succeedCycle();
+                return;
+            }
+            if (!endCycleUnlessOk(usageStatus)) {
+                return;
+            }
+            if (!codec.finishAddBody(currentInstanceRow)) {
+                failCycle(-1L);
+                return;
+            }
+            if (isStopping(workerContext)) {
+                return;
+            }
+            addrInfo = resolveCycleAddress(addrInfo, workerContext);
+            if (addrInfo == 0L) {
+                return;
+            }
+            final TelemetryUploader.SendResult addResult = uploader.sendAdd(addrInfo, codec.getBody());
+            if (addResult != TelemetryUploader.SendResult.OK) {
+                if (addResult == TelemetryUploader.SendResult.FAILED) {
+                    failCycle(uploader.getLastRetryAfterMillis());
+                }
+                return;
+            }
+            updateSyncCursor(true, upperBoundMicros, deliveryAtCycleStart);
+            succeedCycle();
+        } finally {
+            activeWorkerContext = prevWorkerContext;
+            try {
+                uploader.disconnect();
+            } finally {
+                try {
+                    codec.resetCapacity();
+                } finally {
+                    if (addrInfo != 0L) {
+                        Net.freeAddrInfo(addrInfo);
+                    }
+                }
+            }
+        }
     }
 }

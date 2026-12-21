@@ -74,13 +74,10 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
     /**
      * Begins processing a new chunk of response data.
      *
-     * @param lo the low address of the data
-     * @param hi the high address of the data
+     * @param lo                  the low address of the data
+     * @param hi                  the high address of the data
+     * @param maxResponseBodySize the most body bytes the response may carry across all chunks
      */
-    public void begin(long lo, long hi) {
-        begin(lo, hi, Long.MAX_VALUE);
-    }
-
     public void begin(long lo, long hi, long maxResponseBodySize) {
         this.maxResponseBodySize = maxResponseBodySize;
         this.bytesReceived = 0;

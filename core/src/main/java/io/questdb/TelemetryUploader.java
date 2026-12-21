@@ -31,6 +31,8 @@ import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.http.client.HttpClientException;
 import io.questdb.cutlass.http.client.HttpClientFactory;
 import io.questdb.cutlass.http.client.Response;
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
 import io.questdb.network.JavaTlsClientSocketFactory;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
@@ -46,6 +48,7 @@ public final class TelemetryUploader implements QuietCloseable {
     private static final String HEADER_CONTENT_TYPE = "Content-Type";
     private static final Utf8String HEADER_RETRY_AFTER = new Utf8String("Retry-After");
     private static final String HEADER_USER_AGENT = "User-Agent";
+    private static final Log LOG = LogFactory.getLog(TelemetryUploader.class);
     private static final int MAX_REQUEST_BUFFER_LIMIT = 1 << 30;
     private static final int REQUEST_HEADER_HEADROOM = 4096;
 
@@ -227,14 +230,14 @@ public final class TelemetryUploader implements QuietCloseable {
         return (int) Math.min(Integer.MAX_VALUE, (remainingNanos + 999_999L) / 1_000_000L);
     }
 
-    private SendResult post(String path, long addrInfo, DirectUtf8Sequence body, boolean collectReplyBody) {
+    private SendResult post(String path, long addrInfo, DirectUtf8Sequence body, boolean isReplyBodyCollected) {
         lastRetryAfterMillis = -1L;
         replyBody.clear();
         if (isClosed || stopCheck.getAsBoolean()) {
             disconnect();
             return SendResult.STOPPED;
         }
-        if (addrInfo == 0L || addrInfo == -1L || addrInfo == -2L || body.size() > maxRequestBodyBytes) {
+        if (addrInfo == 0L || addrInfo == TelemetryDnsHelper.UNRESOLVED || addrInfo == TelemetryDnsHelper.PENDING || body.size() > maxRequestBodyBytes) {
             disconnect();
             return SendResult.FAILED;
         }
@@ -263,21 +266,18 @@ public final class TelemetryUploader implements QuietCloseable {
                 headers = request.send(remainingTimeoutMillis(deadlineNanos, isBounded));
                 headers.await(remainingTimeoutMillis(deadlineNanos, isBounded));
                 final int statusCode = TelemetryCodec.parseStatusCode(headers.getProtocolLine(), headers.getStatusCode());
-                if (statusCode < 0) {
-                    disconnect();
-                    return SendResult.FAILED;
-                }
                 if (statusCode < 200 || statusCode >= 300) {
                     if (statusCode == 429 || statusCode == 503) {
                         lastRetryAfterMillis = TelemetryCodec.parseRetryAfterMillis(headers.getHeader(HEADER_RETRY_AFTER));
                     }
+                    LOG.debug().$("telemetry upload rejected [path=").$(path).$(", status=").$(statusCode).I$();
                     disconnect();
                     return SendResult.FAILED;
                 }
                 final Response response = headers.getResponse();
                 Fragment fragment;
                 while ((fragment = response.recv(remainingTimeoutMillis(deadlineNanos, isBounded))) != null) {
-                    if (collectReplyBody) {
+                    if (isReplyBodyCollected) {
                         replyBody.putNonAscii(fragment.lo(), fragment.hi());
                     }
                 }
@@ -288,7 +288,7 @@ public final class TelemetryUploader implements QuietCloseable {
                         && !isStopped
                         && !e.isTimeout()
                         && e.isPeerDisconnect()
-                        && httpClient.wasConnectionReused()
+                        && httpClient.isConnectionReused()
                         && (headers == null || headers.isIncomplete());
                 if (isRetryable) {
                     httpClient.disconnect();
@@ -300,13 +300,22 @@ public final class TelemetryUploader implements QuietCloseable {
                         lastRetryAfterMillis = TelemetryCodec.parseRetryAfterMillis(headers.getHeader(HEADER_RETRY_AFTER));
                     }
                 }
+                if (!isStopped) {
+                    final CharSequence error = e.getFlyweightMessage();
+                    LOG.debug().$("telemetry upload failed [path=").$(path).$(", error=").$(error).I$();
+                }
                 replyBody.clear();
                 disconnect();
                 return isStopped ? SendResult.STOPPED : SendResult.FAILED;
             } catch (HttpException e) {
                 replyBody.clear();
                 disconnect();
-                return stopCheck.getAsBoolean() ? SendResult.STOPPED : SendResult.FAILED;
+                if (stopCheck.getAsBoolean()) {
+                    return SendResult.STOPPED;
+                }
+                final CharSequence error = e.getFlyweightMessage();
+                LOG.debug().$("telemetry upload failed [path=").$(path).$(", error=").$(error).I$();
+                return SendResult.FAILED;
             } catch (Throwable th) {
                 replyBody.clear();
                 disconnect();
