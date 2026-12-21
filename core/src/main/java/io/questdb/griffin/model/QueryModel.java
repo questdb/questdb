@@ -128,6 +128,8 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     private final ObjList<QueryColumn> pivotGroupByColumns = new ObjList<>();
     private final ObjList<ViewDefinition> referencedViews = new ObjList<>();
     private final ObjList<ExpressionNode> sampleByFill = new ObjList<>();
+    // the column alias list after the alias of a source, FROM (...) alias (c1, c2): names for its first columns
+    private final ObjList<ExpressionNode> sourceColumnAliases = new ObjList<>();
     private final ObjList<CharSequence> unnestColumnAliases = new ObjList<>();
     private final ObjList<ExpressionNode> unnestExpressions = new ObjList<>();
     private final ObjList<ObjList<CharSequence>> unnestJsonColumnNames = new ObjList<>();
@@ -348,6 +350,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         modelType = ExecutionModel.QUERY;
         standaloneUnnest = false;
         unnestColumnAliases.clear();
+        sourceColumnAliases.clear();
         unnestExpressions.clear();
         unnestJsonColumnNames.clear();
         unnestJsonColumnTypes.clear();
@@ -659,6 +662,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
 
     public QueryModel getUnionModel() {
         return unionModel;
+    }
+
+    public ObjList<ExpressionNode> getSourceColumnAliases() {
+        return sourceColumnAliases;
     }
 
     public ObjList<CharSequence> getUnnestColumnAliases() {
@@ -1071,6 +1078,13 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
             }
             if (alias != null) {
                 aliasToSink(alias.token, sink);
+            }
+            for (int i = 0, n = sourceColumnAliases.size(); i < n; i++) {
+                sink.putAscii(i == 0 ? " (" : ", ");
+                sink.put(sourceColumnAliases.getQuick(i).token);
+                if (i == n - 1) {
+                    sink.putAscii(')');
+                }
             }
 
             if (getLatestByType() != LATEST_BY_NEW && timestamp != null) {

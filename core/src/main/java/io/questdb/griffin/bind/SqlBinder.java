@@ -1079,7 +1079,7 @@ public final class SqlBinder implements Mutable {
 
     private LogicalPlan bindSourceWithHints(QueryModel source, SqlExecutionContext executionContext) throws SqlException {
         if (source.isPivot()) {
-            return pivotBinder.bindPivot(source, executionContext);
+            return bindColumnAliases(pivotBinder.bindPivot(source, executionContext), source);
         }
         if (source.getNestedModel() != null) {
             temporalJoinBinder.validateTimestampOffsetUnit(source, ctx.functionFactoryCache);
@@ -1181,7 +1181,56 @@ public final class SqlBinder implements Mutable {
         }
     }
 
+    /**
+     * Renames the first visible columns of the source {@code input} binds to the names of the column alias list of
+     * {@code source}, as FROM (...) alias (c1, c2) spells it: a projection of the visible columns under fresh ids,
+     * which keeps the designated timestamp. Returns {@code input} when the source has no such list.
+     */
+    private LogicalPlan bindColumnAliases(LogicalPlan input, QueryModel source) throws SqlException {
+        final ObjList<ExpressionNode> aliases = source.getSourceColumnAliases();
+        final int aliasCount = aliases.size();
+        if (aliasCount == 0) {
+            return input;
+        }
+        final OutputSchema output = input.getOutput();
+        int visibleCount = 0;
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (output.isVisible(i)) {
+                visibleCount++;
+            }
+        }
+        if (aliasCount > visibleCount) {
+            throw SqlException.$(aliases.getQuick(visibleCount).position, source.getAlias().token)
+                    .put(" has ").put(visibleCount).put(" columns available but ").put(aliasCount).put(" columns specified");
+        }
+        final int position = aliases.getQuick(0).position;
+        final ProjectPlan renamed = ctx.planNodes.projects.next().of(input, position);
+        final OutputSchema renamedOutput = renamed.getOutput();
+        for (int i = 0, n = output.getColumnCount(), visible = 0; i < n; i++) {
+            if (!output.isVisible(i)) {
+                continue;
+            }
+            final ExpressionNode alias = visible < aliasCount ? aliases.getQuick(visible) : null;
+            final CharSequence name = alias != null ? alias.token : output.getColumnName(i);
+            final int earlier = getColumnIndexQuiet(renamedOutput, name);
+            // an alias repeats an earlier name, or a column that keeps its name repeats an alias
+            if (earlier > -1 && (alias != null || earlier < aliasCount)) {
+                throw SqlException.duplicateColumn(alias != null ? alias.position : aliases.getQuick(earlier).position, name);
+            }
+            renamed.getExpressions().add(ctx.planNodes.columns.next().of(output.getColumnId(i), output.getColumnType(i), position));
+            renamedOutput.addColumnAs(output, i, ctx.planNodes.nextColumnId(), name, true);
+            final int last = renamedOutput.getColumnCount() - 1;
+            ctx.inheritTimestampBinding(output.getColumnId(i), renamedOutput.getColumnId(last));
+            if (i == output.getTimestampIndex()) {
+                renamedOutput.setTimestampIndex(last);
+            }
+            visible++;
+        }
+        return renamed;
+    }
+
     private LogicalPlan bindTimestamp(LogicalPlan input, QueryModel source) throws SqlException {
+        input = bindColumnAliases(input, source);
         final ExpressionNode timestamp = source.getTimestamp();
         if (timestamp == null) {
             return input;

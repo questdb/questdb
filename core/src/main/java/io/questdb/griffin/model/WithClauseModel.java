@@ -26,11 +26,14 @@ package io.questdb.griffin.model;
 
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Mutable;
+import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
 import org.jetbrains.annotations.Nullable;
 
 public class WithClauseModel implements Mutable {
     public static final ObjectFactory<WithClauseModel> FACTORY = WithClauseModel::new;
+    // the column alias list of the definition, WITH name (c1, c2) AS (...): names for the first columns of the body
+    private final ObjList<ExpressionNode> columnAliases = new ObjList<>();
     private boolean isViewReadOverridden;
     private QueryModel model;
     private int position;
@@ -44,9 +47,14 @@ public class WithClauseModel implements Mutable {
     @Override
     public void clear() {
         isViewReadOverridden = false;
+        columnAliases.clear();
         position = 0;
         model = null;
         withClauses = null;
+    }
+
+    public ObjList<ExpressionNode> getColumnAliases() {
+        return columnAliases;
     }
 
     public int getPosition() {

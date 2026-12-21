@@ -7978,6 +7978,8 @@ public class SqlParser {
                     cteModel.setIsCteModel(true);
                     model.setNestedModel(cteModel);
                     model.setAlias(literal(tableName, expr.position));
+                    // the column alias list of the reference, if any, renames these names in turn
+                    model.getSourceColumnAliases().addAll(withClause.getColumnAliases());
                 } else {
                     int dot = Chars.indexOfLastUnquoted(tableName, '.');
                     int position = expr.position;
@@ -8542,10 +8544,21 @@ public class SqlParser {
                 throw SqlException.$(name.position, "duplicate name");
             }
 
+            WithClauseModel wcm = withClauseModelPool.next();
+            // the end of the text, after any comment, reports 'as' missing where expectTok() does
+            final int aliasesPosition = lexer.getPosition();
+            final CharSequence aliasesTok = optTok(lexer);
+            if (aliasesTok == null) {
+                throw SqlException.$(aliasesPosition, "'as' expected");
+            }
+            if (Chars.equals(aliasesTok, '(')) {
+                parseColumnAliases(lexer, wcm.getColumnAliases());
+            } else {
+                lexer.unparseLast();
+            }
             expectTok(lexer, "as");
             expectTok(lexer, '(');
             int lo = lexer.lastTokenPosition();
-            WithClauseModel wcm = withClauseModelPool.next();
             final int definitionDigit = digit;
             final int firstViewAuditRead = viewAuditTrace.size();
             final int enclosingDeferredViewReadFrameLo = deferredViewReadFrameLo;
@@ -9236,6 +9249,37 @@ public class SqlParser {
         return tok;
     }
 
+    /**
+     * Reads a column alias list, whose '(' the caller consumed, up to its ')'. The k-th name replaces the k-th
+     * name of {@code aliases}, which a CTE reference starts with the names of the CTE's own list, or adds it.
+     */
+    private void parseColumnAliases(GenericLexer lexer, ObjList<ExpressionNode> aliases) throws SqlException {
+        CharSequence tok;
+        int index = 0;
+        do {
+            tok = tok(lexer, "column alias");
+            final int position = lexer.lastTokenPosition();
+            if (isRightParen(tok) || isComma(tok)) {
+                throw SqlException.$(position, "column alias expected");
+            }
+            if (isEmptyAlias(tok)) {
+                throw SqlException.$(position, "Empty column alias");
+            }
+            assertNameIsQuotedOrNotAKeyword(tok, position);
+            final ExpressionNode alias = literal(lexer, tok);
+            if (index < aliases.size()) {
+                aliases.setQuick(index, alias);
+            } else {
+                aliases.add(alias);
+            }
+            index++;
+            tok = tokIncludingLocalBrace(lexer, "',' or ')'");
+        } while (isComma(tok));
+        if (!isRightParen(tok)) {
+            throw SqlException.$(lexer.lastTokenPosition(), "',' or ')' expected");
+        }
+    }
+
     private CharSequence setModelAliasAndGetOptTok(GenericLexer lexer, QueryModel joinModel) throws SqlException {
         CharSequence tok = optTok(lexer);
         if (tok != null && tableAliasStop.excludes(tok)) {
@@ -9248,6 +9292,10 @@ public class SqlParser {
             assertNameIsQuotedOrNotAKeyword(tok, lexer.lastTokenPosition());
             joinModel.setAlias(literal(lexer, tok));
             tok = optTok(lexer);
+            if (tok != null && Chars.equals(tok, '(')) {
+                parseColumnAliases(lexer, joinModel.getSourceColumnAliases());
+                tok = optTok(lexer);
+            }
         }
         return tok;
     }
