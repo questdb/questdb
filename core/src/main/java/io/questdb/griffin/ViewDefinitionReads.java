@@ -43,6 +43,7 @@ import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.Chars;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
@@ -78,6 +79,8 @@ import io.questdb.std.str.StringSink;
  * name. The authorization, in turn, asks about the columns the view lends as it is defined at the time of the check.
  */
 final class ViewDefinitionReads {
+    private final IntHashSet authorizedColumnSet = new IntHashSet();
+    private final IntList authorizedColumns = new IntList();
     // the columns of a table the view a scan reads through lends to every read
     private final LowerCaseCharSequenceHashSet lentColumns = new LowerCaseCharSequenceHashSet();
     // the marked name of a column, to look up
@@ -139,11 +142,31 @@ final class ViewDefinitionReads {
     private void authorizeScans(SqlExecutionContext executionContext, PlanTables planTables, int count) throws SqlException {
         for (int i = 0; i < count; i++) {
             final ScanPlan scan = scans.getQuick(i);
+            final IntList baseColumns = scan.getAuthorizedColumnIndexes();
+            final IntList inAllColumns = scan.getInAllColumnIndexes();
+            final IntList columns;
+            if (inAllColumns.size() == 0) {
+                columns = baseColumns;
+            } else {
+                authorizedColumns.clear();
+                authorizedColumns.addAll(baseColumns);
+                authorizedColumnSet.clear();
+                for (int j = 0, m = baseColumns.size(); j < m; j++) {
+                    authorizedColumnSet.add(baseColumns.getQuick(j));
+                }
+                for (int j = 0, m = inAllColumns.size(); j < m; j++) {
+                    final int colIndex = inAllColumns.getQuick(j);
+                    if (authorizedColumnSet.add(colIndex)) {
+                        authorizedColumns.add(colIndex);
+                    }
+                }
+                columns = authorizedColumns;
+            }
             TableReadAuthorizer.authorizeSelect(
                     executionContext,
                     scan.getTableToken(),
                     scan.getViewRead(),
-                    scan.getAuthorizedColumnIndexes(),
+                    columns,
                     planTables.of(scan).getTableDescriptor(),
                     scan.isUpdate()
             );
@@ -314,6 +337,8 @@ final class ViewDefinitionReads {
             }
         } finally {
             this.functionSources = null;
+            authorizedColumns.clear();
+            authorizedColumnSet.clear();
             scans.clear();
             pendingSubqueries.clear();
             reachedSubqueries.clear();
@@ -332,6 +357,8 @@ final class ViewDefinitionReads {
             walk(plan);
             authorizeScans(executionContext, planTables, scans.size());
         } finally {
+            authorizedColumns.clear();
+            authorizedColumnSet.clear();
             scans.clear();
         }
     }

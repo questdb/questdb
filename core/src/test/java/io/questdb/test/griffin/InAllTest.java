@@ -295,8 +295,7 @@ public class InAllTest extends AbstractCairoTest {
             createT();
             // Random filters of AND, OR and NOT over predicates that test rows and over IN ALL,
             // NOT IN ALL and the declared ALL. Each has to return what it returns with the
-            // constants TRUE and FALSE in their place, which the optimiser does not fold, so the
-            // function compiler and the code generator decide the rows of the reference.
+            // constants TRUE and FALSE in their place.
             final Rnd rnd = TestUtils.generateRandom(LOG);
             final StringSink actual = new StringSink();
             final StringSink reference = new StringSink();
@@ -425,10 +424,40 @@ public class InAllTest extends AbstractCairoTest {
             assertFoldsTo("SELECT * FROM t JOIN b ON false", "SELECT * FROM t JOIN b ON b.y NOT IN ALL");
             assertFoldsTo("SELECT * FROM t LEFT JOIN b ON false", "SELECT * FROM t LEFT JOIN b ON b.y NOT IN ALL");
             assertFoldsTo("SELECT * FROM t LEFT JOIN b ON t.s = b.s AND false", "SELECT * FROM t LEFT JOIN b ON t.s = b.s AND b.y NOT IN ALL");
-            // The joins that take only keys take no constant: the condition stays as written.
+            // Multiple IN ALL conjuncts in a temporal or splice ON clause fold away recursively.
+            assertFoldsTo("SELECT * FROM t ASOF JOIN b ON t.s = b.s", "SELECT * FROM t ASOF JOIN b ON t.s = b.s AND b.y IN ALL AND t.x IN ALL");
+            assertFoldsTo("SELECT * FROM t LT JOIN b ON t.s = b.s", "SELECT * FROM t LT JOIN b ON t.s = b.s AND b.y IN ALL AND t.x IN ALL");
+            assertFoldsTo("SELECT * FROM t SPLICE JOIN b ON t.s = b.s", "SELECT * FROM t SPLICE JOIN b ON t.s = b.s AND b.y IN ALL AND t.x IN ALL");
+            assertFoldsTo("SELECT * FROM t ASOF JOIN b", "SELECT * FROM t ASOF JOIN b ON b.y IN ALL AND t.x IN ALL");
+            assertFoldsTo("SELECT * FROM t SPLICE JOIN b", "SELECT * FROM t SPLICE JOIN b ON b.y IN ALL AND t.x IN ALL");
+            // An outer-key filter in a LATERAL ASOF/LT join survives when an IN ALL conjunct is stripped alongside it.
+            assertFoldsTo(
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM t a ASOF JOIN b ON a.s = b.s AND b.s = o.s) l ORDER BY o.ts",
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM t a ASOF JOIN b ON a.s = b.s AND b.s = o.s AND b.y IN ALL) l ORDER BY o.ts"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM t a LT JOIN b ON a.s = b.s AND b.s = o.s) l ORDER BY o.ts",
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM t a LT JOIN b ON a.s = b.s AND b.s = o.s AND b.y IN ALL) l ORDER BY o.ts"
+            );
+            // The joins that take only keys take no constant or non-key filter: the unsupported condition fails.
             assertQuery("SELECT * FROM t ASOF JOIN b ON b.y NOT IN ALL")
                     .noLeakCheck()
                     .fails(35, "unsupported ASOF join expression [expr='not(b.y in all)']");
+            assertQuery("SELECT * FROM t LT JOIN b ON b.y NOT IN ALL")
+                    .noLeakCheck()
+                    .fails(33, "unsupported LT join expression [expr='not(b.y in all)']");
+            assertQuery("SELECT * FROM t SPLICE JOIN b ON b.y NOT IN ALL")
+                    .noLeakCheck()
+                    .fails(37, "unsupported SPLICE join expression [expr='not(b.y in all)']");
+            assertQuery("SELECT * FROM t ASOF JOIN b ON t.s = b.s AND (b.y > 10 OR b.y NOT IN ALL)")
+                    .noLeakCheck()
+                    .fails(55, "unsupported ASOF join expression [expr='b.y > 10 or not(b.y in all)']");
+            assertQuery("SELECT * FROM t ASOF JOIN b ON t.s = b.s AND (b.y IN ALL) = true")
+                    .noLeakCheck()
+                    .fails(58, "unsupported ASOF join expression [expr='b.y in all = true']");
+            assertQuery("SELECT * FROM t SPLICE JOIN b ON b.y IN ALL AND b.y > 10")
+                    .noLeakCheck()
+                    .fails(52, "unsupported SPLICE join expression [expr='b.y > 10']");
 
             // IN ALL in a WHERE clause of a join goes before the join analysis, so the filter left
             // is the one the query writes without it.
@@ -956,8 +985,7 @@ public class InAllTest extends AbstractCairoTest {
     public void testInAllWrittenOutInModel() throws Exception {
         assertMemoryLeak(() -> {
             createT();
-            // The optimised model keeps no trace of a folded filter, and prints an IN ALL it keeps
-            // as the SQL that wrote it.
+            // The parsed model prints an IN ALL predicate as the SQL that wrote it rather than the internal function name.
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 final ExecutionModel model = compiler.generateExecutionModel(
                         "SELECT s, x IN ALL a, (x + 1) IN ALL b, abs(x) c FROM t WHERE x > 1 AND s IN ALL",

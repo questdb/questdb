@@ -560,12 +560,15 @@ public final class ConstantExpression extends BoundExpression {
     }
 
     /**
-     * The value is spelled in SQL as a literal, optionally negated, rather than folded from an expression.
+     * Whether this boolean constant came from folding {@code x IN ALL} (or a boolean connective decided by one).
      */
     public boolean isInAllFolded() {
         return isInAllFolded;
     }
 
+    /**
+     * The value is spelled in SQL as a literal, optionally negated, rather than folded from an expression.
+     */
     public boolean isLiteral() {
         return isLiteral;
     }

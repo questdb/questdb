@@ -1106,7 +1106,75 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     110,
                     "unsupported ASOF join expression"
             );
+            assertExceptionNoLeakCheck(
+                    "CREATE VIEW v AS (DECLARE OVERRIDABLE @d := ALL SELECT x.ts, x.a, y.c FROM x LT JOIN y ON x.k = y.k AND y.d IN @d)",
+                    108,
+                    "unsupported LT join expression"
+            );
+            assertExceptionNoLeakCheck(
+                    "CREATE VIEW v AS (DECLARE OVERRIDABLE @d := ALL SELECT x.ts, x.a, y.c FROM x SPLICE JOIN y ON x.k = y.k AND y.d IN @d)",
+                    112,
+                    "unsupported SPLICE join expression"
+            );
             Assert.assertNull(engine.getTableTokenIfExists("v"));
+        });
+    }
+
+    @Test
+    public void testOverridableAllOverViewDoesNotEscalatePrivileges() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // v1 exposes an OVERRIDABLE variable and lends only [a, k], not b.
+            execute("CREATE VIEW v1 AS (DECLARE OVERRIDABLE @v := 0 SELECT k, a, @v AS v FROM x)");
+            drainWalAndViewQueues();
+            assertDependencies("SELECT * FROM v1", "{v1=[], x=[a, k]}");
+
+            // A principal denied SELECT on x(b) cannot create or alter a wrapper view over v1 that folds b via IN ALL.
+            try (SqlExecutionContext noB = new SqlExecutionContextImpl(engine, 1).with(
+                    new ColumnDenyingSecurityContext("x", "b"),
+                    bindVariableService,
+                    null,
+                    -1,
+                    null
+            )) {
+                TestUtils.assertContains(
+                        denialOf("CREATE VIEW v2 AS (DECLARE OVERRIDABLE @v := (b IN ALL) SELECT * FROM v1)", noB),
+                        "permission denied [table=x, column=b]"
+                );
+                Assert.assertNull(engine.getTableTokenIfExists("v2"));
+
+                TestUtils.assertContains(
+                        denialOf("CREATE VIEW v2 AS (DECLARE OVERRIDABLE @v := (CASE WHEN b IN ALL THEN 1 ELSE 0 END) SELECT * FROM v1)", noB),
+                        "permission denied [table=x, column=b]"
+                );
+                Assert.assertNull(engine.getTableTokenIfExists("v2"));
+
+                execute("CREATE VIEW v2 AS (SELECT * FROM v1)", noB);
+                drainWalAndViewQueues();
+                TestUtils.assertContains(
+                        denialOf("ALTER VIEW v2 AS (DECLARE OVERRIDABLE @v := (b IN ALL) SELECT * FROM v1)", noB),
+                        "permission denied [table=x, column=b]"
+                );
+                TestUtils.assertContains(
+                        denialOf("CREATE OR REPLACE VIEW v2 AS (DECLARE OVERRIDABLE @v := (b IN ALL) SELECT * FROM v1)", noB),
+                        "permission denied [table=x, column=b]"
+                );
+
+                // A legitimate wrapper view that filters only columns v1 already lends succeeds and lends them.
+                execute("CREATE VIEW v_ok AS (DECLARE OVERRIDABLE @ks := ALL SELECT a FROM v1 WHERE k IN @ks)", noB);
+                drainWalAndViewQueues();
+                TestUtils.assertEquals("{v1=[], x=[a, k]}", dependenciesOf("v_ok"));
+                try (SqlExecutionContext reader = denyBaseTableSelectContext()) {
+                    assertQuery("DECLARE @ks := ('k1',) SELECT * FROM v_ok")
+                            .withContext(reader)
+                            .noLeakCheck()
+                            .returns("""
+                                    a
+                                    1
+                                    3
+                                    """);
+                }
+            }
         });
     }
 

@@ -716,9 +716,8 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
-     * Records the columns of the scan the query references, with the text position of their first reference; the
-     * binder calls it once the query is bound, before any pass prunes them. A scan that reads a table through a view
-     * records none: the view's own text references its columns, and the view's permission covers them.
+     * Records on this scan the table column indexes dropped by folding {@code IN ALL} predicates during a view
+     * definition compile, so {@link io.questdb.griffin.ViewDefinitionReads} authorizes and lends them.
      */
     public void markInAllColumns(IntHashSet inAllIds) {
         final OutputSchema output = getOutput();
@@ -729,6 +728,11 @@ public final class ScanPlan extends LeafPlan {
         }
     }
 
+    /**
+     * Records the columns of the scan the query references, with the text position of their first reference; the
+     * binder calls it once the query is bound, before any pass prunes them. A scan that reads a table through a view
+     * records none: the view's own text references its columns, and the view's permission covers them.
+     */
     public void markReferencedColumns(IntIntHashMap referencePositions) {
         final OutputSchema output = getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {

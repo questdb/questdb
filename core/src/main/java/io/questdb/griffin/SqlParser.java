@@ -9437,25 +9437,21 @@ public class SqlParser {
         boolean hasValueList = false;
         for (int i = 0; i < n - 1; i++) {
             final ExpressionNode arg = n == 2 ? (i == 0 ? node.rhs : node.lhs) : node.args.getQuick(i);
-            if (arg == null) {
-                // A window function nested in the list of an IN in a window clause leaves the IN an
-                // argument short, see ExpressionParser.parseWindowExpr(). The check that refuses a
-                // window function there reports the statement.
-                continue;
-            }
-            if (arg.type == ExpressionNode.ALL_VALUES) {
-                if (n > 2) {
-                    throw SqlException.$(arg.position, "ALL must be the whole list of IN, as in x IN ALL or x IN (ALL)");
+            if (arg != null) {
+                if (arg.type == ExpressionNode.ALL_VALUES) {
+                    if (n > 2) {
+                        throw SqlException.$(arg.position, "ALL must be the whole list of IN, as in x IN ALL or x IN (ALL)");
+                    }
+                    node.type = ExpressionNode.FUNCTION;
+                    node.token = SqlKeywords.IN_ALL_FUNC_NAME;
+                    node.paramCount = 1;
+                    node.rhs = node.lhs;
+                    node.lhs = null;
+                    node.args.clear();
+                    return;
                 }
-                node.type = ExpressionNode.FUNCTION;
-                node.token = SqlKeywords.IN_ALL_FUNC_NAME;
-                node.paramCount = 1;
-                node.rhs = node.lhs;
-                node.lhs = null;
-                node.args.clear();
-                return;
+                hasValueList |= arg.type == ExpressionNode.VALUE_LIST;
             }
-            hasValueList |= arg.type == ExpressionNode.VALUE_LIST;
         }
         if (!hasValueList) {
             return;
