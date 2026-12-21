@@ -33,6 +33,8 @@ import io.questdb.griffin.TextPlanSink;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.fuzz.types.ColumnKind;
+import io.questdb.test.griffin.fuzz.types.DoubleArrayType;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -81,6 +83,36 @@ public class OuterJoinShapeCoverageTest extends AbstractCairoTest {
                 }
             }
             assertFloor("key-less LEFT JOINs after a keyed join that compile", memoized);
+        });
+    }
+
+    @Test
+    public void testConcurrentTablesKeepArrayValuesNarrow() throws Exception {
+        // The join budget counts rows, so it bounds the time QueryRunner takes to render a result as text only while
+        // every cell renders narrow: an array value, of either dimensionality, holds at most 16 elements.
+        assertMemoryLeak(() -> {
+            final Rnd rnd = new Rnd(0x5eed, 0x1a26e);
+            final FuzzTableFactory factory = new FuzzTableFactory(FuzzConfig.forConcurrency(rnd));
+            final int[] columnsByDims = new int[3];
+            for (int t = 0; t < 8; t++) {
+                final FuzzTable table = factory.create(rnd, "fuzz_t" + t, sql -> execute(sql), AbstractCairoTest::drainWalQueue);
+                for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+                    final FuzzColumn column = table.getColumn(i);
+                    if (column.getType().getKind() == ColumnKind.ARRAY) {
+                        final String name = column.getName();
+                        final int dims = column.getType().getDdl().endsWith("[][]") ? 2 : 1;
+                        final String elements = dims == 2 ? "dim_length(" + name + ", 1) * dim_length(" + name + ", 2)" : "dim_length(" + name + ", 1)";
+                        assertQuery("SELECT max(" + elements + ") AS elements FROM " + table.getName())
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("elements\n" + DoubleArrayType.MAX_ELEMENTS + "\n");
+                        columnsByDims[dims]++;
+                    }
+                }
+            }
+            Assert.assertTrue("one-dimensional array columns", columnsByDims[1] > 0);
+            Assert.assertTrue("two-dimensional array columns", columnsByDims[2] > 0);
         });
     }
 
