@@ -186,6 +186,7 @@ public final class HashJoinTupleList implements Mutable, QuietCloseable {
     /**
      * The address of the tuple at the given index.
      */
+    @TestOnly
     public long getTupleAddress(long index) {
         return address + index * tupleBytes;
     }

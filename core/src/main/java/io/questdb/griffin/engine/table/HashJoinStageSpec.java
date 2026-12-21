@@ -437,10 +437,6 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
         return isBuildOnFilterApplied ? buildOnFilter.remainder != null : onFilter != null;
     }
 
-    public boolean hasPostFilter() {
-        return postFilter != null;
-    }
-
     /**
      * True when the stage, the first join of a swap candidate, runs the leading conjuncts of its
      * post-join WHERE that the serial plan moves into its Hash Join Light; see {@link RightRowFilter}.
@@ -803,8 +799,6 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
      * Takes ownership of what it is given, and frees it on close.
      */
     public static final class RightRowFilter implements QuietCloseable {
-        // The leading conjuncts of the WHERE that the two forms hold.
-        private final int conjunctCount;
         // The conjuncts rewritten onto the right input's keys.
         private final Function filter;
         // The joined row's columns that the rewritten conjuncts read.
@@ -825,21 +819,17 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
          * @param filterColumns     the joined row's columns that {@code filter} reads
          * @param pairFilter        the same conjuncts as written
          * @param pairFilterColumns the joined row's columns that {@code pairFilter} reads
-         * @param conjunctCount     the leading conjuncts of the WHERE that the forms hold
          */
         public RightRowFilter(
                 Function filter,
                 IntHashSet filterColumns,
                 Function pairFilter,
-                IntHashSet pairFilterColumns,
-                int conjunctCount
+                IntHashSet pairFilterColumns
         ) {
-            assert conjunctCount > 0;
             this.filter = filter;
             this.filterColumns = filterColumns;
             this.pairFilter = pairFilter;
             this.pairFilterColumns = pairFilterColumns;
-            this.conjunctCount = conjunctCount;
         }
 
         @Override
@@ -851,14 +841,6 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
             workerPairFilters = null;
             failure = Misc.freeBestEffort(failure, pairFilter);
             CairoException.rethrowCleanupFailure(failure);
-        }
-
-        /**
-         * The leading conjuncts of the WHERE that the forms hold; the rest of the WHERE goes on to the
-         * filters after them.
-         */
-        public int getConjunctCount() {
-            return conjunctCount;
         }
 
         public Function getFilter() {

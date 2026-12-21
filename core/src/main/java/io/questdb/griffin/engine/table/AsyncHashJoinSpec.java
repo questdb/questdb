@@ -259,18 +259,6 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
     }
 
     /**
-     * True when a stage runs a post-join filter that the planner absorbed into the join.
-     */
-    public boolean hasPostFilter() {
-        for (int i = 0, n = stages.size(); i < n; i++) {
-            if (stages.getQuick(i).hasPostFilter()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
      * True when the first join may swap its inputs at execution, as a candidate does, see
      * {@link #isSwapCandidate()}: every execution then picks the input it hashes, see
      * {@link #setBuildSide(BuildSide, BuildSideRule)}.

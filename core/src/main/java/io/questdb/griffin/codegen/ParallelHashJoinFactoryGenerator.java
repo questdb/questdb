@@ -769,7 +769,7 @@ final class ParallelHashJoinFactoryGenerator {
             FilterFactoryGenerator.collectColumnIndexes(slaveFilter, joinedOutput, filterColumns);
             final IntHashSet pairFilterColumns = new IntHashSet();
             FilterFactoryGenerator.collectColumnIndexes(pairExpression, joinedOutput, pairFilterColumns);
-            rightRowFilter = new HashJoinStageSpec.RightRowFilter(filter, filterColumns, pairFilter, pairFilterColumns, 1);
+            rightRowFilter = new HashJoinStageSpec.RightRowFilter(filter, filterColumns, pairFilter, pairFilterColumns);
             filter = null;
             pairFilter = null;
             // The plan checked that the workers can run the conjuncts.
