@@ -13828,7 +13828,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         boolean hasPartition = false;
         for (int i = hi - 1; i > -1; i--) {
-            if (getCachedLogicalPartitionFloor(txWriter.getPartitionTimestampByIndex(i)) < floorLo) {
+            if (txWriter.getPartitionTimestampByIndex(i) < floorLo) {
                 break;
             }
             if (!txWriter.isPartitionReadOnly(i)) {

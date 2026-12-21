@@ -26,6 +26,7 @@ package io.questdb.test.cairo.parquet;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.O3PartitionJob;
@@ -68,6 +69,7 @@ import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.File;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -1282,9 +1284,10 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
     }
 
     /**
-     * The UPDATE meets the converted licensed day after it has updated the older day: it rolls that back, converts the
-     * day back to native and updates both days again, from the random seed it started from. Its twin, whose newest day
-     * this instance never converted, updates both days in one pass from the same seed, and must reach the same values.
+     * The UPDATE meets the converted licensed day after an older native day: it pre-scans read-only without rewriting
+     * or rolling back the older day, converts the licensed day back to native and updates both days, from the random
+     * seed it started from. Its twin, whose newest day this instance never converted, updates both days in one pass
+     * from the same seed, and must reach the same values.
      */
     @Test
     public void testUpdateConvertingALicensedDayBackReplaysItsRandomSequence() throws Exception {
@@ -1348,11 +1351,76 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
         });
     }
 
+    @Test
+    public void testUpdateAcrossNativeAndParquetLeavesNoOrphanedFilesInNativePartition() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable("uo_no_orphan", true);
+            execute("INSERT INTO uo_no_orphan (i, s, ts) SELECT x::INT + 50_000 i, rnd_symbol('k1', 'k2', NULL) s," +
+                    " timestamp_sequence('2019-12-31', 600 * 1_000_000L) ts FROM long_sequence(20)");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("uo_no_orphan");
+            final long prevDay = parse("2019-12-31T00:00:00.000000Z");
+
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery update = compiler.compile("UPDATE uo_no_orphan SET late = 999, d = 1.5", sqlExecutionContext);
+                execute("ALTER TABLE uo_no_orphan CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
+                drainWalQueue();
+                try (OperationFuture future = update.execute(null)) {
+                    future.await();
+                }
+            }
+            drainWalQueue();
+            assertWalApplied(token);
+            assertDayNative(token, DAY);
+
+            // Complete the durable epoch so save points no longer pin replaced versions, then release all
+            // readers/writers and drain the column purge job; no Pass-1 version-T orphan files may remain
+            // in the preceding native partition 2019-12-31.
+            try (TableWriter writer = getWriter(token)) {
+                writer.completeDurableEpochAfter("test column purge");
+            }
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            try (ColumnPurgeJob purgeJob = new ColumnPurgeJob(engine)) {
+                TestUtils.assertEventually(() -> {
+                    purgeJob.run();
+                    Assert.assertEquals(0, purgeJob.getOutstandingPurgeTasks());
+                });
+            }
+            final long liveLateVersion;
+            final long liveDVersion;
+            final long nameTxn;
+            try (TableReader reader = engine.getReader(token)) {
+                final int prevIdx = reader.getTxFile().getPartitionIndex(prevDay);
+                nameTxn = reader.getTxFile().getPartitionNameTxn(prevIdx);
+                final int lateColIdx = reader.getMetadata().getColumnIndex("late");
+                final int dColIdx = reader.getMetadata().getColumnIndex("d");
+                liveLateVersion = reader.getColumnVersionReader().getColumnNameTxn(prevDay, lateColIdx);
+                liveDVersion = reader.getColumnVersionReader().getColumnNameTxn(prevDay, dColIdx);
+            }
+            final String partDirName = nameTxn > -1 ? "2019-12-31." + nameTxn : "2019-12-31";
+            final File partDir = new File(new File(root, token.getDirName()), partDirName);
+            final String[] files = partDir.list();
+            Assert.assertNotNull(files);
+            final String expectedLate = liveLateVersion > -1 ? "late.d." + liveLateVersion : "late.d";
+            final String expectedD = liveDVersion > -1 ? "d.d." + liveDVersion : "d.d";
+            for (String f : files) {
+                if (f.startsWith("late.d")) {
+                    Assert.assertEquals("unexpected orphaned column file in preceding native partition", expectedLate, f);
+                }
+                if (f.startsWith("d.d")) {
+                    Assert.assertEquals("unexpected orphaned column file in preceding native partition", expectedD, f);
+                }
+            }
+        });
+    }
+
     /**
      * An UPDATE compiled before two days turned parquet reaches them parquet when it applies, here after an ALTER TABLE
-     * ... CONVERT PARTITION, which leaves no licence. It writes the native day before them, collects both, rolls back,
-     * converts them back to native and updates every day, from the random seed it started from. Its twin, whose days
-     * stayed native, updates them in one pass from the same seed, and must reach the same values.
+     * ... CONVERT PARTITION, which leaves no licence. It pre-scans read-only to collect both parquet days without
+     * rewriting or rolling back the preceding native day, converts them back to native and updates every day, from the
+     * random seed it started from. Its twin, whose days stayed native, updates them in one pass from the same seed,
+     * and must reach the same values.
      */
     @Test
     public void testUpdateConvertsEveryParquetDayItReachesBack() throws Exception {

@@ -73,6 +73,8 @@ import static io.questdb.cairo.TableUtils.iFile;
 
 public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
     private static final Log LOG = LogFactory.getLog(UpdateOperatorImpl.class);
+    private static final long UPDATE_PRE_SCAN_FOUND_PARQUET = -1L;
+    private static final long UPDATE_PRE_SCAN_NO_PARQUET = -2L;
     // The indexed columns whose COVERING index the partition being updated must rebuild, see rebuildIndexes().
     private final IntList coveringIndexColumns = new IntList();
     private final long dataAppendPageSize;
@@ -131,34 +133,47 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             // Every instance of a WAL table applies the UPDATE, but each converts partitions to parquet on its own,
             // outside the WAL order, as a storage policy's TO PARQUET does, and nothing marks such a conversion once the
             // partition takes a write: the conversion licence lapses then. A partition the UPDATE reaches may thus be
-            // parquet on one instance and native on another, and the UPDATE must go through on both. So a pass that
-            // reaches a parquet partition writes nothing more, collects every parquet partition the UPDATE reaches, and
-            // rolls back. They go back to native, and the update runs again from the same random seed, so that every
-            // instance updates the same rows to the same values. The WAL apply pins the clock as well, so the next pass
-            // selects the rows this one did, and so commits under the UPDATE's seqTxn. Outside WAL, only a parquet
-            // partition that a storage policy converted under a conversion licence takes this path, see
-            // checkPartitionCanUpdate(). A conversion leaves one parquet partition fewer, so the passes end.
+            // parquet on one instance and native on another, and the UPDATE must go through on both. When any native
+            // partition precedes a convertible parquet partition, updateRows() runs a read-only pre-scan first so no
+            // leading native partition is compacted, rewritten, rolled back, or left with orphaned version-T files
+            // before discovering the parquet partitions. Any reached parquet partitions go back to native, and the
+            // update runs again from the same random seed, so that every instance updates the same rows to the same
+            // values. The WAL apply pins the clock as well, so the next pass selects the rows this one did, and so
+            // commits under the UPDATE's seqTxn. Outside WAL, only a parquet partition that a storage policy converted
+            // under a conversion licence takes this path, see checkPartitionCanUpdate(). A conversion leaves one
+            // parquet partition fewer, so the passes end.
             final Rnd rnd = sqlExecutionContext.getRandom();
             final long rndSeed0 = rnd.getSeed0();
             final long rndSeed1 = rnd.getSeed1();
             final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(tableWriter.getTimestampType());
             final boolean prevPartitionFormatChangeTolerated = sqlExecutionContext.isPartitionFormatChangeTolerated();
+            boolean allowPreScan = true;
             long rowsUpdated;
             try {
-                while ((rowsUpdated = updateRows(sqlExecutionContext, op, tableToken)) < 0) {
-                    for (int i = 0, n = parquetPartitionTimestamps.size(); i < n; i++) {
-                        final long partitionTimestamp = parquetPartitionTimestamps.getQuick(i);
-                        LOG.info().$("converting parquet partition back to native to update it [table=").$(tableToken)
-                                .$(", instance=").$(op.getCorrelationId())
-                                .$(", partition=").$ts(timestampDriver, partitionTimestamp)
-                                .I$();
-                        tableWriter.convertPartitionParquetToNativeForUpdate(partitionTimestamp);
+                while ((rowsUpdated = updateRows(sqlExecutionContext, op, tableToken, allowPreScan)) < 0) {
+                    if (rowsUpdated == UPDATE_PRE_SCAN_FOUND_PARQUET) {
+                        for (int i = 0, n = parquetPartitionTimestamps.size(); i < n; i++) {
+                            final long partitionTimestamp = parquetPartitionTimestamps.getQuick(i);
+                            LOG.info().$("converting parquet partition back to native to update it [table=").$(tableToken)
+                                    .$(", instance=").$(op.getCorrelationId())
+                                    .$(", partition=").$ts(timestampDriver, partitionTimestamp)
+                                    .I$();
+                            tableWriter.convertPartitionParquetToNativeForUpdate(partitionTimestamp);
+                        }
+                        // Converting the last remaining parquet partition changes the table's parquet
+                        // presence between passes; tolerate that format change on the retry pass so the
+                        // compiled cursor factory runs its row filter over the newly native partitions
+                        // without throwing TableReferenceOutOfDateException.
+                        sqlExecutionContext.setPartitionFormatChangeTolerated(true);
+                        // Pass 1 already scanned the full cursor and converted every parquet partition the
+                        // UPDATE reached; execute the write pass directly instead of pre-scanning again when
+                        // an untouched parquet partition still trails the updated native partitions.
+                        allowPreScan = false;
+                    } else {
+                        assert rowsUpdated == UPDATE_PRE_SCAN_NO_PARQUET;
+                        // Pre-scan confirmed this UPDATE touches no parquet partitions; execute the write pass.
+                        allowPreScan = false;
                     }
-                    // Converting the last remaining parquet partition changes the table's parquet
-                    // presence between passes; tolerate that format change on the retry pass so the
-                    // compiled cursor factory runs its row filter over the newly native partitions
-                    // without throwing TableReferenceOutOfDateException.
-                    sqlExecutionContext.setPartitionFormatChangeTolerated(true);
                     rnd.reset(rndSeed0, rndSeed1);
                 }
             } finally {
@@ -605,6 +620,30 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
         }
     }
 
+    /**
+     * Returns the index of the latest convertible parquet partition if at least one native partition
+     * precedes it, or {@code -1} otherwise. All-native tables, all-parquet tables, and standard
+     * oldest-first archival layouts (all parquet partitions preceding all native partitions) return
+     * {@code -1} so they pay zero pre-scan overhead.
+     */
+    private int findLastConvertibleParquetIndexWithPrecedingNative(TableToken tableToken) {
+        final boolean isWal = tableToken.isWal();
+        int lastConvertibleParquetIndex = -1;
+        for (int i = tableWriter.getPartitionCount() - 1; i > -1; i--) {
+            if (tableWriter.isPartitionParquet(i)) {
+                if (lastConvertibleParquetIndex == -1
+                        && !tableWriter.isPartitionReadOnly(i)
+                        && !tableWriter.isPartitionDeltaActive(i)
+                        && (isWal || tableWriter.isPartitionConversionLicensed(i))) {
+                    lastConvertibleParquetIndex = i;
+                }
+            } else if (lastConvertibleParquetIndex > -1) {
+                return lastConvertibleParquetIndex;
+            }
+        }
+        return -1;
+    }
+
     private void finishPartitionUpdate(
             int partitionIndex,
             int affectedColumnCount,
@@ -867,12 +906,11 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
     }
 
     /**
-     * Runs one pass of the update: returns the number of rows it updated, or -1 when it reached a parquet partition
-     * that goes back to native first, see {@link #checkPartitionCanUpdate}. From the first such partition on, the pass
-     * writes nothing more and only collects the timestamps of the parquet partitions the update reaches, in
-     * {@link #parquetPartitionTimestamps}, and then rolls back what it wrote.
+     * Runs one pass of the update: returns the number of rows it updated, {@link #UPDATE_PRE_SCAN_FOUND_PARQUET}
+     * when it reached one or more parquet partitions that go back to native first (see {@link #checkPartitionCanUpdate}),
+     * or {@link #UPDATE_PRE_SCAN_NO_PARQUET} when a read-only pre-scan found no parquet partitions.
      */
-    private long updateRows(SqlExecutionContext sqlExecutionContext, UpdateOperation op, TableToken tableToken) throws SqlException {
+    private long updateRows(SqlExecutionContext sqlExecutionContext, UpdateOperation op, TableToken tableToken, boolean allowPreScan) throws SqlException {
         final int tableId = op.getTableId();
         final long tableVersion = op.getTableVersion();
         final RecordCursorFactory factory = op.getFactory();
@@ -918,6 +956,10 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
 
             // Update may be queued and requester already disconnected, force check someone still waits for it
             op.forceTestTimeout();
+            final int lastConvertibleParquetIndex = allowPreScan
+                    ? findLastConvertibleParquetIndexWithPrecedingNative(tableToken)
+                    : -1;
+            boolean preScanOnly = false;
             // Row by row updates for now
             // This should happen parallel per file (partition and column)
             PageFrameSequence.enterUntrackedScope();
@@ -928,7 +970,7 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                 long minRow = -1;
                 long lastRowId = Long.MIN_VALUE;
                 // The partition of the last row the cursor returned. The pass writes each partition it reaches, until the
-                // first parquet one.
+                // first parquet one (or skips writing altogether when preScanOnly is active).
                 int reachedPartitionIndex = -1;
                 while (recordCursor.hasNext()) {
                     long rowId = masterRecord.getUpdateRowId();
@@ -955,9 +997,14 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                         if (tableWriter.isPartitionParquet(rowPartitionIndex)) {
                             // checkPartitionCanUpdate() lets through only a parquet partition that goes back to native.
                             parquetPartitionTimestamps.add(tableWriter.getPartitionTimestamp(rowPartitionIndex));
+                        } else if (partitionIndex == -1 && rowPartitionIndex < lastConvertibleParquetIndex) {
+                            // A convertible parquet partition exists after this native partition; scan read-only first
+                            // to avoid writing, compacting, rolling back, and orphaning version-T files in native
+                            // partitions before discovering parquet partitions.
+                            preScanOnly = true;
                         }
                     }
-                    if (parquetPartitionTimestamps.size() > 0) {
+                    if (preScanOnly || parquetPartitionTimestamps.size() > 0) {
                         op.testTimeout();
                         continue;
                     }
@@ -1010,7 +1057,10 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                 }
 
                 if (parquetPartitionTimestamps.size() > 0) {
-                    return -1;
+                    return UPDATE_PRE_SCAN_FOUND_PARQUET;
+                }
+                if (preScanOnly) {
+                    return UPDATE_PRE_SCAN_NO_PARQUET;
                 }
                 if (partitionIndex > -1) {
                     finishPartitionUpdate(partitionIndex, affectedColumnCount, prevRow, minRow, tableMetadata);
