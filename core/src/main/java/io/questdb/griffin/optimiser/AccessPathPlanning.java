@@ -549,7 +549,17 @@ final class AccessPathPlanning implements Mutable {
         for (int i = 0, n = keyIds.size(); i < n; i++) {
             hasOnlySymbolKeys &= ColumnType.isSymbol(table.getColumnType(tableColumnIndex(output, keyIds.getQuick(i))));
         }
-        scan.setAccessPath(hasOnlySymbolKeys ? ScanPlan.AccessPath.LATEST_BY_SYMBOLS : ScanPlan.AccessPath.LATEST_BY_ALL, residual);
+        final ScanPlan.AccessPath accessPath;
+        if (hasOnlySymbolKeys) {
+            accessPath = ScanPlan.AccessPath.LATEST_BY_SYMBOLS;
+        } else if (hasKey && !scan.isUpdate() && context.isParallelLatestByEnabled()) {
+            // The parallel LATEST ON reduces the frames of a forward scan so row ids grow with timestamps.
+            scan.setScanDirection(SortDirection.ASCENDING);
+            accessPath = ScanPlan.AccessPath.LATEST_BY_ALL_PARALLEL;
+        } else {
+            accessPath = ScanPlan.AccessPath.LATEST_BY_ALL;
+        }
+        scan.setAccessPath(accessPath, residual);
         if (hasOnlySymbolKeys && residual != null) {
             recordKeyValueCounts(scan, residual, keyIds);
         }

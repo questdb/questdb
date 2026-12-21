@@ -33,20 +33,17 @@ import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.Reopenable;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.PerWorkerLockOwner;
 import io.questdb.griffin.engine.PerWorkerLocks;
-import io.questdb.jit.CompiledFilter;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.MemoryTracker;
@@ -54,7 +51,6 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -88,35 +84,26 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
             @Transient @NotNull RecordMetadata metadata,
             @Transient @NotNull ListColumnFilter keyColumnFilter,
             @Transient @NotNull ArrayColumnTypes keyTypes,
-            @Nullable Function ownerFilter,
-            @Nullable IntHashSet filterUsedColumnIndexes,
-            @Nullable ObjList<Function> perWorkerFilters,
-            @Nullable CompiledFilter compiledFilter,
-            @Nullable MemoryCARW bindVarMemory,
-            @Nullable ObjList<Function> bindVarFunctions,
+            @NotNull AsyncFilterResources filterResources,
             int workerCount
     ) {
-        assert perWorkerFilters == null || perWorkerFilters.size() == workerCount;
         try {
+            final int perWorkerFilterCount = filterResources.getPerWorkerFilters() != null
+                    ? filterResources.getPerWorkerFilters().size()
+                    : -1;
             // The filter context comes first: once its constructor runs, it owns the filter, the compiled
             // filter and the bind variables, and frees them on its own failure.
             this.filterCtx = new AsyncFilterContext(
                     configuration,
-                    new AsyncFilterResources(
-                            compiledFilter,
-                            null,
-                            bindVarMemory,
-                            bindVarFunctions,
-                            ownerFilter,
-                            filterUsedColumnIndexes,
-                            perWorkerFilters
-                    ),
+                    filterResources,
                     workerCount,
                     0,
                     // Bounded by the Parquet cache setting; the cursor defaults to MONOTONIC and honors parent hints.
                     configuration.getSqlParquetCacheMemorySize(),
                     0L
             );
+            assert perWorkerFilterCount == -1 || perWorkerFilterCount == workerCount;
+            final IntHashSet filterUsedColumnIndexes = filterCtx.getFilterUsedColumnIndexes();
 
             keyColumnIndexes = new IntHashSet();
             for (int i = 0, n = keyColumnFilter.getColumnCount(); i < n; i++) {

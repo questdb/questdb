@@ -1488,7 +1488,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             sqlExecutionContext.setParallelLatestByEnabled(false);
             assertOverrideDeniedInScan(
                     "DECLARE OVERRIDABLE @c := 0 SELECT v, @c AS o FROM (SELECT * FROM zi LATEST ON ts PARTITION BY v)",
-                    "{zi=[?*, v]}",
+                    "{zi=[v]}",
                     "DECLARE @c := w SELECT * FROM v",
                     "permission denied [table=zi, columns=w]",
                     "LatestByAllFiltered",

@@ -36,7 +36,6 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
@@ -47,16 +46,13 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.async.UnorderedPageFrameReducer;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
-import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.Misc;
-import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
@@ -94,29 +90,20 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             @NotNull RecordCursorFactory base,
             @Transient @NotNull ListColumnFilter keyColumnFilter,
             @Transient @NotNull ArrayColumnTypes keyTypes,
-            @Nullable Function filter,
-            @Nullable IntHashSet filterUsedColumnIndexes,
-            @Nullable ObjList<Function> perWorkerFilters,
-            @Nullable CompiledFilter compiledFilter,
-            @Nullable MemoryCARW bindVarMemory,
-            @Nullable ObjList<Function> bindVarFunctions,
+            @NotNull AsyncFilterResources filterResources,
             int workerCount
     ) {
         super(base.getMetadata());
         try {
             this.base = base;
+            final boolean hasFilter = filterResources.getFilter() != null;
             final AsyncLatestByAtom atom = new AsyncLatestByAtom(
                     asm,
                     configuration,
                     base.getMetadata(),
                     keyColumnFilter,
                     keyTypes,
-                    filter,
-                    filterUsedColumnIndexes,
-                    perWorkerFilters,
-                    compiledFilter,
-                    bindVarMemory,
-                    bindVarFunctions,
+                    filterResources,
                     workerCount
             );
             this.frameSequence = new UnorderedPageFrameSequence<>(
@@ -124,14 +111,14 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
                     configuration,
                     messageBus,
                     atom,
-                    filter != null ? FILTER_AND_LATEST_BY : LATEST_BY,
+                    hasFilter ? FILTER_AND_LATEST_BY : LATEST_BY,
                     workerCount
             );
             this.cursor = new AsyncLatestByRecordCursor(engine, messageBus);
             this.keyColumnFilter = keyColumnFilter.copy();
             this.workerCount = workerCount;
         } catch (Throwable th) {
-            close();
+            Misc.free(this, th);
             throw th;
         }
     }

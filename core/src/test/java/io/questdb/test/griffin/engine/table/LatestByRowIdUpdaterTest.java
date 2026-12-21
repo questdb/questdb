@@ -31,7 +31,6 @@ import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.griffin.engine.table.LatestByRowIdUpdater;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import io.questdb.test.AbstractCairoTest;
@@ -44,12 +43,12 @@ public class LatestByRowIdUpdaterTest extends AbstractCairoTest {
     private static final LatestByRowIdUpdater UPDATER = LatestByRowIdUpdater.INSTANCE;
 
     @Test
-    public void testEmptyValueIsNull() throws Exception {
+    public void testEmptyValueIsZero() throws Exception {
         assertMemoryLeak(() -> {
             try (Map map = newMap()) {
                 final MapValue value = value(map, 1);
                 UPDATER.updateEmpty(value);
-                Assert.assertEquals(Numbers.LONG_NULL, value.getLong(ROW_ID_VALUE_INDEX));
+                Assert.assertEquals(0L, value.getLong(ROW_ID_VALUE_INDEX));
             }
         });
     }

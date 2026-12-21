@@ -291,7 +291,6 @@ import io.questdb.griffin.engine.table.AsyncHorizonJoinNotKeyedRecordCursorFacto
 import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinResources;
-import io.questdb.griffin.engine.table.AsyncLatestByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncMultiHorizonJoinNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncMultiHorizonJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
@@ -309,7 +308,6 @@ import io.questdb.griffin.engine.table.HorizonJoinSlaveState;
 import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllIndexedRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllSymbolsFilteredRecordCursorFactory;
-import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByCompiledFilter;
 import io.questdb.griffin.engine.table.LatestByDeferredListValuesFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByLightRecordCursorFactory;
@@ -1964,22 +1962,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     private static int longAsInt(long value, int fromType) {
         return value == Numbers.LONG_NULL ? Numbers.INT_NULL : SqlUtil.implicitCastAsInt(value, fromType);
-    }
-
-    // Resolves the symbol tables of the projected columns through the reader, for a filter compiled before
-    // any cursor opens.
-    private static SymbolTableSource newReaderSymbolTableSource(TableReader reader, IntList columnIndexes) {
-        return new SymbolTableSource() {
-            @Override
-            public SymbolTable getSymbolTable(int columnIndex) {
-                return reader.getSymbolTable(columnIndexes.getQuick(columnIndex));
-            }
-
-            @Override
-            public SymbolTable newSymbolTable(int columnIndex) {
-                return reader.newSymbolTable(columnIndexes.getQuick(columnIndex));
-            }
-        };
     }
 
     private static long nullAsZero(long value) {
@@ -4182,16 +4164,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return queryMeta;
     }
 
-    private boolean canCompileLatestByFilter(Function filter, IQueryModel model, SqlExecutionContext executionContext) {
-        return configuration.isSqlLatestByJitEnabled()
-                && executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED
-                && JitUtil.isJitSupported()
-                && !filter.isConstant()
-                && !filter.isRuntimeConstant()
-                && filter.isStableWithinExecution()
-                && (!model.isUpdate() || executionContext.isWalApplication());
-    }
-
     // Checks if lo, hi is set and lo >= 0 while hi < 0 (meaning - return whole result set except some rows at start and some at the end)
     // because such case can't really be optimized by topN/bottomN
     private boolean canSortAndLimitBeOptimized(IQueryModel model, SqlExecutionContext context, Function loFunc, Function hiFunc) {
@@ -5406,13 +5378,38 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             IQueryModel model,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        if (!canCompileLatestByFilter(filter, model, executionContext)) {
+        if (!configuration.isSqlLatestByJitEnabled() || executionContext.getJitMode() == SqlJitMode.JIT_MODE_DISABLED
+                || !JitUtil.isJitSupported() || filter.isConstant() || filter.isRuntimeConstant()
+                || !filter.isStableWithinExecution() || (model.isUpdate() && !executionContext.isWalApplication())) {
             return filter;
         }
         CompiledFilter compiled = null;
         ObjList<Function> bindVariables = new ObjList<>();
         try {
-            compiled = compileLatestByJitFilter(expression, metadata, reader, columnIndexes, executionContext, bindVariables);
+            Throwable failure = null;
+            try {
+                final SymbolTableSource symbolTableSource = new SymbolTableSource() {
+                    @Override
+                    public SymbolTable getSymbolTable(int columnIndex) {
+                        return reader.getSymbolTable(columnIndexes.getQuick(columnIndex));
+                    }
+
+                    @Override
+                    public SymbolTable newSymbolTable(int columnIndex) {
+                        return reader.newSymbolTable(columnIndexes.getQuick(columnIndex));
+                    }
+                };
+                jitIRSerializer.of(jitIRMem, executionContext, metadata, symbolTableSource, bindVariables);
+                final int options = jitIRSerializer.serialize(expression,
+                        executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR, enableJitDebug, enableJitNullChecks);
+                compiled = new CompiledFilter();
+                compiled.compile(jitIRMem, options);
+            } catch (Throwable th) {
+                failure = th;
+                throw th;
+            } finally {
+                clearJitScratch(failure);
+            }
             final IntHashSet usedColumns = new IntHashSet();
             collectColumnIndexes(sqlNodeStack, metadata, expression, usedColumns);
             final IntList filterColumnIndexes = new IntList(usedColumns.size());
@@ -5429,36 +5426,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         } catch (Throwable th) {
             Misc.free(compiled, th);
             Misc.freeObjList(bindVariables, th);
-            throw th;
-        }
-    }
-
-    /**
-     * Compiles a LATEST ON filter, resolving its symbol constants through the reader and adding the functions of
-     * its bind variables to {@code bindVariables}, which the caller owns. Frees the compiled filter it built when
-     * it throws, as it does when the JIT cannot serve the filter.
-     */
-    private CompiledFilter compileLatestByJitFilter(
-            ExpressionNode expression,
-            RecordMetadata metadata,
-            TableReader reader,
-            IntList columnIndexes,
-            SqlExecutionContext executionContext,
-            ObjList<Function> bindVariables
-    ) throws SqlException {
-        CompiledFilter compiled = null;
-        try {
-            jitIRSerializer.of(jitIRMem, executionContext, metadata, newReaderSymbolTableSource(reader, columnIndexes), bindVariables);
-            final int options = jitIRSerializer.serialize(expression,
-                    executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR, enableJitDebug, enableJitNullChecks);
-            compiled = new CompiledFilter();
-            compiled.compile(jitIRMem, options);
-            // The catch below frees the compiled filter when this cleanup fails.
-            clearJitScratch(null);
-            return compiled;
-        } catch (Throwable th) {
-            Misc.free(compiled, th);
-            clearJitScratch(th);
             throw th;
         }
     }
@@ -5531,13 +5498,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final boolean savedParallelTopK = executionContext.isParallelTopKEnabled();
         final boolean savedParallelHorizonJoin = executionContext.isParallelHorizonJoinEnabled();
         final boolean savedParallelWindowJoin = executionContext.isParallelWindowJoinEnabled();
-        final boolean savedParallelLatestBy = executionContext.isParallelLatestByEnabled();
         executionContext.setParallelFilterEnabled(false);
         executionContext.setParallelGroupByEnabled(false);
         executionContext.setParallelTopKEnabled(false);
         executionContext.setParallelHorizonJoinEnabled(false);
         executionContext.setParallelWindowJoinEnabled(false);
-        executionContext.setParallelLatestByEnabled(false);
         final IdentityHashMap<IQueryModel, RecordCursorFactory> prevBorrowed = borrowed != null
                 ? functionParser.setBorrowedSubQueryFactories(borrowed)
                 : null;
@@ -5619,7 +5584,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             executionContext.setParallelTopKEnabled(savedParallelTopK);
             executionContext.setParallelHorizonJoinEnabled(savedParallelHorizonJoin);
             executionContext.setParallelWindowJoinEnabled(savedParallelWindowJoin);
-            executionContext.setParallelLatestByEnabled(savedParallelLatestBy);
         }
         return new WorkerFunctionLists(perWorkerGroupByFunctions, perWorkerKeyFunctions);
     }
@@ -5710,13 +5674,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final boolean savedParallelTopK = executionContext.isParallelTopKEnabled();
         final boolean savedParallelHorizonJoin = executionContext.isParallelHorizonJoinEnabled();
         final boolean savedParallelWindowJoin = executionContext.isParallelWindowJoinEnabled();
-        final boolean savedParallelLatestBy = executionContext.isParallelLatestByEnabled();
         executionContext.setParallelFilterEnabled(false);
         executionContext.setParallelGroupByEnabled(false);
         executionContext.setParallelTopKEnabled(false);
         executionContext.setParallelHorizonJoinEnabled(false);
         executionContext.setParallelWindowJoinEnabled(false);
-        executionContext.setParallelLatestByEnabled(false);
         try {
             if (filter instanceof AdaptiveSymbolPatternRecordCursorFactory.PreparedSymbolPatternFilter preparedFilter) {
                 return compilePreparedSymbolPatternWorkerFilters(
@@ -5761,7 +5723,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             executionContext.setParallelTopKEnabled(savedParallelTopK);
             executionContext.setParallelHorizonJoinEnabled(savedParallelHorizonJoin);
             executionContext.setParallelWindowJoinEnabled(savedParallelWindowJoin);
-            executionContext.setParallelLatestByEnabled(savedParallelLatestBy);
         }
     }
 
@@ -6984,130 +6945,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             model = model.getNestedModel();
             assert model != null; // generateSubQuery() asserts the same
             processJoins = true;
-        }
-    }
-
-    /**
-     * Builds the parallel LATEST ON over a table scan, for the keys {@link #isAsyncLatestByAllowed} admits. Takes
-     * over {@code partitionFrameCursorFactory} and {@code filter}, and frees them if it throws. The partition
-     * frames must come in ascending timestamp order: the workers order the rows of a key by their row ids, which
-     * follow the timestamps only over a forward scan.
-     *
-     * @param canCompileFilter whether the filter may be JIT-compiled; the caller has checked
-     *                         {@link #canCompileLatestByFilter} and the shapes the JIT does not serve
-     */
-    private RecordCursorFactory generateAsyncLatestBy(
-            RecordMetadata metadata,
-            PartitionFrameCursorFactory partitionFrameCursorFactory,
-            @Nullable Function filter,
-            @Nullable ExpressionNode filterExpr,
-            @Transient @Nullable TableReader reader,
-            boolean canCompileFilter,
-            IntList columnIndexes,
-            IntList columnSizeShifts,
-            SqlExecutionContext executionContext
-    ) throws SqlException {
-        assert filter == null || filterExpr != null;
-        assert partitionFrameCursorFactory.getOrder() == ORDER_ASC;
-        RecordCursorFactory base = null;
-        CompiledFilter compiledFilter = null;
-        MemoryCARW bindVarMemory = null;
-        ObjList<Function> bindVarFunctions = null;
-        ObjList<Function> perWorkerFilters = null;
-        try {
-            // A sub-query in the filter compiles through this generator and overwrites the key lists, so copy them
-            // before the worker filters compile.
-            final ListColumnFilter keyColumnFilter = listColumnFilterA.copy();
-            final ArrayColumnTypes keyColumnTypes = new ArrayColumnTypes().addAll(keyTypes);
-            final int workerCount = executionContext.getSharedQueryWorkerCount();
-
-            base = new PageFrameRecordCursorFactory(
-                    configuration,
-                    metadata,
-                    partitionFrameCursorFactory,
-                    new PageFrameRowCursorFactory(ORDER_ASC),
-                    false,
-                    null,
-                    true,
-                    columnIndexes,
-                    columnSizeShifts,
-                    true,
-                    false,
-                    false
-            );
-            // The base owns the partition frame factory from here on.
-            partitionFrameCursorFactory = null;
-
-            IntHashSet filterUsedColumnIndexes = null;
-            if (filter != null) {
-                filterUsedColumnIndexes = new IntHashSet();
-                collectColumnIndexes(sqlNodeStack, metadata, filterExpr, filterUsedColumnIndexes);
-                if (canCompileFilter) {
-                    assert reader != null;
-                    final ObjList<Function> jitBindVarFunctions = new ObjList<>();
-                    CompiledFilter jitFilter = null;
-                    try {
-                        jitFilter = compileLatestByJitFilter(filterExpr, metadata, reader, columnIndexes, executionContext, jitBindVarFunctions);
-                        bindVarMemory = Vm.getCARWInstance(
-                                configuration.getSqlJitBindVarsMemoryPageSize(),
-                                configuration.getSqlJitBindVarsMemoryMaxPages(),
-                                MemoryTag.NATIVE_JIT
-                        );
-                        compiledFilter = jitFilter;
-                        bindVarFunctions = jitBindVarFunctions;
-                    } catch (SqlException | LimitOverflowException e) {
-                        // The JIT cannot serve this filter, so the workers run the Java one.
-                        Throwable failure = Misc.freeBestEffort(null, jitFilter);
-                        failure = Misc.freeObjListBestEffort(failure, jitBindVarFunctions);
-                        CairoException.rethrowCleanupFailure(failure);
-                        LOG.debug().$("JIT cannot be applied to LATEST ON [ex=").$safe(e.getFlyweightMessage()).I$();
-                    } catch (Throwable th) {
-                        Misc.free(jitFilter, th);
-                        Misc.freeObjList(jitBindVarFunctions, th);
-                        throw th;
-                    }
-                }
-                perWorkerFilters = compileWorkerFiltersConditionally(executionContext, filter, workerCount, filterExpr, metadata);
-            }
-
-            // The constructor takes over everything below, and frees it if it throws.
-            final RecordCursorFactory base0 = base;
-            final Function filter0 = filter;
-            final ObjList<Function> perWorkerFilters0 = perWorkerFilters;
-            final CompiledFilter compiledFilter0 = compiledFilter;
-            final MemoryCARW bindVarMemory0 = bindVarMemory;
-            final ObjList<Function> bindVarFunctions0 = bindVarFunctions;
-            base = null;
-            filter = null;
-            perWorkerFilters = null;
-            compiledFilter = null;
-            bindVarMemory = null;
-            bindVarFunctions = null;
-            return new AsyncLatestByRecordCursorFactory(
-                    executionContext.getCairoEngine(),
-                    configuration,
-                    executionContext.getMessageBus(),
-                    asm,
-                    base0,
-                    keyColumnFilter,
-                    keyColumnTypes,
-                    filter0,
-                    filterUsedColumnIndexes,
-                    perWorkerFilters0,
-                    compiledFilter0,
-                    bindVarMemory0,
-                    bindVarFunctions0,
-                    workerCount
-            );
-        } catch (Throwable th) {
-            Misc.free(partitionFrameCursorFactory, th);
-            Misc.free(base, th);
-            Misc.free(filter, th);
-            Misc.freeObjList(perWorkerFilters, th);
-            Misc.free(compiledFilter, th);
-            Misc.free(bindVarMemory, th);
-            Misc.freeObjList(bindVarFunctions, th);
-            throw th;
         }
     }
 
@@ -13762,9 +13599,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             int hasInterval
     ) throws SqlException {
         final ExpressionNode viewExpr = model.getViewNameExpr();
-        // The parallel LATEST ON reduces the frames of a forward scan; the serial factories walk them backward.
-        final boolean isAsync = isAsyncLatestByAllowed(model, executionContext);
-        final int scanOrder = isAsync ? ORDER_ASC : ORDER_DESC;
         // Not final: a covering backup adopts it, and the reference is cleared so the catch
         // below does not free what the backup now owns.
         PartitionFrameCursorFactory partitionFrameCursorFactory;
@@ -13779,7 +13613,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     model.getMetadataVersion(),
                     intervalModel,
                     LegacyRuntimeArguments.tableDescriptor(reader.getMetadata()),
-                    scanOrder,
+                    ORDER_DESC,
                     viewRead(viewExpr),
                     model.isUpdate()
             );
@@ -13788,7 +13622,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     tableToken,
                     model.getMetadataVersion(),
                     LegacyRuntimeArguments.tableDescriptor(reader.getMetadata()),
-                    scanOrder,
+                    ORDER_DESC,
                     viewRead(viewExpr),
                     model.isUpdate()
             );
@@ -13808,9 +13642,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             final boolean isIndexedKeyLookup = isSingleSymbolKey && indexed && intrinsicModel.keyColumn != null
                     && (intrinsicModel.keySubQuery != null || intrinsicModel.keyExcludedValueFuncs.size() == 0);
 
-            final boolean isJitCandidate = filter != null && !isIndexedKeyLookup && prefixes.size() == 0
-                    && !SqlUtil.containsWithin(intrinsicModel.filter, sqlNodeStack);
-            if (isJitCandidate && !isAsync) {
+            if (filter != null && !isIndexedKeyLookup && prefixes.size() == 0
+                    && !SqlUtil.containsWithin(intrinsicModel.filter, sqlNodeStack)) {
                 filter = compileLatestByFilter(filter, intrinsicModel.filter, metadata, reader, columnIndexes, model, executionContext);
             }
 
@@ -13849,25 +13682,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             adoptedFilter,
                             columnIndexes,
                             columnSizeShifts
-                    );
-                }
-                if (isAsync) {
-                    // generateAsyncLatestBy() takes both over and frees them if it throws, so the catch below
-                    // must not see them.
-                    final PartitionFrameCursorFactory asyncPartitionFrameCursorFactory = partitionFrameCursorFactory;
-                    final Function asyncFilter = filter;
-                    partitionFrameCursorFactory = null;
-                    filter = null;
-                    return generateAsyncLatestBy(
-                            metadata,
-                            asyncPartitionFrameCursorFactory,
-                            asyncFilter,
-                            intrinsicModel.filter,
-                            reader,
-                            isJitCandidate && canCompileLatestByFilter(asyncFilter, model, executionContext),
-                            columnIndexes,
-                            columnSizeShifts,
-                            executionContext
                     );
                 }
                 final RecordSink recordSink = RecordSinkFactory.getInstance(configuration, asm, metadata, listColumnFilterA);
@@ -20078,27 +19892,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             );
         }
 
-        if (isAsyncLatestByAllowed(model, executionContext)) {
-            return generateAsyncLatestBy(
-                    queryMeta,
-                    new FullPartitionFrameCursorFactory(
-                            tableToken,
-                            model.getMetadataVersion(),
-                            LegacyRuntimeArguments.tableDescriptor(dfcFactoryMeta),
-                            ORDER_ASC,
-                            viewRead(viewExpr),
-                            model.isUpdate()
-                    ),
-                    null,
-                    null,
-                    null,
-                    false,
-                    columnIndexes,
-                    columnSizeShifts,
-                    executionContext
-            );
-        }
-
         return new LatestByAllFilteredRecordCursorFactory(
                 configuration,
                 queryMeta,
@@ -20769,24 +20562,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 if (arg != null) {
                     sqlNodeStack.push(arg);
                 }
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Returns true when a LATEST ON over a table scan runs in parallel. That needs query workers, and a key the
-     * keyTypes scratch list describes that is neither a single symbol nor symbols only: the factories for those
-     * stop scanning once they have found every key, which a parallel scan cannot. A LATEST ON over the table an
-     * UPDATE writes stays serial.
-     */
-    private boolean isAsyncLatestByAllowed(IQueryModel model, SqlExecutionContext executionContext) {
-        if (!executionContext.isParallelLatestByEnabled() || executionContext.getSharedQueryWorkerCount() < 1 || model.isUpdate()) {
-            return false;
-        }
-        for (int i = 0, n = keyTypes.getColumnCount(); i < n; i++) {
-            if (!isSymbol(keyTypes.getColumnType(i))) {
-                return true;
             }
         }
         return false;

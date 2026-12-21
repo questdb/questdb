@@ -559,6 +559,7 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
     void resetShardedHint() {
         shardedHint = false;
     }
+
     void shardAll() {
         // Leave idle fragments unsharded so they never allocate empty shard maps.
         if (ownerFragment.isNotSharded() && ownerFragment.getMap().size() > 0) {

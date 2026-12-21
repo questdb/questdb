@@ -262,6 +262,10 @@ final class OptimiserContext implements Mutable {
         return executionContext.isParallelHorizonJoinEnabled() && executionContext.getSharedQueryWorkerCount() > 0;
     }
 
+    boolean isParallelLatestByEnabled() {
+        return executionContext.isParallelLatestByEnabled() && executionContext.getSharedQueryWorkerCount() > 0;
+    }
+
     boolean isParallelTopKEnabled() {
         return executionContext.isParallelTopKEnabled() && executionContext.getSharedQueryWorkerCount() > 0;
     }

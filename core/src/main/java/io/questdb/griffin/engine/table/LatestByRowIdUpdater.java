@@ -28,7 +28,6 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
 /**
@@ -64,7 +63,7 @@ public final class LatestByRowIdUpdater implements GroupByFunctionsUpdater {
 
     @Override
     public void updateEmpty(MapValue value) {
-        value.putLong(ROW_ID_VALUE_INDEX, Numbers.LONG_NULL);
+        value.putLong(ROW_ID_VALUE_INDEX, 0L);
     }
 
     @Override

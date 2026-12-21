@@ -945,12 +945,13 @@ public class LatestByTest extends AbstractCairoTest {
                     ('ab', 'ab', 'ab', 4, '2024-01-02T01:00:00Z'),
                     ('ef', 'ef', 'ef', 5, '2024-01-03T00:00:00Z')
                     """);
+            final String expectedOperator = isParallelLatestBy ? "Async Latest By" : "LatestByAllFiltered";
             for (String key : new String[]{"s", "vc"}) {
                 assertQuery("SELECT v FROM text_or WHERE " + key + " = 'ab' OR " + key + " = 'cd' LATEST ON ts PARTITION BY " + key)
-                        .noLeakCheck().withPlanContaining("LatestByAllFiltered", "filter: (" + key + "='ab' or " + key + "='cd')")
+                        .noLeakCheck().withPlanContaining(expectedOperator, "filter: (" + key + "='ab' or " + key + "='cd')")
                         .sizeMayVary().returns("v\n2.0\n4.0\n");
                 assertQuery("SELECT v FROM text_or WHERE " + key + " = 'ab' OR " + key + " = NULL LATEST ON ts PARTITION BY " + key)
-                        .noLeakCheck().withPlanContaining("LatestByAllFiltered", "filter: (" + key + "='ab' or " + key + " is null)")
+                        .noLeakCheck().withPlanContaining(expectedOperator, "filter: (" + key + "='ab' or " + key + " is null)")
                         .sizeMayVary().returns("v\n3.0\n4.0\n");
             }
             assertQuery("SELECT v FROM text_or WHERE y = 'ab' OR y = 'cd' LATEST ON ts PARTITION BY y")

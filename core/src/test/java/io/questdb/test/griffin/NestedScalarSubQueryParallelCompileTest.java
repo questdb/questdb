@@ -695,20 +695,15 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
 
     @Test
     public void testNestedLatestByCompilesLinearlyInWorkerCopies() throws Exception {
-        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
         withParallelPool((engine, compiler, ctx) -> {
             createStandardTables(engine, ctx, 10);
             Assert.assertTrue(ctx.isParallelLatestByEnabled());
-            // A worker copy of a thread-unsafe filter or projection recompiles the dead branch that the owner folds
-            // away. Every level of the chain is a LATEST ON with such a filter, so if the copies compiled those
-            // levels in parallel, each level would multiply the compiles by the worker count. dead_leaf compiles
-            // once for the owner and once per worker copy per level.
+            // A worker copy of a thread-unsafe filter borrows its owner's scalar sub-query value
+            // instead of compiling nested LATEST ON sub-queries again, so every level compiles once.
             final int depth = 4;
-            final String filterDeadBranch = "(s ~ 'a' AND id <= (" + liveSubQuery(0) + ")) OR (false AND id < ("
-                    + buildDeadBranchLatestByChain(depth - 1) + "))";
+            final String latestBySql = buildNestedLatestByChain(depth);
 
             TestCloseCounterFunctionFactory.reset();
-            final String latestBySql = "SELECT id FROM t WHERE " + filterDeadBranch + " LATEST ON ts PARTITION BY l";
             try (RecordCursorFactory factory = compiler.compile(latestBySql, ctx).getRecordCursorFactory()) {
                 TestUtils.assertContains(planToString(factory, ctx), "Async Latest By");
                 assertFactory(factory)
@@ -716,28 +711,16 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                         .expectSize()
                         .returns("id\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
             }
-            Assert.assertEquals(1 + 4 * depth, TestCloseCounterFunctionFactory.created("dead_leaf"));
-            Assert.assertEquals(1 + 4 * depth, TestCloseCounterFunctionFactory.closeCalls("dead_leaf"));
-            Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
-            Assert.assertTrue(ctx.isParallelLatestByEnabled());
-
-            TestCloseCounterFunctionFactory.reset();
-            final String groupBySql = "SELECT sum(CASE WHEN " + filterDeadBranch + " THEN id ELSE 0 END) FROM t";
-            try (RecordCursorFactory factory = compiler.compile(groupBySql, ctx).getRecordCursorFactory()) {
-                TestUtils.assertContains(planToString(factory, ctx), "Async Group By");
-                assertFactory(factory)
-                        .withContext(ctx)
-                        .noRandomAccess()
-                        .expectSize()
-                        .returns("sum\n55\n");
+            for (int i = 0; i < depth; i++) {
+                final String tag = "lb" + i;
+                Assert.assertEquals(1, TestCloseCounterFunctionFactory.created(tag));
+                Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls(tag));
             }
-            Assert.assertEquals(1 + 4 * depth, TestCloseCounterFunctionFactory.created("dead_leaf"));
-            Assert.assertEquals(1 + 4 * depth, TestCloseCounterFunctionFactory.closeCalls("dead_leaf"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
             Assert.assertTrue(ctx.isParallelLatestByEnabled());
 
-            // The first worker copy of the filter fails to compile after the owner's copy compiled: the flag comes
-            // back and the owner's copy is freed.
+            // The first worker copy of the filter fails to compile after the owner's copy compiled: the flag stays
+            // intact and the owner's copy is freed.
             TestThrowingFilterFunctionFactory.reset(2);
             try {
                 compiler.compile("SELECT id FROM t WHERE test_throwing_filter() LATEST ON ts PARTITION BY l", ctx);
@@ -1265,19 +1248,26 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
         });
     }
 
-    // Nests `depth` LATEST ON levels over the LONG key l, each in the dead branch of the filter of the level above,
-    // with dead_leaf at the bottom. Every live branch passes all ten rows, so each level returns 10.
-    private static String buildDeadBranchLatestByChain(int depth) {
+    // Nests `depth` LATEST ON levels over the LONG key l, each filtering by a thread-unsafe regex and
+    // a scalar sub-query carrying a unique close-counter tag. Every level returns all ten rows (1..10).
+    private static String buildNestedLatestByChain(int depth) {
         final StringBuilder sql = new StringBuilder();
-        for (int i = 1; i <= depth; i++) {
-            sql.append("SELECT max(id) FROM (SELECT id FROM t WHERE (s ~ 'a' AND id <= (")
-                    .append(liveSubQuery(i))
-                    .append(")) OR (false AND id < (");
+        sql.append("SELECT id FROM t WHERE s ~ 'a' AND id <= (");
+        for (int i = 0; i < depth - 1; i++) {
+            final String tag = "lb" + i;
+            sql.append("SELECT max(id + length(test_close_counter('").append(tag).append("')) - ").append(tag.length())
+                    .append(") FROM (SELECT id FROM t WHERE s ~ 'a' AND id <= (");
         }
-        sql.append("SELECT max(id + length(test_close_counter('dead_leaf')) - 9) FROM t WHERE id <= 5");
-        sql.append(")) LATEST ON ts PARTITION BY l)".repeat(depth));
+        final String leafTag = "lb" + (depth - 1);
+        sql.append("SELECT max(id + length(test_close_counter('").append(leafTag).append("')) - ").append(leafTag.length())
+                .append(") FROM t WHERE s ~ 'a' LATEST ON ts PARTITION BY l");
+        for (int i = 0; i < depth - 1; i++) {
+            sql.append(") LATEST ON ts PARTITION BY l)");
+        }
+        sql.append(") LATEST ON ts PARTITION BY l");
         return sql.toString();
     }
+
     private static String buildNestedGroupByQuery(int depth, boolean withCloseCounter) {
         final StringBuilder sb = new StringBuilder();
         for (int i = 0; i < depth; i++) {

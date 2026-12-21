@@ -47,6 +47,9 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.mp.TestWorkerPool;
@@ -107,7 +110,7 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                 }
                 tripAfter.set(Long.MAX_VALUE);
                 breaker.reset();
-                Assert.assertEquals(KEY_COUNT, countRows(factory, ctx));
+                assertLatestRows(factory, ctx);
             }
         });
     }
@@ -128,7 +131,7 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                 while (true) {
                     memoryLimit.set(limit);
                     try {
-                        Assert.assertEquals(KEY_COUNT, countRows(factory, ctx));
+                        assertLatestRows(factory, ctx);
                         break;
                     } catch (CairoException e) {
                         Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
@@ -189,7 +192,7 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                         Assert.assertTrue("expected hog to drain query memory on iteration " + i, hog.getTakeCount() > takeCountBefore);
                         Assert.assertEquals(0, atom.getPerWorkerLocks().getAcquiredSlotCount());
                     }
-                    Assert.assertEquals(KEY_COUNT, countRows(factory, ctx));
+                    assertLatestRows(factory, ctx);
                 }
             }
         });
@@ -310,7 +313,6 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                         final long mergePubBefore = engine.getMessageBus().getGroupByMergeShardPubSeq().current();
                         if (ownerPool != null) {
                             final CountDownLatch doneLatch = new CountDownLatch(1);
-                            final AtomicLong rowCount = new AtomicLong(-1);
                             final AtomicReference<Throwable> error = new AtomicReference<>();
                             final FiberTask owner = new FiberTask() {
                                 @Override
@@ -326,7 +328,7 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                                 @Override
                                 protected boolean runStep() {
                                     try {
-                                        rowCount.set(countRows(factory, ctx));
+                                        assertLatestRows(factory, ctx);
                                     } catch (Throwable th) {
                                         error.compareAndSet(null, th);
                                     }
@@ -338,9 +340,8 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                             if (error.get() != null) {
                                 throw new AssertionError("owner fiber failed", error.get());
                             }
-                            Assert.assertEquals(KEY_COUNT, rowCount.get());
                         } else {
-                            Assert.assertEquals(KEY_COUNT, countRows(factory, ctx));
+                            assertLatestRows(factory, ctx);
                         }
                         Assert.assertTrue(
                                 "expected sharded merge tasks to be published",
@@ -357,14 +358,27 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
         }
     }
 
-    private static long countRows(RecordCursorFactory factory, SqlExecutionContext ctx) throws Exception {
+    private static void assertLatestRows(RecordCursorFactory factory, SqlExecutionContext ctx) throws Exception {
+        final StringSink expectedKey = new StringSink();
         long rowCount = 0;
         try (RecordCursor cursor = factory.getCursor(ctx)) {
+            final Record record = cursor.getRecord();
             while (cursor.hasNext()) {
+                final long expectedX = 2L * KEY_COUNT + 1L + rowCount;
+                final Utf8Sequence actualKey = record.getVarcharA(0);
+                expectedKey.clear();
+                expectedKey.put('k').put(expectedX % KEY_COUNT);
+                Assert.assertNotNull(actualKey);
+                Assert.assertTrue(
+                        "unexpected key at row " + rowCount + ": expected " + expectedKey + ", got " + actualKey,
+                        Utf8s.equalsAscii(expectedKey, actualKey)
+                );
+                Assert.assertEquals("unexpected x at row " + rowCount, expectedX, record.getLong(1));
+                Assert.assertEquals("unexpected ts at row " + rowCount, (expectedX - 1L) * 100_000L, record.getTimestamp(2));
                 rowCount++;
             }
         }
-        return rowCount;
+        Assert.assertEquals(KEY_COUNT, rowCount);
     }
 
     private static AsyncLatestByAtom findAtom(RecordCursorFactory factory) {
