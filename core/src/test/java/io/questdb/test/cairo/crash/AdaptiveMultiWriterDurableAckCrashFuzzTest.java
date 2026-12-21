@@ -51,7 +51,6 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.Timeout;
 
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -354,7 +353,7 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
                     // The same invariant one layer up: the snapshot the ack frame is serialized from never covers a
                     // seqTxn beyond the device-durable frontier. onDurableAckSent() simulates a completed send, so
                     // successive collects also exercise lastSent de-duplication and pending-set pruning between ops.
-                    recordAckCommittedTable(ackState, table, tt.getDirName(), maxSeqTxn);
+                    ackState.recordCommittedTableForTest(table, tt.getDirName(), tt.getTableId(), maxSeqTxn);
                     final CharSequenceLongHashMap ackSnapshot = ackState.collectDurableProgress(ackRegistry);
                     final int ackKey = ackSnapshot.keyIndex(table);
                     if (ackKey < 0) {
@@ -596,20 +595,5 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
             }
             return fd;
         }
-    }
-
-    private static Method recordCommittedTableMethod;
-
-    // Seeds the ack state's pending-durable set through the private consumer the commit path runs per committed
-    // table, as AdaptiveQwpDurableAckNoLossCrashTest does.
-    private static void recordAckCommittedTable(
-            QwpIngressProcessorState state, String tableName, String dirName, long seqTxn
-    ) throws Exception {
-        if (recordCommittedTableMethod == null) {
-            recordCommittedTableMethod = QwpIngressProcessorState.class.getDeclaredMethod(
-                    "recordCommittedTable", String.class, String.class, long.class);
-            recordCommittedTableMethod.setAccessible(true);
-        }
-        recordCommittedTableMethod.invoke(state, tableName, dirName, seqTxn);
     }
 }

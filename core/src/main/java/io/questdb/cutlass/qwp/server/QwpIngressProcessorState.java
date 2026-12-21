@@ -2070,6 +2070,16 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
     }
 
+    /**
+     * Records a committed table transaction directly on this state, bypassing {@link QwpTudCache}.
+     * Lets crash tests that drive {@link WalWriter} directly exercise durable-ack derivation
+     * without reflection.
+     */
+    @TestOnly
+    public void recordCommittedTableForTest(String tableName, String tableDirName, int tableId, long seqTxn) {
+        recordCommittedTable(tableName, tableDirName, tableId, seqTxn);
+    }
+
     public void reject(Status status, CharSequence errorText, long fd) {
         currentStatus = status;
         error.clear();
@@ -2406,6 +2416,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
         messageSchemaFeedback.put(feedbackName, feedbackName);
     }
+
     /**
      * The wire seqTxn of one incarnation that a registry frontier covers: its pending value when the
      * frontier reaches it or the directory is gone, the frontier shifted into wire space while it is

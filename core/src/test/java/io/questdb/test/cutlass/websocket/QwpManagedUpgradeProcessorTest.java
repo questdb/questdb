@@ -2913,6 +2913,66 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testRecordCommittedTableForTestForwardsTableIdToManagedSession() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicReference<String> seenDirName = new AtomicReference<>();
+            final AtomicInteger seenTableId = new AtomicInteger(-1);
+            final QwpManagedUpgradeValidator.ManagedQwpSession session = new QwpManagedUpgradeValidator.ManagedQwpSession() {
+                @Override
+                public @NotNull String canonicalBindingHeader() {
+                    return SAMPLE_BINDING_B64;
+                }
+
+                @Override
+                public @NotNull String canonicalFormatHeader() {
+                    return QwpManagedUpgradeValidator.FORMAT_MC1;
+                }
+
+                @Override
+                public void close() {
+                }
+
+                @Override
+                public long durableUploadedTxn(@Nullable CharSequence tableDirName, int tableId) {
+                    seenDirName.set(tableDirName != null ? tableDirName.toString() : null);
+                    seenTableId.set(tableId);
+                    return tableId == 42 ? 7L : -1L;
+                }
+
+                @Override
+                public boolean isWriteAdmitted() {
+                    return true;
+                }
+
+                @Override
+                public boolean suppliesDurableWatermarks() {
+                    return true;
+                }
+            };
+
+            final HttpFullFatServerConfiguration httpConfig = managedHttpConfig(MANAGED_BUFFER_SIZE);
+            final QwpIngressProcessorState state = new QwpIngressProcessorState(
+                    1024, 1024, engine, httpConfig.getLineHttpProcessorConfiguration()
+            );
+            try {
+                state.of(-1, AllowAllSecurityContext.INSTANCE);
+                state.setManagedSession(session);
+                state.setDurableAckEnabled(true);
+                state.setDurableAckTiers(DurabilityTier.REPLICATED);
+
+                state.recordCommittedTableForTest("t_hook", "t_hook~42", 42, 7L);
+                final CharSequenceLongHashMap progress = state.collectDurableProgress(DefaultDurableAckRegistry.INSTANCE);
+                Assert.assertEquals("t_hook~42", seenDirName.get());
+                Assert.assertEquals(42, seenTableId.get());
+                Assert.assertEquals(1, progress.size());
+                Assert.assertEquals(7L, progress.get("t_hook"));
+            } finally {
+                state.close();
+            }
+        });
+    }
+
     private static byte[] durableAckPollMessage() {
         byte[] message = new byte[QwpConstants.HEADER_SIZE];
         message[0] = 'Q';
@@ -2953,11 +3013,11 @@ public class QwpManagedUpgradeProcessorTest extends AbstractCairoTest {
     private static HttpFullFatServerConfiguration managedHttpConfig(int requestHeaderBufferSize, long maxUncommittedRows) {
         final LineHttpProcessorConfiguration lineCfg = maxUncommittedRows > 0
                 ? new DefaultLineHttpProcessorConfiguration(configuration) {
-                    @Override
-                    public long getQwpMaxUncommittedRows() {
-                        return maxUncommittedRows;
-                    }
-                }
+            @Override
+            public long getQwpMaxUncommittedRows() {
+                return maxUncommittedRows;
+            }
+        }
                 : null;
         return new DefaultHttpServerConfiguration(configuration) {
             private final HttpContextConfiguration ctxCfg = new DefaultHttpContextConfiguration() {
