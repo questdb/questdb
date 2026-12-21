@@ -67,6 +67,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
     private final int @Nullable [] slaveSymbolKeyColumnIndices;
     private HashJoinRecordCursor cursor;
     private boolean isMasterHashed;
+    private boolean isMasterHashedInstead;
     private @Nullable Function slaveFilter;
     private @Nullable SymbolTranslatingRecord symbolTranslatingRecord;
 
@@ -157,6 +158,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 }
             };
             isMasterHashed = isMasterBuilt;
+            isMasterHashedInstead = false;
             if (isMasterBuilt) {
                 final RecordCursor temp = masterCursor;
                 masterCursor = slaveCursor;
@@ -188,6 +190,16 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
     @TestOnly
     public boolean isMasterHashed() {
         return isMasterHashed;
+    }
+
+    /**
+     * Whether the last cursor the factory opened hashed its slave first and its master instead, once the slave
+     * outgrew {@link #MAX_SLAVE_ROWS_PER_MASTER_ROW} rows per master row; final once the cursor has built its hash
+     * table.
+     */
+    @TestOnly
+    public boolean isMasterHashedInstead() {
+        return isMasterHashedInstead;
     }
 
     @Override
@@ -586,6 +598,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             masterCursor = probeCursor;
             orient(masterCursor, slaveCursor, true);
             isMasterHashed = true;
+            isMasterHashedInstead = true;
             setMasterRecord(masterCursor.getRecordB());
         }
 

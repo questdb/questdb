@@ -433,7 +433,8 @@ public final class QueryFuzzDriver {
                 .$(runner.getParallelJoinAxisSwapped()).$(" whose execution swapped them; ")
                 .$(runner.getParallelJoinAxisRuns()).$(" comparisons across ")
                 .$(generatedByShape[QueryShape.EQUI_JOIN.ordinal()]).$(" equi-join queries; ")
-                .$(runner.getUntypedLimitAxisRuns()).$(" comparisons of bind forms whose LIMIT and SELECT list share an untyped $1")
+                .$(runner.getUntypedLimitAxisRuns()).$(" comparisons of bind forms whose LIMIT and SELECT list share an untyped $1; ")
+                .$(runner.getParallelJoinAxisReorientedRuns()).$(" comparisons not in order, as a serial join hashed its master instead")
                 .$();
         LOG.info().$("fuzz parallel join pressure: ").$(runner.getParallelJoinAliasedRuns()).$(" executions with more frames than ring entries, ")
                 .$(runner.getParallelJoinNarrowedWindowRuns()).$(" with a window that narrowed, ")

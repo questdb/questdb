@@ -40,6 +40,8 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.mp.WorkerPoolMode;
@@ -1924,6 +1926,75 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 Assert.assertFalse(compared.getSkipReason(), compared.isSkipped());
                 Assert.assertEquals(2, runner.getParallelJoinAxisRuns());
                 Assert.assertEquals(1, runner.getParallelJoinAxisCompletedRuns());
+            } finally {
+                sqlExecutionContext.setParallelHashJoinEnabled(wasParallelHashJoinEnabled);
+            }
+        });
+    }
+
+    @Test
+    public void testParallelJoinAxisToleratesSerialJoinThatHashesItsMasterInstead() throws Exception {
+        // With the operator off, the light hash join of a table that tells its size, t0 with 4 rows,
+        // and a filtered one that cannot, t1, hashes t1 until it holds more than 8 rows per row of t0,
+        // then hashes t0 instead and returns the joined rows in t1's order. The operator keeps
+        // hashing t1 and returns them in t0's order. The plan promises neither order, so the parallel
+        // join axis and the untyped LIMIT axis compare the two runs as the other axes do: as
+        // multisets, and by row count under a LIMIT. A filter that keeps 32 rows of t1, no more than
+        // 8 per row of t0, leaves the serial join hashing t1, and the axes compare in order.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t0 AS (SELECT (x % 4)::INT k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(4)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t1 AS (SELECT (x % 4)::INT k, x w, timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(64)) TIMESTAMP(ts) PARTITION BY DAY");
+            final boolean wasParallelHashJoinEnabled = sqlExecutionContext.isParallelHashJoinEnabled();
+            sqlExecutionContext.setParallelHashJoinEnabled(true);
+            try {
+                final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, true, false, null, false, new ObjList<>(), null);
+                for (String filter : new String[]{"r.w > 0", "r.w <= 32"}) {
+                    final boolean isReoriented = filter.equals("r.w > 0");
+                    final String join = "SELECT l.v AS c0, r.w AS c1 FROM t0 l JOIN t1 r ON l.k = r.k WHERE " + filter;
+                    // The serial join hashes t0 once t1 outgrows it, the operator never does.
+                    sqlExecutionContext.setParallelHashJoinEnabled(false);
+                    try (RecordCursorFactory factory = select(join)) {
+                        final ObjList<HashJoinLightRecordCursorFactory> serialJoins = ParallelHashJoinTestUtils.findAll(factory, sqlExecutionContext, HashJoinLightRecordCursorFactory.class);
+                        Assert.assertEquals(join, 1, serialJoins.size());
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            TestUtils.drainCursor(cursor);
+                        }
+                        Assert.assertEquals(join, isReoriented, serialJoins.getQuick(0).isMasterHashedInstead());
+                    } finally {
+                        sqlExecutionContext.setParallelHashJoinEnabled(true);
+                    }
+                    try (RecordCursorFactory factory = select(join)) {
+                        final AsyncHashJoinRecordCursorFactory parallelJoin = ParallelHashJoinTestUtils.find(factory);
+                        Assert.assertNotNull(join, parallelJoin);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            TestUtils.drainCursor(cursor);
+                        }
+                        Assert.assertFalse(join, parallelJoin.getAtom().isSwapped());
+                    }
+                    final int reorientedBefore = runner.getParallelJoinAxisReorientedRuns();
+                    for (String limit : new String[]{"", " LIMIT 5"}) {
+                        final String sql = join + limit;
+                        final QueryRunner.Result result = runner.run(new GeneratedQuery(sql, limit.isEmpty()).withShape(QueryShape.EQUI_JOIN));
+                        Assert.assertFalse(sql + ": " + (result.getFailure() != null ? result.getFailure().getMessage() : ""), result.isFailed());
+                        Assert.assertFalse(sql + ": " + result.getSkipReason(), result.isSkipped());
+                    }
+                    // The bind form reads its LIMIT through the untyped $1, a LIMIT that may be negative and
+                    // so keeps the serial join directly over the join: it applies to a UNION ALL of the join
+                    // with itself, whose joins run the operator.
+                    final String bindJoin = "SELECT l.v AS c0, l.k + $1 AS c1 FROM t0 l JOIN t1 r ON l.k = r.k WHERE " + filter;
+                    final String bindSql = bindJoin + " UNION ALL " + bindJoin + " LIMIT $1";
+                    final GeneratedQuery query = new GeneratedQuery(bindSql.replace("$1", "5"), false)
+                            .withShape(QueryShape.EQUI_JOIN)
+                            .withBind(bindSql, new ObjList<>(), new ObjList<>(), "5");
+                    final QueryRunner.Result result = runner.run(query);
+                    Assert.assertFalse(bindSql + ": " + (result.getFailure() != null ? result.getFailure().getMessage() : ""), result.isFailed());
+                    Assert.assertFalse(bindSql + ": " + result.getSkipReason(), result.isSkipped());
+                    // The literal forms on the parallel join axis, the bind form on it and on the untyped
+                    // LIMIT axis.
+                    Assert.assertEquals(join, isReoriented ? reorientedBefore + 4 : reorientedBefore, runner.getParallelJoinAxisReorientedRuns());
+                }
+                Assert.assertEquals(6, runner.getParallelJoinAxisRuns());
+                Assert.assertEquals(2, runner.getUntypedLimitAxisRuns());
             } finally {
                 sqlExecutionContext.setParallelHashJoinEnabled(wasParallelHashJoinEnabled);
             }
