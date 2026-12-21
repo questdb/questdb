@@ -842,6 +842,56 @@ public class MapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testProbeBatchFilteredBorrowsEmptyValue() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final ColumnTypes keys = keyColumnType(ColumnType.INT);
+            final SingleColumnType values = new SingleColumnType(ColumnType.LONG);
+            for (int directColumnIndex : new int[]{-1, 0}) {
+                try (
+                        Map target = createMap(keys, values, 64, 0.8, 24);
+                        DirectLongList rows = new DirectLongList(3, MemoryTag.NATIVE_DEFAULT);
+                        DirectLongList batch = new DirectLongList(3, MemoryTag.NATIVE_DEFAULT);
+                        TestPageFrameRecord record = new TestPageFrameRecord(mapType, new int[]{0, 7, 0, 11})
+                ) {
+                    rows.add(0);
+                    rows.add(2);
+                    rows.add(3);
+                    batch.setPos(3);
+                    final RecordSink sink = new TestRecordSink(columnTypeForMapType(), directColumnIndex);
+                    target.setBatchEmptyValue(new TestFunctionsUpdater(42));
+                    try (Map source = createMap(keys, values, 64, 0.8, 24)) {
+                        // A discarded zero pattern must not fall back to the target's own pattern.
+                        source.setBatchEmptyValue(new TestFunctionsUpdater(0));
+                        target.reserveCapacity(1);
+                        final long zeroBase = target.probeBatchFiltered(
+                                record, sink, rows.getAddress(), 0, 1, batch.getAddress(), source.getBatchEmptyValueAddress()
+                        );
+                        Assert.assertEquals(0, Unsafe.getLong(zeroBase + Map.decodeBatchOffset(batch.get(0))));
+
+                        target.clear();
+                        target.reserveCapacity(3);
+                        source.setBatchEmptyValue(new TestFunctionsUpdater(Numbers.LONG_NULL));
+                        final long emptyValueAddress = source.getBatchEmptyValueAddress();
+                        Assert.assertNotEquals(0, emptyValueAddress);
+                        final long base = target.probeBatchFiltered(
+                                record, sink, rows.getAddress(), 0, 1, batch.getAddress(), emptyValueAddress
+                        );
+                        final long offset = Map.decodeBatchOffset(batch.get(0));
+                        Assert.assertEquals(Numbers.LONG_NULL, Unsafe.getLong(base + offset));
+                        Unsafe.putLong(base + offset, 99);
+                    }
+
+                    // Closing the source must leave both the existing group and the target's own pattern intact.
+                    final long base = target.probeBatchFiltered(record, sink, rows.getAddress(), 1, 3, batch.getAddress());
+                    Assert.assertEquals(99, Unsafe.getLong(base + Map.decodeBatchOffset(batch.get(0))));
+                    Assert.assertEquals(42, Unsafe.getLong(base + Map.decodeBatchOffset(batch.get(1))));
+                    Assert.assertEquals(2, target.size());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testProbeBatchFilteredOrderedMapVarSizeKey() throws Exception {
         // Exercises OrderedMap.probeBatchFilteredVarSize (keySize == -1).
         Assume.assumeTrue(mapType == MapType.ORDERED_MAP);

@@ -65,6 +65,7 @@ public class GroupByMapFragment implements QuietCloseable {
     private final ObjList<Map> shards; // this.map split into shards
     private final ColumnTypes valueTypes;
     private final int workerCount;
+    private boolean isShardBatchEmptyValueInitialized;
     boolean sharded;
     long totalFunctionCardinality;
 
@@ -119,6 +120,7 @@ public class GroupByMapFragment implements QuietCloseable {
         // (re)open, so the per-query counter balances. The owning atom closes this fragment
         // while that tracker is live; it nulls only its pooled allocators, whose backing
         // outlives the query, before their final free.
+        isShardBatchEmptyValueInitialized = false;
         sharded = false;
         totalFunctionCardinality = 0;
         map.close();
@@ -132,6 +134,21 @@ public class GroupByMapFragment implements QuietCloseable {
         return map;
     }
 
+    /**
+     * The first shard owns the fragment's empty value. Other shards borrow it only during
+     * a batch probe. The merge can close shards in any order once all probes have finished.
+     */
+    public long getShardBatchEmptyValueAddress() {
+        final Map source = shards.getQuick(0);
+        if (!isShardBatchEmptyValueInitialized) {
+            source.setBatchEmptyValue(groupByFunctionsUpdater);
+            // An unordered map can discard an all-zero pattern, so a null address alone
+            // cannot distinguish an initialized fragment from a fresh one.
+            isShardBatchEmptyValueInitialized = true;
+        }
+        return source.getBatchEmptyValueAddress();
+    }
+
     public Map getShardMap(long hashCode) {
         return shards.getQuick((int) (hashCode >>> NUM_SHARDS_SHR));
     }
@@ -142,6 +159,15 @@ public class GroupByMapFragment implements QuietCloseable {
 
     public boolean isNotSharded() {
         return !sharded;
+    }
+
+    /**
+     * Reports whether this fragment initialized a batch empty value during the current execution,
+     * even after the merge closed its shards or the map discarded an all-zero value.
+     */
+    @TestOnly
+    public boolean isShardBatchEmptyValueInitialized() {
+        return isShardBatchEmptyValueInitialized;
     }
 
     public Map reopenMap() {
@@ -203,9 +229,7 @@ public class GroupByMapFragment implements QuietCloseable {
             // Phase 2: open. The only place a per-query OOM can fire; on a breach the list is
             // already full (size == NUM_SHARDS), so reuse never indexes past the end.
             for (int i = 0; i < NUM_SHARDS; i++) {
-                final Map shard = shards.getQuick(i);
-                shard.reopen();
-                shard.setBatchEmptyValue(groupByFunctionsUpdater);
+                shards.getQuick(i).reopen();
             }
         } else {
             for (int i = 0; i < NUM_SHARDS; i++) {
@@ -215,7 +239,6 @@ public class GroupByMapFragment implements QuietCloseable {
                 final Map shard = shards.getQuick(i);
                 shard.setMemoryTracker(memoryTracker);
                 shard.reopen(keyCapacity, heapSize);
-                shard.setBatchEmptyValue(groupByFunctionsUpdater);
             }
         }
     }

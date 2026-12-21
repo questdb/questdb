@@ -24,11 +24,17 @@
 
 package io.questdb.test.griffin.engine.table;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
+import io.questdb.cairo.map.MapMemory;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.table.AsyncGroupByAtom;
 import io.questdb.griffin.engine.table.GroupByMapFragment;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.LimitedMemoryTracker;
@@ -52,6 +58,19 @@ import org.junit.Test;
  * point deterministic.
  */
 public class GroupByMapFragmentTest extends AbstractCairoTest {
+
+    @Test
+    public void testShardBatchEmptyValueLifetime() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_SQL_UNORDERED_MAP_MAX_ENTRY_SIZE, 32);
+        assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, ctx) -> {
+            execute(compiler, "CREATE TABLE t (k INT, v LONG)", ctx);
+            // MIN needs a LONG_NULL sentinel. COUNT_DISTINCT starts with two zero longs,
+            // so the unordered map can discard its pattern after initialization.
+            assertShardBatchEmptyValue(compiler, ctx, "SELECT k, min(v + 0L) FROM t GROUP BY k", Long.BYTES, Long.BYTES);
+            assertShardBatchEmptyValue(compiler, ctx, "SELECT k, count_distinct(v) FROM t GROUP BY k", 2 * Long.BYTES, 0);
+        }, configuration, LOG));
+    }
 
     @Test
     public void testShardOpenBreachReleasesPartialShardMap() throws Exception {
@@ -163,5 +182,46 @@ public class GroupByMapFragmentTest extends AbstractCairoTest {
                 Assert.assertEquals(0, tracker.getUsed());
             }
         });
+    }
+
+    private void assertShardBatchEmptyValue(
+            SqlCompiler compiler,
+            SqlExecutionContext ctx,
+            String sql,
+            int valueSize,
+            int retainedBytes
+    ) throws Exception {
+        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+            final AsyncGroupByAtom atom = (AsyncGroupByAtom) TestUtils.findAtom(factory, sql);
+            final GroupByMapFragment fragment = atom.getFragment(-1);
+            for (int pass = 0; pass < 2; pass++) {
+                try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(64 * 1024 * 1024L)) {
+                    fragment.setMemoryTracker(tracker);
+                    try (fragment) {
+                        fragment.shard();
+                        final Map owner = fragment.getShards().getQuick(0);
+                        final long backing = GroupByMapFragment.NUM_SHARDS * MapMemory.allocatedBytes(owner);
+                        Assert.assertEquals(backing, tracker.getUsed());
+
+                        tracker.setLimit(backing + valueSize - 1);
+                        final CairoException e = Assert.assertThrows(CairoException.class, fragment::getShardBatchEmptyValueAddress);
+                        Assert.assertTrue(e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                        Assert.assertEquals(backing, tracker.getUsed());
+
+                        tracker.setLimit(backing + valueSize);
+                        final long address = fragment.getShardBatchEmptyValueAddress();
+                        Assert.assertEquals(owner.getBatchEmptyValueAddress(), address);
+                        Assert.assertEquals(retainedBytes != 0, address != 0);
+                        Assert.assertEquals(backing + retainedBytes, tracker.getUsed());
+                        // A second frame must not reallocate even a discarded zero pattern.
+                        tracker.setLimit(backing);
+                        Assert.assertEquals(address, fragment.getShardBatchEmptyValueAddress());
+                        Assert.assertEquals(backing + retainedBytes, tracker.getUsed());
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                }
+            }
+        }
     }
 }

@@ -253,6 +253,11 @@ public class Unordered8Map implements Map, Reopenable {
     }
 
     @Override
+    public long getBatchEmptyValueAddress() {
+        return batchEmptyValueStart;
+    }
+
+    @Override
     public MapRecordCursor getCursor() {
         if (hasZero) {
             return cursor.init(memStart, memLimit, zeroMemStart, size + 1);
@@ -443,7 +448,8 @@ public class Unordered8Map implements Map, Reopenable {
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
-            long batchAddr
+            long batchAddr,
+            long emptyValueAddress
     ) {
         assert free > batchEnd - batchStart;
 
@@ -452,7 +458,7 @@ public class Unordered8Map implements Map, Reopenable {
             // Zero page address means a column top; fall through to the sink-based path.
             final long columnAddr = record.getPageAddress(directColumnIndex);
             if (columnAddr != 0) {
-                return probeBatchFilteredUnsafe(columnAddr, rowIdsAddr, batchStart, batchEnd, batchAddr);
+                return probeBatchFilteredUnsafe(columnAddr, rowIdsAddr, batchStart, batchEnd, batchAddr, emptyValueAddress);
             }
         }
 
@@ -473,8 +479,8 @@ public class Unordered8Map implements Map, Reopenable {
                         Unsafe.putLong(startAddress, k);
                         free--;
                         size++;
-                        if (batchEmptyValueStart != 0) {
-                            Unsafe.copyMemory(batchEmptyValueStart, startAddress + KEY_SIZE, valueSize);
+                        if (emptyValueAddress != 0) {
+                            Unsafe.copyMemory(emptyValueAddress, startAddress + KEY_SIZE, valueSize);
                         }
                         isNew = true;
                         break;
@@ -489,8 +495,8 @@ public class Unordered8Map implements Map, Reopenable {
                 isNew = !hasZero;
                 if (isNew) {
                     hasZero = true;
-                    if (batchEmptyValueStart != 0) {
-                        Unsafe.copyMemory(batchEmptyValueStart, startAddress + KEY_SIZE, valueSize);
+                    if (emptyValueAddress != 0) {
+                        Unsafe.copyMemory(emptyValueAddress, startAddress + KEY_SIZE, valueSize);
                     }
                 }
             }
@@ -726,7 +732,7 @@ public class Unordered8Map implements Map, Reopenable {
         return memStart + entrySize * index;
     }
 
-    private long probeBatchFilteredUnsafe(long columnAddr, long rowIdsAddr, long batchStart, long batchEnd, long batchAddr) {
+    private long probeBatchFilteredUnsafe(long columnAddr, long rowIdsAddr, long batchStart, long batchEnd, long batchAddr, long emptyValueAddress) {
         for (long p = batchStart; p < batchEnd; p++) {
             final long r = Unsafe.getLong(rowIdsAddr + (p << 3));
             final long k = Unsafe.getLong(columnAddr + r * Long.BYTES);
@@ -742,8 +748,8 @@ public class Unordered8Map implements Map, Reopenable {
                         Unsafe.putLong(startAddress, k);
                         free--;
                         size++;
-                        if (batchEmptyValueStart != 0) {
-                            Unsafe.copyMemory(batchEmptyValueStart, startAddress + KEY_SIZE, valueSize);
+                        if (emptyValueAddress != 0) {
+                            Unsafe.copyMemory(emptyValueAddress, startAddress + KEY_SIZE, valueSize);
                         }
                         isNew = true;
                         break;
@@ -758,8 +764,8 @@ public class Unordered8Map implements Map, Reopenable {
                 isNew = !hasZero;
                 if (isNew) {
                     hasZero = true;
-                    if (batchEmptyValueStart != 0) {
-                        Unsafe.copyMemory(batchEmptyValueStart, startAddress + KEY_SIZE, valueSize);
+                    if (emptyValueAddress != 0) {
+                        Unsafe.copyMemory(emptyValueAddress, startAddress + KEY_SIZE, valueSize);
                     }
                 }
             }

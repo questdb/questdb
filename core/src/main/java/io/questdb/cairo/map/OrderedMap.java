@@ -417,6 +417,11 @@ public class OrderedMap implements Map, Reopenable {
     }
 
     @Override
+    public long getBatchEmptyValueAddress() {
+        return batchEmptyValueStart;
+    }
+
+    @Override
     public MapRecordCursor getCursor() {
         return cursor.init(heapAddr, size);
     }
@@ -524,12 +529,13 @@ public class OrderedMap implements Map, Reopenable {
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
-            long batchAddr
+            long batchAddr,
+            long emptyValueAddress
     ) {
         if (keySize != -1) {
-            return probeBatchFilteredFixedSize(record, mapSink, rowIdsAddr, batchStart, batchEnd, batchAddr);
+            return probeBatchFilteredFixedSize(record, mapSink, rowIdsAddr, batchStart, batchEnd, batchAddr, emptyValueAddress);
         }
-        return probeBatchFilteredVarSize(record, mapSink, rowIdsAddr, batchStart, batchEnd, batchAddr);
+        return probeBatchFilteredVarSize(record, mapSink, rowIdsAddr, batchStart, batchEnd, batchAddr, emptyValueAddress);
     }
 
     /**
@@ -1011,7 +1017,8 @@ public class OrderedMap implements Map, Reopenable {
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
-            long batchAddr
+            long batchAddr,
+            long emptyValueAddress
     ) {
         final int width = directKeyWidth;
         for (long p = batchStart; p < batchEnd; p++) {
@@ -1025,8 +1032,8 @@ public class OrderedMap implements Map, Reopenable {
                 k.appendAddr = kPos + Long.BYTES;
             }
             final FlyweightPackedMapValue v = (FlyweightPackedMapValue) k.createValue();
-            if (v.isNew() && batchEmptyValueStart != 0) {
-                v.copyRawValue(batchEmptyValueStart);
+            if (v.isNew() && emptyValueAddress != 0) {
+                v.copyRawValue(emptyValueAddress);
             }
             Unsafe.putLong(batchAddr, Map.encodeBatchEntry(r, v.getValueAddress() - heapAddr, v.isNew()));
             batchAddr += Long.BYTES;
@@ -1040,7 +1047,8 @@ public class OrderedMap implements Map, Reopenable {
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
-            long batchAddr
+            long batchAddr,
+            long emptyValueAddress
     ) {
         final long alignedEntrySize = Bytes.align8b(keySize + valueSize);
         final long requiredBytes = (batchEnd - batchStart) * alignedEntrySize;
@@ -1053,7 +1061,7 @@ public class OrderedMap implements Map, Reopenable {
             final int directColumnIndex = mapSink.getDirectColumnIndex();
             final long columnAddr = directColumnIndex >= 0 ? record.getPageAddress(directColumnIndex) : 0;
             if (columnAddr != 0) {
-                return probeBatchDirect(k, columnAddr, rowIdsAddr, batchStart, batchEnd, batchAddr);
+                return probeBatchDirect(k, columnAddr, rowIdsAddr, batchStart, batchEnd, batchAddr, emptyValueAddress);
             }
         }
         for (long p = batchStart; p < batchEnd; p++) {
@@ -1063,8 +1071,8 @@ public class OrderedMap implements Map, Reopenable {
             k.appendAddr = kPos;
             mapSink.copy(record, k);
             final FlyweightPackedMapValue v = (FlyweightPackedMapValue) k.createValue();
-            if (v.isNew() && batchEmptyValueStart != 0) {
-                v.copyRawValue(batchEmptyValueStart);
+            if (v.isNew() && emptyValueAddress != 0) {
+                v.copyRawValue(emptyValueAddress);
             }
             long encoded = Map.encodeBatchEntry(r, v.getValueAddress() - heapAddr, v.isNew());
             Unsafe.putLong(batchAddr, encoded);
@@ -1079,7 +1087,8 @@ public class OrderedMap implements Map, Reopenable {
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
-            long batchAddr
+            long batchAddr,
+            long emptyValueAddress
     ) {
         for (long p = batchStart; p < batchEnd; p++) {
             final long r = Unsafe.getLong(rowIdsAddr + (p << 3));
@@ -1087,8 +1096,8 @@ public class OrderedMap implements Map, Reopenable {
             final MapKey k = withKey();
             mapSink.copy(record, k);
             final FlyweightPackedMapValue v = (FlyweightPackedMapValue) k.createValue();
-            if (v.isNew() && batchEmptyValueStart != 0) {
-                v.copyRawValue(batchEmptyValueStart);
+            if (v.isNew() && emptyValueAddress != 0) {
+                v.copyRawValue(emptyValueAddress);
             }
             long encoded = Map.encodeBatchEntry(r, v.getValueAddress() - heapAddr, v.isNew());
             Unsafe.putLong(batchAddr, encoded);
@@ -1118,7 +1127,7 @@ public class OrderedMap implements Map, Reopenable {
             final int directColumnIndex = mapSink.getDirectColumnIndex();
             final long columnAddr = directColumnIndex >= 0 ? record.getPageAddress(directColumnIndex) : 0;
             if (columnAddr != 0) {
-                return probeBatchDirect(k, columnAddr, 0, batchStart, batchEnd, batchAddr);
+                return probeBatchDirect(k, columnAddr, 0, batchStart, batchEnd, batchAddr, batchEmptyValueStart);
             }
         }
         for (long r = batchStart; r < batchEnd; r++) {

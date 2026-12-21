@@ -176,6 +176,12 @@ public interface Map extends Mutable, Closeable, Reopenable {
      */
     int freeBatchCapacity();
 
+    /**
+     * Address of the map's empty aggregate value, or zero when new entries need no copy.
+     * The map owns this memory until the next setBatchEmptyValue() or close().
+     */
+    long getBatchEmptyValueAddress();
+
     MapRecordCursor getCursor();
 
     @TestOnly
@@ -255,13 +261,29 @@ public interface Map extends Mutable, Closeable, Reopenable {
      *
      * @return the baseValueAddress valid for the written batch
      */
-    long probeBatchFiltered(
+    default long probeBatchFiltered(
             PageFrameMemoryRecord record,
             RecordSink mapSink,
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
             long batchAddr
+    ) {
+        return probeBatchFiltered(record, mapSink, rowIdsAddr, batchStart, batchEnd, batchAddr, getBatchEmptyValueAddress());
+    }
+
+    /**
+     * Probes filtered rows using an empty value from a map with the same value layout.
+     * The caller must keep the source map open for this probe. A zero address skips the copy.
+     */
+    long probeBatchFiltered(
+            PageFrameMemoryRecord record,
+            RecordSink mapSink,
+            long rowIdsAddr,
+            long batchStart,
+            long batchEnd,
+            long batchAddr,
+            long emptyValueAddress
     );
 
     /**

@@ -333,6 +333,11 @@ public class UnorderedVarcharMap implements Map, Reopenable {
     }
 
     @Override
+    public long getBatchEmptyValueAddress() {
+        return batchEmptyValueStart;
+    }
+
+    @Override
     public MapRecordCursor getCursor() {
         return cursor.init(memStart, memLimit, size);
     }
@@ -488,13 +493,14 @@ public class UnorderedVarcharMap implements Map, Reopenable {
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
-            long batchAddr
+            long batchAddr,
+            long emptyValueAddress
     ) {
         assert free > batchEnd - batchStart;
 
         final int directColumnIndex = mapSink.getDirectColumnIndex();
         if (directColumnIndex >= 0) {
-            return probeBatchFilteredUnsafe(record, directColumnIndex, rowIdsAddr, batchStart, batchEnd, batchAddr);
+            return probeBatchFilteredUnsafe(record, directColumnIndex, rowIdsAddr, batchStart, batchEnd, batchAddr, emptyValueAddress);
         }
 
         for (long p = batchStart; p < batchEnd; p++) {
@@ -502,8 +508,8 @@ public class UnorderedVarcharMap implements Map, Reopenable {
             record.setRowIndex(r);
             mapSink.copy(record, key);
             final FlyweightPackedMapValue v = (FlyweightPackedMapValue) key.createValue();
-            if (v.isNew() && batchEmptyValueStart != 0) {
-                v.copyRawValue(batchEmptyValueStart);
+            if (v.isNew() && emptyValueAddress != 0) {
+                v.copyRawValue(emptyValueAddress);
             }
             long encoded = Map.encodeBatchEntry(r, v.getStartAddress() + KEY_SIZE - memStart, v.isNew());
             Unsafe.putLong(batchAddr, encoded);
@@ -751,15 +757,16 @@ public class UnorderedVarcharMap implements Map, Reopenable {
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
-            long batchAddr
+            long batchAddr,
+            long emptyValueAddress
     ) {
         for (long p = batchStart; p < batchEnd; p++) {
             final long r = Unsafe.getLong(rowIdsAddr + (p << 3));
             record.setRowIndex(r);
             key.putVarchar(record.getVarcharA(columnIndex));
             final FlyweightPackedMapValue v = (FlyweightPackedMapValue) key.createValue();
-            if (v.isNew() && batchEmptyValueStart != 0) {
-                v.copyRawValue(batchEmptyValueStart);
+            if (v.isNew() && emptyValueAddress != 0) {
+                v.copyRawValue(emptyValueAddress);
             }
             long encoded = Map.encodeBatchEntry(r, v.getStartAddress() + KEY_SIZE - memStart, v.isNew());
             Unsafe.putLong(batchAddr, encoded);

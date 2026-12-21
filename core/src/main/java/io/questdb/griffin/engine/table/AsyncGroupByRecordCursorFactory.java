@@ -431,6 +431,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             final ShardScatterBuffer scatterBuffer = atom.getScatterBuffer(slotId);
             long superEnd = Math.min(ShardScatterBuffer.BATCH_SIZE, rowCount);
             if (lookupShard.scatterShards(record, mapSink, 0, superEnd, rowIdsAddr, scatterBuffer)) {
+                final long emptyValueAddress = fragment.getShardBatchEmptyValueAddress();
                 final ObjList<GroupByFunction> functions = atom.getGroupByFunctions(slotId);
                 final FlyweightPackedMapValue mapValue = atom.getBatchMapValue(slotId);
                 final int batchSize = atom.getBatchSize();
@@ -451,17 +452,13 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
                             // Cap batches by the shard's free headroom so duplicates do not grow
                             // shards prematurely, with a floor to avoid tiny tail batches.
                             final int bEnd = Math.min(hi, b + Math.min(batchSize, Math.max(shard.freeBatchCapacity(), MIN_SHARD_BATCH_SIZE)));
-                            GroupByUtils.aggregateKeyedBatch(
-                                    record,
-                                    shard,
-                                    mapSink,
-                                    functions,
-                                    mapValue,
-                                    batchAddr,
-                                    scatteredRowIdsAddr,
-                                    b,
-                                    bEnd,
-                                    baseRowId
+                            final int count = bEnd - b;
+                            shard.reserveCapacity(count);
+                            final long baseAddress = shard.probeBatchFiltered(
+                                    record, mapSink, scatteredRowIdsAddr, b, bEnd, batchAddr, emptyValueAddress
+                            );
+                            GroupByUtils.computeKeyedBatch(
+                                    record, functions, mapValue, baseAddress, batchAddr, count, baseRowId
                             );
                             b = bEnd;
                         }

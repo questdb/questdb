@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.table.AsyncGroupByAtom;
 import io.questdb.mp.WorkerPool;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -439,6 +440,30 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
                             """
             );
         }));
+    }
+
+    @Test
+    public void testShardBatchEmptyValueDispatch() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_UNORDERED_MAP_MAX_ENTRY_SIZE, 32);
+        // Without a worker pool the owner processes every frame. The first partition
+        // crosses the sharding threshold before the owner processes the second.
+        assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, ctx) -> {
+            execute(
+                    compiler,
+                    """
+                            CREATE TABLE t AS (
+                                SELECT (x % 100)::INT k, (x % 3)::INT k2, (x % 100)::VARCHAR s,
+                                       x v, (x * 1_000_000)::TIMESTAMP ts
+                                FROM long_sequence(4000)
+                            ) TIMESTAMP(ts) PARTITION BY HOUR
+                            """,
+                    ctx
+            );
+            assertShardBatchEmptyValueDispatch(compiler, ctx, "k", true);
+            assertShardBatchEmptyValueDispatch(compiler, ctx, "k, k2", false);
+            assertShardBatchEmptyValueDispatch(compiler, ctx, "k + 1", false);
+            assertShardBatchEmptyValueDispatch(compiler, ctx, "s", false);
+        }, configuration, LOG));
     }
 
     @Test
@@ -1010,6 +1035,26 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
     private void assertParallelCount(SqlCompiler compiler, SqlExecutionContext ctx, String sql, String expected) throws Exception {
         assertQuery(sql).noLeakCheck().withCompiler(compiler).withContext(ctx).assertsPlanContaining("Group By workers:");
         assertQuery(sql).noLeakCheck().withCompiler(compiler).withContext(ctx).noRandomAccess().expectSize().returns(expected);
+    }
+
+    private void assertShardBatchEmptyValueDispatch(
+            SqlCompiler compiler,
+            SqlExecutionContext ctx,
+            String keys,
+            boolean isInitializationExpected
+    ) throws Exception {
+        final String sql = "SELECT " + keys + ", min(v + 0L) FROM t GROUP BY " + keys;
+        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+            final AsyncGroupByAtom atom = (AsyncGroupByAtom) TestUtils.findAtom(factory, sql);
+            for (int pass = 0; pass < 2; pass++) {
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    // hasNext() finishes aggregation and merge. Closing the cursor resets the fragment.
+                    Assert.assertTrue(sql, cursor.hasNext());
+                    Assert.assertTrue(sql, atom.isSharded());
+                    Assert.assertEquals(sql, isInitializationExpected, atom.getFragment(-1).isShardBatchEmptyValueInitialized());
+                }
+            }
+        }
     }
 
     private void runParallel(int workers, CustomisableRunnable runnable) throws Exception {
