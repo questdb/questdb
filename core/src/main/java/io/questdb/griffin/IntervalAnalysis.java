@@ -125,6 +125,28 @@ public final class IntervalAnalysis implements Mutable {
     }
 
     /**
+     * Whether the analysed intervals can constrain the lower bound above {@link Numbers#LONG_NULL}
+     * (or yield an empty interval set).
+     */
+    public boolean hasLowerBoundConstraint() {
+        return extractor.getIntervals().hasLowerBoundConstraint();
+    }
+
+    /**
+     * Intersects a static {@code [lo, hi]} timestamp range into the analysed intervals.
+     */
+    public void intersect(long lo, long hi) {
+        extractor.intersect(lo, hi);
+    }
+
+    /**
+     * Marks the analysed intervals as an empty set.
+     */
+    public void intersectEmpty() {
+        extractor.intersectEmpty();
+    }
+
+    /**
      * Whether the intervals are an empty set, so the scan reads no row.
      */
     public boolean isIntrinsicFalse() {
@@ -216,7 +238,7 @@ public final class IntervalAnalysis implements Mutable {
         @Override
         public Function newMonotonicInverter(Function head, Function lo, short loAdjustment, long loValue, Function hi, short hiAdjustment,
                                              long hiValue, boolean isBetween, boolean isNullBoundMatching, TimestampDriver timestampDriver) {
-            return placeholder();
+            return isBetween || lo != null ? placeholder() : RuntimeIntervalModel.MONOTONIC_UPPER_ONLY_PLACEHOLDER;
         }
 
         @Override

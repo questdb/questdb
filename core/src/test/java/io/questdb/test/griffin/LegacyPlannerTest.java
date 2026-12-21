@@ -133,6 +133,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     //   stability.
     // - sleep() reports itself non-deterministic, where master reported it deterministic; the legacy FunctionParser
     //   wraps its CursorFunction in a LegacyCursorFunction, which keeps master's answer.
+    // - today()/yesterday()/tomorrow() read the timestamp snapshot frozen by initNow() at statement entry, so they are
+    //   stable within one execution (matching now() and the timezone-taking overloads).
     private static final String SHARED_FUNCTION_STABILITY = """
             cairo.sql.Function.isNonDeterministic: return isRandom();
             cairo.sql.Function.isStableWithinExecution: return !isNonDeterministic() && !isRandom();
@@ -197,6 +199,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.bool.InSymbolFunctionFactory$Func.isNonDeterministic: if (arg.isNonDeterministic()) { return true; } if (deferredValues != null) { for (int i = 0, n = deferredValues.size(); i < n; i++) { if (deferredValues.getQuick(i).isNonDeterministic()) { return true; } } } return false;
             griffin.engine.functions.bool.InSymbolFunctionFactory$Func.isStableWithinExecution: if (!arg.isStableWithinExecution()) { return false; } if (deferredValues != null) { for (int i = 0, n = deferredValues.size(); i < n; i++) { if (!deferredValues.getQuick(i).isStableWithinExecution()) { return false; } } } return true;
             griffin.engine.functions.date.AbstractDayIntervalFunction.isNonDeterministic: return true;
+            griffin.engine.functions.date.AbstractDayIntervalFunction.isStableWithinExecution: return true;
+            griffin.engine.functions.date.AbstractDayIntervalWithTimezoneFunction.isStableWithinExecution: return tzFunc.isStableWithinExecution();
             griffin.engine.functions.date.NowFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.date.NowFunctionFactory$Func.isStableWithinExecution: return true;
             griffin.engine.functions.date.NowNanoFunctionFactory$Func.isNonDeterministic: return true;

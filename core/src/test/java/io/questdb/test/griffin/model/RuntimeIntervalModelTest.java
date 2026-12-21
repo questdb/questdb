@@ -30,8 +30,10 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
@@ -39,11 +41,13 @@ import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.model.IntervalDynamicIndicator;
 import io.questdb.griffin.model.IntervalOperation;
 import io.questdb.griffin.model.IntervalUtils;
+import io.questdb.griffin.model.LowerBoundRuntimeIntervalModel;
 import io.questdb.griffin.model.RuntimeIntervalModel;
 import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -261,6 +265,115 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
             )) {
                 // empty MINUS empty = empty
                 assertIntervals(model.calculateIntervals(sqlExecutionContext));
+            }
+        });
+    }
+
+    @Test
+    public void testHasLowerBoundConstraintAndLowerBoundModelContracts() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertTrue(RuntimeIntervalModel.hasLowerBoundConstraint(new LongList(), null));
+
+            final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP);
+            final RuntimeIntervalModel singlePartBase = new RuntimeIntervalModel(
+                    driver,
+                    PartitionBy.DAY,
+                    new LongList(new long[]{1_000, 2_000})
+            );
+            final RuntimeIntervalModel multiPartBase = new RuntimeIntervalModel(
+                    driver,
+                    PartitionBy.DAY,
+                    new LongList(new long[]{1_000, DAY_MICROS + 2_000})
+            );
+            final RuntimeIntervalModel emptyBase = new RuntimeIntervalModel(
+                    driver,
+                    PartitionBy.DAY,
+                    new LongList()
+            );
+            final RuntimeIntervalModel openLoSource = new RuntimeIntervalModel(
+                    driver,
+                    PartitionBy.DAY,
+                    new LongList(new long[]{Numbers.LONG_NULL, 5_000})
+            );
+            final RuntimeIntervalModel boundedSource = new RuntimeIntervalModel(
+                    driver,
+                    PartitionBy.DAY,
+                    new LongList(new long[]{1_500, 5_000})
+            );
+
+            try (LowerBoundRuntimeIntervalModel unpartitioned = new LowerBoundRuntimeIntervalModel(boundedSource, null, PartitionBy.NONE)) {
+                Assert.assertTrue(unpartitioned.allIntervalsHitOnePartition());
+                Assert.assertFalse(unpartitioned.isStatic());
+                Assert.assertFalse(unpartitioned.isNonDeterministic());
+                Assert.assertTrue(unpartitioned.isLegacyStableWithinExecution());
+            }
+            try (LowerBoundRuntimeIntervalModel nullBasePartitioned = new LowerBoundRuntimeIntervalModel(boundedSource, null, PartitionBy.DAY)) {
+                Assert.assertFalse(nullBasePartitioned.allIntervalsHitOnePartition());
+            }
+            try (LowerBoundRuntimeIntervalModel singleBase = new LowerBoundRuntimeIntervalModel(boundedSource, singlePartBase, PartitionBy.DAY)) {
+                Assert.assertTrue(singleBase.allIntervalsHitOnePartition());
+                Assert.assertFalse(singleBase.isNonDeterministic());
+                Assert.assertTrue(singleBase.isLegacyStableWithinExecution());
+                assertIntervals(singleBase.calculateIntervals(sqlExecutionContext), 1_500, 2_000);
+            }
+            try (LowerBoundRuntimeIntervalModel multiBase = new LowerBoundRuntimeIntervalModel(openLoSource, multiPartBase, PartitionBy.DAY)) {
+                Assert.assertFalse(multiBase.allIntervalsHitOnePartition());
+                assertIntervals(multiBase.calculateIntervals(sqlExecutionContext), 1_000, DAY_MICROS + 2_000);
+            }
+            try (LowerBoundRuntimeIntervalModel withEmptyBase = new LowerBoundRuntimeIntervalModel(boundedSource, emptyBase, PartitionBy.DAY)) {
+                assertIntervals(withEmptyBase.calculateIntervals(sqlExecutionContext));
+            }
+            final RuntimeIntrinsicIntervalModel throwingSource = new RuntimeIntrinsicIntervalModel() {
+                @Override
+                public boolean allIntervalsHitOnePartition() {
+                    return false;
+                }
+
+                @Override
+                public LongList calculateIntervals(SqlExecutionContext ctx) throws SqlException {
+                    throw SqlException.$(0, "simulated interval failure");
+                }
+
+                @Override
+                public void close() {
+                }
+
+                @Override
+                public TimestampDriver getTimestampDriver() {
+                    return driver;
+                }
+
+                @Override
+                public boolean isLegacyStableWithinExecution() {
+                    return false;
+                }
+
+                @Override
+                public boolean isNonDeterministic() {
+                    return true;
+                }
+
+                @Override
+                public boolean isStatic() {
+                    return false;
+                }
+
+                @Override
+                public void toPlan(PlanSink sink) {
+                    sink.val("throwing");
+                }
+            };
+            try (LowerBoundRuntimeIntervalModel failing = new LowerBoundRuntimeIntervalModel(throwingSource, null, PartitionBy.DAY)) {
+                Assert.assertTrue(failing.isNonDeterministic());
+                Assert.assertFalse(failing.isLegacyStableWithinExecution());
+                final TextPlanSink sink = new TextPlanSink() {
+                    {
+                        this.executionContext = sqlExecutionContext;
+                    }
+                };
+                failing.toPlan(sink);
+                sink.end();
+                TestUtils.assertEquals("[]", sink.getLine(1));
             }
         });
     }

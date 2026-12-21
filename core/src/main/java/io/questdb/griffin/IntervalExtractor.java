@@ -88,6 +88,20 @@ public final class IntervalExtractor implements Mutable {
         this.isNestedOffset = isNestedOffset;
     }
 
+    public static boolean isValidRangeBound(BoundExpression bound) {
+        if (bound instanceof ConstantExpression constant && constant.getSource() == null && constant.getLiteralText() != null) {
+            return false;
+        }
+        if (bound instanceof ColumnExpression || bound instanceof CursorExpression) {
+            return true;
+        }
+        return switch (ColumnType.tagOf(bound.getDataType())) {
+            case ColumnType.UNDEFINED, ColumnType.NULL, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.STRING,
+                 ColumnType.SYMBOL, ColumnType.INT, ColumnType.LONG, ColumnType.VARCHAR -> true;
+            default -> false;
+        };
+    }
+
     public RuntimeIntrinsicIntervalModel build(int partitionBy) {
         assert timestampType != 0 : "interval extractor not initialized";
         intervals.of(timestampType, partitionBy, configuration);
@@ -141,6 +155,20 @@ public final class IntervalExtractor implements Mutable {
      */
     public LongList getStaticIntervals() {
         return intervals.getStaticIntervals();
+    }
+
+    /**
+     * Intersects a static {@code [lo, hi]} timestamp range into the accumulated intervals.
+     */
+    public void intersect(long lo, long hi) {
+        assert timestampType != 0 : "interval extractor not initialized";
+        intervals.intersect(lo, hi);
+        isIntrinsicFalse |= intervals.isEmptySet();
+    }
+
+    public void intersectEmpty() {
+        intervals.intersectEmpty();
+        isIntrinsicFalse = true;
     }
 
     public boolean isIntrinsicFalse() {
@@ -317,15 +345,8 @@ public final class IntervalExtractor implements Mutable {
         if (bound instanceof ConstantExpression constant && constant.getSource() == null && constant.getLiteralText() != null) {
             throw SqlException.invalidDate(constant.getLiteralText(), bound.getPosition());
         }
-        if (bound instanceof ColumnExpression || bound instanceof CursorExpression) {
-            return;
-        }
-        switch (ColumnType.tagOf(bound.getDataType())) {
-            case ColumnType.UNDEFINED, ColumnType.NULL, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.STRING,
-                 ColumnType.SYMBOL,
-                 ColumnType.INT, ColumnType.LONG, ColumnType.VARCHAR -> {
-            }
-            default -> throw SqlException.invalidDate(bound.getPosition());
+        if (!isValidRangeBound(bound)) {
+            throw SqlException.invalidDate(bound.getPosition());
         }
     }
 
@@ -595,11 +616,6 @@ public final class IntervalExtractor implements Mutable {
             return predicate;
         }
         return null;
-    }
-
-    private void intersectEmpty() {
-        intervals.intersectEmpty();
-        isIntrinsicFalse = true;
     }
 
     private BoundExpression intersectIn(
