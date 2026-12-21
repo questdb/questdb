@@ -508,6 +508,76 @@ public class DdlListenerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDdlListenerHearsOfTheDropOfARefusedLiveView() throws Exception {
+        // CREATE LIVE VIEW tells the listener of the view it creates before registering the name or adding it to the
+        // dependency graph, and rolls it back while the name is still locked when setup fails or the engine refuses a
+        // dependency loop. The listener hears that the creation is rolled back, with the context of the creation and
+        // without the DROP pair, and a failure of the listener is added to the refusal.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lv_target (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv_cycle AS (SELECT ts, avg(x) AS avg_x FROM lv_target SAMPLE BY 1h) PARTITION BY DAY");
+            execute("DROP TABLE lv_target");
+            drainWalQueue();
+
+            final StringSink calls = new StringSink();
+            // default DdlListener treats rolled back creation as a drop
+            engine.setDdlListener(newCreateAndDropRecorder(calls, null, false));
+            try {
+                execute(
+                        "CREATE LIVE VIEW LV_TARGET FLUSH EVERY 1s START FROM NOW AS ("
+                                + "SELECT ts, avg_x, count(*) OVER (PARTITION BY avg_x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn "
+                                + "FROM mv_cycle)"
+                );
+                Assert.fail("expected the loop to be refused");
+            } catch (CairoException e) {
+                assertContains(e.getFlyweightMessage(), "circular dependency detected for live view");
+            }
+            assertEquals(
+                    """
+                            created LV_TARGET
+                            dropped LV_TARGET
+                            """,
+                    calls
+            );
+            Assert.assertNull(engine.getTableTokenIfExists("lv_target"));
+
+            for (String failingCall : new String[]{null, "rolled back"}) {
+                engine.setDdlListener(newCreateAndDropRecorder(calls, failingCall));
+                calls.clear();
+                try {
+                    execute(
+                            "CREATE LIVE VIEW LV_TARGET FLUSH EVERY 1s START FROM NOW AS ("
+                                    + "SELECT ts, avg_x, count(*) OVER (PARTITION BY avg_x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn "
+                                    + "FROM mv_cycle)"
+                    );
+                    Assert.fail("expected the loop to be refused");
+                } catch (CairoException e) {
+                    assertContains(e.getFlyweightMessage(), "circular dependency detected for live view");
+                    final Throwable[] suppressed = e.getSuppressed();
+                    Assert.assertEquals(failingCall == null ? 0 : 1, suppressed.length);
+                    if (failingCall != null) {
+                        Assert.assertEquals(failingCall, suppressed[0].getMessage());
+                    }
+                }
+                assertEquals(
+                        """
+                                created LV_TARGET
+                                rolled back LV_TARGET
+                                """,
+                        calls
+                );
+                Assert.assertNull(engine.getTableTokenIfExists("lv_target"));
+                drainWalQueue();
+            }
+
+            // the name is free again
+            execute("CREATE TABLE lv_target (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("DROP TABLE lv_target");
+            drainWalQueue();
+        });
+    }
+
+    @Test
     public void testDdlListenerHearsOfTheDropOfARefusedMaterializedView() throws Exception {
         // CREATE MATERIALIZED VIEW tells the listener of the view it creates before the engine registers the view, and
         // drops the view when the engine refuses it, as it refuses a view that would close a dependency loop. The

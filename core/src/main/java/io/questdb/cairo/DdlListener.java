@@ -37,11 +37,13 @@ package io.questdb.cairo;
  * {@link CairoEngine#dropLiveView(CharSequence, SecurityContext)}.
  * <p>
  * These {@code CREATE} statements drop the object they have created when they fail after that:
- * {@code CREATE TABLE AS SELECT} when the copy of the rows fails, and {@code CREATE VIEW} or
- * {@code CREATE MATERIALIZED VIEW} when the engine refuses to register the view, as it refuses a
- * materialized view that would close a dependency loop. The listener hears of such a drop between the
- * pair of calls of a {@code DROP} statement, through
- * {@link #onTableOrViewOrMatViewCreateRolledBack(SecurityContext, TableToken)}.
+ * {@code CREATE TABLE AS SELECT} when the copy of the rows fails, and {@code CREATE VIEW},
+ * {@code CREATE MATERIALIZED VIEW}, or {@code CREATE LIVE VIEW} when setup fails or the engine refuses
+ * to register the view, as it refuses a view that would close a dependency loop. The listener hears of
+ * such a rollback through {@link #onTableOrViewOrMatViewCreateRolledBack(SecurityContext, TableToken)},
+ * between the pair of calls of a {@code DROP} statement when the creation had already registered the
+ * name, and without the pair when the name remained locked ({@code CREATE LIVE VIEW} and {@code onCreated()}
+ * failures).
  */
 public interface DdlListener {
 

@@ -2128,7 +2128,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     // twice is safe - the underlying mapping is guarded on its page address, so
                     // the try-with-resources close below is a no-op.
                     blockFileWriter.close();
-                    rollbackDeferredLiveViewCreate(path, liveViewToken);
+                    rollbackDeferredLiveViewCreate(executionContext.getSecurityContext(), path, liveViewToken, t);
                 } catch (Throwable rollbackErr) {
                     LiveViewEvent.PARTIAL_CREATE_ROLLBACK_FAILED.error(LOG).$("could not roll back partially-created live view [view=").$(liveViewToken)
                             .$(", error=").$(rollbackErr).I$();
@@ -6661,10 +6661,17 @@ public class CairoEngine implements Closeable, WriterSource {
     // createTableOrViewOrMatViewUnsecure(deferRegisterName=true) and
     // commitDeferredTableNameAndRelease. dropTableOrViewOrMatView cannot run
     // yet because the token is not committed to the registry, so this method
-    // drops the sequencer entry, removes the on-disk directory, and releases
-    // the per-token name and create locks. All steps swallow failures and log,
-    // because the caller's outer throw carries the original cause.
-    private void rollbackDeferredLiveViewCreate(Path path, TableToken tableToken) {
+    // drops the sequencer entry, removes the on-disk directory, tells the DDL
+    // listener that the creation is rolled back while the name is still locked,
+    // and releases the per-token name and create locks. All steps swallow
+    // failures (logging fs/sequencer errors and attaching listener failures to
+    // createFailure), because the caller's outer throw carries the original cause.
+    private void rollbackDeferredLiveViewCreate(
+            SecurityContext securityContext,
+            Path path,
+            TableToken tableToken,
+            Throwable createFailure
+    ) {
         try {
             try {
                 tableSequencerAPI.dropTable(tableToken, true);
@@ -6682,6 +6689,13 @@ public class CairoEngine implements Closeable, WriterSource {
             } catch (Throwable th) {
                 LiveViewEvent.PARTIAL_CREATE_CLEANUP_FAILED.error(LOG).$("could not clean up partial live view fs [view=").$(tableToken)
                         .$(", err=").$(th).I$();
+            }
+            try {
+                // The name is still locked until the finally block below unlocks it, so no concurrent
+                // CREATE can take the name before the listener undoes the creation.
+                getDdlListener(tableToken).onTableOrViewOrMatViewCreateRolledBack(securityContext, tableToken);
+            } catch (Throwable th) {
+                createFailure.addSuppressed(th);
             }
         } finally {
             // Both unlocks are safe to call after commitDeferredTableNameAndRelease
