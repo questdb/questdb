@@ -33,67 +33,72 @@ import io.questdb.std.ObjObjHashMap;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * What a described expression reads as it compiles, besides its plan nodes: the overloads its kernels select, the cast
- * of an argument or the equality of a CASE key with a value. The first build of the descriptor records them, and every
- * later build reads them, so that an instantiation selects no overload. The calls are plan data: the plan freezes them
- * when its generation publishes it, see {@link BatchPlan}, and executions then read them concurrently. A build compiles
- * its expressions inside the scope it enters the data with, see {@link ExecutionScope#enter}, which also carries the
- * {@link ScalarCopies} the drivers of one stage of an execution share.
+ * What a node's expressions read as they lower, besides the plan nodes themselves: the calls lowering resolves for an
+ * implicit conversion, the cast of an argument or the equality of a CASE key with a value, and the scalar results the
+ * drivers of one stage share, see {@link ScalarCopies}. A build lowers its expressions inside the scope it enters the
+ * data with, see {@link ExecutionScope#enter}.
+ * <p>
+ * The resolved calls are a cache of the node, by the argument and type each is resolved for: whichever build lowers an
+ * expression first resolves its call, and every later build, of any execution on any thread, reads the same call, so
+ * the object graphs of all executions agree, and an execution after the first resolves no overload. A miss resolves
+ * the call that a hit would have returned, so the cache never changes what a build produces.
  */
 public final class ExpressionPlanData {
     static final int CAST = 0;
     static final int EQUALITY = 1;
-    // null before the first selection: most descriptors select none
-    private @Nullable ObjList<Selected> selections;
-    private boolean isFrozen;
+    // null before the first resolution: most nodes resolve none
+    private @Nullable ObjList<Resolved> calls;
 
     /**
-     * The call the build that described the expression selected for {@code argument} at {@code type}, of {@code kind},
-     * or null.
+     * The call resolved for {@code argument} at {@code type}, of {@code kind}: the one an earlier build resolved, or the
+     * one {@code resolution} resolves now, which the node keeps for later builds. Builds on several threads may resolve
+     * the same call at once; they all return the call the first of them kept.
      */
-    @Nullable FunctionExpression find(BoundExpression argument, int type, int kind) {
-        if (selections != null) {
-            for (int i = 0, n = selections.size(); i < n; i++) {
-                final Selected selected = selections.getQuick(i);
-                if (selected.argument == argument && selected.type == type && selected.kind == kind) {
-                    return selected.call;
+    FunctionExpression resolve(BoundExpression argument, int type, int kind, Resolution resolution, @Nullable Runnable onResolve)
+            throws SqlException {
+        final FunctionExpression known = find(argument, type, kind);
+        if (known != null) {
+            return known;
+        }
+        if (onResolve != null) {
+            onResolve.run();
+        }
+        return keep(argument, type, kind, resolution.resolve());
+    }
+
+    private synchronized @Nullable FunctionExpression find(BoundExpression argument, int type, int kind) {
+        if (calls != null) {
+            for (int i = 0, n = calls.size(); i < n; i++) {
+                final Resolved resolved = calls.getQuick(i);
+                if (resolved.argument == argument && resolved.type == type && resolved.kind == kind) {
+                    return resolved.call;
                 }
             }
         }
         return null;
     }
 
-    /**
-     * Ends the recording: the plan that holds the data is published, and builds on several threads read it.
-     */
-    void freeze() {
-        isFrozen = true;
-    }
-
-    boolean isFrozen() {
-        return isFrozen;
-    }
-
-    /**
-     * Records {@code call}, the overload a build selected for {@code argument} at {@code type}, of {@code kind}: only a
-     * build of the plan's generation selects one, which no other build reads concurrently.
-     */
-    void record(BoundExpression argument, int type, int kind, FunctionExpression call) {
-        assert !isFrozen : "an execution of a published plan selected an overload its generation did not record";
-        if (!isFrozen) {
-            if (selections == null) {
-                selections = new ObjList<>();
-            }
-            selections.add(new Selected(argument, type, kind, call));
+    private synchronized FunctionExpression keep(BoundExpression argument, int type, int kind, FunctionExpression call) {
+        final FunctionExpression known = find(argument, type, kind);
+        if (known != null) {
+            return known;
         }
+        if (calls == null) {
+            calls = new ObjList<>();
+        }
+        calls.add(new Resolved(argument, type, kind, call));
+        return call;
     }
 
+    /**
+     * Resolves the call of an implicit conversion, as the binder resolves an overload.
+     */
     @FunctionalInterface
-    interface Selection {
-        FunctionExpression select() throws SqlException;
+    interface Resolution {
+        FunctionExpression resolve() throws SqlException;
     }
 
-    private record Selected(BoundExpression argument, int type, int kind, FunctionExpression call) {
+    private record Resolved(BoundExpression argument, int type, int kind, FunctionExpression call) {
     }
 
     /**

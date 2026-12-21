@@ -36,11 +36,10 @@ import org.jetbrains.annotations.Nullable;
  * {@link ExecutionScope} of that execution, see {@link #instantiate}.
  * <p>
  * The first build of a descriptor, part of the plan's first execution, learns what the plan reads of it, see
- * {@link #learn} and {@link #isDescribed()}, and records the overloads its expressions select in its
- * {@link ExpressionPlanData}, which every build compiles under and the plan freezes when its generation publishes it.
- * A planner that needs what a build learns builds the object as it describes the plan, see {@link #describe}: the scope keeps the object, and the
- * first execution's instantiation of the descriptor takes it, as every instantiation builds its object, with the same
- * checks.
+ * {@link #learn} and {@link #isDescribed()}. Every build lowers its expressions under the descriptor's
+ * {@link ExpressionPlanData}, which caches the calls lowering resolves. A planner that needs what a build learns builds
+ * the object as it describes the plan, see {@link #describe}: the scope keeps the object, and the first execution's
+ * instantiation of the descriptor takes it, as every instantiation builds its object, with the same checks.
  */
 abstract class Described<T extends QuietCloseable> implements QuietCloseable {
     private final ExpressionPlanData planData = new ExpressionPlanData();

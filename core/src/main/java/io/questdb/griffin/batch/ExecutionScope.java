@@ -51,9 +51,7 @@ import java.util.Objects;
  * The planners build objects of the first execution while they describe the plan, see {@link Described#describe}: the
  * scope keeps each object, see {@link #keep}, with the reads of tables its build added, until the instantiation of its
  * descriptor for the same driver takes it, see {@link #take}, which adds the reads to the execution's then, as a later
- * execution's build of the object adds them; the scope frees a kept object on close otherwise. The builds of the first
- * execution record the overloads their expressions select, see {@link #enter}, which the plan freezes once that
- * execution is built, see {@link #publish}.
+ * execution's build of the object adds them; the scope frees a kept object on close otherwise.
  * <p>
  * The objects that several descriptors share are found by handle: one that a descriptor builds before those that read
  * it, such as the builds and copies a join's segment builds before the stages of its drivers, see {@link #put} and
@@ -76,8 +74,6 @@ public final class ExecutionScope implements QuietCloseable {
     private final ObjObjHashMap<Handle<?>, Object> objects = new ObjObjHashMap<>();
     // the reads the builds add: the execution's, or those of the object a planner builds as it describes the plan
     private Reads reads;
-    // the plan data the builds of the scope entered that no published plan holds yet, or null for none
-    private @Nullable ObjList<ExpressionPlanData> recordedPlanData;
 
     /**
      * {@code artifacts}: the code of the plan, null for the stages of a live view, which belong to no plan.
@@ -280,29 +276,12 @@ public final class ExecutionScope implements QuietCloseable {
     }
 
     /**
-     * Enters {@code planData}, the plan data of a described expression, and {@code copies}, the scalar copies of the
-     * build, for the expressions a build compiles until the returned scope closes, see
-     * {@link FunctionInstantiator#enterBatchPlanData}. The scope records the plan data no published plan holds yet,
-     * which its plan freezes as it publishes, see {@link #publish}.
+     * Enters {@code planData}, the plan data of a node's expressions, and {@code copies}, the scalar copies of the build,
+     * for the expressions a build lowers until the returned scope closes, see
+     * {@link FunctionInstantiator#enterBatchPlanData}.
      */
     QuietCloseable enter(ExpressionPlanData planData, ExpressionPlanData.@Nullable ScalarCopies copies) {
-        if (!planData.isFrozen()) {
-            if (recordedPlanData == null) {
-                recordedPlanData = new ObjList<>();
-            }
-            if (recordedPlanData.indexOf(planData) < 0) {
-                recordedPlanData.add(planData);
-            }
-        }
         return functionInstantiator.enterBatchPlanData(planData, copies);
-    }
-
-    /**
-     * Whether every build of the scope compiled under plan data that a published plan holds: an execution of a published
-     * plan builds only descriptors that its generation built.
-     */
-    boolean hasPublishedPlanData() {
-        return recordedPlanData == null || recordedPlanData.size() == 0;
     }
 
     /**
@@ -329,17 +308,9 @@ public final class ExecutionScope implements QuietCloseable {
     }
 
     /**
-     * Freezes the plan data the builds of the scope recorded, those of the first execution of the plan the scope's
-     * generation described, which the plan's executions read concurrently once it is published; returns whether the
-     * instantiation took every object the description kept.
+     * Ends the instantiation of a plan's first execution; returns whether it took every object the description kept.
      */
     boolean publish() {
-        if (recordedPlanData != null) {
-            for (int i = 0, n = recordedPlanData.size(); i < n; i++) {
-                recordedPlanData.getQuick(i).freeze();
-            }
-            recordedPlanData.clear();
-        }
         return keptObjects.size() == 0;
     }
 

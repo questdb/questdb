@@ -44,8 +44,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * runtime intervals build once, see {@link ScanDescriptor#buildsEachExecution}, or whose sub-queries' plans are not
  * reusable, serves its first execution only, and the prepared plan generates every later one again.
  * <p>
- * The description is immutable once the generation published the plan, as are the overloads its descriptors recorded,
- * see {@link ExpressionPlanData}, so executions instantiate it concurrently, under no lock. Each instantiation holds a
+ * The description is immutable once the generation published the plan, so executions instantiate it concurrently,
+ * under no lock; the calls its nodes' expressions resolve are caches that any build fills, see
+ * {@link ExpressionPlanData}. Each instantiation holds a
  * reference on the descriptors, and the plan holds one until it closes; the last one released frees them, so a close
  * never frees what an instantiation in progress reads.
  */
@@ -136,9 +137,7 @@ public final class BatchPlan implements QuietCloseable {
             release(th);
             throw th;
         }
-        if (isPublished) {
-            assert scope.hasPublishedPlanData() : "an execution built a descriptor its plan's generation did not build";
-        } else {
+        if (!isPublished) {
             isPublished = true;
             final boolean hasTakenAll = scope.publish();
             assert hasTakenAll : "the first execution left an object its description built";

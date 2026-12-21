@@ -122,25 +122,22 @@ public final class BatchExpression implements QuietCloseable {
     }
 
     /**
-     * The call of the overload {@code selection} selects for {@code argument} at {@code type}, of {@code kind}: the one
-     * the overloads of {@code instantiator} recorded, or a new selection.
+     * The call {@code resolution} resolves for {@code argument} at {@code type}, of {@code kind}: the one the node whose
+     * expressions {@code instantiator} lowers resolved before, see {@link ExpressionPlanData#resolve}, or a new one.
      */
     static FunctionExpression selectOverload(FunctionInstantiator instantiator, BoundExpression argument, int type, int kind,
-                                             ExpressionPlanData.Selection selection) throws SqlException {
-        final ExpressionPlanData overloads = instantiator.getBatchPlanData();
-        final FunctionExpression known = overloads != null ? overloads.find(argument, type, kind) : null;
-        if (known != null) {
-            return known;
-        }
+                                             ExpressionPlanData.Resolution resolution) throws SqlException {
         final BatchTestHooks.CompileObserver observer = instantiator.getEngine().getBatchTestHooks().getCompileObserver();
-        if (observer != null) {
-            observer.onOverloadSelection();
+        final Runnable onResolve = observer != null ? observer::onOverloadSelection : null;
+        final ExpressionPlanData calls = instantiator.getBatchPlanData();
+        if (calls != null) {
+            return calls.resolve(argument, type, kind, resolution, onResolve);
         }
-        final FunctionExpression call = selection.select();
-        if (overloads != null) {
-            overloads.record(argument, type, kind, call);
+        // an expression lowered outside the build of a node resolves its call each time
+        if (onResolve != null) {
+            onResolve.run();
         }
-        return call;
+        return resolution.resolve();
     }
 
     static BatchScalarCursor.Shared shareScalar(FunctionInstantiator instantiator, FunctionExpression call, BatchScalarCursor cursor) {
