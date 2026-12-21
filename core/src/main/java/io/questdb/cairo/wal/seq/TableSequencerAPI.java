@@ -422,7 +422,7 @@ public class TableSequencerAPI implements QuietCloseable {
      */
     public long acceptDeltaStructureTxn(TableToken token, long txn, long structureVersion, AlterOperation change,
                                         int walId, int segmentId, int segmentTxn) {
-        return nextStructureTxn(token, structureVersion, change, true, walId, segmentId, segmentTxn, txn);
+        return nextStructureTxn(token, structureVersion, change, true, true, walId, segmentId, segmentTxn, txn);
     }
 
     public void finishDeltaRecovery(TableToken token, long appliedTxn) {
@@ -455,8 +455,27 @@ public class TableSequencerAPI implements QuietCloseable {
         }
     }
 
+    public long nextDeltaStructureTxn(final TableToken tableToken, long structureVersion, AlterOperation alterOp) {
+        return nextStructureTxn(tableToken, structureVersion, alterOp, true);
+    }
+
+    /**
+     * Retains the local schema codec/log while publishing the SCHEMA frame's pack address.
+     */
+    public long nextDeltaStructureTxn(final TableToken tableToken, long structureVersion, AlterOperation alterOp, int walId, int segmentId, int segmentTxn) {
+        return nextStructureTxn(tableToken, structureVersion, alterOp, true, true, walId, segmentId, segmentTxn);
+    }
+
     public long nextStructureTxn(final TableToken tableToken, long structureVersion, AlterOperation alterOp) {
-        return nextStructureTxn(tableToken, structureVersion, alterOp, false, -1, -1, -1, 0);
+        return nextStructureTxn(tableToken, structureVersion, alterOp, false);
+    }
+
+    private long nextStructureTxn(final TableToken tableToken, long structureVersion, AlterOperation alterOp, boolean delta) {
+        return nextStructureTxn(tableToken, structureVersion, alterOp, delta, false, -1, -1, -1);
+    }
+
+    private long nextStructureTxn(final TableToken tableToken, long structureVersion, AlterOperation alterOp, boolean delta, boolean isPacked, int walId, int segmentId, int segmentTxn) {
+        return nextStructureTxn(tableToken, structureVersion, alterOp, delta, isPacked, walId, segmentId, segmentTxn, 0);
     }
 
     private long nextStructureTxn(
@@ -464,6 +483,7 @@ public class TableSequencerAPI implements QuietCloseable {
             long structureVersion,
             AlterOperation alterOp,
             boolean delta,
+            boolean isPacked,
             int walId,
             int segmentId,
             int segmentTxn,
@@ -484,9 +504,13 @@ public class TableSequencerAPI implements QuietCloseable {
                     }
                     throw CairoException.nonCritical().put("WAL schema changes are not supported for Delta tables");
                 }
-                txn = reservedTxn != 0
-                        ? tableSequencer.acceptDeltaStructureTxn(reservedTxn, structureVersion, alterOp, walId, segmentId, segmentTxn)
-                        : tableSequencer.nextStructureTxn(structureVersion, alterOp);
+                if (reservedTxn != 0) {
+                    txn = tableSequencer.acceptDeltaStructureTxn(reservedTxn, structureVersion, alterOp, walId, segmentId, segmentTxn);
+                } else {
+                    txn = isPacked
+                            ? tableSequencer.nextDeltaStructureTxn(structureVersion, alterOp, walId, segmentId, segmentTxn)
+                            : tableSequencer.nextStructureTxn(structureVersion, alterOp);
+                }
             } finally {
                 tableSequencer.unlockWrite();
             }
@@ -804,6 +828,19 @@ public class TableSequencerAPI implements QuietCloseable {
 
     public void setHardSuspended(final TableToken tableToken, boolean hardSuspended) {
         getSeqTxnTracker(tableToken).setHardSuspended(hardSuspended);
+    }
+
+    /**
+     * Activates pack transport at the next primary transaction, before publishing any frame address.
+     */
+    public void setPackStartTxn(TableToken token, long packStartTxn) {
+        try (TableSequencerImpl sequencer = openSequencerLocked(token, SequencerLockType.WRITE)) {
+            try {
+                sequencer.setPackStartTxn(packStartTxn);
+            } finally {
+                sequencer.unlockWrite();
+            }
+        }
     }
 
     @TestOnly

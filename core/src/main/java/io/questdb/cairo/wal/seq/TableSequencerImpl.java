@@ -457,6 +457,11 @@ public class TableSequencerImpl implements TableSequencer {
         return metadata.getMetadataVersion() == structureVersion;
     }
 
+    public long nextDeltaStructureTxn(long expectedStructureVersion, TableMetadataChange change, int walId, int segmentId, int segmentTxn) {
+        PackTransport.checkAppend(getPackStartTxn(), lastTxn() + 1, walId, segmentId, segmentTxn);
+        return nextStructureTxn(expectedStructureVersion, change, walId, segmentId, segmentTxn);
+    }
+
     @Override
     public long nextStructureTxn(long expectedStructureVersion, TableMetadataChange change) {
         // Activation is at the next txn; restored history must be complete before primary appends resume.
@@ -1048,6 +1053,23 @@ public class TableSequencerImpl implements TableSequencer {
                     .put(", appliedTxn=").put(appliedTxn).put(", journalTxn=").put(lastTxn()).put(']');
         }
         return deltaReservedTxn = lastTxn() + 1;
+    }
+
+    void setPackStartTxn(long packStartTxn) {
+        checkDropped();
+        checkHardSuspended();
+        checkNoDeltaPublication();
+        if (!tableToken.isDelta()) {
+            throw CairoException.nonCritical().put("pack transport requires a Delta table");
+        }
+        PackTransport.checkBoundary(getPackStartTxn(), packStartTxn, lastTxn());
+        try {
+            tableTransactionLog.setPackStartTxn(packStartTxn);
+        } catch (Throwable th) {
+            distressed = true;
+            seqTxnTracker.fenceDurableFrontier(th);
+            throw th;
+        }
     }
 
     void unlockRead() {

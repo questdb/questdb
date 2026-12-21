@@ -32,7 +32,6 @@ import io.questdb.cairo.MemorySerializer;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
-import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.cairo.vm.api.MemoryCMARW;
@@ -173,6 +172,8 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             TableSequencerAPI api = engine.getTableSequencerAPI();
             Assert.assertEquals(1, api.getPackStartTxn(delta));
             Assert.assertEquals(0, api.getPackStartTxn(wal));
+            Assert.assertThrows(CairoException.class, () -> api.setPackStartTxn(wal, 1));
+            api.setPackStartTxn(delta, 1);
             Assert.assertTrue(api.releaseAll());
             Assert.assertEquals(1, api.getPackStartTxn(delta));
             Assert.assertEquals(0, api.getPackStartTxn(wal));
@@ -251,7 +252,12 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
 
     @Test
     public void testLegacyRecoveryBeforeFirstPackedTransaction() throws Exception {
-        testLegacyRecoveryBeforeFirstPackedTransactionImpl();
+        testLegacyRecoveryBeforeFirstPackedTransaction(false);
+    }
+
+    @Test
+    public void testLegacyRecoveryWithBoundaryBeforeFirstPackedTransaction() throws Exception {
+        testLegacyRecoveryBeforeFirstPackedTransaction(true);
     }
 
     @Test
@@ -270,6 +276,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             execute("CREATE TABLE d (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
             TableToken token = engine.verifyTableName("d");
             TableSequencerAPI api = engine.getTableSequencerAPI();
+            api.setPackStartTxn(token, 1);
             long txn = api.reserveDeltaTxn(token, 0, 0);
             api.acceptDeltaPackTxn(token, txn, 0, 0, 1, 4, 10_000_000_001L, 1, 1, 1);
             api.finishDeltaTxn(token, txn);
@@ -541,6 +548,66 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testV2CursorReadsBoundaryActivatedAfterOpening() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = new Path(); TableTransactionLogFile log = newLog(2)) {
+                path.of(root).concat("cursor-boundary");
+                configuration.getFilesFacade().mkdir(path.$(), configuration.getMkDirMode());
+                log.create(path, 10_000_000_000L);
+                log.open(path);
+                log.addEntry(0, 1, 0, 0, 10_000_000_001L, 1, 1, 1);
+                try (TransactionLogCursor cursor = log.getCursor(0, path)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertFalse(cursor.isPacked());
+                    log.setPackStartTxn(2);
+                    Assert.assertFalse(cursor.extend());
+                    Assert.assertFalse(cursor.isPacked());
+                    Assert.assertEquals(2, log.addEntry(0, 0, 1, 4, 10_000_000_002L, 1, 1, 1));
+                    Assert.assertTrue(cursor.extend());
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(2, cursor.getTxn());
+                    Assert.assertTrue(cursor.isPacked());
+                    Assert.assertEquals(4, cursor.getSegmentTxn());
+                    Assert.assertFalse(cursor.hasNext());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testV2CursorRereadsBoundaryBeyondItsTransactions() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = new Path(); TableTransactionLogFile log = newLog(2); MemoryCMARW header = Vm.getCMARWInstance()) {
+                path.of(root).concat("unreached-boundary");
+                configuration.getFilesFacade().mkdir(path.$(), configuration.getMkDirMode());
+                int dirLen = path.size();
+                log.create(path, 10_000_000_000L);
+                log.open(path);
+                log.addEntry(0, 1, 0, 0, 10_000_000_001L, 1, 1, 1);
+                header.smallFile(configuration.getFilesFacade(), path.concat(TXNLOG_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
+                path.trimTo(dirLen);
+                // The cursor opens while an activation shows its boundary, then the failed sync undoes it.
+                header.putLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64, 2);
+                try (TransactionLogCursor cursor = log.getCursor(0, path)) {
+                    header.putLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64, 0);
+                    Assert.assertEquals(2, log.addEntry(0, 1, 0, 1, 10_000_000_002L, 1, 1, 1));
+                    log.setPackStartTxn(3);
+                    Assert.assertEquals(3, log.addEntry(0, 0, 1, 4, 10_000_000_003L, 1, 1, 1));
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertFalse(cursor.isPacked());
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(2, cursor.getTxn());
+                    Assert.assertFalse(cursor.isPacked());
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(3, cursor.getTxn());
+                    Assert.assertTrue(cursor.isPacked());
+                    Assert.assertFalse(cursor.hasNext());
+                }
+            }
+        });
+    }
+
     private static void assertCursorEntry(TransactionLogCursor cursor, long txn, int walId, int segmentId, int segmentTxn, boolean isPacked) {
         Assert.assertTrue(cursor.hasNext());
         Assert.assertEquals(txn, cursor.getTxn());
@@ -565,6 +632,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             execute("CREATE TABLE d (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
             final TableToken token = engine.verifyTableName("d");
             final TableSequencerAPI api = engine.getTableSequencerAPI();
+            api.setPackStartTxn(token, 1);
             // Includes V2 part rotation. No WAL writer or group-commit waiter follows this admission.
             for (int txn = 1; txn <= 3; txn++) {
                 Assert.assertEquals(txn, api.reserveDeltaTxn(token, 0, txn - 1));
@@ -615,6 +683,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
                 execute("CREATE TABLE " + tableName + " (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
                 final TableToken token = engine.verifyTableName(tableName);
                 final TableSequencerAPI api = engine.getTableSequencerAPI();
+                api.setPackStartTxn(token, 1);
                 Assert.assertEquals(1, api.reserveDeltaTxn(token, 0, 0));
                 final long durableBefore = api.getTxnTracker(token).getLocalDurableSeqTxn();
                 try {
@@ -650,6 +719,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             execute("CREATE TABLE d (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
             final TableToken token = engine.verifyTableName("d");
             final TableSequencerAPI api = engine.getTableSequencerAPI();
+            api.setPackStartTxn(token, 1);
             final AlterOperationBuilder builder = new AlterOperationBuilder().ofAddColumn(0, token, token.getTableId());
             builder.ofAddColumn("extra", 0, ColumnType.LONG, 0, false, (byte) 0, 0);
             try (AlterOperation alter = builder.build()) {
@@ -672,7 +742,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
         });
     }
 
-    private void testLegacyRecoveryBeforeFirstPackedTransactionImpl() throws Exception {
+    private void testLegacyRecoveryBeforeFirstPackedTransaction(boolean activateBoundary) throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE legacy (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
             final TableToken token = engine.verifyTableName("legacy");
@@ -691,6 +761,9 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
                 Assert.assertEquals(1, log.addEntry(0, 1, 0, 0, 10_000_000_001L, 1, 1, 1));
                 log.fdatasyncTxnLog();
             }
+            if (activateBoundary) {
+                api.setPackStartTxn(token, 2);
+            }
             Assert.assertTrue(api.initTxnTracker(token, 0, 1));
             engine.notifyWalTxnCommitted(token);
             legacyRecoveryCalls = 0;
@@ -708,7 +781,9 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             execute("CREATE TABLE d (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
             final TableToken token = engine.verifyTableName("d");
             final TableSequencerAPI api = engine.getTableSequencerAPI();
+            Assert.assertThrows(CairoException.class, () -> api.setPackStartTxn(token, 0));
             Assert.assertEquals(1, api.getPackStartTxn(token));
+            api.setPackStartTxn(token, 1);
             final CairoException missingReservation = Assert.assertThrows(CairoException.class,
                     () -> api.acceptDeltaPackTxn(token, 1, 0, 0, 0, 4, 10_000_000_001L, 1, 1, 1));
             TestUtils.assertContains(missingReservation.getFlyweightMessage(), "Delta transaction reservation changed");
@@ -827,7 +902,8 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             execute("CREATE TABLE d (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
             TableToken token = engine.verifyTableName("d");
             TableSequencerAPI api = engine.getTableSequencerAPI();
-            Assert.assertEquals(1, api.getPackStartTxn(token));
+            api.setPackStartTxn(token, 1);
+            Assert.assertThrows(CairoException.class, () -> api.setPackStartTxn(token, 2));
             long txn = api.reserveDeltaTxn(token, 0, 0);
             CairoException invalidOffset = Assert.assertThrows(CairoException.class,
                     () -> api.acceptDeltaPackTxn(token, txn, 0, 1, 0, 0, 10_000_000_001L, 1, 1, 1));
@@ -838,32 +914,28 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             AlterOperationBuilder builder = new AlterOperationBuilder().ofAddColumn(0, token, token.getTableId());
             builder.ofAddColumn("extra", 0, ColumnType.LONG, 0, false, (byte) 0, 0);
             try (AlterOperation alter = builder.build()) {
-                long schemaTxn = api.reserveDeltaTxn(token, 0, 1);
-                try {
-                    for (int[] coordinates : new int[][]{
-                            {DROP_TABLE_WAL_ID, 0, 4},
-                            {0, 0, 0},
-                            {0, 0, 1},
-                            {0, 0, 2},
-                            {0, 0, 3}
-                    }) {
-                        CairoException error = Assert.assertThrows(CairoException.class,
-                                () -> api.acceptDeltaStructureTxn(token, schemaTxn, 0, alter, coordinates[0], coordinates[1], coordinates[2]));
-                        TestUtils.assertContains(error.getFlyweightMessage(), coordinates[0] < 0
-                                ? "pack transport is not active"
-                                : "invalid local event coordinates");
-                        if (coordinates[0] == 0) {
-                            TestUtils.assertContains(error.getFlyweightMessage(), "offset8=" + coordinates[2]);
-                        }
-                        Assert.assertEquals(1, api.lastTxn(token));
-                        Assert.assertEquals(0, api.getTxnTracker(token).getStructureVersion());
+                Assert.assertThrows(CairoException.class, () -> api.nextDeltaStructureTxn(token, 0, alter));
+                for (int[] coordinates : new int[][]{
+                        {DROP_TABLE_WAL_ID, 0, 4},
+                        {0, 0, 0},
+                        {0, 0, 1},
+                        {0, 0, 2},
+                        {0, 0, 3}
+                }) {
+                    CairoException error = Assert.assertThrows(CairoException.class,
+                            () -> api.nextDeltaStructureTxn(token, 0, alter, coordinates[0], coordinates[1], coordinates[2]));
+                    TestUtils.assertContains(error.getFlyweightMessage(), coordinates[0] < 0
+                            ? "pack transport is not active"
+                            : "invalid local event coordinates");
+                    if (coordinates[0] == 0) {
+                        TestUtils.assertContains(error.getFlyweightMessage(), "offset8=" + coordinates[2]);
                     }
-                    Assert.assertEquals(2, api.acceptDeltaStructureTxn(token, schemaTxn, 0, alter, -1, -1, -1));
-                } finally {
-                    api.finishDeltaTxn(token, schemaTxn);
+                    Assert.assertEquals(1, api.lastTxn(token));
+                    Assert.assertEquals(0, api.getTxnTracker(token).getStructureVersion());
                 }
+                Assert.assertEquals(2, api.nextDeltaStructureTxn(token, 0, alter, -1, -1, -1));
                 // A stale writer must reload metadata; it cannot publish a second schema change.
-                Assert.assertThrows(TableReferenceOutOfDateException.class, () -> api.reserveDeltaTxn(token, 0, 2));
+                Assert.assertEquals(TableSequencer.NO_TXN, api.nextDeltaStructureTxn(token, 0, alter, 0, 2, 4));
             }
             Assert.assertEquals(1, api.getTxnTracker(token).getStructureVersion());
             Assert.assertTrue(api.releaseAll());
@@ -895,6 +967,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             execute("CREATE TABLE d (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
             final TableToken token = engine.verifyTableName("d");
             final TableSequencerAPI api = engine.getTableSequencerAPI();
+            api.setPackStartTxn(token, 1);
             Assert.assertEquals(1, api.reserveDeltaTxn(token, 0, 0));
             final long durableBefore = api.getTxnTracker(token).getLocalDurableSeqTxn();
             try {
