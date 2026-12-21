@@ -358,8 +358,10 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
                     final CharSequenceLongHashMap ackSnapshot = ackState.collectDurableProgress(ackRegistry);
                     final int ackKey = ackSnapshot.keyIndex(table);
                     if (ackKey < 0) {
-                        ackHits++;
                         final long ackSeqTxn = ackSnapshot.valueAt(ackKey);
+                        if (ackSeqTxn > baseDurableSeqTxn) {
+                            ackHits++;
+                        }
                         Assert.assertTrue(
                                 seedMsg("ack-snapshot OVER-CLAIM at op " + op + ": STATUS_LOCAL_DURABLE_ACK value ("
                                         + ackSeqTxn + ") exceeded the true contiguous device-durable frontier ("
