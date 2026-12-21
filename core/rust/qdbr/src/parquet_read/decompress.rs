@@ -1,13 +1,21 @@
 //! Decompression of Parquet pages into uninitialized buffer capacity.
 //!
 //! `parquet2::compression::decompress` requires an initialized output slice, so decompressing
-//! into a new buffer zero-fills the page before the codec overwrites every byte. LZ4_RAW and
-//! ZSTD write straight into the spare capacity of the buffer instead.
+//! into a new buffer zero-fills the page before the codec overwrites every byte, and it creates
+//! a ZSTD stream decoder for every page. LZ4_RAW and ZSTD write straight into the spare capacity
+//! of the buffer instead, and ZSTD decompresses each page in one shot with a reused context.
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use parquet2::compression::{decompress, Compression};
 use std::io::Cursor;
 use std::mem::MaybeUninit;
+
+#[cfg(test)]
+thread_local! {
+    /// The ZSTD decompression contexts `zstd_append` created on this thread, for tests that
+    /// check a decode context creates one and reuses it.
+    pub(crate) static ZSTD_DCTX_CREATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Reserves room for exactly `size` more bytes in `buffer` without initializing them.
 pub(crate) fn reserve_decompress_buffer(buffer: &mut Vec<u8>, size: usize) -> ParquetResult<()> {
@@ -18,6 +26,12 @@ pub(crate) fn reserve_decompress_buffer(buffer: &mut Vec<u8>, size: usize) -> Pa
             size
         )
     })
+}
+
+/// Whether `decompress_append` writes pages of `compression` into the spare capacity of its
+/// output, leaving no byte unwritten, rather than into a zero-filled tail.
+pub(crate) fn writes_spare_capacity(compression: Compression) -> bool {
+    matches!(compression, Compression::Lz4Raw | Compression::Zstd)
 }
 
 /// Decompresses the page `input` and appends its `uncompressed_len` bytes to `output`.
@@ -102,12 +116,17 @@ fn zstd_append(
 ) -> ParquetResult<()> {
     let context = match zstd_dctx {
         Some(context) => context,
-        None => zstd_dctx.insert(zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
-            fmt_err!(
-                OutOfMemory(None),
-                "cannot allocate a ZSTD decompression context"
-            )
-        })?),
+        None => {
+            let created = zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
+                fmt_err!(
+                    OutOfMemory(None),
+                    "cannot allocate a ZSTD decompression context"
+                )
+            })?;
+            #[cfg(test)]
+            ZSTD_DCTX_CREATED.set(ZSTD_DCTX_CREATED.get() + 1);
+            zstd_dctx.insert(created)
+        }
     };
     let start = output.len();
     // The cursor makes zstd write after the bytes `output` already holds and extend its length.

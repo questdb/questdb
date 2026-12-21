@@ -34,8 +34,8 @@ pub struct DecodeContext {
     /// Scratch outer-vec for varchar_slice dict-page buffers, hoisted for the same
     /// reason as `varchar_slice_page_bufs_scratch`.
     pub varchar_slice_dict_bufs_scratch: Vec<Vec<u8>>,
-    /// Lazily created ZSTD decompression context reused across ZSTD VarcharSlice pages.
-    /// Remains `None` when no ZSTD VarcharSlice page runs on this context.
+    /// Lazily created ZSTD decompression context reused across the ZSTD pages this context
+    /// decodes. Remains `None` until the first ZSTD page.
     pub(crate) zstd_dctx: Option<zstd::zstd_safe::DCtx<'static>>,
 }
 

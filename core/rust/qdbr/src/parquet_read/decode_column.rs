@@ -240,7 +240,7 @@ pub fn decode_column_chunk_with_params(
                         zstd_dctx,
                     )?
                 } else {
-                    decompress_sliced_dict(dict_page, dict_decompress_buffer)?
+                    decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
                 };
                 dict = Some(page);
                 row_count += page_reader.skip_data_pages(row_lo.saturating_sub(row_count))?;
@@ -416,7 +416,7 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
                         zstd_dctx,
                     )?
                 } else {
-                    decompress_sliced_dict(dict_page, dict_decompress_buffer)?
+                    decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
                 };
                 dict = Some(page);
                 page_row_start +=
@@ -651,7 +651,7 @@ fn decompress_data_page<'a>(
             zstd_dctx,
         )
     } else {
-        decompress_sliced_data(page, decompress_buffer)
+        decompress_sliced_data(page, decompress_buffer, zstd_dctx)
     }
 }
 
@@ -741,6 +741,17 @@ mod tests {
     /// Decode a row range `[row_lo, row_hi)` from the first (and only) column
     /// of the given parquet buffer. Returns the raw decoded data bytes.
     fn decode_row_range(buf: &[u8], row_lo: usize, row_hi: usize) -> Vec<u8> {
+        let mut ctx = DecodeContext::new(buf.as_ptr(), buf.len() as u64);
+        decode_row_range_in(&mut ctx, buf, row_lo, row_hi)
+    }
+
+    /// `decode_row_range` with a decode context the caller keeps across decodes.
+    fn decode_row_range_in(
+        ctx: &mut DecodeContext,
+        buf: &[u8],
+        row_lo: usize,
+        row_hi: usize,
+    ) -> Vec<u8> {
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
         let buf_len = buf.len() as u64;
@@ -773,13 +784,12 @@ mod tests {
             id: None,
         };
 
-        let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
         let mut bufs = ColumnChunkBuffers::new(allocator);
 
         let col_start = col_start as usize;
         let col_len = col_len as usize;
         super::decode_column_chunk_with_params(
-            &mut ctx,
+            ctx,
             &mut bufs,
             &buf[col_start..col_start + col_len],
             compression,
@@ -987,12 +997,13 @@ mod tests {
     }
 
     // A REQUIRED INT64 column of `0..row_count` in pages of `page_rows` rows, as `version` pages,
-    // optionally with a dictionary.
+    // optionally with a dictionary, compressed with `compression`.
     fn write_paged_i64_parquet(
         row_count: usize,
         page_rows: usize,
         version: WriterVersion,
         is_dictionary: bool,
+        compression: parquet::basic::Compression,
     ) -> Vec<u8> {
         let data: Vec<i64> = (0..row_count as i64).map(|v| v % 1000).collect();
         let schema = Arc::new(
@@ -1012,6 +1023,7 @@ mod tests {
                 .set_dictionary_enabled(is_dictionary)
                 .set_data_page_row_count_limit(page_rows)
                 .set_write_batch_size(page_rows)
+                .set_compression(compression)
                 .build(),
         );
         let mut cursor = Cursor::new(Vec::new());
@@ -1045,7 +1057,13 @@ mod tests {
         let row_count = 100usize;
         for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
             for is_dictionary in [false, true] {
-                let buf = write_paged_i64_parquet(row_count, 8, version, is_dictionary);
+                let buf = write_paged_i64_parquet(
+                    row_count,
+                    8,
+                    version,
+                    is_dictionary,
+                    parquet::basic::Compression::UNCOMPRESSED,
+                );
                 assert!(
                     data_page_count(&buf) >= 12,
                     "{version:?} dict {is_dictionary}"
@@ -1060,6 +1078,59 @@ mod tests {
                             "{version:?} dict {is_dictionary} rows [{lo}, {hi})"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    fn has_compressed_page(buf: &[u8]) -> bool {
+        let mut cursor = Cursor::new(buf);
+        let metadata = read_metadata_with_size(&mut cursor, buf.len() as u64).unwrap();
+        let chunk = &metadata.row_groups[0].columns()[0];
+        parquet2::read::SlicePageReader::new(buf, chunk, 1 << 20)
+            .unwrap()
+            .any(|page| match page.unwrap() {
+                parquet2::read::SlicedPage::Dict(dict) => {
+                    dict.compression != parquet2::compression::Compression::Uncompressed
+                }
+                parquet2::read::SlicedPage::Data(data) => {
+                    crate::parquet_read::decode::sliced_data_requires_decompression(&data)
+                }
+            })
+    }
+
+    #[test]
+    fn compressed_chunks_decode_with_one_zstd_context_per_decode_context() {
+        use crate::parquet_read::decompress::ZSTD_DCTX_CREATED;
+        use parquet::basic::{Compression as P1Compression, ZstdLevel};
+
+        let row_count = 100usize;
+        let zstd = P1Compression::ZSTD(ZstdLevel::default());
+        for compression in [zstd, P1Compression::LZ4_RAW, P1Compression::SNAPPY] {
+            for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+                for is_dictionary in [false, true] {
+                    let label = format!("{compression:?} {version:?} dict {is_dictionary}");
+                    let buf =
+                        write_paged_i64_parquet(row_count, 8, version, is_dictionary, compression);
+                    assert!(data_page_count(&buf) >= 12, "{label}");
+                    ZSTD_DCTX_CREATED.set(0);
+                    let mut ctx = DecodeContext::new(buf.as_ptr(), buf.len() as u64);
+                    for (lo, hi) in [(0, row_count), (37, 61), (row_count - 1, row_count)] {
+                        let values = read_i64s(&decode_row_range_in(&mut ctx, &buf, lo, hi));
+                        let expected: Vec<i64> = (lo as i64..hi as i64).map(|v| v % 1000).collect();
+                        assert_eq!(values, expected, "{label} rows [{lo}, {hi})");
+                    }
+                    // The writer stores a V2 page uncompressed when compression does not shrink it.
+                    let has_zstd_page = compression == zstd && has_compressed_page(&buf);
+                    if compression == zstd && version == WriterVersion::PARQUET_1_0 {
+                        assert!(has_zstd_page, "{label}");
+                    }
+                    assert_eq!(
+                        ZSTD_DCTX_CREATED.get(),
+                        usize::from(has_zstd_page),
+                        "{label}"
+                    );
+                    assert_eq!(ctx.zstd_dctx.is_some(), has_zstd_page, "{label}");
                 }
             }
         }

@@ -66,6 +66,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * Measures Parquet partition decode paths:
  * <ul>
+ *   <li>{@link FixedWidthDecompress}: LONG row-group decode for LZ4_RAW, ZSTD, and SNAPPY, with
+ *       small and default data pages.</li>
  *   <li>{@link VarcharDecompress}: VARCHAR_SLICE row-group decode for LZ4_RAW, ZSTD, and SNAPPY
  *       (short 8-byte strings vs long 80-byte URL-like strings).</li>
  *   <li>{@link SubRangeDecode}: partial row-range decode over a multi-page INT64 column chunk.</li>
@@ -109,6 +111,46 @@ public class ParquetDecodeFixesBenchmark {
             case "SNAPPY" -> ParquetCompression.COMPRESSION_SNAPPY;
             default -> throw new IllegalArgumentException("unknown codec: " + name);
         };
+    }
+
+    @State(Scope.Thread)
+    @BenchmarkMode(Mode.AverageTime)
+    @OutputTimeUnit(TimeUnit.MICROSECONDS)
+    @Warmup(iterations = 3, time = 1)
+    @Measurement(iterations = 5, time = 1)
+    @Fork(1)
+    public static class FixedWidthDecompress extends BaseDecodeState {
+        @Param({"LZ4_RAW", "ZSTD", "SNAPPY"})
+        public String codec;
+
+        // 0 keeps the default data page size of 1 MiB, one page per row group here.
+        @Param({"32768", "0"})
+        public int dataPageSize;
+
+        @Benchmark
+        public long decodeLong() {
+            decoder.decodeRowGroup(rowGroupBuffers, columns, 0, 0, rowGroupSize);
+            return rowGroupBuffers.getChunkDataSize(0);
+        }
+
+        @Setup(Level.Trial)
+        public void setUp() throws Exception {
+            initPartition(
+                    "parquet-fixed-bench-",
+                    parseCodec(codec),
+                    dataPageSize,
+                    "CREATE TABLE t (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                    "INSERT INTO t SELECT rnd_long(0, 1_000_000, 0), timestamp_sequence('2024-01-01', 100_000L)"
+                            + " FROM long_sequence(" + ROW_GROUP_ROWS + ")",
+                    "INSERT INTO t VALUES (0, '2024-01-02T00:00:00.000000Z')",
+                    ColumnType.LONG
+            );
+        }
+
+        @TearDown(Level.Trial)
+        public void tearDown() throws Exception {
+            closePartition();
+        }
     }
 
     @State(Scope.Thread)

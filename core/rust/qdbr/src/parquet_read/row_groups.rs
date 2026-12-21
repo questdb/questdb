@@ -203,7 +203,7 @@ pub(crate) fn decompress_varchar_slice_data<'a>(
 ) -> ParquetResult<DataPage<'a>> {
     match page.encoding() {
         Encoding::RleDictionary | Encoding::PlainDictionary | Encoding::DeltaByteArray => {
-            decompress_sliced_data(page, reusable_buf)
+            decompress_sliced_data(page, reusable_buf, zstd_dctx)
         }
         _ if sliced_data_requires_decompression(page) => {
             let pooled = buf_pool.pooled_capacity();
@@ -223,7 +223,7 @@ pub(crate) fn decompress_varchar_slice_data<'a>(
                 descriptor: &page.descriptor,
             })
         }
-        _ => decompress_sliced_data(page, reusable_buf),
+        _ => decompress_sliced_data(page, reusable_buf, zstd_dctx),
     }
 }
 
@@ -2458,7 +2458,7 @@ impl ParquetDecoder {
                             zstd_dctx,
                         )?
                     } else {
-                        decompress_sliced_dict(dict_page, dict_decompress_buffer)?
+                        decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
                     };
                     dict = Some(page);
                 }
@@ -2500,7 +2500,7 @@ impl ParquetDecoder {
                                     zstd_dctx,
                                 )?
                             } else {
-                                decompress_sliced_data(&page, decompress_buffer)?
+                                decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
                             };
                             decode_page_filtered::<true>(
                                 &page,
@@ -2537,7 +2537,7 @@ impl ParquetDecoder {
                                     zstd_dctx,
                                 )?
                             } else {
-                                decompress_sliced_data(&page, decompress_buffer)?
+                                decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
                             };
                             decode_page_filtered::<false>(
                                 &page,
@@ -2582,7 +2582,7 @@ impl ParquetDecoder {
                                 zstd_dctx,
                             )?
                         } else {
-                            decompress_sliced_data(&page, decompress_buffer)?
+                            decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
                         };
                         let page_row_count = page_row_count(&page, col_info.column_type)?;
                         let page_end = page_row_start + page_row_count;
@@ -2762,7 +2762,7 @@ impl ParquetDecoder {
                             zstd_dctx,
                         )?
                     } else {
-                        decompress_sliced_dict(dict_page, dict_decompress_buffer)?
+                        decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
                     };
                     dict = Some(page);
                 }
@@ -2781,7 +2781,7 @@ impl ParquetDecoder {
                                     zstd_dctx,
                                 )?
                             } else {
-                                decompress_sliced_data(&page, decompress_buffer)?
+                                decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
                             };
                             decode_page(
                                 &page,
@@ -2816,7 +2816,7 @@ impl ParquetDecoder {
                                 zstd_dctx,
                             )?
                         } else {
-                            decompress_sliced_data(&page, decompress_buffer)?
+                            decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
                         };
                         let page_row_count = page_row_count(&page, col_info.column_type)?;
 
