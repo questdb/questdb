@@ -414,7 +414,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
                     try {
                         fiberTask = taskPool.acquireLeased();
                     } catch (Throwable th) {
-                        completeFailedUnorderedAcquisition(frameSequence, th);
+                        completeFailedUnorderedAcquisition(frameSequence, frameIndex, th);
                         throw th;
                     }
                     fiberTask.ofUnordered(workerId, queue, subSeq, frameIndex, frameSequence);
@@ -739,6 +739,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
 
     private void completeFailedUnorderedAcquisition(
             UnorderedPageFrameSequence<?> frameSequence,
+            int frameIndex,
             Throwable failure
     ) {
         try {
@@ -749,7 +750,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
             suppressCleanupFailure(failure, cleanupFailure);
         }
         try {
-            frameSequence.onQueuedFrameDone();
+            frameSequence.onQueuedFrameDone(frameIndex);
         } catch (Throwable cleanupFailure) {
             suppressCleanupFailure(failure, cleanupFailure);
         }
@@ -809,6 +810,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
             if (cursor > -1) {
                 final UnorderedPageFrameReduceTask task = queue.get(cursor);
                 final UnorderedPageFrameSequence<?> frameSequence = task.getFrameSequence();
+                final int frameIndex = task.getFrameIndex();
                 final long frameSequenceId = task.getFrameSequenceId();
                 task.clear();
                 subSeq.done(cursor);
@@ -819,7 +821,7 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
                         LOG.info().$("cancelling in-flight query, dispatcher is quiescing [frameSequenceId=")
                                 .$(frameSequenceId).I$();
                     }
-                    frameSequence.onQueuedFrameDone();
+                    frameSequence.onQueuedFrameDone(frameIndex);
                     signalProgress(frameSequence);
                 }
             } else {

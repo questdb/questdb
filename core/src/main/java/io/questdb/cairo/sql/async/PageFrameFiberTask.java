@@ -354,7 +354,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
             }
         } else if (unorderedFrameSequence != null) {
             try {
-                unorderedFrameSequence.onQueuedFrameDone();
+                unorderedFrameSequence.onQueuedFrameDone(unorderedFrameIndex);
             } finally {
                 unorderedFrameSequence.signalProgress();
             }
@@ -495,7 +495,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                 MemoryTracker.detachResourceMemoryCurrentThread();
             } finally {
                 try {
-                    frameSequence.onQueuedFrameDone();
+                    frameSequence.onQueuedFrameDone(frameIndex);
                 } finally {
                     dispatcher.signalProgress(frameSequence);
                 }

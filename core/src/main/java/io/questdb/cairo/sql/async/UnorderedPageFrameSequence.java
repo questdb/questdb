@@ -90,9 +90,12 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     private int frameCount;
     private PageFrameCursor frameCursor;
     private boolean hasTailSpun;
-    // The context that granted the helper permits of the running round, see dispatchAndAwait(). Every queued frame of
-    // the round holds one while it is non-null, and gives it back in onQueuedFrameDone().
+    // The context that granted the helper permits of the running round, see dispatchAndAwait().
     private @Nullable FiberDispatchContext helperPermitContext;
+    // The first frame of the running round that took a helper permit, see takesHelperPermit(). Each queued frame from it
+    // on holds one and gives it back in onQueuedFrameDone(); the frames before it hold none. It is set at most once a
+    // round, before the frame it names is published, so the thread that ends a frame reads it right for that frame.
+    private int helperPermitFrameLo = Integer.MAX_VALUE;
     private long id;
     private boolean isClosing;
     private boolean isReadyToDispatch;
@@ -255,6 +258,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         detachContextIfOwnerCannotPark();
         // The frames of earlier rounds have all ended, so none holds a permit of the previous context.
         helperPermitContext = getDispatchContext();
+        helperPermitFrameLo = Integer.MAX_VALUE;
 
         // Initialize the circuit breaker for work stealing and local reduces.
         workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
@@ -309,7 +313,8 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                                 : 0;
                         // A claimed slot must be published, so the frame takes its helper permit first.
                         final FiberDispatchContext permitContext = helperPermitContext;
-                        if (permitContext != null && !permitContext.tryAcquireHelperPermit()) {
+                        final boolean isPermitTaken = permitContext != null && takesHelperPermit(permitContext, i);
+                        if (isPermitTaken && !permitContext.tryAcquireHelperPermit()) {
                             reduceLocally(i);
                             localCount++;
                             break;
@@ -321,7 +326,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                             queued++;
                             break;
                         }
-                        if (permitContext != null) {
+                        if (isPermitTaken) {
                             permitContext.releaseHelperPermit();
                         }
                         if (cursor == -1) {
@@ -592,6 +597,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
 
         frameCount = 0;
         helperPermitContext = null;
+        helperPermitFrameLo = Integer.MAX_VALUE;
         queuedCount = 0;
         roundReducer = null;
         roundTaskRowCounts = null;
@@ -679,9 +685,10 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
 
     // Every path that ends a queued frame, whether it reduced, failed or drained the frame, calls this once. The permit
     // goes back before the count, which lets the owner start the next round.
-    void onQueuedFrameDone() {
-        final FiberDispatchContext permitContext = helperPermitContext;
-        if (permitContext != null) {
+    void onQueuedFrameDone(int frameIndex) {
+        if (frameIndex >= helperPermitFrameLo) {
+            final FiberDispatchContext permitContext = helperPermitContext;
+            assert permitContext != null;
             permitContext.releaseHelperPermit();
         }
         doneLatch.countDown();
@@ -804,5 +811,18 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                 dispatcher
         );
         return !isEmpty;
+    }
+
+    // A frame takes a helper permit once the round's work is limited, see FiberDispatchContext.isParallelWorkLimited().
+    // The frames after it take one too, even if the limit goes, which a context without a limit grants anyway.
+    private boolean takesHelperPermit(FiberDispatchContext context, int frameIndex) {
+        if (frameIndex >= helperPermitFrameLo) {
+            return true;
+        }
+        if (!context.isParallelWorkLimited()) {
+            return false;
+        }
+        helperPermitFrameLo = frameIndex;
+        return true;
     }
 }

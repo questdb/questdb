@@ -88,6 +88,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -103,6 +104,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntFunction;
+import java.util.function.Supplier;
 
 public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
 
@@ -2012,68 +2015,25 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     // permit for, and every permit comes back, when the query fails too.
     @Test
     public void testHelperPermitsBoundTasksThatHelpersHold() throws Exception {
-        // npe() fails the rows it reads only in dev mode.
-        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
-        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
-        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
-        assertMemoryLeak(() -> {
-            execute("""
-                    CREATE TABLE tab AS (
-                        SELECT x, x % 7 k, timestamp_sequence(0, 1_000_000) ts
-                        FROM long_sequence(1_000)
-                    ) TIMESTAMP(ts)
-                    """);
-            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
-            final FiberRuntime ownerRuntime = new RecordingFiberDispatchController().createRuntime(1);
-            final FiberRuntime reduceRuntime = new FiberRuntime(4);
-            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
-                    engine,
-                    engine.getMessageBus(),
-                    reduceRuntime
-            );
-            try {
-                engine.getMessageBus().setPageFrameReduceDispatcher(dispatcher);
-                for (int permitLimit = 0; permitLimit < 3; permitLimit++) {
-                    // x runs from 1 to 1_000 at one row a second: 1_000 rows that add up to 500_500, 17 one-minute
-                    // buckets and 7 values of x % 7.
-                    assertHelperPermits(
-                            ownerRuntime,
-                            reduceRuntime,
-                            permitLimit,
-                            "SELECT * FROM tab WHERE x > 0",
-                            AsyncFilteredRecordCursorFactory.class,
-                            0,
-                            1_000,
-                            500_500
-                    );
-                    assertHelperPermits(
-                            ownerRuntime,
-                            reduceRuntime,
-                            permitLimit,
-                            "SELECT ts, count() FROM tab WHERE x > 0 SAMPLE BY 1m",
-                            AsyncStreamGroupByRecordCursorFactory.class,
-                            1,
-                            17,
-                            1_000
-                    );
-                    assertHelperPermits(
-                            ownerRuntime,
-                            reduceRuntime,
-                            permitLimit,
-                            "SELECT k, count() FROM tab WHERE x > 0 GROUP BY k",
-                            AsyncGroupByRecordCursorFactory.class,
-                            1,
-                            7,
-                            1_000
-                    );
-                }
-            } finally {
-                close(ownerRuntime);
-                close(reduceRuntime);
-                Misc.free(dispatcher);
-                engine.getMessageBus().setPageFrameReduceDispatcher(null);
-            }
+        assertHelperPermitsOnEachPath(permitLimit -> new HelperPermitContext(permitLimit, true));
+    }
+
+    // A limit that comes and goes while the owner hands tasks out leaves every permit given back exactly once: a task
+    // takes one only while the work is limited, and the task that took one gives it back.
+    @Test
+    public void testHelperPermitsStayBalancedWhileLimitComesAndGoes() throws Exception {
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final ObjList<HelperPermitContext> contexts = new ObjList<>();
+        assertHelperPermitsOnEachPath(permitLimit -> {
+            final HelperPermitContext context = new HelperPermitContext(permitLimit, false, rnd);
+            contexts.add(context);
+            return context;
         });
+        int acquireCount = 0;
+        for (int i = 0, n = contexts.size(); i < n; i++) {
+            acquireCount += contexts.getQuick(i).acquireCount.get();
+        }
+        Assert.assertTrue("no task was handed out under the limit", acquireCount > 0);
     }
 
     @Test
@@ -4882,6 +4842,12 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         });
     }
 
+    // Work without a limit hands its tasks to helpers without a permit, whatever the context would grant.
+    @Test
+    public void testUnlimitedWorkTakesNoHelperPermits() throws Exception {
+        assertHelperPermitsOnEachPath(permitLimit -> new HelperPermitContext(permitLimit, false));
+    }
+
     @Test
     public void testUnorderedDirectStealRebindsWorkStealBreakerToOwnQuery() throws Exception {
         assertMemoryLeak(() -> {
@@ -6981,12 +6947,11 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
-    // Runs the query in a context that grants at most permitLimit helper permits, and again with a filter that fails
-    // every row it reads.
+    // Runs the query in a context from the factory, and again in another with a filter that fails every row it reads.
     private void assertHelperPermits(
             FiberRuntime ownerRuntime,
             FiberRuntime reduceRuntime,
-            int permitLimit,
+            Supplier<HelperPermitContext> contextFactory,
             String sql,
             Class<?> expectedFactoryClass,
             int sumColumnIndex,
@@ -6997,7 +6962,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         Assert.assertNull(sql, runWithHelperPermits(
                 ownerRuntime,
                 reduceRuntime,
-                permitLimit,
+                contextFactory.get(),
                 sql,
                 expectedFactoryClass,
                 sumColumnIndex,
@@ -7010,12 +6975,79 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         Assert.assertNotNull(failingSql, runWithHelperPermits(
                 ownerRuntime,
                 reduceRuntime,
-                permitLimit,
+                contextFactory.get(),
                 failingSql,
                 expectedFactoryClass,
                 sumColumnIndex,
                 rowCountAndSum
         ));
+    }
+
+    // Runs a filter, a stream GROUP BY and an unordered GROUP BY in contexts that grant 0 to 2 helper permits.
+    private void assertHelperPermitsOnEachPath(IntFunction<HelperPermitContext> contextFactory) throws Exception {
+        // npe() fails the rows it reads only in dev mode.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tab AS (
+                        SELECT x, x % 7 k, timestamp_sequence(0, 1_000_000) ts
+                        FROM long_sequence(1_000)
+                    ) TIMESTAMP(ts)
+                    """);
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+            final FiberRuntime ownerRuntime = new RecordingFiberDispatchController().createRuntime(1);
+            final FiberRuntime reduceRuntime = new FiberRuntime(4);
+            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
+                    engine,
+                    engine.getMessageBus(),
+                    reduceRuntime
+            );
+            try {
+                engine.getMessageBus().setPageFrameReduceDispatcher(dispatcher);
+                for (int permitLimit = 0; permitLimit < 3; permitLimit++) {
+                    // x runs from 1 to 1_000 at one row a second: 1_000 rows that add up to 500_500, 17 one-minute
+                    // buckets and 7 values of x % 7.
+                    final int limit = permitLimit;
+                    assertHelperPermits(
+                            ownerRuntime,
+                            reduceRuntime,
+                            () -> contextFactory.apply(limit),
+                            "SELECT * FROM tab WHERE x > 0",
+                            AsyncFilteredRecordCursorFactory.class,
+                            0,
+                            1_000,
+                            500_500
+                    );
+                    assertHelperPermits(
+                            ownerRuntime,
+                            reduceRuntime,
+                            () -> contextFactory.apply(limit),
+                            "SELECT ts, count() FROM tab WHERE x > 0 SAMPLE BY 1m",
+                            AsyncStreamGroupByRecordCursorFactory.class,
+                            1,
+                            17,
+                            1_000
+                    );
+                    assertHelperPermits(
+                            ownerRuntime,
+                            reduceRuntime,
+                            () -> contextFactory.apply(limit),
+                            "SELECT k, count() FROM tab WHERE x > 0 GROUP BY k",
+                            AsyncGroupByRecordCursorFactory.class,
+                            1,
+                            7,
+                            1_000
+                    );
+                }
+            } finally {
+                close(ownerRuntime);
+                close(reduceRuntime);
+                Misc.free(dispatcher);
+                engine.getMessageBus().setPageFrameReduceDispatcher(null);
+            }
+        });
     }
 
     // An owner under a CPU limit takes no frame of another query from its shard, which it would reduce on its group's
@@ -7749,13 +7781,13 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         }
     }
 
-    // Runs the query on an owner fiber in a context that grants at most permitLimit helper permits, with helpers
-    // taking every task the owner publishes, and returns the query's failure, if any. Checks that the owner publishes
-    // no task without a permit and that every permit comes back.
+    // Runs the query on an owner fiber in the context, with helpers taking every task the owner publishes, and returns
+    // the query's failure, if any. Checks the tasks the owner published against the permits it took, and that every
+    // permit comes back.
     private @Nullable Throwable runWithHelperPermits(
             FiberRuntime ownerRuntime,
             FiberRuntime reduceRuntime,
-            int permitLimit,
+            HelperPermitContext context,
             String sql,
             Class<?> expectedFactoryClass,
             int sumColumnIndex,
@@ -7763,7 +7795,6 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     ) throws Exception {
         final MessageBus messageBus = engine.getMessageBus();
         final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
-        final HelperPermitContext context = new HelperPermitContext(permitLimit);
         final AtomicReference<Throwable> failure = new AtomicReference<>();
         rowCountAndSum[0] = 0;
         rowCountAndSum[1] = 0;
@@ -7816,13 +7847,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             }
             Assert.assertEquals(sql, 0, context.heldCount.get());
             Assert.assertEquals(sql, 0, context.overReleaseCount.get());
-            final long publishedCount = getPublishedPageFrameTaskCount(messageBus) - publishedBefore;
-            if (permitLimit == 0) {
-                Assert.assertEquals(sql, 0, publishedCount);
-            } else {
-                Assert.assertTrue(sql, context.grantedCount.get() > 0);
-                Assert.assertTrue(sql, publishedCount <= context.grantedCount.get());
-            }
+            context.assertPublished(sql, getPublishedPageFrameTaskCount(messageBus) - publishedBefore);
             return failure.get();
         }
     }
@@ -8729,26 +8754,39 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         }
     }
 
-    // Grants at most limit helper permits at once, as a context whose work can wait for CPU does, and counts them.
+    // Grants at most limit helper permits at once, as a context whose work can wait for CPU does, and counts them. With
+    // a flip source, its work turns limited or unlimited at a third of its checks, as a group's limit may mid-query.
     private static final class HelperPermitContext implements FiberDispatchContext {
+        private final AtomicInteger acquireCount = new AtomicInteger();
+        private final @Nullable Rnd flipRnd;
         private final AtomicInteger grantedCount = new AtomicInteger();
         private final AtomicInteger heldCount = new AtomicInteger();
-        private final boolean isParallelWorkLimited;
+        private volatile boolean isParallelWorkLimited;
         private final int limit;
         private final AtomicInteger overReleaseCount = new AtomicInteger();
 
-        private HelperPermitContext(int limit) {
-            this(limit, false);
+        private HelperPermitContext(int limit, boolean isParallelWorkLimited) {
+            this(limit, isParallelWorkLimited, null);
         }
 
-        private HelperPermitContext(int limit, boolean isParallelWorkLimited) {
-            this.limit = limit;
+        private HelperPermitContext(int limit, boolean isParallelWorkLimited, @Nullable Rnd flipRnd) {
+            this.flipRnd = flipRnd;
             this.isParallelWorkLimited = isParallelWorkLimited;
+            this.limit = limit;
         }
 
         @Override
         public boolean isParallelWorkLimited() {
-            return isParallelWorkLimited;
+            final Rnd rnd = flipRnd;
+            if (rnd == null) {
+                return isParallelWorkLimited;
+            }
+            synchronized (rnd) {
+                if (rnd.nextInt(3) == 0) {
+                    isParallelWorkLimited = !isParallelWorkLimited;
+                }
+                return isParallelWorkLimited;
+            }
         }
 
         @Override
@@ -8760,6 +8798,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
 
         @Override
         public boolean tryAcquireHelperPermit() {
+            acquireCount.incrementAndGet();
             while (true) {
                 final int held = heldCount.get();
                 if (held >= limit) {
@@ -8769,6 +8808,21 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     grantedCount.incrementAndGet();
                     return true;
                 }
+            }
+        }
+
+        private void assertPublished(String sql, long publishedCount) {
+            if (flipRnd != null) {
+                return;
+            }
+            if (!isParallelWorkLimited) {
+                Assert.assertEquals(sql, 0, acquireCount.get());
+                Assert.assertTrue(sql, publishedCount > 0);
+            } else if (limit == 0) {
+                Assert.assertEquals(sql, 0, publishedCount);
+            } else {
+                Assert.assertTrue(sql, grantedCount.get() > 0);
+                Assert.assertTrue(sql, publishedCount <= grantedCount.get());
             }
         }
     }

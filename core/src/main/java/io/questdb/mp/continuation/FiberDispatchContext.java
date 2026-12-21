@@ -70,8 +70,9 @@ public interface FiberDispatchContext {
     /**
      * Takes a permit to hand one task of parallel work to a helper, or returns false for the owner to do the task
      * itself. A helper that waits for CPU holds a reducer fiber, which every query shares, so a context whose work can
-     * wait for CPU bounds how many of its tasks helpers hold at once. Each permit goes back through
-     * {@link #releaseHelperPermit()} once its task ends.
+     * wait for CPU bounds how many of its tasks helpers hold at once. Only tasks handed out while
+     * {@link #isParallelWorkLimited()} take a permit, so work without a limit pays nothing per task. Each permit goes
+     * back through {@link #releaseHelperPermit()} once its task ends.
      */
     default boolean tryAcquireHelperPermit() {
         return true;

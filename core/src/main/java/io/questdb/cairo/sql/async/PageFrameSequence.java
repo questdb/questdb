@@ -1954,10 +1954,11 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
 
     // Takes a helper permit for a task that the owner hands to helpers, see FiberDispatchContext.tryAcquireHelperPermit().
     // Returns false when the owner reduces the task itself. Only completion-tracked sequences take permits: a sequence
-    // with a collect subscriber, which only tests use, publishes as before.
+    // with a collect subscriber, which only tests use, publishes as before. A task handed out before a limit appears
+    // holds none, and helperPermitTasks keeps each task's release to the permit it took.
     private boolean tryAcquireHelperPermit(int taskIndex) {
         final FiberDispatchContext context = getDispatchContext();
-        if (context == null) {
+        if (context == null || !context.isParallelWorkLimited()) {
             return true;
         }
         if (!context.tryAcquireHelperPermit()) {
