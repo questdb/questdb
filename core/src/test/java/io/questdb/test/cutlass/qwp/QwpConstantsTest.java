@@ -49,6 +49,36 @@ public class QwpConstantsTest {
         // Verify flag bits are at correct positions
         Assert.assertEquals(0x04, FLAG_GORILLA);
         Assert.assertEquals(0x08, FLAG_DELTA_SYMBOL_DICT);
+        // Wire constants shared with the client's QwpConstants: the rollback bit
+        // must not collide with any bit a released client sets, nor with
+        // FLAG_CONTROL, which routes a frame to the schema control handler.
+        Assert.assertEquals((byte) 0x80, FLAG_ROLLBACK);
+        Assert.assertEquals((byte) 0x81, ROLLBACK_FRAME_FLAGS);
+        Assert.assertEquals(io.questdb.client.cutlass.qwp.protocol.QwpConstants.FLAG_ROLLBACK, FLAG_ROLLBACK);
+        Assert.assertEquals(io.questdb.client.cutlass.qwp.protocol.QwpConstants.ROLLBACK_FRAME_FLAGS, ROLLBACK_FRAME_FLAGS);
+        Assert.assertEquals(io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol.FLAG_CONTROL, FLAG_CONTROL);
+        Assert.assertEquals(0, FLAG_ROLLBACK & (FLAG_DEFER_COMMIT | FLAG_DURABLE_ACK_POLL | FLAG_GORILLA
+                | FLAG_DELTA_SYMBOL_DICT | FLAG_ZSTD | FLAG_CONTROL));
+        Assert.assertEquals(0, ROLLBACK_FRAME_FLAGS & FLAG_CONTROL);
+        // The strict bit must not collide with any other, nor be part of the rollback
+        // frame's flags, which the server matches by equality.
+        Assert.assertEquals(0x40, FLAG_STRICT);
+        Assert.assertEquals(io.questdb.client.cutlass.qwp.protocol.QwpConstants.FLAG_STRICT, FLAG_STRICT);
+        Assert.assertEquals(0, FLAG_STRICT & (FLAG_DEFER_COMMIT | FLAG_DURABLE_ACK_POLL | FLAG_GORILLA
+                | FLAG_DELTA_SYMBOL_DICT | FLAG_ZSTD | FLAG_ROLLBACK | FLAG_CONTROL));
+    }
+
+    @Test
+    public void testStatusCodes() {
+        // Wire constant shared with the client: it must not take a byte another status uses.
+        Assert.assertEquals(0x0F, STATUS_TRANSACTION_TOO_LARGE);
+        final byte[] others = {STATUS_OK, STATUS_SERVER_INFO, STATUS_DURABLE_ACK, STATUS_SCHEMA_MISMATCH,
+                STATUS_PARSE_ERROR, STATUS_INTERNAL_ERROR, STATUS_SECURITY_ERROR, STATUS_WRITE_ERROR,
+                STATUS_CANCELLED, STATUS_LIMIT_EXCEEDED, STATUS_NOT_WRITABLE, STATUS_DICTIONARY_GAP,
+                STATUS_LOCAL_DURABLE_ACK};
+        for (byte other : others) {
+            Assert.assertNotEquals(other, STATUS_TRANSACTION_TOO_LARGE);
+        }
     }
 
     @Test

@@ -28,6 +28,7 @@ import io.questdb.DefaultFactoryProvider;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.SecurityContextFactory;
+import io.questdb.client.Sender;
 import io.questdb.client.SenderError;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
@@ -279,6 +280,155 @@ public class QwpSenderRenameE2ETest extends AbstractQwpWebSocketTest {
         });
     }
 
+    @Test
+    public void testStrictFlushAfterRenameAndRecreateCommitsOnceIntoRecreatedTable() throws Exception {
+        // A strict transaction never commits in parts: when RENAME + CREATE reuses a's
+        // name mid-transaction, the server refuses the post-rename frame instead of
+        // salvaging a's earlier rows into a2, and store-and-forward replays the whole
+        // transaction onto a fresh connection so every row of a commits together in the
+        // new table.
+        runInContext((port) -> {
+            try (Sender sender = Sender.fromConfig(strictConf(port))) {
+                writeStrictRows(sender, "strict_fl_a", 0, 300);
+                writeStrictRows(sender, "strict_fl_b", 0, 100);
+                awaitUncommittedTable("strict_fl_a");
+                awaitUncommittedTable("strict_fl_b");
+
+                execute("RENAME TABLE strict_fl_a TO strict_fl_a2");
+                execute("CREATE TABLE strict_fl_a (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                drainWalQueue();
+
+                writeStrictRows(sender, "strict_fl_a", 300, 50);
+                sender.flush();
+                Assert.assertTrue(sender.drain(30_000));
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT count() FROM strict_fl_a2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n0\n");
+            assertQuery("SELECT count(), min(v), max(v) FROM strict_fl_a")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tmin\tmax\n350\t0\t349\n");
+            assertQuery("SELECT count(), min(v), max(v) FROM strict_fl_b")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tmin\tmax\n100\t0\t99\n");
+            Assert.assertEquals("one WAL txn on strict_fl_a", 1,
+                    engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("strict_fl_a")));
+            Assert.assertEquals("one WAL txn on strict_fl_b", 1,
+                    engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("strict_fl_b")));
+        });
+    }
+
+    @Test
+    public void testStrictRollbackAfterRenameAndAutoCreateDiscardsAllTables() throws Exception {
+        // Another producer's write after RENAME auto-creates the old table name without
+        // operator DDL; rolling back the strict transaction still leaves zero strict
+        // rows in the renamed table, the recreated table, and sibling tables.
+        runInContext((port) -> {
+            try (Sender sender = Sender.fromConfig(strictConf(port))) {
+                writeStrictRows(sender, "strict_auto_a", 0, 300);
+                writeStrictRows(sender, "strict_auto_b", 0, 100);
+                awaitUncommittedTable("strict_auto_a");
+                awaitUncommittedTable("strict_auto_b");
+
+                execute("RENAME TABLE strict_auto_a TO strict_auto_a2");
+                drainWalQueue();
+
+                try (QwpWebSocketSender other = connectWs(port)) {
+                    other.table("strict_auto_a").longColumn("v", 9_999).at(1_000_000_000_000L, ChronoUnit.MICROS);
+                    Assert.assertTrue(other.drain(30_000));
+                }
+                drainWalQueue();
+
+                writeStrictRows(sender, "strict_auto_a", 300, 100);
+                sender.rollback();
+
+                writeStrictRows(sender, "strict_auto_b", 10_000, 5);
+                sender.flush();
+                Assert.assertTrue(sender.drain(30_000));
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT count() FROM strict_auto_a2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n0\n");
+            assertQuery("SELECT v FROM strict_auto_a")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\n9999\n");
+            assertQuery("SELECT count(), min(v), max(v) FROM strict_auto_b")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tmin\tmax\n5\t10000\t10004\n");
+        });
+    }
+
+    @Test
+    public void testStrictRollbackAfterRenameAndRecreateDiscardsAllTables() throws Exception {
+        // When RENAME + CREATE lands inside an open strict transaction and the sender
+        // writes the table again before rollback(), nothing commits into the renamed
+        // table and the sender remains usable for the next transaction.
+        runInContext((port) -> {
+            try (Sender sender = Sender.fromConfig(strictConf(port))) {
+                writeStrictRows(sender, "strict_rb_a", 0, 300);
+                writeStrictRows(sender, "strict_rb_b", 0, 100);
+                awaitUncommittedTable("strict_rb_a");
+                awaitUncommittedTable("strict_rb_b");
+
+                execute("RENAME TABLE strict_rb_a TO strict_rb_a2");
+                execute("CREATE TABLE strict_rb_a (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                drainWalQueue();
+
+                writeStrictRows(sender, "strict_rb_a", 300, 100);
+                sender.rollback();
+
+                writeStrictRows(sender, "strict_rb_a", 10_000, 5);
+                sender.flush();
+                Assert.assertTrue(sender.drain(30_000));
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT count() FROM strict_rb_a2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n0\n");
+            assertQuery("SELECT count(), min(v), max(v) FROM strict_rb_a")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tmin\tmax\n5\t10000\t10004\n");
+            assertQuery("SELECT count() FROM strict_rb_b")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n0\n");
+        });
+    }
+
+    private static String strictConf(int port) {
+        return "ws::addr=localhost:" + port
+                + ";close_flush_timeout_millis=300000;"
+                + "reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                + "transaction=strict;auto_flush_rows=100;";
+    }
+
+    private static void writeStrictRows(Sender sender, String table, int from, int count) {
+        for (int i = from; i < from + count; i++) {
+            sender.table(table).longColumn("v", i).at(1_000_000_000_000L + i * 1_000L, ChronoUnit.MICROS);
+        }
+    }
+
     // RENAME lands after the table lookup of a frame that adds a column, and before the add, which replays it into the
     // connection's writer of "trades" while it catches up with the table's structure. The add must not commit the
     // frame's rows through that writer into trades_archive: the frame is refused and replayed on a new connection,
@@ -363,6 +513,17 @@ public class QwpSenderRenameE2ETest extends AbstractQwpWebSocketTest {
             assertRenameRefusal(errors, "trades");
             Assert.assertEquals("the replay must not fail", 1, errors.size());
         });
+    }
+
+    private void awaitUncommittedTable(String table) throws Exception {
+        TestUtils.assertEventually(() -> {
+            Assert.assertNotNull(table + " must exist", engine.getTableTokenIfExists(table));
+            assertQuery("SELECT count() FROM " + table)
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n0\n");
+        }, 10);
     }
 
     // Serves every connection a security context that runs ddl once, the first time a connection is about to add a

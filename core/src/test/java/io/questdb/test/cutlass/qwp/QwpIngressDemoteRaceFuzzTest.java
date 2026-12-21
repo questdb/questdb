@@ -610,7 +610,8 @@ public class QwpIngressDemoteRaceFuzzTest extends AbstractCairoTest {
                 Utf8Sequence tableName,
                 ObjList<QwpColumnDef> schema,
                 QwpTableBlockCursor cursor,
-                int maxTables
+                int maxTables,
+                boolean isStrict
         ) {
             Runnable hook = getTudHook;
             if (hook != null) {

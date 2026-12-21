@@ -388,9 +388,12 @@ public class QwpSchemaFeedbackE2ETest extends AbstractQwpWebSocketTest {
 
     @Test
     public void testExactCapacityAckFallsBackToInvalidationWithoutLosingTables() throws Exception {
+        // The ACK fills the 272-byte send buffer exactly, which leaves no room for schema feedback: a 4-byte frame
+        // header, the status, the sequence and the table count, 15 bytes, then per table a name length, the name and
+        // a seqTxn, 10 + 118 and 10 + 119 bytes. The buffer must also take the 101 upgrade, 264 bytes.
         runInContext(port -> {
-            String tableA = repeat('a', 110);
-            String tableB = repeat('b', 111);
+            String tableA = repeat('a', 118);
+            String tableB = repeat('b', 119);
             try (WebSocketClient client = connectSchemaClient(port);
                  QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                  QwpTableBuffer a = longTable(tableA, 1);
@@ -411,7 +414,7 @@ public class QwpSchemaFeedbackE2ETest extends AbstractQwpWebSocketTest {
             drainWalQueue();
             assertQuery("select n from \"" + tableA + "\"").noLeakCheck().expectSize().returns("n\n1\n");
             assertQuery("select n from \"" + tableB + "\"").noLeakCheck().expectSize().returns("n\n2\n");
-        }, 65_536, 65_536, 65_536, 256, null);
+        }, 65_536, 65_536, 65_536, 272, null);
     }
 
     @Test
