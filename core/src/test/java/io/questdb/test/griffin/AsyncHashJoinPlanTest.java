@@ -86,6 +86,40 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilteredInputsUnderTimestampOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // A filtered input under an ORDER BY of its designated timestamp, which its scan delivers: the
+            // operator steals the filter from under the sort, which builds nothing, and reads the scan in
+            // the sort's order, backward for the left input here.
+            final String probeSql = "SELECT t2.v, d.w FROM (SELECT * FROM t WHERE v > 17 ORDER BY ts DESC) t2 LEFT JOIN d ON t2.k = d.k";
+            TestUtils.assertContains(assertParallelHashJoin(probeSql, sqlExecutionContext), "Frame backward scan on: t");
+            // Rows 20, 19 and 18 of t, of keys 0, 4 and 3, which rows 4, none and 3 of d hold.
+            assertQuery(probeSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            v\tw
+                            20\t4
+                            19\tnull
+                            18\t3
+                            """);
+            final String buildSql = "SELECT t.v, q2.w FROM t LEFT JOIN (SELECT * FROM q WHERE w > 6 ORDER BY qts) q2 ON t.k = q2.k WHERE t.v < 4";
+            TestUtils.assertContains(assertParallelHashJoin(buildSql, sqlExecutionContext), "Frame forward scan on: q");
+            // Rows 1, 2 and 3 of t, of keys 1, 2 and 3, which rows 7, 8 and none of q's rows 7 to 9 hold.
+            assertQuery(buildSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            v\tw
+                            1\t7
+                            2\t8
+                            3\tnull
+                            """);
+        });
+    }
+
+    @Test
     public void testInnerIntervalPlan() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -285,6 +319,9 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
             // sort fixes it, so that the two executions that assertOrdinaryPlan() compares agree.
             assertOrdinaryPlan("SELECT t2.k, d.w FROM (SELECT k, max(v) v FROM t ORDER BY k) t2 LEFT JOIN d ON t2.k = d.k", sqlExecutionContext);
             assertOrdinaryPlan("SELECT t2.k, d.w FROM (SELECT * FROM t WHERE v > 2 LIMIT 5) t2 LEFT JOIN d ON t2.k = d.k", sqlExecutionContext);
+            // An input whose projection computes a column, which no page frame holds.
+            assertOrdinaryPlan("SELECT t2.k, t2.v1, d.w FROM (SELECT k, v + 1 v1 FROM t) t2 JOIN d ON t2.k = d.k", sqlExecutionContext);
+            assertOrdinaryPlan("SELECT t.k, d2.w2 FROM t LEFT JOIN (SELECT k, w * 2 w2 FROM d) d2 ON t.k = d2.k", sqlExecutionContext);
             // The second join of a query, whose key reads a column of the first join's build input, a
             // snowflake join, wraps the operator as its master; one whose key reads the left input
             // becomes a stage of the operator, see AsyncHashJoinStackTest.
@@ -315,6 +352,23 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
             assertParallelHashJoin("SELECT t.k, d.w, d2.w FROM t LEFT JOIN d ON t.k = d.k LEFT JOIN d d2 ON d.w = d2.w", sqlExecutionContext);
             // A left input without random access cannot swap, so its INNER join takes the operator.
             assertParallelHashJoin("SELECT t.k, d.w FROM '*!*t' t JOIN d ON t.k = d.k", sqlExecutionContext);
+        });
+    }
+
+    @Test
+    public void testLeadingTrueOnConjunctRunsOverPairs() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // A LEFT join's ON residual that leads with a TRUE constant over the build alone drops no build
+            // row, so the stage runs no build ON filter and evaluates the residual over the pairs.
+            final String sql = "SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND 1 = 1";
+            final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
+            TestUtils.assertContains(plan, "onFilter: true");
+            Assert.assertFalse(plan, plan.contains("buildOnFilter"));
+            // The same residual with a conjunct over both inputs after it.
+            final String pairSql = "SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND 1 = 1 AND d.w > t.v % 4";
+            final String pairPlan = assertParallelHashJoin(pairSql, sqlExecutionContext);
+            Assert.assertFalse(pairPlan, pairPlan.contains("buildOnFilter"));
         });
     }
 
@@ -389,6 +443,51 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
                     compiler.setFullFatJoins(false);
                 }
             }
+        });
+    }
+
+    @Test
+    public void testSlaveFilterOfStageThatNeverSwapsRunsBeforePostJoinFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // An INNER join's ON conjunct over the build and the left input's key column runs over the
+            // build's rows when the stage may swap its inputs. A stage that never swaps them, the first one
+            // under an ORDER BY of the left input's timestamp and a later one of a stack, runs it over the
+            // pairs ahead of the post-join WHERE that the stage absorbs.
+            final String fixedSql = "SELECT t.v, d.w FROM t JOIN d ON t.k = d.k AND t.k = d.w::INT WHERE d.w + t.v > 5 ORDER BY t.ts";
+            final String fixedPlan = assertParallelHashJoin(fixedSql, sqlExecutionContext);
+            TestUtils.assertContains(fixedPlan, "postJoinFilter: (d.k=d.w::int and 5<d.w+t.v)");
+            Assert.assertFalse(fixedPlan, fixedPlan.contains("inputSwap"));
+            // t.k = d.k = d.w keeps the rows 1 to 3 of d, each joining the rows of t whose v leaves that
+            // remainder of 5, and v + w > 5 drops t's first two rows.
+            assertQuery(fixedSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            v\tw
+                            3\t3
+                            6\t1
+                            7\t2
+                            8\t3
+                            11\t1
+                            12\t2
+                            13\t3
+                            16\t1
+                            17\t2
+                            18\t3
+                            """);
+            final String stackSql = "SELECT t.v, d.w, q.w FROM t JOIN d ON t.k = d.k JOIN q ON t.k = q.k AND t.k = q.w::INT WHERE q.w + d.w > t.v";
+            final String stackPlan = assertParallelHashJoin(stackSql, sqlExecutionContext);
+            TestUtils.assertContains(stackPlan, "stages: 2");
+            TestUtils.assertContains(stackPlan, "postJoinFilter: (q.k=q.w::int and t.v<q.w+d.w)");
+            // t.k = q.k = q.w keeps rows 1 and 2 of q. Key 1 pairs rows 1 and 5 of d with rows 1, 6, 11 and 16
+            // of t, of which q.w + d.w, 2 or 6, exceeds v for row 1 twice; key 2 pairs rows 2 and 6 of d with
+            // rows 2, 7, 12 and 17, of which 4 or 8 exceeds v for row 2 twice and for row 7 once.
+            assertQuery("SELECT count() FROM (" + stackSql + ")")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n5\n");
         });
     }
 

@@ -147,6 +147,19 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             assertOrdinaryPlan("SELECT t.v, d.w FROM t JOIN dp d ON t.k = d.k WHERE d.vc <> t.note", sqlExecutionContext);
             assertParallelHashJoin("SELECT t.v, d.w FROM t JOIN dn d ON t.k = d.k WHERE d.vc <> t.note", sqlExecutionContext);
             assertParallelHashJoin("SELECT t.v, d.vc FROM t JOIN dp d ON t.k = d.k WHERE d.w <> t.v", sqlExecutionContext);
+            // An INNER join's ON conjunct over the left input's key and a var-size payload column, which an
+            // execution that does not swap the inputs runs over the pairs, as written. With t.k = d.k = w % 7,
+            // it keeps the rows of d whose vc is empty and k is not NULL, rows 1, 7, ..., 49, of keys 1, 0, 6,
+            // 5, 4, 3, 2, 1 and 0, which join 10 rows of t each, but key 5, which joins 11: 91 pairs.
+            final String pairCondition = " d ON t.k = d.k AND t.k = (d.w % 7 + length(d.vc))::INT";
+            assertOrdinaryPlan("SELECT t.v, d.w FROM t JOIN dp" + pairCondition, sqlExecutionContext);
+            final String nativeSql = "SELECT t.v, d.w FROM t JOIN dn" + pairCondition;
+            TestUtils.assertContains(assertParallelHashJoin(nativeSql, sqlExecutionContext), "rightRowFilter:");
+            assertQuery("SELECT count() FROM (" + nativeSql + ")")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n91\n");
         });
     }
 
