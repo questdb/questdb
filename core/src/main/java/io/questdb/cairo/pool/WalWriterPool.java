@@ -120,7 +120,6 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
             this.rootEntry = rootEntry;
             this.entry = entry;
             this.index = index;
-            setDdlListener(engine.getDdlListener(getMetadata().getTableToken()));
         }
 
         @Override
@@ -187,7 +186,6 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
         public void refresh(@Nullable ResourcePoolSupervisor<WalWriterTenant> supervisor) {
             try {
                 goActive();
-                onTableTokenChanged();
             } catch (Throwable ex) {
                 close();
                 throw ex;
@@ -230,10 +228,8 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
         }
 
         @Override
-        protected void onTableTokenChanged() {
-            if (engine != null) {
-                setDdlListener(engine.getDdlListener(getMetadata().getTableToken()));
-            }
+        protected DdlListener getDdlListener() {
+            return engine != null ? engine.getDdlListener(getMetadata().getTableToken()) : super.getDdlListener();
         }
     }
 }

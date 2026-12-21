@@ -391,32 +391,39 @@ public class NativePartitionSeqTxnTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testConvertPartitionToNativeTwoArgPreservesRemote() throws Exception {
-        // Callers that stamp or clear REMOTE on their own use the 2-arg overload
-        // convertPartitionParquetToNative(partitionTimestamp, updateMetadata). Unlike the 1-arg
-        // ALTER overload, it must clear the parquet bit while preserving REMOTE.
+    public void testConvertPartitionToNativeKeepingRemotePreservesRemote() throws Exception {
+        // Callers that stamp or clear REMOTE on their own use convertPartitionParquetToNativeKeepingRemote.
+        // Unlike convertPartitionParquetToNative(ts) / (ts, true), it must clear the parquet bit while preserving REMOTE.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO t VALUES ('2024-01-01T00:00:00', 1)");
             drainWalQueue();
             execute("INSERT INTO t VALUES ('2024-01-02T00:00:00', 2)");
             drainWalQueue();
+            execute("INSERT INTO t VALUES ('2024-01-03T00:00:00', 3)");
+            drainWalQueue();
 
-            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'");
             drainWalQueue();
 
             try (TableWriter writer = getWriter("t")) {
                 TxWriter tx = writer.getTxWriter();
                 final long day1Ts = tx.getPartitionTimestampByIndex(0);
+                final long day2Ts = tx.getPartitionTimestampByIndex(1);
                 Assert.assertTrue("day1 must be parquet before convert", tx.isPartitionParquet(0));
+                Assert.assertTrue("day2 must be parquet before convert", tx.isPartitionParquet(1));
                 tx.setPartitionRemote(0, true);
-                Assert.assertTrue(tx.isPartitionRemote(0));
+                tx.setPartitionRemote(1, true);
                 writer.bumpPartitionTableVersion();
                 writer.commit();
 
-                writer.convertPartitionParquetToNative(day1Ts, true);
-                Assert.assertFalse("2-arg convert must clear parquet bit", tx.isPartitionParquet(0));
-                Assert.assertTrue("2-arg convert must preserve REMOTE bit", tx.isPartitionRemote(0));
+                writer.convertPartitionParquetToNativeKeepingRemote(day1Ts);
+                Assert.assertFalse("keeping-remote convert must clear parquet bit", tx.isPartitionParquet(0));
+                Assert.assertTrue("keeping-remote convert must preserve REMOTE bit", tx.isPartitionRemote(0));
+
+                writer.convertPartitionParquetToNative(day2Ts, true);
+                Assert.assertFalse("2-arg commit convert must clear parquet bit", tx.isPartitionParquet(1));
+                Assert.assertFalse("2-arg commit convert must match 1-arg and clear REMOTE bit", tx.isPartitionRemote(1));
             }
         });
     }

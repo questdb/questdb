@@ -128,7 +128,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private final AlterOperation alterOp = new AlterOperation();
     private final ObjList<MemoryMA> columns;
     private final int columnsMadviseMode;
-    private DdlListener ddlListener;
+    private final DdlListener ddlListener;
     private final AtomicIntList initialSymbolCounts;
     // Whether to run the advisory writeback drain before the commit's barriers: the operator switch, and not on
     // ZFS, where sync_file_range buys nothing. Resolved once, because neither changes for the writer's lifetime
@@ -3656,24 +3656,19 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
     }
 
+    protected DdlListener getDdlListener() {
+        return ddlListener;
+    }
+
     protected void notifyTableRenamed(TableToken tableToken) {
         this.tableToken = tableToken;
         if (metadata != null) {
             metadata.notifyRenameTable(tableToken);
         }
-        onTableTokenChanged();
-    }
-
-    protected void onTableTokenChanged() {
-    }
-
-    protected void setDdlListener(@NotNull DdlListener ddlListener) {
-        this.ddlListener = ddlListener;
     }
 
     protected void updateTableToken(TableToken tableToken) {
         this.tableToken = tableToken;
-        onTableTokenChanged();
     }
 
     private static class ConversionSymbolMapWriter implements SymbolMapWriterLite {
@@ -3800,7 +3795,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         ) {
             validateNewColumnName(columnName);
             validateNewColumnType(columnType);
-            ddlListener.checkColumnAllowed(metadata.getTableToken(), AlterOperation.ADD_COLUMN, columnName, columnType);
+            getDdlListener().checkColumnAllowed(metadata.getTableToken(), AlterOperation.ADD_COLUMN, columnName, columnType);
             structureVersion++;
         }
 
@@ -3813,7 +3808,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 throw CairoException.nonCritical().put("column '").put(columnName)
                         .put("' type is already '").put(ColumnType.nameOf(newType)).put('\'');
             }
-            ddlListener.checkColumnAllowed(metadata.getTableToken(), AlterOperation.CHANGE_COLUMN_TYPE, columnName, newType);
+            getDdlListener().checkColumnAllowed(metadata.getTableToken(), AlterOperation.CHANGE_COLUMN_TYPE, columnName, newType);
             structureVersion++;
         }
 
@@ -3860,7 +3855,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
         @Override
         public void renameColumn(@NotNull CharSequence columnName, @NotNull CharSequence newName, SecurityContext securityContext) {
-            validateExistingColumnName(columnName, "cannot rename");
+            int columnIndex = validateExistingColumnName(columnName, "cannot rename");
             int columnIndexNew = metadata.getColumnIndexQuiet(newName);
             if (columnIndexNew > -1) {
                 throw CairoException.nonCritical().put("cannot rename, column with the name already exists [table=").put(tableToken.getTableName())
@@ -3869,6 +3864,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             if (!TableUtils.isValidColumnName(newName, newName.length())) {
                 throw CairoException.nonCritical().put("invalid column name: ").put(newName);
             }
+            getDdlListener().checkColumnAllowed(metadata.getTableToken(), AlterOperation.RENAME_COLUMN, newName, metadata.getColumnType(columnIndex));
             structureVersion++;
         }
 
@@ -4024,7 +4020,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     }
 
                     if (securityContext != null) {
-                        ddlListener.onColumnAdded(securityContext, metadata.getTableToken(), columnName);
+                        getDdlListener().onColumnAdded(securityContext, metadata.getTableToken(), columnName);
                     }
                     LOG.info().$("added column to WAL [path=").$substr(pathRootSize, path)
                             .$(", columnName=").$safe(columnName)
@@ -4191,7 +4187,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                         markColumnRemoved(index, type);
 
                         try {
-                            ddlListener.onColumnDropped(metadata.getTableToken(), columnName);
+                            getDdlListener().onColumnDropped(metadata.getTableToken(), columnName);
                         } finally {
                             path.trimTo(pathSize);
                         }
@@ -4256,7 +4252,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                         // as part of rolling to a new segment
 
                         try {
-                            ddlListener.onColumnRenamed(metadata.getTableToken(), columnName, newColumnName);
+                            getDdlListener().onColumnRenamed(metadata.getTableToken(), columnName, newColumnName);
                         } finally {
                             path.trimTo(pathSize);
                         }
@@ -4281,7 +4277,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         public void renameTable(@NotNull CharSequence fromNameTable, @NotNull CharSequence toTableName) {
             tableToken = metadata.getTableToken().renamed(Chars.toString(toTableName));
             metadata.renameTable(tableToken);
-            onTableTokenChanged();
         }
     }
 
