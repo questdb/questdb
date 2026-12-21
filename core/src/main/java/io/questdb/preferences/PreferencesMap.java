@@ -19,6 +19,8 @@ public class PreferencesMap {
     private static final int PREFERENCES_FORMAT_MSG_TYPE = 0;
     private final ObjectPool<StringSink> csPool;
     private final CharSequenceObjHashMap<StringSink> map = new CharSequenceObjHashMap<>();
+    private boolean hasDroppedEntries;
+    private long keyValueSize;
 
     PreferencesMap(CairoConfiguration configuration) {
         csPool = new ObjectPool<>(StringSink::new, configuration.getPreferencesStringPoolCapacity());
@@ -50,19 +52,19 @@ public class PreferencesMap {
     void clear() {
         map.clear();
         csPool.clear();
+        keyValueSize = 0;
+        hasDroppedEntries = false;
+    }
+
+    boolean hasDroppedEntries() {
+        return hasDroppedEntries;
     }
 
     /**
      * Returns the UTF-8 size of the keys and values of the preferences.
      */
     long keyValueSize() {
-        long size = 0;
-        final ReadOnlyObjList<CharSequence> keys = map.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final CharSequence key = keys.getQuick(i);
-            size += (long) Utf8s.utf8Bytes(key) + Utf8s.utf8Bytes(map.get(key));
-        }
-        return size;
+        return keyValueSize;
     }
 
     ReadOnlyObjList<CharSequence> keys() {
@@ -70,22 +72,24 @@ public class PreferencesMap {
     }
 
     void put(CharSequence key, CharSequence value) {
-        final ReadOnlyObjList<CharSequence> keys = map.keys();
-        final int keyIndex = keys.indexOf(key);
-        final StringSink keySink;
-        if (keyIndex > -1) {
-            keySink = (StringSink) keys.getQuick(keyIndex);
-        } else {
-            keySink = csPool.next();
-            keySink.clear();
-            keySink.put(key);
+        final StringSink valueSink = map.get(key);
+        if (valueSink != null) {
+            keyValueSize += (long) Utf8s.utf8Bytes(value) - Utf8s.utf8Bytes(valueSink);
+            valueSink.clear();
+            valueSink.put(value);
+            return;
         }
 
-        final StringSink valueSink = map.contains(key) ? map.get(key) : csPool.next();
-        valueSink.clear();
-        valueSink.put(value);
+        final StringSink keySink = csPool.next();
+        keySink.clear();
+        keySink.put(key);
 
-        map.put(keySink, valueSink);
+        final StringSink newValueSink = csPool.next();
+        newValueSink.clear();
+        newValueSink.put(value);
+
+        map.put(keySink, newValueSink);
+        keyValueSize += (long) Utf8s.utf8Bytes(key) + Utf8s.utf8Bytes(value);
     }
 
     void putAll(CharSequenceObjHashMap<CharSequence> map) {
@@ -107,7 +111,7 @@ public class PreferencesMap {
      */
     long readFromBlock(BlockFileReader.BlockCursor cursor, int maxEntries, int maxSize) {
         long version = 0L;
-        long keyValueSize = 0;
+        long keyValueSize = this.keyValueSize;
         int droppedCount = 0;
 
         long offset = 0;
@@ -155,7 +159,9 @@ public class PreferencesMap {
             }
         }
 
-        if (droppedCount > 0) {
+        this.keyValueSize = keyValueSize;
+        hasDroppedEntries = droppedCount > 0;
+        if (hasDroppedEntries) {
             LOG.critical()
                     .$("could not load all preferences, they exceed the limits, the next save deletes the rest [loaded=").$(map.size())
                     .$(", dropped=").$(droppedCount)

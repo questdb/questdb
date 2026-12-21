@@ -38,6 +38,7 @@ public class SettingsStore implements Closeable {
     private final PreferencesMap preferencesMap;
     private final PreferencesParser preferencesParser;
     private final int rootLen;
+    private boolean hasDroppedEntries;
     private PreferencesUpdateListener listener;
     private long version = 0L;
 
@@ -101,8 +102,20 @@ public class SettingsStore implements Closeable {
     /**
      * Writes the current preferences to a specified destination path.
      * Used for checkpoint creation to capture preferences in a consistent state.
+     * When startup dropped entries beyond the limits and no save has replaced the store
+     * yet, copies the untouched on-disk file so checkpoints do not lose them before a save.
      */
     public synchronized void persistTo(LPSZ destinationPath, FilesFacade ff, int commitMode) {
+        if (hasDroppedEntries) {
+            final LPSZ sourcePath = preferencesFilePath();
+            if (ff.copy(sourcePath, destinationPath) < 0) {
+                throw CairoException.critical(ff.errno())
+                        .put("could not copy preferences store [from=").put(sourcePath)
+                        .put(", to=").put(destinationPath)
+                        .put(']');
+            }
+            return;
+        }
         try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
             writer.of(destinationPath);
             final AppendableBlock block = writer.append();
@@ -192,6 +205,7 @@ public class SettingsStore implements Closeable {
             reader.of(preferencesPath);
             version = map.readFromBlock(reader.getCursor(), maxEntries, maxSize);
         }
+        hasDroppedEntries = map.hasDroppedEntries();
     }
 
     private void merge() {
@@ -211,6 +225,7 @@ public class SettingsStore implements Closeable {
             map.writeToBlock(block, ++version);
             writer.commit();
         }
+        hasDroppedEntries = false;
     }
 
     private LPSZ preferencesFilePath() {

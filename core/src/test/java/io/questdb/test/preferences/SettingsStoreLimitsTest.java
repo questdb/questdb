@@ -27,11 +27,16 @@ package io.questdb.test.preferences;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CommitMode;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.preferences.SettingsStore;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.str.DirectUtf8Sink;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -271,6 +276,58 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPersistToPreservesDroppedEntriesUntilNextSave() throws Exception {
+        final String all = "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\"}";
+        assertMemoryLeak(() -> {
+            try (SettingsStore store = newStore(UNLIMITED, UNLIMITED)) {
+                store.init();
+                save(store, all, OVERWRITE, 0);
+            }
+
+            final String checkpointRoot = temp.newFolder("checkpoint_before_save").getAbsolutePath();
+            final String afterSaveRoot = temp.newFolder("checkpoint_after_save").getAbsolutePath();
+            try (
+                    SettingsStore store = newStore(2, UNLIMITED);
+                    Path dstPath = new Path()
+            ) {
+                store.init();
+                assertPreferences(store, 1, "{\"a\":\"1\",\"b\":\"2\"}");
+
+                // before any save, persistTo copies the untouched on-disk file so dropped entries survive
+                dstPath.of(checkpointRoot).concat(SettingsStore.PREFERENCES_FILE_NAME).$();
+                store.persistTo(dstPath.$(), configuration.getFilesFacade(), CommitMode.NOSYNC);
+
+                final FilesFacade failingCopyFf = new TestFilesFacadeImpl() {
+                    @Override
+                    public int copy(LPSZ from, LPSZ to) {
+                        return -1;
+                    }
+                };
+                try {
+                    store.persistTo(dstPath.$(), failingCopyFf, CommitMode.NOSYNC);
+                    Assert.fail("expected persistTo to fail when copy fails");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "could not copy preferences store");
+                }
+
+                // once a save rewrites the store, persistTo writes the saved subset
+                save(store, "{\"a\":\"11\"}", MERGE, 1);
+                dstPath.of(afterSaveRoot).concat(SettingsStore.PREFERENCES_FILE_NAME).$();
+                store.persistTo(dstPath.$(), configuration.getFilesFacade(), CommitMode.NOSYNC);
+            }
+
+            try (SettingsStore restored = new SettingsStore(newConfiguration(checkpointRoot, UNLIMITED, UNLIMITED))) {
+                restored.init();
+                assertPreferences(restored, 1, all);
+            }
+            try (SettingsStore restored = new SettingsStore(newConfiguration(afterSaveRoot, UNLIMITED, UNLIMITED))) {
+                restored.init();
+                assertPreferences(restored, 2, "{\"a\":\"11\",\"b\":\"2\"}");
+            }
+        });
+    }
+
+    @Test
     public void testRejectedSaveChangesNothing() throws Exception {
         assertMemoryLeak(() -> {
             final int[] listenerCalls = {0};
@@ -336,11 +393,26 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
                 store.init();
                 save(store, preferences, OVERWRITE, 0);
                 assertPreferences(store, 1, preferences);
+
+                // MERGE counts existing stored UTF-8 bytes and in-place value deltas in bytes, not UTF-16 chars
+                assertRejected(store, "{\"a\":\"1\"}", MERGE, 1,
+                        "preferences are too large [size=" + (size + 8) + ", maxSize=" + size + "] (raise cairo.preferences.max.size)");
+                // "é" (1 char, 2B) -> "金" (1 char, 3B): +1 UTF-8 byte with equal UTF-16 length
+                assertRejected(store, "{\"név\":\"金\"}", MERGE, 1,
+                        "preferences are too large [size=" + (size + 1) + ", maxSize=" + size + "] (raise cairo.preferences.max.size)");
+                // "金融" (2 chars, 6B) -> "12345" (5 chars, 5B): -1 UTF-8 byte despite longer UTF-16 length
+                save(store, "{\"金\":\"12345\"}", MERGE, 1);
+                assertPreferences(store, 2, "{\"név\":\"é\",\"金\":\"12345\",\"emoji\":\"\uD83D\uDE02❤️\"}");
+                // the 1 freed byte lets "é" (2B) grow to "金" (3B), reaching maxSize exactly
+                save(store, "{\"név\":\"金\"}", MERGE, 2);
+                assertPreferences(store, 3, "{\"név\":\"金\",\"金\":\"12345\",\"emoji\":\"\uD83D\uDE02❤️\"}");
+                assertRejected(store, "{\"név\":\"金a\"}", MERGE, 3,
+                        "preferences are too large [size=" + (size + 1) + ", maxSize=" + size + "] (raise cairo.preferences.max.size)");
             }
             // and they count by their size at load too
             try (SettingsStore store = newStore(UNLIMITED, size - 1)) {
                 store.init();
-                assertPreferences(store, 1, "{\"név\":\"é\",\"金\":\"金融\"}");
+                assertPreferences(store, 3, "{\"név\":\"金\",\"金\":\"12345\"}");
             }
         });
     }
@@ -395,7 +467,16 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
     }
 
     private static CairoConfiguration newConfiguration(int maxEntries, int maxSize) {
+        return newConfiguration(null, maxEntries, maxSize);
+    }
+
+    private static CairoConfiguration newConfiguration(String dbRoot, int maxEntries, int maxSize) {
         return new CairoConfigurationWrapper(configuration) {
+            @Override
+            public String getDbRoot() {
+                return dbRoot != null ? dbRoot : super.getDbRoot();
+            }
+
             @Override
             public int getPreferencesMaxEntries() {
                 return maxEntries;
