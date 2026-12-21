@@ -60,8 +60,6 @@ import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.concurrent.locks.Lock;
-
 public class LineHttpTudCache implements QuietCloseable {
     private final boolean autoCreateNewColumns;
     private final boolean autoCreateNewTables;
@@ -78,6 +76,37 @@ public class LineHttpTudCache implements QuietCloseable {
     private final Telemetry<TelemetryTask> telemetry;
     private boolean committedAnyInLastBatch = false;
     private boolean distressed = false;
+    private boolean stagedBatchHasWalWriter = false;
+    private final StagedTableWriterBatch.CommitCallback<WalTableUpdateDetails> stagedCommitCallback = new StagedTableWriterBatch.CommitCallback<>() {
+        @Override
+        public @Nullable Throwable afterFinish(StagedTableWriterBatch<WalTableUpdateDetails> batch, @Nullable Throwable primaryFailure) {
+            if (batch.hasAcceptedAny()) {
+                committedAnyInLastBatch = true;
+            }
+            for (int i = 0, n = batch.size(); i < n; i++) {
+                if (batch.isAccepted(i)) {
+                    markErrorIfTableRenamed(batch.getTag(i));
+                }
+            }
+            removeDroppedTuds();
+            return null;
+        }
+
+        @Override
+        public void commitNonStagedUnderFence() throws Throwable {
+            if (stagedBatchHasWalWriter) {
+                validatePreCommit();
+            }
+            commitNonStagedWritersUnderFence();
+        }
+
+        @Override
+        public void onAllStagedDropped() throws Throwable {
+            removeDroppedTuds();
+            validatePreCommit();
+            commitLoop();
+        }
+    };
 
     public LineHttpTudCache(
             CairoEngine engine,
@@ -220,30 +249,18 @@ public class LineHttpTudCache implements QuietCloseable {
     private void commitAllWithStagedWriters() throws Throwable {
         stagedBatch.clear();
         droppedTuds.clear();
-        Throwable failure = null;
         try {
-            final boolean hasWalWriter = prepareStagedWriters();
-            if (stagedBatch.size() == 0) {
-                commitLoop();
-            } else {
-                stagedBatch.sortAndCheckDuplicates();
-                stagedBatch.acquireAndStage(engine, true, droppedTuds);
-                if (stagedBatch.size() == 0) {
-                    removeDroppedTuds();
-                    validatePreCommit();
-                    commitLoop();
-                } else {
-                    commitUnderRoleFence(hasWalWriter);
-                }
-            }
+            stagedBatchHasWalWriter = prepareStagedWriters();
         } catch (Throwable th) {
-            failure = th;
-        } finally {
-            failure = finishStagedBatch(failure);
+            removeDroppedTuds();
+            stagedBatch.clear();
+            throw th;
         }
-        if (failure != null) {
-            throw failure;
+        if (stagedBatch.size() == 0) {
+            commitLoop();
+            return;
         }
+        stagedBatch.execute(engine, true, droppedTuds, false, stagedCommitCallback);
     }
 
     private void commitLoop() throws Throwable {
@@ -307,47 +324,6 @@ public class LineHttpTudCache implements QuietCloseable {
                 droppedTuds.add(tud);
             }
         }
-    }
-
-    private void commitUnderRoleFence(boolean hasWalWriter) throws Throwable {
-        final Lock roleLock = engine.getRoleSwitchReadLock();
-        roleLock.lock();
-        try {
-            if (engine.isReadOnlyMode()) {
-                throw CairoException.readOnlyAccess();
-            }
-            if (hasWalWriter) {
-                validatePreCommit();
-            }
-            commitNonStagedWritersUnderFence();
-            if (stagedBatch.acceptAll(true, droppedTuds)) {
-                committedAnyInLastBatch = true;
-            }
-        } finally {
-            roleLock.unlock();
-        }
-    }
-
-    private @Nullable Throwable finishStagedBatch(@Nullable Throwable primaryFailure) {
-        final Throwable cleanupFailure = stagedBatch.finishAll(primaryFailure);
-        for (int i = 0, n = stagedBatch.size(); i < n; i++) {
-            if (stagedBatch.isAccepted(i)) {
-                committedAnyInLastBatch = true;
-                markErrorIfTableRenamed(stagedBatch.getTag(i));
-            }
-        }
-        removeDroppedTuds();
-        stagedBatch.clear();
-        if (cleanupFailure == null) {
-            return primaryFailure;
-        }
-        if (primaryFailure == null) {
-            return cleanupFailure;
-        }
-        if (cleanupFailure != primaryFailure) {
-            primaryFailure.addSuppressed(cleanupFailure);
-        }
-        return primaryFailure;
     }
 
     private TableToken getOrCreateTable(SecurityContext securityContext, @NotNull LineTcpParser parser, StringSink tableNameUtf16) throws TableCreateException {

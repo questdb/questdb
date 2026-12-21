@@ -33,6 +33,8 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.StagedTableWriter;
+import io.questdb.cairo.StagedTableWriterBatch;
 import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
@@ -69,6 +71,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryTask;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -86,6 +89,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     private final long commitInterval;
     private final DefaultColumnTypes defaultColumnTypes;
     private final int defaultPartitionBy;
+    private final ObjList<WalTableUpdateDetails> droppedTuds = new ObjList<>();
     private final CairoEngine engine;
     private final long maxUncommittedRows;
     // Every table whose writer releaseIdleWriters() returned to the pool. Until a lookup
@@ -97,9 +101,12 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // longer counts, so a table evicted after a lookup took it back leaves an entry the
     // limit does not bound: one per such table name, until the connection ends.
     private final LowerCaseUtf8SequenceIntHashMap releasedTables = new LowerCaseUtf8SequenceIntHashMap();
+    private final StagedTableWriterBatch<WalTableUpdateDetails> stagedBatch = new StagedTableWriterBatch<>();
     private final StringSink tableNameUtf16 = new StringSink();
     private final LowerCaseUtf8SequenceObjHashMap<WalTableUpdateDetails> tableUpdateDetails = new LowerCaseUtf8SequenceObjHashMap<>();
     private final Telemetry<TelemetryTask> telemetry;
+    private CommittedTxnConsumer activeCommitConsumer;
+    private Utf8Sequence activeDiscardedTableName;
     private volatile int cachedTableCount;
     // Optional callback mirroring commitAll(consumer)'s: invoked after a
     // successful salvage commit (see salvageBufferedRows), which bypasses
@@ -128,6 +135,42 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // Number of releasedTables entries in state TABLE_RELEASED.
     private int releasedTableCount;
     private WeakClosableObjectPool<SymbolCache> symbolCachePool;
+    private final StagedTableWriterBatch.CommitCallback<WalTableUpdateDetails> stagedCommitCallback = new StagedTableWriterBatch.CommitCallback<>() {
+        @Override
+        public @Nullable Throwable afterFinish(StagedTableWriterBatch<WalTableUpdateDetails> batch, @Nullable Throwable primaryFailure) {
+            Throwable reportFailure = null;
+            for (int i = 0, n = batch.size(); i < n; i++) {
+                final WalTableUpdateDetails tud = batch.getTag(i);
+                if (batch.isAccepted(i)) {
+                    advanceStructureCheckGate(tud);
+                    if (tud.isWal() && tud.getTableToken() != engine.getTableTokenIfExists(tud.getTableToken().getTableName())) {
+                        tud.setWriterInError();
+                    }
+                    try {
+                        reportCommittedTxn(tud, activeCommitConsumer);
+                    } catch (Throwable th) {
+                        recordFailedSchemaFeedback(tud);
+                        reportFailure = StagedTableWriterBatch.chainThrowable(reportFailure, th);
+                    }
+                } else if (primaryFailure != null) {
+                    recordFailedSchemaFeedback(tud);
+                }
+            }
+            evictDroppedStagedTuds();
+            return reportFailure;
+        }
+
+        @Override
+        public void commitNonStagedUnderFence() throws Throwable {
+            commitNonStagedWritersUnderFence();
+        }
+
+        @Override
+        public void onAllStagedDropped() throws Throwable {
+            evictDroppedStagedTuds();
+            commitAllSinglePass(activeCommitConsumer);
+        }
+    };
 
     public QwpTudCache(
             CairoEngine engine,
@@ -223,6 +266,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             releasedTables.clear();
             releasedTableCount = 0;
         }
+        stagedBatch.clear();
+        droppedTuds.clear();
         hasCommittedMatViewRows = false;
     }
 
@@ -272,8 +317,16 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * object-store upload.
      */
     public void commitAll(CommittedTxnConsumer consumer) throws Throwable {
+        if (hasMultiTableStagedWriters()) {
+            commitAllWithStagedWriters(consumer);
+            return;
+        }
+        commitAllSinglePass(consumer);
+    }
+
+    private void commitAllSinglePass(CommittedTxnConsumer consumer) throws Throwable {
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        Utf8Sequence discardedTableName = null;
+        Utf8Sequence discardedTableName = activeDiscardedTableName;
         for (int i = 0; i < keys.size(); ) {
             Utf8Sequence tableName = keys.getQuick(i);
             int keyIndex = tableUpdateDetails.keyIndex(tableName);
@@ -325,6 +378,125 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             throw CairoException.nonCritical()
                     .put("dropped table discarded buffered rows, cannot acknowledge: ")
                     .put(discardedTableName);
+        }
+    }
+
+    private void commitAllWithStagedWriters(CommittedTxnConsumer consumer) throws Throwable {
+        stagedBatch.clear();
+        droppedTuds.clear();
+        activeCommitConsumer = consumer;
+        activeDiscardedTableName = null;
+        try {
+            prepareStagedWriters();
+            if (stagedBatch.size() == 0) {
+                evictDroppedStagedTuds();
+                commitAllSinglePass(consumer);
+                return;
+            }
+            stagedBatch.execute(engine, true, droppedTuds, false, stagedCommitCallback);
+            // Reconcile any zero-buffered-row tables whose seqTxn advanced earlier (e.g. via
+            // QwpWalAppender's max-uncommitted-rows threshold commit) and clean up pre-dropped entries.
+            commitAllSinglePass(consumer);
+        } finally {
+            activeCommitConsumer = null;
+            activeDiscardedTableName = null;
+        }
+    }
+
+    private void commitNonStagedWritersUnderFence() throws Throwable {
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
+            if (tud.isDropped() || tud.isFirstRow()) {
+                continue;
+            }
+            final TableWriterAPI writer = tud.getWriter();
+            if (writer == null || writer instanceof StagedTableWriter) {
+                continue;
+            }
+            try {
+                tud.commitUnderRoleSwitchFence();
+                advanceStructureCheckGate(tud);
+                if (tud.isWal() && tud.getTableToken() != engine.getTableTokenIfExists(tud.getTableToken().getTableName())) {
+                    tud.setWriterInError();
+                }
+                reportCommittedTxn(tud, activeCommitConsumer);
+            } catch (CommitFailedException e) {
+                if (!e.isTableDropped()) {
+                    recordFailedSchemaFeedback(tud);
+                    throw e.getReason();
+                }
+                tud.setIsDropped();
+                droppedTuds.add(tud);
+            } catch (Throwable th) {
+                recordFailedSchemaFeedback(tud);
+                throw th;
+            }
+        }
+    }
+
+    private void evictDroppedStagedTuds() {
+        for (int i = 0, n = droppedTuds.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = droppedTuds.getQuick(i);
+            tud.setIsDropped();
+            recordFailedSchemaFeedback(tud);
+            final Utf8Sequence tableName = tud.getTableNameUtf8();
+            if (activeDiscardedTableName == null) {
+                activeDiscardedTableName = tableName;
+            }
+            final int keyIndex = tableUpdateDetails.keyIndex(tableName);
+            if (keyIndex < 0 && tableUpdateDetails.valueAt(keyIndex) == tud) {
+                tableUpdateDetails.removeAt(keyIndex);
+                onEntryRemoved(tud);
+                Misc.free(tud);
+            }
+        }
+        droppedTuds.clear();
+    }
+
+    private boolean hasMultiTableStagedWriters() {
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        int bufferedCount = 0;
+        int stagedCount = 0;
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
+            if (!tud.isDropped() && !tud.isFirstRow()) {
+                bufferedCount++;
+                if (tud.getWriter() instanceof StagedTableWriter) {
+                    stagedCount++;
+                }
+            }
+        }
+        return stagedCount > 0 && bufferedCount > 1;
+    }
+
+    private void prepareStagedWriters() {
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
+            if (tud.isDropped() || tud.isFirstRow()) {
+                continue;
+            }
+            final TableWriterAPI writer = tud.getWriter();
+            if (writer instanceof StagedTableWriter dw) {
+                try {
+                    tud.authorizeCommit();
+                    final TableToken currentToken = dw.prepareForStagedCommit();
+                    if (currentToken != null) {
+                        stagedBatch.addPrepared(dw, currentToken, tud);
+                    }
+                } catch (CairoException ex) {
+                    if (!ex.isTableDropped()) {
+                        recordFailedSchemaFeedback(tud);
+                        throw ex;
+                    }
+                    tud.setIsDropped();
+                    droppedTuds.add(tud);
+                } catch (Throwable th) {
+                    recordFailedSchemaFeedback(tud);
+                    throw th;
+                }
+            }
         }
     }
 
@@ -833,6 +1005,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         lastCachedTud = null;
         releasedTables.clear();
         releasedTableCount = 0;
+        stagedBatch.clear();
+        droppedTuds.clear();
         hasCommittedMatViewRows = false;
     }
 

@@ -6517,7 +6517,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                         writer.truncateSoft();
                                         return null;
                                     },
-                                    writer::awaitDeltaPublicationReady
+                                    writer::awaitPublicationReady
                             );
                         } else {
                             // TRUNCATE queues no compile of the views over the table: a compile over the

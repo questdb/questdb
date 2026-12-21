@@ -25,6 +25,7 @@
 package io.questdb.cairo.mv;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.DeltaTableCoordinator;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.wal.WalWriter;
@@ -301,10 +302,7 @@ public final class MatViewAlter {
             if (viewState.isDropped()) {
                 throw SqlException.matViewDoesNotExist(viewNamePosition, viewToken.getTableName());
             }
-            final TableToken preCheckBaseToken = engine.getTableTokenIfExists(baseTableName);
-            if (preCheckBaseToken != null && preCheckBaseToken.isDelta()) {
-                throw SqlException.$(viewNamePosition, "Delta tables are not allowed as base tables [name=").put(baseTableName).put(']');
-            }
+            DeltaTableCoordinator.checkSupportedViewBase(engine.getTableTokenIfExists(baseTableName));
             try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
                 // The view's backlog belongs to the old base table, so a view that has completed a refresh needs RESUME
                 // SKIP BACKLOG, also when the new base is the old one renamed, with the same table id. A view that never
@@ -314,10 +312,7 @@ public final class MatViewAlter {
                 final long seqTxn;
                 final Lock roleLock = MatViewCommitFence.acquire(engine);
                 try {
-                    final TableToken currentBaseToken = engine.getTableTokenIfExists(baseTableName);
-                    if (currentBaseToken != null && currentBaseToken.isDelta()) {
-                        throw SqlException.$(viewNamePosition, "Delta tables are not allowed as base tables [name=").put(baseTableName).put(']');
-                    }
+                    DeltaTableCoordinator.checkSupportedViewBase(engine.getTableTokenIfExists(baseTableName));
                     walWriter.resetMatViewState(
                             viewState.getLastRefreshBaseTxn(),
                             viewState.getLastRefreshFinishTimestampUs(),

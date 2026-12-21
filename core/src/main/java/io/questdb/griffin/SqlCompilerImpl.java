@@ -361,7 +361,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             long batchSize,
             long o3MaxLag
     ) {
-        return copyOrderedBatched(context, writer, metadata, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, CopyDataProgressReporter.NOOP, -1);
+        return copyOrderedBatched(context, writer, metadata, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, CopyDataProgressReporter.NOOP, -1, null);
+    }
+
+    public static long copyOrderedBatched(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            RecordMetadata metadata,
+            RecordCursor cursor,
+            RecordToRowCopier copier,
+            int cursorTimestampIndex,
+            long batchSize,
+            long o3MaxLag,
+            @Nullable Runnable onIntermediateCommit
+    ) {
+        return copyOrderedBatched(context, writer, metadata, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, CopyDataProgressReporter.NOOP, -1, onIntermediateCommit);
     }
 
     public static long copyOrderedBatched(
@@ -376,17 +390,33 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             CopyDataProgressReporter reporter,
             int reportFrequency
     ) {
+        return copyOrderedBatched(context, writer, metadata, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, reporter, reportFrequency, null);
+    }
+
+    public static long copyOrderedBatched(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            RecordMetadata metadata,
+            RecordCursor cursor,
+            RecordToRowCopier copier,
+            int cursorTimestampIndex,
+            long batchSize,
+            long o3MaxLag,
+            CopyDataProgressReporter reporter,
+            int reportFrequency,
+            @Nullable Runnable onIntermediateCommit
+    ) {
         assert batchSize > 0;
         long rowCount;
         int timestampColumnType = metadata.getColumnType(cursorTimestampIndex);
         if (ColumnType.isSymbolOrString(timestampColumnType)) {
-            rowCount = copyOrderedBatchedStrTimestamp(context, writer, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, reporter);
+            rowCount = copyOrderedBatchedStrTimestamp(context, writer, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, reporter, onIntermediateCommit);
         } else if (ColumnType.isVarchar(metadata.getColumnType(cursorTimestampIndex))) {
-            rowCount = copyOrderedBatchedVarcharTimestamp(context, writer, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, reporter);
+            rowCount = copyOrderedBatchedVarcharTimestamp(context, writer, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, reporter, onIntermediateCommit);
         } else if (ColumnType.isNull(timestampColumnType)) {
             rowCount = copyOrderedBatchedNullTimestamp(cursor, reporter);
         } else {
-            rowCount = copyOrderedBatched0(context, writer, cursor, copier, timestampColumnType, cursorTimestampIndex, batchSize, o3MaxLag, reporter, reportFrequency);
+            rowCount = copyOrderedBatched0(context, writer, cursor, copier, timestampColumnType, cursorTimestampIndex, batchSize, o3MaxLag, reporter, reportFrequency, onIntermediateCommit);
         }
         return rowCount;
     }
@@ -1505,12 +1535,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     // returns number of copied rows
-    private static void commitCopyBatch(CairoEngine engine, TableWriterAPI writer, long o3MaxLag) {
+    private static void commitCopyBatch(CairoEngine engine, TableWriterAPI writer, long o3MaxLag, @Nullable Runnable onIntermediateCommit) {
         if (writer.supportsMultipleWriters()) {
             // WAL and Delta commits do not retain an O3 lag buffer.
             writer.commitWithRoleFence(engine, false);
         } else {
             writer.ic(o3MaxLag);
+        }
+        if (onIntermediateCommit != null) {
+            onIntermediateCommit.run();
         }
     }
 
@@ -1524,7 +1557,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             long batchSize,
             long o3MaxLag,
             CopyDataProgressReporter reporter,
-            int reportFrequency
+            int reportFrequency,
+            @Nullable Runnable onIntermediateCommit
     ) {
         long commitTarget = batchSize;
         long rowCount = 0;
@@ -1538,7 +1572,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 copier.copy(context, record, row);
                 row.append();
                 if (++rowCount >= commitTarget) {
-                    commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag);
+                    commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1552,7 +1586,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 copier.copy(context, record, row);
                 row.append();
                 if (++rowCount >= commitTarget) {
-                    commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag);
+                    commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1586,7 +1620,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             int cursorTimestampIndex,
             long batchSize,
             long o3MaxLag,
-            CopyDataProgressReporter reporter
+            CopyDataProgressReporter reporter,
+            @Nullable Runnable onIntermediateCommit
     ) {
         long commitTarget = batchSize;
         long rowCount = 0;
@@ -1600,7 +1635,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             copier.copy(context, record, row);
             row.append();
             if (++rowCount >= commitTarget) {
-                commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag);
+                commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -1621,7 +1656,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             int cursorTimestampIndex,
             long batchSize,
             long o3MaxLag,
-            CopyDataProgressReporter reporter
+            CopyDataProgressReporter reporter,
+            @Nullable Runnable onIntermediateCommit
     ) {
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType());
         long commitTarget = batchSize;
@@ -1635,7 +1671,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             copier.copy(context, record, row);
             row.append();
             if (++rowCount >= commitTarget) {
-                commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag);
+                commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -1948,6 +1984,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             TableToken tableToken,
             int position
     ) throws SqlException {
+        if (tableToken.isDelta()
+                && !executionContext.isWalApplication()
+                && !executionContext.getCairoEngine().isReadOnlyMode()) {
+            throw SqlException.position(position)
+                    .put("cannot update table with delta partitions [table=").put(tableToken.getTableName())
+                    .put("]; delta tables are read-only for UPDATE");
+        }
         if (isPartitionLayoutCheckSkipped(executionContext, tableToken)) {
             return;
         }
@@ -2472,9 +2515,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (!baseTableToken.isWal()) {
             throw SqlException.$(position, "base table has to be WAL enabled");
         }
-        if (baseTableToken.isDelta()) {
-            throw SqlException.$(position, "Delta tables are not allowed as base tables [name=").put(baseTableToken.getTableName()).put(']');
-        }
+        DeltaTableCoordinator.checkSupportedViewBase(baseTableToken);
         if (Chars.equalsIgnoreCase(baseTableToken.getTableName(), matViewToken.getTableName())) {
             throw SqlException.$(position, "circular dependency detected for materialized view [view=")
                     .put(matViewToken.getTableName()).put(", baseTable=").put(baseTableToken.getTableName()).put(']');
@@ -6435,7 +6476,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                         writer.truncateSoft();
                                         return null;
                                     },
-                                    writer::awaitDeltaPublicationReady
+                                    writer::awaitPublicationReady
                             );
                         } else {
                             // TRUNCATE queues no compile of the views over the table: a compile over the
@@ -6970,6 +7011,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (!engine.isWalTable(baseTableToken)) {
                 throw SqlException.$(op.getBaseTableNamePosition(), "base table must be a WAL table [name=").put(op.getBaseTableName()).put(']');
             }
+            DeltaTableCoordinator.checkSupportedViewBase(baseTableToken);
             if (baseTableToken.isLiveView()) {
                 // Live-on-live composition is not supported; live views may
                 // become composable once the apply pipeline supports LV-as-base.

@@ -79,7 +79,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
     private long lastTableBusyLogMillis = 0;
     private long nextCheckIdleTime;
     private long nextCommitTime;
-    private boolean tableBusy;
+    private long tableBusyRetryAfterMillis;
 
     public LineTcpConnectionContext(LineTcpReceiverConfiguration configuration, LineTcpMeasurementScheduler scheduler) {
         super(
@@ -137,7 +137,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         Misc.free(recvBuffer);
         peerDisconnected = false;
         goodMeasurement = true;
-        tableBusy = false;
+        tableBusyRetryAfterMillis = 0;
         lastTableBusyLogMillis = 0;
         ObjList<Utf8String> keys = tableUpdateDetailsUtf8.keys();
         for (int n = keys.size() - 1; n >= 0; --n) {
@@ -385,15 +385,14 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                 switch (rc) {
                     case MEASUREMENT_COMPLETE: {
                         if (goodMeasurement) {
-                            tableBusy = false;
-                            if (scheduler.scheduleEvent(getSecurityContext(), netIoJob, this, parser)) {
-                                if (tableBusy) {
-                                    tableBusy = false;
-                                    if (checkQueueFullLogHysteresis()) {
-                                        LOG.debug().$('[').$(getFd()).$("] table busy").$();
-                                    }
-                                    return IOContextResult.TABLE_BUSY;
+                            final int scheduled = scheduler.scheduleEvent(getSecurityContext(), netIoJob, this, parser);
+                            if (scheduled == LineTcpMeasurementScheduler.SCHEDULE_TABLE_BUSY) {
+                                if (checkQueueFullLogHysteresis()) {
+                                    LOG.debug().$('[').$(getFd()).$("] table busy").$();
                                 }
+                                return IOContextResult.TABLE_BUSY;
+                            }
+                            if (scheduled == LineTcpMeasurementScheduler.SCHEDULE_QUEUE_FULL) {
                                 // Waiting for writer threads to drain queue, request callback as soon as possible
                                 if (checkQueueFullLogHysteresis()) {
                                     LOG.debug().$('[').$(getFd()).$("] queue full").$();
@@ -483,6 +482,10 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         return false;
     }
 
+    long getTableBusyRetryAfterMillis() {
+        return tableBusyRetryAfterMillis;
+    }
+
     TableUpdateDetails removeTableUpdateDetails(Utf8Sequence tableNameUtf8) {
         final int keyIndex = tableNameUtf8 instanceof Utf8String s
                 ? tableUpdateDetailsUtf8.keyIndex(s)
@@ -495,8 +498,8 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         return null;
     }
 
-    void setTableBusy() {
-        tableBusy = true;
+    void setTableBusyRetryAfterMillis(long tableBusyRetryAfterMillis) {
+        this.tableBusyRetryAfterMillis = tableBusyRetryAfterMillis;
     }
 
     public enum IOContextResult {

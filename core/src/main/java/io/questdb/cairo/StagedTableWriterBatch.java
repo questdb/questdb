@@ -26,231 +26,140 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.mp.continuation.SuspensionScope;
-import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.concurrent.locks.Lock;
 
 /**
  * Coordinates multi-table commits across {@link StagedTableWriter}s so every writer is acquired
  * and staged outside {@code roleSwitchReadLock} before any table accepts inside the lock.
  *
- * <p>Avoids partial commits on contention (e.g. ILP/HTTP retrying after table 1 committed) and
- * AB-BA deadlocks by acquiring in ascending {@code tableId} order and releasing all held writers
- * before waiting on a contended blocker.
+ * <p>Avoids partial commits on contention (e.g. ILP/HTTP or QWP retrying after table 1 committed)
+ * and AB-BA deadlocks by acquiring in ascending {@code tableId} order and releasing all held
+ * writers before waiting on a contended blocker.
  *
- * <p>Lifecycle per request (reusable via {@link #clear()}):
- * {@link #addPrepared} -> {@link #sortAndCheckDuplicates} -> {@link #acquireAndStage} ->
- * {@link #acceptAll} (under {@code roleSwitchReadLock}) -> {@link #finishAll} (in {@code finally},
- * outside {@code roleSwitchReadLock}).
+ * <p>Lifecycle per request (reusable via {@link #clear()}): populate with {@link #addPrepared},
+ * then call {@link #execute} with a reusable (non-capturing) {@link CommitCallback}.
  *
  * @param <T> caller tag attached to each writer (e.g. {@code WalTableUpdateDetails})
  */
 public final class StagedTableWriterBatch<T> {
-    private static final int STATE_ACCEPTED = 1;
-    private static final int STATE_DROPPED = -1;
-    private static final int STATE_PENDING = 0;
+    private final ObjList<Entry<T>> entries = new ObjList<>();
+    private boolean acceptedAny;
+    private int count;
 
-    private final IntList states = new IntList();
-    private final ObjList<T> tags = new ObjList<>();
-    private final ObjList<TableToken> tokens = new ObjList<>();
-    private final ObjList<StagedTableWriter> writers = new ObjList<>();
-
-    /**
-     * Accepts all staged writers inside {@code roleSwitchReadLock}. Dropped tables are marked
-     * {@code STATE_DROPPED} rather than evicted inline so {@code finishStagedCommit} still runs
-     * outside the lock in {@link #finishAll}.
-     */
-    public boolean acceptAll(boolean ignoreDropped, @Nullable ObjList<T> droppedSink) {
-        boolean acceptedAny = false;
-        for (int i = 0, n = writers.size(); i < n; i++) {
-            try {
-                writers.getQuick(i).acceptAndPublishStagedCommit();
-                states.setQuick(i, STATE_ACCEPTED);
-                acceptedAny = true;
-            } catch (CairoException ex) {
-                if (ignoreDropped && ex.isTableDropped()) {
-                    states.setQuick(i, STATE_DROPPED);
-                    if (droppedSink != null) {
-                        droppedSink.add(tags.getQuick(i));
-                    }
-                } else {
-                    throw ex;
-                }
-            }
+    public static @Nullable Throwable chainThrowable(@Nullable Throwable primary, @Nullable Throwable secondary) {
+        if (primary == null) {
+            return secondary;
         }
-        return acceptedAny;
+        if (secondary != null && secondary != primary) {
+            primary.addSuppressed(secondary);
+        }
+        return primary;
+    }
+
+    public void addPrepared(StagedTableWriter writer, TableToken token, T tag) {
+        final Entry<T> entry;
+        if (count < entries.size()) {
+            entry = entries.getQuick(count);
+        } else {
+            entry = new Entry<>();
+            entries.add(entry);
+        }
+        entry.writer = writer;
+        entry.token = token;
+        entry.tag = tag;
+        entry.state = EntryState.PENDING;
+        count++;
+    }
+
+    public void clear() {
+        for (int i = 0; i < count; i++) {
+            entries.getQuick(i).clear();
+        }
+        count = 0;
+        acceptedAny = false;
     }
 
     /**
-     * Acquires all exclusive writers (releasing any acquired ones before waiting on a blocker)
-     * and stages every prepared commit outside {@code roleSwitchReadLock}. Evicts dropped tables
-     * immediately when {@code ignoreDropped} is true.
+     * Executes the full multi-table commit protocol:
+     * <ol>
+     *     <li>If staged writers were added: sort by ascending {@code tableId}, reject duplicates,
+     *     and acquire + stage every writer outside {@code roleSwitchReadLock}.</li>
+     *     <li>If every staged writer was evicted as dropped, run
+     *     {@link CommitCallback#onAllStagedDropped()} without taking a batch-wide role lock.</li>
+     *     <li>Otherwise take {@code roleSwitchReadLock}, re-check {@link CairoEngine#isReadOnlyMode()},
+     *     commit non-staged writers via {@link CommitCallback#commitNonStagedUnderFence()}, and
+     *     accept all staged writers.</li>
+     *     <li>In {@code finally} (outside {@code roleSwitchReadLock}), finalize or roll back every
+     *     staged writer in reverse order, run {@link CommitCallback#afterFinish}, and clear.</li>
+     * </ol>
      */
-    public void acquireAndStage(CairoEngine engine, boolean ignoreDropped, @Nullable ObjList<T> droppedSink) {
-        acquireAndStage(engine, ignoreDropped, droppedSink, false, null);
-    }
-
-    /**
-     * Acquires all exclusive writers (releasing any acquired ones before waiting on a blocker)
-     * and stages every prepared commit outside {@code roleSwitchReadLock}. Evicts dropped tables
-     * immediately when {@code ignoreDropped} is true.
-     *
-     * @param pinCarrierThread   pins the carrier thread while awaiting contention so parked non-WAL
-     *                           {@link TableWriter}s keep their owning OS thread identity
-     * @param beforeAcquireCheck optional callback invoked before each acquire pass (e.g. to validate
-     *                           co-committed WAL writers across retries)
-     */
-    public void acquireAndStage(
+    public void execute(
             CairoEngine engine,
             boolean ignoreDropped,
             @Nullable ObjList<T> droppedSink,
             boolean pinCarrierThread,
-            @Nullable Runnable beforeAcquireCheck
-    ) {
-        final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
-        while (writers.size() > 0) {
-            if (engine.isReadOnlyMode()) {
-                throw CairoException.readOnlyAccess();
-            }
-            if (beforeAcquireCheck != null) {
-                beforeAcquireCheck.run();
-            }
-            StagedTableWriter blocker = null;
-            int acquiredCount = 0;
-            boolean droppedOne = false;
-            for (int i = 0, n = writers.size(); i < n; i++) {
-                final StagedTableWriter dw = writers.getQuick(i);
-                final boolean acquired;
-                try {
-                    acquired = dw.tryAcquireStagedPublication();
-                } catch (CairoException ex) {
-                    if (ignoreDropped && ex.isTableDropped()) {
-                        for (int j = acquiredCount - 1; j >= 0; j--) {
-                            writers.getQuick(j).releaseAcquiredStagedPublication();
-                        }
-                        evictDroppedAt(i, ex, droppedSink);
-                        droppedOne = true;
-                        break;
-                    }
-                    throw ex;
+            CommitCallback<T> callback
+    ) throws Throwable {
+        final boolean hadStaged = count > 0;
+        Throwable primaryFailure = null;
+        try {
+            if (hadStaged) {
+                sortAndCheckDuplicates();
+                acquireAndStage(engine, ignoreDropped, droppedSink, pinCarrierThread, callback);
+                if (count == 0) {
+                    callback.onAllStagedDropped();
+                    return;
                 }
-                if (!acquired) {
-                    blocker = dw;
-                    break;
-                }
-                acquiredCount = i + 1;
             }
-            if (droppedOne) {
-                continue;
-            }
-            if (blocker == null) {
-                break;
-            }
-            // Release every acquired exclusive writer before waiting so no TableWriter is held across waits.
-            for (int i = acquiredCount - 1; i >= 0; i--) {
-                writers.getQuick(i).releaseAcquiredStagedPublication();
-            }
+            final Lock roleLock = engine.getRoleSwitchReadLock();
+            roleLock.lock();
             try {
-                awaitStagedPublicationRetry(blocker, deadline, pinCarrierThread);
-            } catch (CairoException ex) {
-                if (ignoreDropped && ex.isTableDropped()) {
-                    final int idx = writers.indexOf(blocker);
-                    if (idx >= 0) {
-                        evictDroppedAt(idx, ex, droppedSink);
-                        continue;
-                    }
+                if (engine.isReadOnlyMode()) {
+                    throw CairoException.readOnlyAccess();
                 }
-                throw ex;
-            }
-        }
-        for (int i = 0; i < writers.size(); ) {
-            if (engine.isReadOnlyMode()) {
-                throw CairoException.readOnlyAccess();
-            }
-            try {
-                writers.getQuick(i).stagePreparedCommit();
-                i++;
-            } catch (CairoException ex) {
-                if (ignoreDropped && ex.isTableDropped()) {
-                    evictDroppedAt(i, ex, droppedSink);
-                    continue;
+                callback.commitNonStagedUnderFence();
+                if (count > 0) {
+                    acceptAll(ignoreDropped, droppedSink);
                 }
-                throw ex;
+            } finally {
+                roleLock.unlock();
             }
-        }
-    }
-
-    public void addPrepared(StagedTableWriter writer, TableToken token, T tag) {
-        writers.add(writer);
-        tokens.add(token);
-        tags.add(tag);
-        states.add(STATE_PENDING);
-    }
-
-    public void clear() {
-        writers.clear();
-        tokens.clear();
-        tags.clear();
-        states.clear();
-    }
-
-    /**
-     * Finalizes or rolls back every remaining writer in reverse order (must run outside
-     * {@code roleSwitchReadLock}). Accepted and dropped entries receive {@code null} so an
-     * unrelated failure on another table does not attach to or poison them.
-     */
-    public @Nullable Throwable finishAll(@Nullable Throwable primaryFailure) {
-        Throwable cleanupFailure = null;
-        for (int i = writers.size() - 1; i >= 0; i--) {
-            final int state = states.getQuick(i);
-            final Throwable writerFailure = (state == STATE_ACCEPTED || state == STATE_DROPPED) ? null : primaryFailure;
+        } catch (Throwable th) {
+            primaryFailure = th;
+        } finally {
+            Throwable cleanupFailure = finishAll(primaryFailure);
             try {
-                writers.getQuick(i).finishStagedCommit(writerFailure);
+                cleanupFailure = chainThrowable(cleanupFailure, callback.afterFinish(this, primaryFailure));
             } catch (Throwable th) {
                 cleanupFailure = chainThrowable(cleanupFailure, th);
             }
+            clear();
+            if (cleanupFailure != null) {
+                primaryFailure = chainThrowable(primaryFailure, cleanupFailure);
+            }
         }
-        return cleanupFailure;
+        if (primaryFailure != null) {
+            throw primaryFailure;
+        }
     }
 
     public T getTag(int index) {
-        return tags.getQuick(index);
+        return entries.getQuick(index).tag;
+    }
+
+    public boolean hasAcceptedAny() {
+        return acceptedAny;
     }
 
     public boolean isAccepted(int index) {
-        return states.getQuick(index) == STATE_ACCEPTED;
+        return entries.getQuick(index).state == EntryState.ACCEPTED;
     }
 
     public int size() {
-        return writers.size();
-    }
-
-    /**
-     * Sorts by ascending {@code tableId} and rejects duplicate table IDs (e.g. rename alias).
-     */
-    public void sortAndCheckDuplicates() throws TableReferenceOutOfDateException {
-        // Insertion sort avoids allocation; all entries are still STATE_PENDING.
-        for (int i = 1, n = writers.size(); i < n; i++) {
-            final StagedTableWriter dw = writers.getQuick(i);
-            final TableToken tok = tokens.getQuick(i);
-            final T tag = tags.getQuick(i);
-            final int tableId = tok.getTableId();
-            int j = i - 1;
-            while (j >= 0 && tokens.getQuick(j).getTableId() > tableId) {
-                writers.setQuick(j + 1, writers.getQuick(j));
-                tokens.setQuick(j + 1, tokens.getQuick(j));
-                tags.setQuick(j + 1, tags.getQuick(j));
-                j--;
-            }
-            writers.setQuick(j + 1, dw);
-            tokens.setQuick(j + 1, tok);
-            tags.setQuick(j + 1, tag);
-        }
-        for (int i = 1, n = tokens.size(); i < n; i++) {
-            if (tokens.getQuick(i).getTableId() == tokens.getQuick(i - 1).getTableId()) {
-                throw TableReferenceOutOfDateException.of(tokens.getQuick(i));
-            }
-        }
+        return count;
     }
 
     private static void awaitStagedPublicationRetry(
@@ -273,26 +182,213 @@ public final class StagedTableWriterBatch<T> {
         }
     }
 
-    private static Throwable chainThrowable(@Nullable Throwable primary, Throwable secondary) {
-        if (primary == null) {
-            return secondary;
+    /**
+     * Accepts all staged writers inside {@code roleSwitchReadLock}. Dropped tables are marked
+     * {@link EntryState#DROPPED} rather than evicted inline so {@code finishStagedCommit} still
+     * runs outside the lock in {@link #finishAll}.
+     */
+    private void acceptAll(boolean ignoreDropped, @Nullable ObjList<T> droppedSink) {
+        for (int i = 0; i < count; i++) {
+            final Entry<T> entry = entries.getQuick(i);
+            try {
+                entry.writer.acceptAndPublishStagedCommit();
+                entry.state = EntryState.ACCEPTED;
+                acceptedAny = true;
+            } catch (CairoException ex) {
+                if (ignoreDropped && ex.isTableDropped()) {
+                    entry.state = EntryState.DROPPED;
+                    if (droppedSink != null) {
+                        droppedSink.add(entry.tag);
+                    }
+                } else {
+                    throw ex;
+                }
+            }
         }
-        if (secondary != null && secondary != primary) {
-            primary.addSuppressed(secondary);
+    }
+
+    /**
+     * Acquires all exclusive writers (releasing any acquired ones before waiting on a blocker)
+     * and stages every prepared commit outside {@code roleSwitchReadLock}. Evicts dropped tables
+     * immediately when {@code ignoreDropped} is true.
+     */
+    private void acquireAndStage(
+            CairoEngine engine,
+            boolean ignoreDropped,
+            @Nullable ObjList<T> droppedSink,
+            boolean pinCarrierThread,
+            CommitCallback<T> callback
+    ) {
+        final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
+        while (count > 0) {
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
+            callback.beforeAcquirePass();
+            StagedTableWriter blocker = null;
+            int acquiredCount = 0;
+            boolean droppedOne = false;
+            for (int i = 0; i < count; i++) {
+                final StagedTableWriter dw = entries.getQuick(i).writer;
+                final boolean acquired;
+                try {
+                    acquired = dw.tryAcquireStagedPublication();
+                } catch (CairoException ex) {
+                    if (ignoreDropped && ex.isTableDropped()) {
+                        for (int j = acquiredCount - 1; j >= 0; j--) {
+                            entries.getQuick(j).writer.releaseAcquiredStagedPublication();
+                        }
+                        evictDroppedAt(i, ex, droppedSink);
+                        droppedOne = true;
+                        break;
+                    }
+                    throw ex;
+                }
+                if (!acquired) {
+                    blocker = dw;
+                    break;
+                }
+                acquiredCount = i + 1;
+            }
+            if (droppedOne) {
+                continue;
+            }
+            if (blocker == null) {
+                break;
+            }
+            // Release every acquired exclusive writer before waiting so no TableWriter is held across waits.
+            for (int i = acquiredCount - 1; i >= 0; i--) {
+                entries.getQuick(i).writer.releaseAcquiredStagedPublication();
+            }
+            try {
+                awaitStagedPublicationRetry(blocker, deadline, pinCarrierThread);
+            } catch (CairoException ex) {
+                if (ignoreDropped && ex.isTableDropped()) {
+                    final int idx = indexOfWriter(blocker);
+                    if (idx >= 0) {
+                        evictDroppedAt(idx, ex, droppedSink);
+                        continue;
+                    }
+                }
+                throw ex;
+            }
         }
-        return primary;
+        for (int i = 0; i < count; ) {
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
+            try {
+                entries.getQuick(i).writer.stagePreparedCommit();
+                i++;
+            } catch (CairoException ex) {
+                if (ignoreDropped && ex.isTableDropped()) {
+                    evictDroppedAt(i, ex, droppedSink);
+                    continue;
+                }
+                throw ex;
+            }
+        }
     }
 
     private void evictDroppedAt(int index, Throwable cause, @Nullable ObjList<T> droppedSink) {
-        final StagedTableWriter dw = writers.getQuick(index);
-        final T tag = tags.getQuick(index);
-        writers.remove(index);
-        tokens.remove(index);
-        tags.remove(index);
-        states.removeIndex(index);
+        final Entry<T> evicted = entries.getQuick(index);
+        final StagedTableWriter dw = evicted.writer;
+        final T tag = evicted.tag;
+        evicted.clear();
+        for (int i = index + 1; i < count; i++) {
+            entries.setQuick(i - 1, entries.getQuick(i));
+        }
+        count--;
+        entries.setQuick(count, evicted);
         if (droppedSink != null) {
             droppedSink.add(tag);
         }
         dw.finishStagedCommit(cause);
+    }
+
+    /**
+     * Finalizes or rolls back every remaining writer in reverse order (must run outside
+     * {@code roleSwitchReadLock}). Accepted and dropped entries receive {@code null} so an
+     * unrelated failure on another table does not attach to or poison them.
+     */
+    private @Nullable Throwable finishAll(@Nullable Throwable primaryFailure) {
+        Throwable cleanupFailure = null;
+        for (int i = count - 1; i >= 0; i--) {
+            final Entry<T> entry = entries.getQuick(i);
+            final Throwable writerFailure = (entry.state == EntryState.ACCEPTED || entry.state == EntryState.DROPPED)
+                    ? null
+                    : primaryFailure;
+            try {
+                entry.writer.finishStagedCommit(writerFailure);
+            } catch (Throwable th) {
+                cleanupFailure = chainThrowable(cleanupFailure, th);
+            }
+        }
+        return cleanupFailure;
+    }
+
+    private int indexOfWriter(StagedTableWriter writer) {
+        for (int i = 0; i < count; i++) {
+            if (entries.getQuick(i).writer == writer) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Sorts by ascending {@code tableId} and rejects duplicate table IDs (e.g. rename alias).
+     */
+    private void sortAndCheckDuplicates() throws TableReferenceOutOfDateException {
+        // Insertion sort avoids allocation; all entries are still EntryState.PENDING.
+        for (int i = 1; i < count; i++) {
+            final Entry<T> entry = entries.getQuick(i);
+            final int tableId = entry.token.getTableId();
+            int j = i - 1;
+            while (j >= 0 && entries.getQuick(j).token.getTableId() > tableId) {
+                entries.setQuick(j + 1, entries.getQuick(j));
+                j--;
+            }
+            entries.setQuick(j + 1, entry);
+        }
+        for (int i = 1; i < count; i++) {
+            if (entries.getQuick(i).token.getTableId() == entries.getQuick(i - 1).token.getTableId()) {
+                throw TableReferenceOutOfDateException.of(entries.getQuick(i).token);
+            }
+        }
+    }
+
+    public interface CommitCallback<T> {
+        default @Nullable Throwable afterFinish(StagedTableWriterBatch<T> batch, @Nullable Throwable primaryFailure) {
+            return null;
+        }
+
+        default void beforeAcquirePass() {
+        }
+
+        void commitNonStagedUnderFence() throws Throwable;
+
+        default void onAllStagedDropped() throws Throwable {
+        }
+    }
+
+    private enum EntryState {
+        ACCEPTED,
+        DROPPED,
+        PENDING
+    }
+
+    private static final class Entry<T> {
+        EntryState state = EntryState.PENDING;
+        T tag;
+        TableToken token;
+        StagedTableWriter writer;
+
+        void clear() {
+            writer = null;
+            token = null;
+            tag = null;
+            state = EntryState.PENDING;
+        }
     }
 }

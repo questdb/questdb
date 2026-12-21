@@ -24,20 +24,38 @@
 
 package io.questdb.cairo;
 
+import io.questdb.cairo.sql.OperationFuture;
+import io.questdb.cairo.wal.seq.WalTxnFiberWait;
+import io.questdb.griffin.ReadOnlyStatementGate;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.ops.AlterOperation;
+import io.questdb.griffin.engine.ops.CreateTableOperation;
+import io.questdb.griffin.engine.ops.Operation;
+import io.questdb.mp.SCSequence;
 import io.questdb.mp.continuation.SuspensionScope;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.locks.Lock;
 
 /**
- * Coordinates Delta table creation validation, rename sequencing, and role-fenced publication
- * retries on behalf of {@link CairoEngine}.
+ * Coordinates Delta table creation validation, view-base refusal, rename sequencing, and
+ * role-fenced DDL/publication retries on behalf of {@link CairoEngine}.
  */
 public final class DeltaTableCoordinator {
     private final CairoEngine engine;
 
     DeltaTableCoordinator(CairoEngine engine) {
         this.engine = engine;
+    }
+
+    public static void checkSupportedViewBase(@Nullable TableToken baseTableToken) {
+        if (baseTableToken != null && baseTableToken.isDelta()) {
+            throw CairoException.nonCritical()
+                    .put("Delta tables are not allowed as base tables; live and materialized views are not supported for Delta tables [table=")
+                    .put(baseTableToken.getTableName())
+                    .put(']');
+        }
     }
 
     public static boolean isPublicationRetry(Throwable th) {
@@ -51,6 +69,55 @@ public final class DeltaTableCoordinator {
      */
     public static RuntimeException publicationRetry() {
         return PublicationRetry.INSTANCE;
+    }
+
+    /**
+     * Executes a DDL {@link Operation} fenced against demotion. WAL CTAS owns narrower fences for
+     * metadata creation and each commit so waits can release the role fence between batches. Other
+     * DDL retains its operation-wide fence and read-only DROP exemption.
+     */
+    public OperationFuture executeDdlFenced(
+            SqlExecutionContext sqlExecutionContext,
+            int sqlType,
+            Operation op,
+            @Nullable SCSequence eventSubSequence
+    ) throws SqlException {
+        if (engine.isReadOnlyMode()
+                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
+            throw CairoException.readOnlyAccess();
+        }
+        // WAL CTAS fences its metadata creation and individual commits, so F1 waits can release the role fence.
+        if (op instanceof CreateTableOperation create && create.isWalEnabled() && create.getSelectText() != null) {
+            return op.execute(sqlExecutionContext, eventSubSequence);
+        }
+        final boolean outerRoleLockHeld = SuspensionScope.hasAnyRoleSwitchLock();
+        final Lock lock = engine.getRoleSwitchReadLock();
+        final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
+        while (true) {
+            lock.lock();
+            boolean retry = false;
+            try {
+                if (engine.isReadOnlyMode()
+                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
+                    throw CairoException.readOnlyAccess();
+                }
+                return op.execute(sqlExecutionContext, eventSubSequence);
+            } catch (Throwable th) {
+                if (!outerRoleLockHeld && isPublicationRetry(th)) {
+                    retry = true;
+                } else {
+                    throw th;
+                }
+            } finally {
+                lock.unlock();
+            }
+            if (retry) {
+                if (System.nanoTime() - deadline >= 0) {
+                    throw EntryUnavailableException.instance("Delta publication");
+                }
+                WalTxnFiberWait.sleepOrPark(engine, 10);
+            }
+        }
     }
 
     // A Delta table sequences its rename through its own writer, like any other structural change.
@@ -115,9 +182,7 @@ public final class DeltaTableCoordinator {
         if (struct.getTtlHoursOrMonths() != 0) {
             throw CairoException.nonCritical().put("TTL is not supported for Delta tables");
         }
-        if (!engine.isDeltaTableSupported()) {
-            throw CairoException.nonCritical().put("Delta table writer is not available");
-        }
+        engine.validateDeltaTableCreation(struct);
     }
 
     @FunctionalInterface

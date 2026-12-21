@@ -940,7 +940,6 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             final long newTxnCount = ff.readNonNegativeLong(headerFd, MAX_TXN_OFFSET_64);
             boolean extended = newTxnCount > txnCount;
             if (extended) {
-                refreshPackStartTxn();
                 txnCount = newTxnCount;
             }
             return extended;
@@ -1017,11 +1016,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
         @Override
         public boolean hasNext() {
             if (txn >= txnCount) {
-                final long newTxnCount = ff.readNonNegativeLong(headerFd, MAX_TXN_OFFSET_64);
-                if (newTxnCount > txnCount) {
-                    refreshPackStartTxn();
-                }
-                txnCount = newTxnCount;
+                txnCount = ff.readNonNegativeLong(headerFd, MAX_TXN_OFFSET_64);
                 if (txn >= txnCount) {
                     return false;
                 }
@@ -1156,18 +1151,6 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
                 }
             }
             this.txnOffset = (zeroBasedTxn % partTransactionCount) * RECORD_SIZE;
-        }
-
-        // Called once the count grows, before txnCount takes it. A boundary at or below the count read before
-        // it is final: writers set it to the next transaction and undo a failed activation before appending.
-        // An unset boundary, or one past that count, may still change and is read again.
-        private void refreshPackStartTxn() {
-            if (packStartTxn == 0 || packStartTxn > txnCount) {
-                packStartTxn = ff.readNonNegativeLong(headerFd, PACK_START_TXN_OFFSET_64);
-                if (packStartTxn < 0) {
-                    throw CairoException.critical(ff.errno()).put("could not read pack boundary");
-                }
-            }
         }
     }
 }

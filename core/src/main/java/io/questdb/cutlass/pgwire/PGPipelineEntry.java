@@ -108,6 +108,7 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.locks.Lock;
@@ -156,7 +157,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     @TestOnly
     private static volatile Runnable syncCommitObserver;
     private final ObjectPool<PGNonNullBinaryArrayView> arrayViewPool = new ObjectPool<>(PGNonNullBinaryArrayView::new, 1);
-    private final Runnable checkPendingWalWritersAction = this::checkCurrentPendingWalWriters;
     private final CairoEngine engine;
     private final StringSink errorMessageSink = new StringSink();
     private final int maxRecompileAttempts;
@@ -186,6 +186,46 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private final CancellationBinding queryCancellation = new CancellationBinding();
     private final SelectCacheKey selectCacheKey = new SelectCacheKey();
     private final StagedTableWriterBatch<TableToken> stagedBatch = new StagedTableWriterBatch<>();
+    private final StagedTableWriterBatch.CommitCallback<TableToken> stagedCommitCallback = new StagedTableWriterBatch.CommitCallback<>() {
+        @Override
+        public @Nullable Throwable afterFinish(StagedTableWriterBatch<TableToken> batch, @Nullable Throwable primaryFailure) {
+            Throwable cleanupFailure = null;
+            for (int i = batch.size() - 1; i >= 0; i--) {
+                if (batch.isAccepted(i)) {
+                    final TableToken key = batch.getTag(i);
+                    final TableWriterAPI writer = commitPendingWriters.get(key);
+                    commitPendingWriters.put(key, null);
+                    try {
+                        Misc.free(writer);
+                    } catch (Throwable th) {
+                        cleanupFailure = StagedTableWriterBatch.chainThrowable(cleanupFailure, th);
+                    }
+                }
+            }
+            return cleanupFailure;
+        }
+
+        @Override
+        public void beforeAcquirePass() {
+            if (commitPendingWriters != null) {
+                checkPendingWalWriters(commitPendingWriters);
+            }
+        }
+
+        @Override
+        public void commitNonStagedUnderFence() {
+            checkPendingWalWriters(commitPendingWriters);
+            for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : commitPendingWriters) {
+                final TableWriterAPI writer = entry.value;
+                if (writer != null && !(writer instanceof StagedTableWriter)) {
+                    writer.commit();
+                    // Clear the map slot before freeing so rollback() never double-closes a committed writer.
+                    commitPendingWriters.put(entry.key, null);
+                    Misc.free(writer);
+                }
+            }
+        }
+    };
     private final Utf8StringSink utf8StringSink = new Utf8StringSink();
     private final ObjectPool<PGNonNullVarcharArrayView> varcharArrayViewPool = new ObjectPool<>(PGNonNullVarcharArrayView::new, 1);
     private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
@@ -499,7 +539,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         // atomically against demotion.
         stagedBatch.clear();
         commitPendingWriters = pendingWriters;
-        Throwable primaryFailure = null;
         try {
             checkPendingWalWriters(pendingWriters);
             if (hasStagedWriter) {
@@ -511,57 +550,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         }
                     }
                 }
-                stagedBatch.sortAndCheckDuplicates();
-                if (stagedBatch.size() > 0) {
-                    stagedBatch.acquireAndStage(engine, false, null, hasNonWalTableWriter, checkPendingWalWritersAction);
-                }
             }
-
-            final var roleLock = engine.getRoleSwitchReadLock();
-            roleLock.lock();
-            try {
-                if (engine.isReadOnlyMode()) {
-                    throw CairoException.readOnlyAccess();
-                }
-                checkPendingWalWriters(pendingWriters);
-                for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
-                    final TableWriterAPI writer = entry.value;
-                    if (writer != null && !(writer instanceof StagedTableWriter)) {
-                        writer.commit();
-                        // Clear the map slot before freeing so rollback() never double-closes a committed writer.
-                        pendingWriters.put(entry.key, null);
-                        Misc.free(writer);
-                    }
-                }
-                stagedBatch.acceptAll(false, null);
-            } finally {
-                roleLock.unlock();
-            }
+            stagedBatch.execute(engine, false, null, hasNonWalTableWriter, stagedCommitCallback);
         } catch (Throwable th) {
-            primaryFailure = th;
+            failCommit(pendingWriters, th);
         } finally {
             commitPendingWriters = null;
-            Throwable cleanupFailure = stagedBatch.finishAll(primaryFailure);
-            for (int i = stagedBatch.size() - 1; i >= 0; i--) {
-                if (stagedBatch.isAccepted(i)) {
-                    final TableToken key = stagedBatch.getTag(i);
-                    final TableWriterAPI writer = pendingWriters.get(key);
-                    pendingWriters.put(key, null);
-                    try {
-                        Misc.free(writer);
-                    } catch (Throwable th) {
-                        cleanupFailure = chainThrowable(cleanupFailure, th);
-                    }
-                }
-            }
-            stagedBatch.clear();
-            if (cleanupFailure != null) {
-                primaryFailure = chainThrowable(primaryFailure, cleanupFailure);
-            }
-        }
-
-        if (primaryFailure != null) {
-            failCommit(pendingWriters, primaryFailure);
         }
 
         // Release any remaining empty Delta writers that had zero uncommitted rows.
@@ -573,22 +567,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             }
         }
         pendingWriters.clear();
-    }
-
-    private static Throwable chainThrowable(Throwable primary, Throwable next) {
-        if (primary == null) {
-            return next;
-        }
-        if (next != primary) {
-            primary.addSuppressed(next);
-        }
-        return primary;
-    }
-
-    private void checkCurrentPendingWalWriters() {
-        if (commitPendingWriters != null) {
-            checkPendingWalWriters(commitPendingWriters);
-        }
     }
 
     private void failCommit(
@@ -1624,36 +1602,10 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             SCSequence tempSequence,
             boolean reportAffectedRows
     ) throws SqlException {
-        if (engine.isReadOnlyMode()
-                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
-            throw CairoException.readOnlyAccess();
-        }
         long affectedRowCount = 0;
         engine.getMetrics().pgWireMetrics().markStart();
         try {
-            // WAL CTAS fences its metadata creation and individual commits, so F1 waits can release the role fence.
-            final boolean fenced = !(operation instanceof CreateTableOperation create
-                    && create.isWalEnabled() && create.getSelectText() != null);
-            final OperationFuture future;
-            if (fenced) {
-                future = engine.getDeltaTableCoordinator().runUnderRoleFence(
-                        () -> {
-                            if (engine.isReadOnlyMode()
-                                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
-                                throw CairoException.readOnlyAccess();
-                            }
-                            return operation.execute(sqlExecutionContext, tempSequence);
-                        },
-                        () -> WalTxnFiberWait.sleepOrPark(engine, 10)
-                );
-            } else {
-                if (engine.isReadOnlyMode()
-                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
-                    throw CairoException.readOnlyAccess();
-                }
-                future = operation.execute(sqlExecutionContext, tempSequence);
-            }
-            try (OperationFuture f = future) {
+            try (OperationFuture f = engine.getDeltaTableCoordinator().executeDdlFenced(sqlExecutionContext, sqlType, operation, tempSequence)) {
                 f.await();
                 if (reportAffectedRows) {
                     affectedRowCount = f.getAffectedRowsCount();

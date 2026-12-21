@@ -1632,6 +1632,7 @@ public class CairoEngine implements Closeable, WriterSource {
         // Defense-in-depth authorize mirroring createMatView: the compiler path
         // already authorizes, but a future direct caller cannot bypass the ACL.
         executionContext.getSecurityContext().authorizeLiveViewCreate();
+        DeltaTableCoordinator.checkSupportedViewBase(baseTableToken);
         // A DEDUP base table is supported: the refresh worker routes such a view
         // onto the coupled, applied-reader path (see LiveViewRefreshJob) so it reads
         // the post-dedup base rather than the pre-dedup raw WAL. The steady-state
@@ -2154,6 +2155,7 @@ public class CairoEngine implements Closeable, WriterSource {
             boolean inVolume
     ) {
         securityContext.authorizeMatViewCreate();
+        DeltaTableCoordinator.checkSupportedViewBase(getTableTokenIfExists(operation.getBaseTableName()));
         final CreateTableResult result = createTableOrViewOrMatViewUnsecure(securityContext, mem, blockFileWriter, path, ifNotExists, operation, keepLock, inVolume, TableUtils.TABLE_KIND_REGULAR_TABLE, false);
         if (!result.isCreated()) {
             return result;
@@ -3573,6 +3575,17 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public boolean isDeltaTableSupported() {
         return false;
+    }
+
+    /**
+     * Validates that this engine permits creating a Delta table for {@code struct}. Runs after
+     * name-lock acquisition on {@code CREATE TABLE IF NOT EXISTS} so concurrent drops cannot
+     * bypass feature or replication gates.
+     */
+    protected void validateDeltaTableCreation(TableStructure struct) {
+        if (!isDeltaTableSupported()) {
+            throw CairoException.nonCritical().put("Delta table writer is not available");
+        }
     }
 
     /**
@@ -5306,13 +5319,7 @@ public class CairoEngine implements Closeable, WriterSource {
         assert !struct.isWalEnabled() || PartitionBy.isPartitioned(struct.getPartitionBy()) : "WAL is only supported for partitioned tables";
         final CharSequence tableName = struct.getTableName();
         validNameOrThrow(tableName);
-        if (struct.getWriteMode() != TableWriteMode.WAL_SEGMENTS) {
-            // Preserve the normal IF NOT EXISTS no-op before checking provider availability.
-            TableToken existing = ifNotExists ? getTableTokenIfExists(tableName) : null;
-            if (existing != null) {
-                struct.init(existing);
-                return deferRegisterName ? null : new CreateTableResult(existing, false);
-            }
+        if (!ifNotExists && struct.getWriteMode() != TableWriteMode.WAL_SEGMENTS) {
             deltaTableCoordinator.validateTableStructure(struct);
         }
 
@@ -5324,12 +5331,21 @@ public class CairoEngine implements Closeable, WriterSource {
                 if (ifNotExists) {
                     final TableToken existingToken = getTableTokenIfExists(tableName);
                     if (existingToken != null) {
-                        return new CreateTableResult(existingToken, false);
+                        struct.init(existingToken);
+                        return deferRegisterName ? null : new CreateTableResult(existingToken, false);
                     }
                     Os.pause();
                     continue;
                 }
                 throw EntryUnavailableException.instance(REASON_TABLE_EXISTS);
+            }
+            if (ifNotExists && struct.getWriteMode() != TableWriteMode.WAL_SEGMENTS) {
+                try {
+                    deltaTableCoordinator.validateTableStructure(struct);
+                } catch (Throwable th) {
+                    unlockTableName(tableToken);
+                    throw th;
+                }
             }
             if (struct.getWriteMode() == TableWriteMode.DELTA_RUNS) {
                 tableToken = tableToken.withDelta();

@@ -93,6 +93,7 @@ public class TableUpdateDetails implements Closeable {
     // Number of rows processed since the last reshuffle, this is an estimate because it is incremented by
     // multiple threads without synchronisation
     private long eventsProcessedSinceReshuffle = 0;
+    private long deferredCloseDeadlineMillis;
     private boolean isDropped;
     private long lastMeasurementMillis = Long.MAX_VALUE;
     private long latestKnownMetadataVersion;
@@ -218,7 +219,7 @@ public class TableUpdateDetails implements Closeable {
             closeLocals();
             if (writerAPI != null) {
                 try {
-                    if (commitOnClose && (!writerInError || tableToken == null || !tableToken.isDelta()) && writerAPI.hasPendingDataToCommit()) {
+                    if (commitOnClose && (!writerInError || writerAPI.commitsPendingOnError()) && writerAPI.hasPendingDataToCommit()) {
                         if (!engine.isReadOnlyMode()) {
                             authorizeCommit();
                             writerAPI.commitWithRoleFence(engine, false);
@@ -361,8 +362,16 @@ public class TableUpdateDetails implements Closeable {
         this.nextCommitTime = nextCommitTime;
     }
 
+    long getDeferredCloseDeadlineMillis() {
+        return deferredCloseDeadlineMillis;
+    }
+
     long getNextDeferredCommitMillis() {
         return nextDeferredCommitMillis;
+    }
+
+    void setDeferredCloseDeadlineMillis(long deferredCloseDeadlineMillis) {
+        this.deferredCloseDeadlineMillis = deferredCloseDeadlineMillis;
     }
 
     void setNextDeferredCommitMillis(long nextDeferredCommitMillis) {

@@ -685,6 +685,12 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         goActive(Long.MAX_VALUE);
     }
 
+    @Override
+    public boolean refreshMetadata() {
+        goActive();
+        return true;
+    }
+
     public void goActive(long maxStructureVersion) {
         // An unguarded goActive() could roll the prepared record to a new segment and report the old
         // segment's closure with the record still counted. A prepared commit's own NO_TXN replay does not

@@ -73,7 +73,17 @@ import java.util.Arrays;
 import java.util.concurrent.locks.ReadWriteLock;
 
 public class LineTcpMeasurementScheduler implements Closeable {
+    public static final int SCHEDULE_OK = 0;
+    public static final int SCHEDULE_QUEUE_FULL = 1;
+    public static final int SCHEDULE_TABLE_BUSY = 2;
+    static final int CLOSE_TUD_DEFERRED = 1;
+    static final int CLOSE_TUD_KEEP = 2;
+    static final int CLOSE_TUD_NOW = 0;
     private static final int DEFAULT_SHARED_JOB_COUNT = 2;
+    private static final long DEFERRED_CLOSE_RETRY_DELAY_MS = 25L;
+    private static final int MAX_DEFERRED_CLOSING_WAL_TUDS = 256;
+    private static final long SHUTDOWN_COMMIT_RETRY_SLEEP_MS = 10L;
+    private static final long SHUTDOWN_COMMIT_WAIT_CAP_MS = 2_000L;
     // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
     @SuppressWarnings("FieldMayBeFinal")
     private static Log LOG = LogFactory.getLog(LineTcpMeasurementScheduler.class);
@@ -311,7 +321,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
         }
     }
 
-    public boolean scheduleEvent(
+    public int scheduleEvent(
             SecurityContext securityContext,
             NetworkIOJob netIoJob,
             LineTcpConnectionContext ctx,
@@ -335,18 +345,16 @@ public class LineTcpMeasurementScheduler implements Closeable {
             }
         } catch (EntryUnavailableException ex) {
             // Table writer is locked or a Delta table switch is in progress.
-            ctx.setTableBusy();
             if (ctx.checkTableBusyLogHysteresis()) {
                 LOG.info().$("could not get table writer [tableName=").$(measurementName)
                         .$(", ex=`")
                         .$(ex.getFlyweightMessage())
                         .$("`]").$();
             }
-            return true;
+            return SCHEDULE_TABLE_BUSY;
         } catch (TableReferenceOutOfDateException ex) {
             // Table was dropped/recreated or switched between lookup and writer acquisition; retry.
-            ctx.setTableBusy();
-            return true;
+            return SCHEDULE_TABLE_BUSY;
         } catch (CairoException ex) {
             // Table could not be created
             LOG.error().$("could not create table [tableName=").$(measurementName)
@@ -365,8 +373,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 if (tud.getWriter().getUncommittedRowCount() >= tud.getMetaMaxUncommittedRows()
                         && tud.getWriter().isCommitContended(engine)) {
                     ctx.scheduleEarlyCommit(tud.getNextCommitTime());
-                    ctx.setTableBusy();
-                    return true;
+                    return SCHEDULE_TABLE_BUSY;
                 }
             }
             try {
@@ -379,7 +386,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
                     tud.setWriterInError();
                     tud.releaseWriter(false);
                     // continue to next line
-                    return false;
+                    return SCHEDULE_OK;
                 }
                 if (TableUpdateDetails.isCleanRowRefusal(ex.getReason())) {
                     // The table refused the sender's rows at the max-uncommitted-rows commit and rolled them back: bad
@@ -393,9 +400,9 @@ public class LineTcpMeasurementScheduler implements Closeable {
             } catch (Throwable ex) {
                 handleWriterException(measurementName, tud, ex);
             }
-            return false;
+            return SCHEDULE_OK;
         }
-        return dispatchEvent(securityContext, netIoJob, parser, tud);
+        return dispatchEvent(securityContext, netIoJob, parser, tud) ? SCHEDULE_QUEUE_FULL : SCHEDULE_OK;
     }
 
     private static Throwable chainFailure(Throwable primary, Throwable failure) {
@@ -669,14 +676,43 @@ public class LineTcpMeasurementScheduler implements Closeable {
         return tud;
     }
 
-    static final int CLOSE_TUD_NOW = 0;
-    static final int CLOSE_TUD_DEFERRED = 1;
-    static final int CLOSE_TUD_KEEP = 2;
-    private static final long DEFERRED_CLOSE_RETRY_DELAY_MS = 25L;
+    private void commitOrDropOnShutdown(TableUpdateDetails tud, CharSequence reason) {
+        if (tud.getWriter() == null || tud.isWriterInError() || !tud.getWriter().hasPendingDataToCommit()) {
+            return;
+        }
+        if (tud.tryCommitOnClose()) {
+            return;
+        }
+        final long timeoutMs = Math.min(SHUTDOWN_COMMIT_WAIT_CAP_MS, Math.max(0L, engine.getConfiguration().getWriterAsyncCommandMaxTimeout()));
+        final long deadline = clock.getTicks() + timeoutMs;
+        while (clock.getTicks() < deadline) {
+            Os.sleep(SHUTDOWN_COMMIT_RETRY_SLEEP_MS);
+            if (tud.tryCommitOnClose()) {
+                return;
+            }
+        }
+        final TableWriterAPI writer = tud.getWriter();
+        final long droppedRows = writer != null ? writer.getUncommittedRowCount() : 0L;
+        if (droppedRows > 0) {
+            LOG.error().$("dropping uncommitted ILP/TCP rows [table=").$(tud.getTableToken())
+                    .$(", uncommittedRows=").$(droppedRows)
+                    .$(", reason=").$(reason).I$();
+        }
+        tud.releaseWriter(false);
+    }
 
     private boolean deferClosingWalTableUpdateDetails(TableUpdateDetails tud, long retryAfterMillis) {
+        final long now = clock.getTicks();
+        final long maxWaitMs = Math.max(1_000L, engine.getConfiguration().getWriterAsyncCommandMaxTimeout());
         synchronized (deferredClosingLock) {
-            if (closed) {
+            if (closed || deferredClosingWalTuds.size() >= MAX_DEFERRED_CLOSING_WAL_TUDS) {
+                return false;
+            }
+            long deadline = tud.getDeferredCloseDeadlineMillis();
+            if (deadline == 0L) {
+                deadline = now + maxWaitMs;
+                tud.setDeferredCloseDeadlineMillis(deadline);
+            } else if (now >= deadline) {
                 return false;
             }
             tud.setNextDeferredCommitMillis(retryAfterMillis);
@@ -704,8 +740,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
         if (deferClosingWalTableUpdateDetails(tud, retryAt)) {
             return CLOSE_TUD_DEFERRED;
         }
-        // Scheduler is shutting down: release without blocking.
-        tud.releaseWriter(false);
+        commitOrDropOnShutdown(tud, closed ? "scheduler shutting down" : "deferred close queue full or expired");
         return CLOSE_TUD_NOW;
     }
 
@@ -748,7 +783,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
                             reDeferred = true;
                             continue;
                         }
-                        tud.releaseWriter(false);
+                        logDeferredDropAndRelease(tud, closed ? "scheduler shutting down" : "deferred close expired");
                     }
                 }
                 closedAny = true;
@@ -757,7 +792,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
                     reDeferred = true;
                     continue;
                 }
-                tud.releaseWriter(false);
+                logDeferredDropAndRelease(tud, "deferred close retry exhausted");
             } catch (CairoException ex) {
                 tud.releaseWriter(false);
                 if (!ex.isReadOnlyAccessRefusal()) {
@@ -797,19 +832,24 @@ public class LineTcpMeasurementScheduler implements Closeable {
         for (int i = 0, n = toClose.size(); i < n; i++) {
             final TableUpdateDetails tud = toClose.getQuick(i);
             try {
-                if (tud.getWriter() != null && !tud.isWriterInError() && tud.getWriter().hasPendingDataToCommit()) {
-                    if (!tud.tryCommitOnClose()) {
-                        // During shutdown, compaction or DDL owner may already be halted;
-                        // release without waiting.
-                        tud.releaseWriter(false);
-                    }
-                }
+                commitOrDropOnShutdown(tud, "scheduler shutting down");
                 tud.close();
             } catch (Throwable th) {
                 failure = chainFailure(failure, th);
             }
         }
         return failure;
+    }
+
+    private void logDeferredDropAndRelease(TableUpdateDetails tud, CharSequence reason) {
+        final TableWriterAPI writer = tud.getWriter();
+        final long droppedRows = writer != null ? writer.getUncommittedRowCount() : 0L;
+        if (droppedRows > 0) {
+            LOG.error().$("dropping uncommitted ILP/TCP rows [table=").$(tud.getTableToken())
+                    .$(", uncommittedRows=").$(droppedRows)
+                    .$(", reason=").$(reason).I$();
+        }
+        tud.releaseWriter(false);
     }
 
     private boolean isOpen() {

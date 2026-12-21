@@ -56,6 +56,7 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import org.jetbrains.annotations.Nullable;
 
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
@@ -133,6 +134,21 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             long batchSize,
             long o3MaxLag
     ) {
+        return copyPageFrames(context, writer, factory, cursor, writerIndexes, timestampIndex, isAdaptiveBatching, batchSize, o3MaxLag, null);
+    }
+
+    public static long copyPageFrames(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            RecordCursorFactory factory,
+            PageFrameCursor cursor,
+            IntList writerIndexes,
+            int timestampIndex,
+            boolean isAdaptiveBatching,
+            long batchSize,
+            long o3MaxLag,
+            @Nullable Runnable onIntermediateCommit
+    ) {
         final RecordMetadata metadata = factory.getMetadata();
         final boolean ordered = timestampIndex >= 0 && metadata.getTimestampIndex() == timestampIndex
                 && factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_FORWARD
@@ -180,6 +196,9 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                             }
                             if (writer.getUncommittedRowCount() > 0) {
                                 writer.commitWithRoleFence(context.getCairoEngine(), false);
+                                if (onIntermediateCommit != null) {
+                                    onIntermediateCommit.run();
+                                }
                                 pending = 0;
                                 writer.setBatchOrdered(ordered);
                                 writer.setBatchAdaptive(true);
@@ -195,6 +214,9 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                     pending += count;
                     if (pending == target) {
                         writer.commitWithRoleFence(context.getCairoEngine(), false);
+                        if (onIntermediateCommit != null) {
+                            onIntermediateCommit.run();
+                        }
                         pending = 0;
                         writer.setBatchOrdered(ordered);
                         writer.setBatchAdaptive(isAdaptive);
@@ -294,8 +316,9 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
     }
 
     private class InsertSelectMethodImpl implements InsertMethod {
+        private boolean committedIntermediateBatch;
         private boolean intermediateCommitsAllowed;
-        private long initialSeqTxn = -1;
+        private final Runnable markIntermediateCommit = () -> committedIntermediateBatch = true;
         private TableWriterAPI writer = null;
 
         @Override
@@ -308,7 +331,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             try {
                 writer.commitWithRoleFence(engine, false);
             } catch (EntryUnavailableException e) {
-                if (hasCommittedIntermediateBatch()) {
+                if (committedIntermediateBatch) {
                     throw nonRetryableBusyAfterPartialCommit(e);
                 }
                 throw e;
@@ -322,7 +345,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
 
         @Override
         public long execute(SqlExecutionContext executionContext) throws SqlException {
-            initialSeqTxn = writer.getLastSeqTxn();
+            committedIntermediateBatch = false;
             executionContext.setUseSimpleCircuitBreaker(true);
             // The flag is restored even when getCursor() throws, as it does for a plan whose view
             // was redefined since it compiled. The caller recompiles and retries on this context,
@@ -340,10 +363,11 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                     intermediateCommitsAllowed ? timestampIndex : -1,
                                     intermediateCommitsAllowed && isAdaptive,
                                     intermediateCommitsAllowed ? batchSize : -1,
-                                    o3MaxLag);
+                                    o3MaxLag,
+                                    intermediateCommitsAllowed ? markIntermediateCommit : null);
                         } catch (EntryUnavailableException e) {
                             rollbackFailedCopy();
-                            if (hasCommittedIntermediateBatch()) {
+                            if (committedIntermediateBatch) {
                                 throw nonRetryableBusyAfterPartialCommit(e);
                             }
                             throw e;
@@ -367,7 +391,8 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                             copier,
                                             timestampIndex,
                                             batchSize,
-                                            o3MaxLag
+                                            o3MaxLag,
+                                            markIntermediateCommit
                                     );
                                 } else {
                                     rowCount = SqlCompilerImpl.copyOrderedBatched(executionContext, writer, factory.getMetadata(), cursor, copier, timestampIndex, Long.MAX_VALUE, 0);
@@ -375,7 +400,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                             }
                         } catch (EntryUnavailableException e) {
                             rollbackFailedCopy();
-                            if (hasCommittedIntermediateBatch()) {
+                            if (committedIntermediateBatch) {
                                 throw nonRetryableBusyAfterPartialCommit(e);
                             }
                             throw e;
@@ -389,10 +414,6 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                 executionContext.setUseSimpleCircuitBreaker(false);
             }
             return rowCount;
-        }
-
-        private boolean hasCommittedIntermediateBatch() {
-            return intermediateCommitsAllowed && writer != null && writer.getLastSeqTxn() != initialSeqTxn;
         }
 
         private CairoException nonRetryableBusyAfterPartialCommit(EntryUnavailableException e) {

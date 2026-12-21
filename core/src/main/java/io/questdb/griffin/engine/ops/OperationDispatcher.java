@@ -265,7 +265,7 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
             throw CairoException.readOnlyAccess();
         }
         if (!io.questdb.mp.continuation.SuspensionScope.hasAnyRoleSwitchLock()) {
-            writer.awaitDeltaPublicationReady();
+            writer.awaitPublicationReady();
         }
         return engine.getDeltaTableCoordinator().runUnderRoleFence(
                 () -> {
@@ -283,7 +283,7 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                     }
                     return apply(operation, writer);
                 },
-                writer::awaitDeltaPublicationReady
+                writer::awaitPublicationReady
         );
     }
 

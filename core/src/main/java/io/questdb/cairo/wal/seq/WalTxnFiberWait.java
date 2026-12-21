@@ -64,7 +64,7 @@ public final class WalTxnFiberWait {
                 null,
                 null,
                 waitMs,
-                "Delta publication wait aborted, connection closing"
+                "Transaction publication wait aborted, connection closing"
         );
     }
 
@@ -87,7 +87,7 @@ public final class WalTxnFiberWait {
                 tableToken,
                 eventQueue,
                 waitMs,
-                "Delta publication wait aborted, connection closing"
+                "Transaction publication wait aborted, connection closing"
         );
     }
 

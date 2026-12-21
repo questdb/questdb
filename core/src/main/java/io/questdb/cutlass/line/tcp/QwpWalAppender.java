@@ -267,11 +267,7 @@ public class QwpWalAppender implements QuietCloseable {
             if (e.isReadOnlyAccessRefusal()) {
                 throw e;
             }
-            if (writer instanceof WalWriter walWriter) {
-                walWriter.goActive();
-            } else {
-                writer.refreshMetadata();
-            }
+            writer.refreshMetadata();
             final int columnIndex = writer.getMetadata().getColumnIndexQuiet(columnName);
             if (columnIndex < 0) {
                 throw e;

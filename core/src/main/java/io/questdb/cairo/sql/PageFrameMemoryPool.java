@@ -1839,8 +1839,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         decodedFrameBuffers.decodedFrameFormat = getDecodedFrameFormat(frameIndex, addressCache.getFrameFormat(frameIndex));
         decodedFrameBuffers.rowIdOffset = addressCache.getRowIdOffset(frameIndex);
         decodedFrameBuffers.isFullRowGroupWindow = decodedFrameBuffers.trailingMaxRows == 0
-                && decodedFrameBuffers.decodedRowLo <= addressCache.getParquetRowGroupLo(frameIndex)
-                && decodedFrameBuffers.decodedRowHi >= addressCache.getParquetRowGroupHi(frameIndex);
+                && decodedFrameBuffers.decodedRowLo <= getFrameDecodeRowLo(frameIndex)
+                && decodedFrameBuffers.decodedRowHi >= getFrameDecodeRowHi(frameIndex);
         decodedFrameBuffers.isFullProjection = hasFullProjectionMap;
         accountDecode(decodedFrameBuffers);
     }
@@ -1868,8 +1868,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         decodedFrameBuffers.decodedFrameFormat = getDecodedFrameFormat(frameIndex, addressCache.getFrameFormat(frameIndex));
         decodedFrameBuffers.rowIdOffset = addressCache.getRowIdOffset(frameIndex);
         decodedFrameBuffers.isFullRowGroupWindow = decodedFrameBuffers.trailingMaxRows == 0
-                && decodedFrameBuffers.decodedRowLo <= addressCache.getParquetRowGroupLo(frameIndex)
-                && decodedFrameBuffers.decodedRowHi >= addressCache.getParquetRowGroupHi(frameIndex);
+                && decodedFrameBuffers.decodedRowLo <= getFrameDecodeRowLo(frameIndex)
+                && decodedFrameBuffers.decodedRowHi >= getFrameDecodeRowHi(frameIndex);
         decodedFrameBuffers.isFullProjection = isFullProjection;
         accountDecode(decodedFrameBuffers);
     }
@@ -2013,8 +2013,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         }
         decodedFrameBuffers.decodedFrameFormat = getDecodedFrameFormat(frameIndex, addressCache.getFrameFormat(frameIndex));
         decodedFrameBuffers.rowIdOffset = addressCache.getRowIdOffset(frameIndex);
-        decodedFrameBuffers.isFullRowGroupWindow = decodeLo <= addressCache.getParquetRowGroupLo(frameIndex)
-                && decodeHi >= addressCache.getParquetRowGroupHi(frameIndex);
+        decodedFrameBuffers.isFullRowGroupWindow = decodeLo <= getFrameDecodeRowLo(frameIndex)
+                && decodeHi >= getFrameDecodeRowHi(frameIndex);
         decodedFrameBuffers.isFullProjection = hasFullProjectionMap;
         accountDecode(decodedFrameBuffers);
     }
@@ -2200,8 +2200,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 || frameIndex >= addressCache.getFrameCount()
                 || (addressCache.getFrameFormat(frameIndex) != PartitionFormat.PARQUET && !usesCustomDecode(frameIndex))
                 || (buffers.trailingMaxRows == 0
-                && buffers.decodedRowLo <= addressCache.getParquetRowGroupLo(frameIndex)
-                && buffers.decodedRowHi >= addressCache.getParquetRowGroupHi(frameIndex));
+                && buffers.decodedRowLo <= getFrameDecodeRowLo(frameIndex)
+                && buffers.decodedRowHi >= getFrameDecodeRowHi(frameIndex));
     }
 
     private boolean isPartitionFrameDecodeActive() {

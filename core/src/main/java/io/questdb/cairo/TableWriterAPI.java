@@ -94,10 +94,18 @@ public interface TableWriterAPI extends Closeable {
 
     /**
      * Waits outside a shared role-switch fence for any table-level barrier required before
-     * executing a fenced operation (such as waiting for an exclusive Delta writer before a
+     * executing a fenced operation (such as waiting for an exclusive table writer before a
      * DDL command).
      */
-    default void awaitDeltaPublicationReady() {
+    default void awaitPublicationReady() {
+    }
+
+    /**
+     * Returns whether close-time commit should still flush pending buffered rows after a
+     * prior error latched {@code writerInError}.
+     */
+    default boolean commitsPendingOnError() {
+        return true;
     }
 
     /**

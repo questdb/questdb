@@ -421,7 +421,13 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                             String dbLogName = configuration.getDbLogName();
                             TableToken token = new TableToken(tableName, dirName, dbLogName, tableId, type, isWal, isSystem, isProtected, isPublic);
                             if (isDeltaTable) {
-                                token = token.withDelta();
+                                if (type == TableToken.Type.TABLE && isWal) {
+                                    token = token.withDelta();
+                                } else {
+                                    LOG.advisoryW().$("ignoring delta write mode on non-WAL or non-table entry [dirName=").$(dirNameSink)
+                                            .$(", type=").$(type)
+                                            .$(", isWal=").$(isWal).I$();
+                                }
                             }
                             TableToken existingTableToken = tableNameToTableTokenMap.get(tableName);
 

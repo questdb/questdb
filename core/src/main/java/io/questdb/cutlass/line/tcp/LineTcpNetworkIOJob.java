@@ -29,7 +29,6 @@ import io.questdb.log.LogFactory;
 import io.questdb.network.IODispatcher;
 import io.questdb.network.IOOperation;
 import io.questdb.network.IORequestProcessor;
-import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Pool;
@@ -50,7 +49,6 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
     private final static Log LOG = LogFactory.getLog(LineTcpNetworkIOJob.class);
     private static final long TABLE_BUSY_RETRY_DELAY_MS = 2;
     private final ObjList<LineTcpConnectionContext> deferredContexts = new ObjList<>();
-    private final LongList deferredRetryAfterMillis = new LongList();
     private final IODispatcher<LineTcpConnectionContext> dispatcher;
     private final long maintenanceInterval;
     private final MillisecondClock millisecondClock;
@@ -100,7 +98,6 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
             dispatcher.disconnect(deferredContexts.getQuick(i), DISCONNECT_REASON_RETRY_FAILED);
         }
         deferredContexts.clear();
-        deferredRetryAfterMillis.clear();
         Misc.free(unusedSymbolCaches);
     }
 
@@ -138,8 +135,8 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
                 return true;
             }
             if (res == IO_TABLE_BUSY) {
+                busyContext.setTableBusyRetryAfterMillis(millisecondClock.getTicks() + TABLE_BUSY_RETRY_DELAY_MS);
                 deferredContexts.add(busyContext);
-                deferredRetryAfterMillis.add(millisecondClock.getTicks() + TABLE_BUSY_RETRY_DELAY_MS);
             } else {
                 LOG.debug().$("context is no longer waiting on a full queue [fd=").$(busyContext.getFd()).$(']').$();
                 busy = true;
@@ -150,20 +147,18 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
         if (deferredContexts.size() > 0) {
             final long now = millisecondClock.getTicks();
             for (int i = deferredContexts.size() - 1; i >= 0; i--) {
-                if (now >= deferredRetryAfterMillis.getQuick(i)) {
-                    final LineTcpConnectionContext deferred = deferredContexts.getQuick(i);
+                final LineTcpConnectionContext deferred = deferredContexts.getQuick(i);
+                if (now >= deferred.getTableBusyRetryAfterMillis()) {
                     final int res = handleIO(deferred, dispatcher);
                     if (res == IO_DONE) {
                         deferredContexts.remove(i);
-                        deferredRetryAfterMillis.removeIndex(i);
                         busy = true;
                     } else if (res == IO_QUEUE_FULL) {
                         deferredContexts.remove(i);
-                        deferredRetryAfterMillis.removeIndex(i);
                         busyContext = deferred;
                         return true;
                     } else {
-                        deferredRetryAfterMillis.setQuick(i, now + TABLE_BUSY_RETRY_DELAY_MS);
+                        deferred.setTableBusyRetryAfterMillis(now + TABLE_BUSY_RETRY_DELAY_MS);
                     }
                 }
             }
@@ -222,8 +217,8 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
             return false;
         }
         if (res == IO_TABLE_BUSY) {
+            context.setTableBusyRetryAfterMillis(millisecondClock.getTicks() + TABLE_BUSY_RETRY_DELAY_MS);
             deferredContexts.add(context);
-            deferredRetryAfterMillis.add(millisecondClock.getTicks() + TABLE_BUSY_RETRY_DELAY_MS);
             return true;
         }
         return true;

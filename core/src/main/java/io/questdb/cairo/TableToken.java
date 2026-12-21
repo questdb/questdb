@@ -52,6 +52,7 @@ public class TableToken implements Sinkable {
     @NotNull
     private final GcUtf8String dirName;
     private final boolean dirNameSameAsTableName;
+    // Write mode can change without changing table identity; equals deliberately excludes it.
     private final boolean isDelta;
     private final boolean isProtected;
     private final boolean isPublic;
@@ -109,9 +110,6 @@ public class TableToken implements Sinkable {
             return false;
         }
         if (isWal != that.isWal) {
-            return false;
-        }
-        if (isDelta != that.isDelta) {
             return false;
         }
         if (isSystem != that.isSystem) {

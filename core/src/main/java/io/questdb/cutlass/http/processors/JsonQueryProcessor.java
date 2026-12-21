@@ -679,32 +679,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             SCSequence eventSubSequence,
             long awaitTimeout
     ) throws SqlException {
-        if (engine.isReadOnlyMode()
-                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
-            throw CairoException.readOnlyAccess();
-        }
-        // WAL CTAS fences its metadata creation and individual commits, so F1 waits can release the role fence.
-        final boolean fenced = !(op instanceof CreateTableOperation create && create.isWalEnabled() && create.getSelectText() != null);
-        final OperationFuture future;
-        if (fenced) {
-            future = engine.getDeltaTableCoordinator().runUnderRoleFence(
-                    () -> {
-                        if (engine.isReadOnlyMode()
-                                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
-                            throw CairoException.readOnlyAccess();
-                        }
-                        return op.execute(sqlExecutionContext, eventSubSequence);
-                    },
-                    () -> WalTxnFiberWait.sleepOrPark(engine, 10)
-            );
-        } else {
-            if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
-                throw CairoException.readOnlyAccess();
-            }
-            future = op.execute(sqlExecutionContext, eventSubSequence);
-        }
-        try (future) {
+        try (OperationFuture future = engine.getDeltaTableCoordinator().executeDdlFenced(sqlExecutionContext, sqlType, op, eventSubSequence)) {
             return future.await(awaitTimeout);
         }
     }
