@@ -1945,12 +1945,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (isFlagChanging || (cache && !symbolMapWriter.isCacheAllocated())) {
             symbolMapWriter.updateCacheFlag(cache);
         }
-        // Keyed on the flag alone, not on the disjunction above. The recovery changes nothing
-        // the table metadata records, and rewriting it swaps _meta through _meta.swp and bumps
-        // the metadata version every reader watches - too much to spend on a statement that
-        // asks for what the column already declares.
-        if (isFlagChanging) {
-            TableColumnMetadata columnMetadata = metadata.getColumnMetadata(columnIndex);
+        // Keyed on the flag alone, not on the cache-allocation disjunction above. Also repair
+        // _meta if a crash persisted the symbol map header before the _meta swap completed.
+        final TableColumnMetadata columnMetadata = metadata.getColumnMetadata(columnIndex);
+        if (isFlagChanging || columnMetadata.isSymbolCacheFlag() != cache) {
             columnMetadata.setSymbolCacheFlag(cache);
             writeMetadataToDisk();
         }
