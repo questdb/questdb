@@ -701,13 +701,14 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
      * The conjuncts run over every build row, where the serial join runs them over the pairs alone,
      * at most one per probe row for a build of unique keys, so a conjunct that can cost far more on a
      * row than the hash insert it spares, by the fused GROUP BY's rule, see
-     * {@link io.questdb.griffin.HashJoinGroupByCandidate}, sizes the pushdown: an execution runs the
-     * conjuncts over the build's rows only when the build table holds no more rows than the probe
-     * table, as the open scans' table readers count them, the same sizes that decide whether the
-     * build's key table is presized, see {@link HashJoinBuildStage#isKeyCapacityPresizedFor}, and
-     * otherwise runs the whole residual over the pairs. A scan without a table, such as
-     * {@code read_parquet()}, fails the rule. The decision never changes a result, so a factory that
-     * runs again after the tables changed size decides again, with no recompile.
+     * {@link io.questdb.griffin.optimiser.HashJoinAggregationPlanning#isExpensive}, sizes the pushdown:
+     * an execution runs the conjuncts over the build's rows only when the build table holds no more
+     * rows than the probe table, as the open scans' table readers count them, the same sizes that
+     * decide whether the build's key table is presized, see
+     * {@link HashJoinBuildStage#isKeyCapacityPresizedFor}, and otherwise runs the whole residual over
+     * the pairs. A scan without a table, such as {@code read_parquet()}, fails the rule. The decision
+     * never changes a result, so a factory that runs again after the tables changed size decides
+     * again, with no recompile.
      * <p>
      * Takes ownership of what it is given, and frees it on close.
      */

@@ -879,8 +879,9 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                     Fixture f = new Fixture(sql, "r", ints(0, 1, 2, 3), "p", ints(0, 1, 2), null, hook)
             ) {
                 TripAtCheckCircuitBreaker counting = new TripAtCheckCircuitBreaker(previousBreaker, Long.MAX_VALUE);
-                // The owner reaches the probe's frames once the build is frozen and the cache is
-                // cleared, so the checks counted there are the ones up to the end of the build.
+                // The owner reaches the probe's frames once the build is frozen, so the checks
+                // counted there are the ones up to the end of the build. The cache is cleared after
+                // them, since the translation waits for the probe's row count.
                 AtomicLong buildChecks = new AtomicLong(-1);
                 hook.onProbeFrames = () -> buildChecks.set(counting.getCheckCount());
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
@@ -897,22 +898,25 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                     sqlExecutionContext.setMemoryTracker(previousTracker);
                 }
                 // Checks follow the build cursor's frames, the build phases and MiB of build
-                // memory and cleared cache, not the rows or the translated keys.
+                // memory, not the rows.
                 Assert.assertTrue("build checks must not scale with " + keyCount + " keys: " + buildChecks.get(),
                         buildChecks.get() > 0 && buildChecks.get() < 128);
                 int cacheCancellations = 0;
                 int buildCancellations = 0;
-                for (long failAt = 1; failAt <= buildChecks.get(); failAt++) {
+                // Cancel at each of the build's checks in turn, and then at each check after the owner
+                // reached the probe's frames, up to the first one past the translation's, which the
+                // owner runs before it dispatches a probe task.
+                for (long failAt = 1; ; failAt++) {
                     TripAtCheckCircuitBreaker breaker = new TripAtCheckCircuitBreaker(previousBreaker, failAt);
                     ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
                     sqlExecutionContext.setMemoryTracker(tracker);
                     final int probeWalks = hook.probeWalks.get();
+                    boolean isInTranslator = false;
                     try (RecordCursor cursor = f.getRawCursor()) {
                         cursor.hasNext();
-                        Assert.fail("expected cancellation during build at " + failAt);
+                        Assert.fail("expected cancellation at check " + failAt);
                     } catch (CairoException ex) {
                         Assert.assertTrue(ex.isCancellation());
-                        boolean isInTranslator = false;
                         boolean isInBuildLoop = false;
                         for (StackTraceElement frame : ex.getStackTrace()) {
                             isInTranslator |= frame.getClassName().endsWith("SymbolKeyTranslator");
@@ -921,6 +925,8 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                         }
                         if (isInTranslator) {
                             cacheCancellations++;
+                            // The translation waits for the probe's frames, which the owner reached.
+                            Assert.assertTrue("translator check " + failAt + " of " + buildChecks.get(), failAt > buildChecks.get());
                         } else if (isInBuildLoop) {
                             buildCancellations++;
                         }
@@ -928,12 +934,16 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                         ((SqlExecutionContextImpl) sqlExecutionContext).with(previousBreaker);
                         sqlExecutionContext.setMemoryTracker(previousTracker);
                     }
-                    // The cancellation landed before the owner reached the probe's frames.
-                    Assert.assertEquals(probeWalks, hook.probeWalks.get());
+                    // A cancellation up to the build's last check landed before the owner reached the
+                    // probe's frames, and any later one after.
+                    Assert.assertEquals(failAt <= buildChecks.get() ? probeWalks : probeWalks + 1, hook.probeWalks.get());
                     // The cache clears after the build, so its cancellations are not row ones.
                     Assert.assertEquals(hook.buildOpens, hook.buildCloses);
                     Assert.assertEquals(0, tracker.getUsed());
                     Assert.assertEquals(0, f.factory.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                    if (failAt > buildChecks.get() && !isInTranslator) {
+                        break;
+                    }
                 }
                 Assert.assertEquals(isSymbolKey ? 2 : 0, cacheCancellations);
                 // Frame boundaries and key table growth cancel while the build reads its rows.

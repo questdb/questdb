@@ -73,7 +73,7 @@ import org.jetbrains.annotations.Nullable;
  * and is the input with the smaller row bound for an INNER join, see {@link OptimiserContext#rowBound}; when an
  * interval scan can change which input holds fewer rows, the decision also records the other build, which each
  * execution may pick. A build that holds no more rows than its probe sizes its key table by its rows, and its scans
- * keep the row counts under which it does, see {@link OperatorPlanning#keepBuildSide}. The filters between the
+ * keep the row counts under which it does, see {@link JoinOperatorPlanning#keepBuildSide}. The filters between the
  * aggregate and the join run as the ordinary plan runs them: a runtime constant that gates the join gates both inputs
  * once per execution, every other filter runs over the joined rows, and an outer join's ON condition on the build alone
  * runs over the build rows.
@@ -408,7 +408,7 @@ public final class HashJoinAggregationPlanning implements Mutable {
     /**
      * The fusion that builds the input on {@code side}, or null when one of its keys, aggregates or filters keeps the
      * ordinary plan. The row count of the table {@code slaveRowScan} reads gives {@code slaveRows}, see
-     * {@link OperatorPlanning#keepBuildSide}.
+     * {@link JoinOperatorPlanning#keepBuildSide}.
      */
     private HashJoinAggregation orientation(
             AggregatePlan aggregate,
