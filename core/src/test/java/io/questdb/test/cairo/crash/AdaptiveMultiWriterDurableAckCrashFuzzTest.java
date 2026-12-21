@@ -325,6 +325,7 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
                         latestCommittedByWal.put(w.getWalId(), seqTxn);
                         committedRows.add(new long[]{ts, v, seqTxn});
                         maxSeqTxn = Math.max(maxSeqTxn, seqTxn);
+                        ackState.recordCommittedTableForTest(table, tt.getDirName(), tt.getTableId(), seqTxn);
                     } else if (roll < 80) {
                         // Background sweep past the window: flush every writer whose oldest pending is >= W old.
                         clock += WINDOW_US + 1000L;
@@ -354,7 +355,6 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
                     // The same invariant one layer up: the snapshot the ack frame is serialized from never covers a
                     // seqTxn beyond the device-durable frontier. onDurableAckSent() simulates a completed send, so
                     // successive collects also exercise lastSent de-duplication and pending-set pruning between ops.
-                    ackState.recordCommittedTableForTest(table, tt.getDirName(), tt.getTableId(), maxSeqTxn);
                     final CharSequenceLongHashMap ackSnapshot = ackState.collectDurableProgress(ackRegistry);
                     final int ackKey = ackSnapshot.keyIndex(table);
                     if (ackKey < 0) {
