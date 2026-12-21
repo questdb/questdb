@@ -212,6 +212,43 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testMultiTableCommitRefusesDroppedWalTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pg_keep (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE pg_drop (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken keepToken = engine.verifyTableName("pg_keep");
+            final TableToken dropToken = engine.verifyTableName("pg_drop");
+            final TableWriterAPI keepWriter = engine.getTableWriterAPI(keepToken, "test-pg-keep");
+            final TableWriterAPI dropWriter = engine.getTableWriterAPI(dropToken, "test-pg-drop");
+            final var keepRow = keepWriter.newRow(1_000_000L);
+            keepRow.putLong(1, 10);
+            keepRow.append();
+            final var dropRow = dropWriter.newRow(1_000_000L);
+            dropRow.putLong(1, 20);
+            dropRow.append();
+
+            execute("DROP TABLE pg_drop");
+
+            final ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters = new ObjObjHashMap<>();
+            pendingWriters.put(keepToken, keepWriter);
+            pendingWriters.put(dropToken, dropWriter);
+            final PGPipelineEntry entry = new PGPipelineEntry(engine);
+            final PGMessageProcessingException ex = Assert.assertThrows(
+                    PGMessageProcessingException.class,
+                    () -> entry.commit(pendingWriters)
+            );
+            Assert.assertTrue(
+                    "expected table-dropped refusal, got: " + ex.getFlyweightMessage(),
+                    ex.getFlyweightMessage().toString().contains("dropped")
+                            || ex.getFlyweightMessage().toString().contains("does not exist")
+            );
+            Assert.assertEquals(0, pendingWriters.size());
+            drainWalQueue();
+            assertQuery("SELECT count() FROM pg_keep").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+        });
+    }
+
     private static void assertReadOnlyRefusal(PGMessageProcessingException e) {
         Assert.assertTrue(
                 "message must be 'replica access is read-only'",

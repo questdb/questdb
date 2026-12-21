@@ -335,3 +335,16 @@ macro_rules! parquet_meta_err {
 }
 
 pub(crate) use parquet_meta_err;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn would_over_allocate_is_not_classified_as_out_of_memory() {
+        let err = ParquetError::from(parquet2::error::Error::WouldOverAllocate);
+        assert!(!err.is_out_of_memory());
+        let oom = ParquetError::new(ParquetErrorReason::OutOfMemory(None));
+        assert!(oom.is_out_of_memory());
+    }
+}

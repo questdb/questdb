@@ -96,6 +96,42 @@ public class InsertAsSelectWalRowCopierTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testInsertBatchFailureAfterFirstBatchRollsBackSecondBatch() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src AS (SELECT x, timestamp_sequence(0, 1000000) ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE dst_rb (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+
+            final AtomicInteger commits = new AtomicInteger();
+            final AtomicLong fakeSeqTxn = new AtomicLong(0);
+            final WriterSource source = new WriterSource() {
+                @Override
+                public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                    return busyAfterPartial(engine.getTableWriterAPI(tableToken, lockReason), commits, fakeSeqTxn, 1);
+                }
+
+                @Override
+                public TableWriterAPI getTableWriterAPI(CharSequence tableName, String lockReason) {
+                    return getTableWriterAPI(engine.verifyTableName(tableName), lockReason);
+                }
+            };
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery cq = compiler.compile("INSERT BATCH 4 INTO dst_rb SELECT x, ts FROM src", sqlExecutionContext);
+                try (InsertOperation insert = cq.popInsertOperation();
+                     InsertMethod method = insert.createMethod(sqlExecutionContext, source)) {
+                    Assert.assertThrows(CairoException.class, () -> method.execute(sqlExecutionContext));
+                }
+            }
+            drainWalQueue();
+            // Batch 1 (rows 1..4) committed; batch 2 rolled back cleanly with no partial leakage.
+            assertQuery("SELECT count(), sum(x) FROM dst_rb").noLeakCheck().noRandomAccess().expectSize().returns("count\tsum\n4\t10\n");
+            execute("INSERT INTO dst_rb VALUES (100, '1970-01-02')");
+            drainWalQueue();
+            assertQuery("SELECT count(), sum(x) FROM dst_rb").noLeakCheck().noRandomAccess().expectSize().returns("count\tsum\n5\t110\n");
+        });
+    }
+
     private void assertBusyAfterPartialCommit(String sql, int busyAfterCommits, boolean busyDuringExecute) throws Exception {
         final AtomicInteger commits = new AtomicInteger();
         final AtomicLong fakeSeqTxn = new AtomicLong(0);

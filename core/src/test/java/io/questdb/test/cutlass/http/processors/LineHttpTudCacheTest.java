@@ -34,6 +34,7 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.processors.LineHttpProcessorConfiguration;
+import io.questdb.cutlass.http.processors.LineHttpProcessorState;
 import io.questdb.cutlass.http.processors.LineHttpTudCache;
 import io.questdb.cutlass.line.tcp.DefaultColumnTypes;
 import io.questdb.cutlass.line.tcp.LineProtocolException;
@@ -533,6 +534,48 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
                     Assert.assertNotNull(freeAll, lookUp(cache, parser, symbolCachePool, "l_t0"));
                 }
             }
+        });
+    }
+
+    @Test
+    public void testPartialCommitFailureMapsToHttp409Conflict() throws Exception {
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            final TableToken viewToken = engine.verifyTableName("v");
+            final AtomicInteger validationCount = new AtomicInteger();
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            // Install a preCommitValidator on the pooled view WalWriter so validatePreCommit passes (call 1),
+            // table 't' commits, and then view 'v' fails with a non-managed-zone commit error (call 2) -> HTTP 409.
+            final WalWriter pooledViewWriter = engine.getWalWriter(viewToken);
+            pooledViewWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                if (validationCount.incrementAndGet() > 1) {
+                    throw CairoException.nonCritical().put("injected second-table commit failure");
+                }
+            });
+            pooledViewWriter.close();
+            try (LineHttpProcessorState state = new LineHttpProcessorState(1024, 1024, engine, lineConfig)) {
+                state.of(1, CommonUtils.TIMESTAMP_UNIT_MICROS, AllowAllSecurityContext.INSTANCE);
+                final String payload = "t x=1i " + micros("2024-09-10T00:00")
+                        + "\nv,sym=a price=7.0 " + micros("2024-09-10T08:00") + "\n";
+                final long lo = TestUtils.toMemory(payload);
+                try {
+                    state.parse(lo, lo + payload.length());
+                    state.onMessageComplete();
+                } finally {
+                    Unsafe.free(lo, payload.length(), MemoryTag.NATIVE_DEFAULT);
+                }
+                Assert.assertTrue(state.isOk());
+                state.commit();
+                Assert.assertEquals(409, state.getHttpResponseCode());
+            } finally {
+                try (WalWriter cleanup = engine.getWalWriter(viewToken)) {
+                    cleanup.setPreCommitValidator(new MatViewBackfillValidator(engine, viewToken));
+                }
+            }
+            drainWalAndMatViewQueues();
+            assertRowCount("t", 1);
+            assertQuery("SELECT count() FROM v WHERE ts = '2024-09-10T08:00'").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
         });
     }
 
