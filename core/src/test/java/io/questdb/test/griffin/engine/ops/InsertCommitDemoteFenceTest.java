@@ -1139,7 +1139,7 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                 new Class[]{TableWriterAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "close" -> null;
-                    case "awaitDeltaPublicationReady" -> InvocationHandler.invokeDefault(proxy, method, args);
+                    case "awaitPublicationReady" -> InvocationHandler.invokeDefault(proxy, method, args);
                     default -> throw new UnsupportedOperationException(method.getName() + " not stubbed");
                 }
         );

@@ -225,17 +225,17 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
         }
         return forward
                 ? new FwdTableReaderPageFrameCursor(columnIndexes, columnSizeShifts, null, 1) {
-                    @Override
-                    public boolean hasCustomFrames() {
-                        return true;
-                    }
-                }
+            @Override
+            public boolean hasCustomFrames() {
+                return true;
+            }
+        }
                 : new BwdTableReaderPageFrameCursor(columnIndexes, columnSizeShifts, null, 1) {
-                    @Override
-                    public boolean hasCustomFrames() {
-                        return true;
-                    }
-                };
+            @Override
+            public boolean hasCustomFrames() {
+                return true;
+            }
+        };
     }
 
     // Header and window-summary layout read by PartitionFrameState.

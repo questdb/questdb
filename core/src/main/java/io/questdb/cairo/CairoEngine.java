@@ -5084,13 +5084,13 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     private TableWriterAPI getSequencedWriter(TableToken token, String lockReason) {
-        if (isReadOnlyMode()) {
-            throw CairoException.readOnlyAccess();
-        }
         if (configuration.isWalApplySuspendedWriteDenied() && isWalApplySuspended(token)) {
             throw CairoException.tableSuspended(token);
         }
         if (token.isDelta()) {
+            if (isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
             return createDeltaTableWriter(token, lockReason);
         }
         // Unlike a direct pool lookup, this applies the engine's WAL writer checks.
@@ -5331,8 +5331,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 if (ifNotExists) {
                     final TableToken existingToken = getTableTokenIfExists(tableName);
                     if (existingToken != null) {
-                        struct.init(existingToken);
-                        return deferRegisterName ? null : new CreateTableResult(existingToken, false);
+                        return new CreateTableResult(existingToken, false);
                     }
                     Os.pause();
                     continue;

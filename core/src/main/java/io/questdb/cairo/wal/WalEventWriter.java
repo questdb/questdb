@@ -111,6 +111,7 @@ class WalEventWriter implements Closeable {
             }
         }
     }
+
     private void appendIndex(long value) {
         eventIndexMem.putLong(value);
         // Every record ends with its index entry, so this marks every record type, present and future.

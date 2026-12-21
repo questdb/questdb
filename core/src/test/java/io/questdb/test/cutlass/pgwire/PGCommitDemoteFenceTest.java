@@ -153,7 +153,7 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
                         TableWriterAPI.class.getClassLoader(),
                         new Class[]{TableWriterAPI.class},
                         (proxy, method, args) -> switch (method.getName()) {
-                            case "awaitDeltaPublicationReady", "commitUnderRoleFence", "commitWithRoleFence" ->
+                            case "awaitPublicationReady", "commitWithRoleFence" ->
                                     InvocationHandler.invokeDefault(proxy, method, args);
                             case "commit" -> {
                                 if (commitCalls.incrementAndGet() == 2) {
@@ -176,7 +176,7 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
                         TableWriterAPI.class.getClassLoader(),
                         new Class[]{TableWriterAPI.class},
                         (proxy, method, args) -> switch (method.getName()) {
-                            case "awaitDeltaPublicationReady", "commitUnderRoleFence", "commitWithRoleFence" ->
+                            case "awaitPublicationReady", "commitWithRoleFence" ->
                                     InvocationHandler.invokeDefault(proxy, method, args);
                             case "commit" -> {
                                 if (commitCalls.incrementAndGet() == 2) {
@@ -266,7 +266,7 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
                 TableWriterAPI.class.getClassLoader(),
                 new Class[]{TableWriterAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "awaitDeltaPublicationReady", "commitUnderRoleFence", "commitWithRoleFence" ->
+                    case "awaitPublicationReady", "commitWithRoleFence" ->
                             InvocationHandler.invokeDefault(proxy, method, args);
                     case "commit" -> {
                         commitCalled.incrementAndGet();
