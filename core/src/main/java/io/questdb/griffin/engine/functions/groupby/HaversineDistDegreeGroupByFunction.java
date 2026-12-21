@@ -76,6 +76,7 @@ public class HaversineDistDegreeGroupByFunction extends DoubleFunction implement
                 saveDistance(mapValue, distance);
             }
         } else {
+            saveFirstItem(mapValue, lat2Degrees, lon2Degrees, timestamp2);
             saveLastItem(mapValue, lat2Degrees, lon2Degrees, timestamp2);
         }
     }
@@ -113,6 +114,11 @@ public class HaversineDistDegreeGroupByFunction extends DoubleFunction implement
     @Override
     public int getValueIndex() {
         return valueIndex;
+    }
+
+    @Override
+    public boolean hasNonNullEmptyValue() {
+        return true;
     }
 
     @Override
@@ -167,6 +173,9 @@ public class HaversineDistDegreeGroupByFunction extends DoubleFunction implement
         double interpolatedGapDistance = (gapSize * distance) / (ts2 - ts1);
         // save
         saveDistance(result, interpolatedGapDistance);
+        // An extrapolation can start from this cell.
+        saveFirstItem(result, getLastLatitude(value1), getLastLongitude(value1), ts1);
+        saveLastItem(result, getLastLatitude(value1), getLastLongitude(value1), ts1);
     }
 
     @Override
@@ -199,6 +208,11 @@ public class HaversineDistDegreeGroupByFunction extends DoubleFunction implement
         return false;
     }
 
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
+    }
+
     private double calculateHaversineDistance(MapValue value1, MapValue value2) {
         //value1
         double lat1Degrees = getLastLatitude(value1);
@@ -222,7 +236,10 @@ public class HaversineDistDegreeGroupByFunction extends DoubleFunction implement
     private double calculateHaversineDistanceFromRadians(double currentTotal, double lat1, double lon1, double lat2, double lon2) {
         double halfLatDist = (lat2 - lat1) / 2;
         double halfLonDist = (lon2 - lon1) / 2;
+        // rounding can take a just outside [0, 1], at antipodal steps and at latitudes beyond the poles, where sqrt
+        // would turn the total into NaN
         double a = sin(halfLatDist) * sin(halfLatDist) + cos(lat1) * cos(lat2) * sin(halfLonDist) * sin(halfLonDist);
+        a = max(0, min(1, a));
         double c = 2 * atan2(sqrt(a), sqrt(1 - a));
         currentTotal += EARTH_RADIUS * c;
         return currentTotal;

@@ -202,7 +202,12 @@ public class SumDecimalGroupByFunctionFactoryTest extends AbstractCairoTest {
     @Test
     public void testSumDecimal64SomeOverflown() throws Exception {
         assertMemoryLeak(() -> {
-            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            final int workers = 4;
+            final WorkerPool pool = new TestWorkerPool(workers, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            // The merged ksum depends on how the frames are split between the workers, so allow one ulp per
+            // merged value (owner and workers). DoubleGroupByFunctionBatchTest.testKSumDoubleMergeFrameSplitWithinBound
+            // replays a split that misses the last bit.
+            final double ksumTolerance = Math.ulp(1.9000000000494998E19) * (workers + 1);
             engine.execute(
                     "create table x as (" +
                             "select case " +
@@ -214,15 +219,17 @@ public class SumDecimalGroupByFunctionFactoryTest extends AbstractCairoTest {
             );
             TestUtils.execute(
                     pool,
-                    (CustomisableRunnable) (engine, _, sqlExecutionContext) -> assertQuery("select sum(v) sum_dec, ksum(v::double) sum_d from (x)")
+                    (CustomisableRunnable) (engine, _, sqlExecutionContext) -> assertQuery(
+                            "select sum(v) sum_dec, abs(ksum(v::double) - 1.9000000000494998E19) <= " + ksumTolerance + " sum_d_close from (x)"
+                    )
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
                             .returns("""
-                                    sum_dec	sum_d
-                                    19000000000494999090	1.9000000000494998E19
+                                    sum_dec	sum_d_close
+                                    19000000000494999090	true
                                     """),
                     configuration,
                     LOG

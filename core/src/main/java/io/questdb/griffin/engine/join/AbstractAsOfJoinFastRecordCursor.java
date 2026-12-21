@@ -24,8 +24,10 @@
 
 package io.questdb.griffin.engine.join;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -34,6 +36,7 @@ import io.questdb.cairo.sql.TimeFrame;
 import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.Nullable;
 
@@ -55,10 +58,9 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
     protected final int slaveTimestampIndex;
     // Scale factor for slave timestamps to normalize to nanoseconds.
     protected final long slaveTimestampScale;
-    // Flag for forward/backward scan through slave's time frames.
-    protected boolean isSlaveForwardScan;
-    // Flag indicating if slave open is pending.
-    protected boolean isSlaveOpenPending;
+    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
+    // Circuit breaker for cancellation checks during frame scans.
+    protected SqlExecutionCircuitBreaker circuitBreaker;
     // The lookahead timestamp value.
     protected long lookaheadTimestamp = Long.MIN_VALUE;
     // The master record cursor.
@@ -112,6 +114,15 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
     }
 
     /**
+     * The error of a slave whose first row has a NULL designated timestamp, which only a sub-query that declares its
+     * designated timestamp can produce. NULL sorts first, so the first row is the only one of an ordered slave that
+     * can hold it.
+     */
+    public static CairoException nullSlaveTimestamp() {
+        return CairoException.nonCritical().put("designated timestamp column cannot be NULL");
+    }
+
+    /**
      * Scales a timestamp by the given scale factor.
      *
      * @param timestamp the timestamp to scale
@@ -139,8 +150,17 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
 
     @Override
     public void close() {
-        masterCursor = Misc.free(masterCursor);
-        slaveTimeFrameCursor = Misc.free(slaveTimeFrameCursor);
+        final RecordCursor master = masterCursor;
+        masterCursor = null;
+        final TimeFrameCursor slave = slaveTimeFrameCursor;
+        slaveTimeFrameCursor = null;
+        nullSymbolTables.clear();
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, master), slave));
+    }
+
+    @Override
+    public void expectLimitedIteration() {
+        masterCursor.expectLimitedIteration();
     }
 
     @Override
@@ -153,7 +173,12 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
         if (columnIndex < columnSplit) {
             return masterCursor.getSymbolTable(columnIndex);
         }
-        return slaveTimeFrameCursor.getSymbolTable(columnIndex - columnSplit);
+        final int slaveCol = columnIndex - columnSplit;
+        return NullIncludingSymbolTable.wrapBorrowed(
+                slaveTimeFrameCursor.getSymbolTable(slaveCol),
+                slaveCol,
+                nullSymbolTables
+        );
     }
 
     @Override
@@ -161,19 +186,23 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
         if (columnIndex < columnSplit) {
             return masterCursor.newSymbolTable(columnIndex);
         }
-        return slaveTimeFrameCursor.newSymbolTable(columnIndex - columnSplit);
+        return NullIncludingSymbolTable.wrapOwned(
+                slaveTimeFrameCursor.newSymbolTable(columnIndex - columnSplit)
+        );
     }
 
     /**
      * Initializes this cursor with the master and slave cursors.
      *
-     * @param masterCursor the master record cursor
-     * @param slaveCursor  the slave time frame cursor
+     * @param masterCursor   the master record cursor
+     * @param slaveCursor    the slave time frame cursor
+     * @param circuitBreaker the query execution circuit breaker
      */
-    public void of(RecordCursor masterCursor, TimeFrameCursor slaveCursor) {
+    public void of(RecordCursor masterCursor, TimeFrameCursor slaveCursor, SqlExecutionCircuitBreaker circuitBreaker) {
         this.masterCursor = masterCursor;
         this.slaveTimeFrameCursor = slaveCursor;
         this.slaveTimeFrame = slaveCursor.getTimeFrame();
+        this.circuitBreaker = circuitBreaker;
         masterRecord = masterCursor.getRecord();
         slaveRecA = slaveCursor.getRecord();
         slaveRecB = slaveCursor.getRecordB();
@@ -188,7 +217,7 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
      * Binds the per-query native memory tracker for any native heap this cursor
      * owns directly (for example, the master and slave {@code SingleRecordSink}
      * targets in keyed ASOF variants). The factory calls this before
-     * {@link #of(RecordCursor, TimeFrameCursor)} so the first {@code reopen()}
+     * {@link #of(RecordCursor, TimeFrameCursor, SqlExecutionCircuitBreaker)} so the first {@code reopen()}
      * triggered inside {@code of()} allocates under the bound tracker.
      * <p>
      * Default no-op for cursors that do not own native heap state.
@@ -197,8 +226,23 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return masterCursor == null || masterCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return masterCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return masterCursor != null ? masterCursor.sizeEstimate() : -1;
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
     }
 
     @Override
@@ -214,8 +258,6 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
         record.hasSlave(false);
         masterCursor.toTop();
         slaveTimeFrameCursor.toTop();
-        isSlaveOpenPending = false;
-        isSlaveForwardScan = true;
     }
 
     private long binarySearchScanDown(long v, long low, long high, long totalRowLo) {
@@ -270,67 +312,50 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
     }
 
     private boolean openSlaveFrame(long masterTimestamp) {
-        while (true) {
+        if (slaveFrameIndex == -1) {
+            // First lookup: use seekEstimate to skip to the target's vicinity,
+            // avoiding O(N) linear scan through all preceding frames.
+            final long nativeTimestamp = slaveTimestampScale == 1 ? masterTimestamp : masterTimestamp / slaveTimestampScale;
+            slaveTimeFrameCursor.seekEstimate(nativeTimestamp);
+        }
 
-            // Case 1: Process a frame that was previously marked for opening
-            if (isSlaveOpenPending) {
+        // Forward scan: use estimated timestamp boundaries and only open promising frames.
+        while (slaveTimeFrameCursor.next()) {
+            if (masterTimestamp < scaleTimestamp(slaveTimeFrame.getTimestampEstimateLo(), slaveTimestampScale)) {
+                // Reached a frame after the searched timestamp; scan previous frames.
+                break;
+            }
+            if (masterTimestamp < scaleTimestamp(slaveTimeFrame.getTimestampEstimateHi(), slaveTimestampScale)) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                 if (slaveTimeFrameCursor.open() < 1) {
-                    // Empty frame, scan further -> case 2
-                    isSlaveOpenPending = false;
+                    // Empty frame, keep scanning forward.
                     continue;
                 }
-                // We're lucky! The frame is non-empty.
-                isSlaveOpenPending = false;
-
-                if (isSlaveForwardScan) {
-                    if (masterTimestamp < scaleTimestamp(slaveTimeFrame.getTimestampLo(), slaveTimestampScale)) {
-                        // The frame is after the master timestamp, we need the previous frame.
-                        isSlaveForwardScan = false;
-                        continue;
-                    }
-
-                    // The frame is what we need, so we can search through its rows.
-                    slaveFrameIndex = slaveTimeFrame.getFrameIndex();
-                    slaveFrameRow = masterTimestamp < scaleTimestamp(slaveTimeFrame.getTimestampHi(), slaveTimestampScale) - 1 ? slaveTimeFrame.getRowLo() : slaveTimeFrame.getRowHi() - 1;
-                } else {
-                    // We were scanning backwards, so position to the last row.
-                    slaveFrameIndex = slaveTimeFrame.getFrameIndex();
-                    slaveFrameRow = slaveTimeFrame.getRowHi() - 1;
-                    isSlaveForwardScan = true;
+                if (masterTimestamp < scaleTimestamp(slaveTimeFrame.getTimestampLo(), slaveTimestampScale)) {
+                    // The frame is after the master timestamp; scan previous frames.
+                    break;
                 }
+                // The frame is what we need, so we can search through its rows.
+                slaveFrameIndex = slaveTimeFrame.getFrameIndex();
+                slaveFrameRow = masterTimestamp < scaleTimestamp(slaveTimeFrame.getTimestampHi(), slaveTimestampScale) - 1
+                        ? slaveTimeFrame.getRowLo()
+                        : slaveTimeFrame.getRowHi() - 1;
                 return true;
             }
+            circuitBreaker.statefulThrowExceptionIfTripped();
+        }
 
-            // Case 2: Scan for a frame to open based on scan direction.
-            // This uses only estimated timestamp boundaries since we don't know
-            // the precise boundaries until we open the frame.
-            if (isSlaveForwardScan) {
-                if (slaveFrameIndex == -1) {
-                    // First lookup: use seekEstimate to skip to the target's vicinity,
-                    // avoiding O(N) linear scan through all preceding frames.
-                    final long nativeTimestamp = slaveTimestampScale == 1 ? masterTimestamp : masterTimestamp / slaveTimestampScale;
-                    slaveTimeFrameCursor.seekEstimate(nativeTimestamp);
-                }
-                if (!slaveTimeFrameCursor.next() || masterTimestamp < scaleTimestamp(slaveTimeFrame.getTimestampEstimateLo(), slaveTimestampScale)) {
-                    // We've reached the last frame or a frame after the searched timestamp.
-                    // Try to find something in previous frames.
-                    isSlaveForwardScan = false;
-                    continue;
-                }
-                if (masterTimestamp < scaleTimestamp(slaveTimeFrame.getTimestampEstimateHi(), slaveTimestampScale)) {
-                    // The frame looks promising, let's open it.
-                    isSlaveOpenPending = true;
-                }
-            } else {
-                if (!slaveTimeFrameCursor.prev() || slaveFrameIndex == slaveTimeFrame.getFrameIndex()) {
-                    // We've reached the first frame or an already opened frame. The scan is over.
-                    isSlaveForwardScan = true;
-                    return false;
-                }
-                // The frame looks promising, let's open it.
-                isSlaveOpenPending = true;
+        // Backward scan: we passed the searched timestamp or reached the last frame.
+        while (slaveTimeFrameCursor.prev() && slaveFrameIndex != slaveTimeFrame.getFrameIndex()) {
+            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            if (slaveTimeFrameCursor.open() > 0) {
+                // We were scanning backwards, so position to the last row.
+                slaveFrameIndex = slaveTimeFrame.getFrameIndex();
+                slaveFrameRow = slaveTimeFrame.getRowHi() - 1;
+                return true;
             }
         }
+        return false;
     }
 
     /**

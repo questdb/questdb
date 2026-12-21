@@ -850,6 +850,25 @@ public final class PostingIndexChainWriter {
     }
 
     /**
+     * Raises the generation counter to at least {@code sealTxn} and publishes it with the unchanged head, so that no
+     * later entry of the chain takes {@code sealTxn}: {@link #peekNextSealTxn()} returns a larger value, here and after
+     * a reopen. The caller syncs {@code keyMem} when the reservation has to survive a crash.
+     */
+    public void reserveSealTxn(MemoryARW keyMem, long sealTxn) {
+        genCounter = Math.max(genCounter, sealTxn);
+        activePageOffset = PostingIndexChainHeader.publish(
+                keyMem,
+                activePageOffset,
+                formatVersion,
+                headEntryOffset,
+                entryCount,
+                regionBase,
+                regionLimit,
+                genCounter
+        );
+    }
+
+    /**
      * Reset the in-memory state to the empty-chain defaults. Does <b>not</b>
      * touch any backing memory. Call this on close() so a subsequent
      * {@link #initialiseEmpty} or {@link #openExisting} starts from clean

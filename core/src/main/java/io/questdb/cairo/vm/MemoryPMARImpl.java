@@ -151,6 +151,16 @@ public class MemoryPMARImpl extends MemoryPARWImpl implements MemoryMAR {
         return 0L;
     }
 
+    @Override
+    public void jumpToNoMap(long offset) {
+        assert offset > -1;
+        if (jumpToIfMapped(offset)) {
+            return;
+        }
+        releaseCurrentPage();
+        setAppendOffset(offset);
+    }
+
     public long mapPage(int page) {
         // set page to "not mapped" in case mapping fails
         final long size = getExtendSegmentSize();
@@ -337,6 +347,10 @@ public class MemoryPMARImpl extends MemoryPARWImpl implements MemoryMAR {
 
     void releaseCurrentPage() {
         if (pageAddress != 0) {
+            // The append pointer and the page limits of MemoryPARWImpl point into this page. Forget them before the
+            // page goes: when mapping the next page fails, they would be left pointing into unmapped memory, and a
+            // later put, or a jumpTo() back into this page, would write through them.
+            clearPageLimits();
             // Clear pageAddress even if release() rethrows its msync fault (the page is unmapped in release()'s
             // finally), so a later close cannot double-munmap the same address.
             try {

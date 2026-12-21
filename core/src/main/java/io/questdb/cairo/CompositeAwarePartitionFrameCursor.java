@@ -28,6 +28,7 @@ import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameCursor;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.LongList;
@@ -58,6 +59,11 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
     }
 
     @Override
+    public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+        delegate.calculateSize(circuitBreaker, counter);
+    }
+
+    @Override
     public void close() {
         delegate = Misc.free(delegate);
         clearPending();
@@ -79,12 +85,22 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
     }
 
     @Override
+    public boolean hasInexactRowCount() {
+        return delegate.hasInexactRowCount();
+    }
+
+    @Override
     public boolean hasIntervalFilter() {
         return delegate.hasIntervalFilter();
     }
 
     @Override
     public @Nullable PartitionFrame next(long skipTarget) {
+        return next(skipTarget, false);
+    }
+
+    @Override
+    public @Nullable PartitionFrame next(long skipTarget, boolean isParquetRowGroupFilterActive) {
         if (pendingPartitionIndex >= 0) {
             final PartitionFrame piece = pendingParquetDecoder != null ? nextRowGroup() : nextPiece();
             if (piece != null) {
@@ -92,7 +108,9 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
             }
         }
         while (true) {
-            final PartitionFrame delegateFrame = delegate.next(skipTarget);
+            final PartitionFrame delegateFrame = isParquetRowGroupFilterActive
+                    ? delegate.next(skipTarget, true)
+                    : delegate.next(skipTarget);
             if (delegateFrame == null) {
                 return null;
             }
@@ -155,6 +173,16 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
     @Override
     public long size() {
         return delegate.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return delegate.sizeEstimate();
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return delegate.sizeUpperBound();
     }
 
     @Override

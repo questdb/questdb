@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.math;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -34,10 +35,16 @@ import io.questdb.griffin.engine.functions.IPv4Function;
 
 import io.questdb.griffin.engine.functions.constants.IPv4Constant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
 public class IPv4StrNetmaskFunctionFactory implements FunctionFactory {
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.IPv4;
+    }
+
     @Override
     public String getSignature() {
         return "netmask(S)";
@@ -55,9 +62,11 @@ public class IPv4StrNetmaskFunctionFactory implements FunctionFactory {
         if (strFunc.isConstant()) {
             final CharSequence str = strFunc.getStrA(null);
             if (str == null) {
+                Misc.free(strFunc);
                 return IPv4Constant.NULL;
             }
             final int val = Numbers.getIPv4Netmask(str);
+            Misc.free(strFunc);
             return val == Numbers.BAD_NETMASK ? IPv4Constant.NULL : IPv4Constant.newInstance(val);
         }
         return new Func(strFunc);

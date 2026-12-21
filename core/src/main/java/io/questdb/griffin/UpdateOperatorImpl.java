@@ -58,6 +58,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rows;
@@ -94,6 +95,9 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
         this.tableWriter = tableWriter;
         this.rootLen = rootLen;
         this.purgingOperator = purgingOperator;
+        // The builder keeps its default NOSYNC commit mode: the update rebuilds its indexes under new column name
+        // txns, and under SYNC finishPartitionUpdate() fsyncs the partition directory before the commit that names
+        // them.
         this.indexBuilder = new IndexBuilder(configuration);
         this.dataAppendPageSize = tableWriter.getDataAppendPageSize();
         this.fileOpenOpts = configuration.getWriterFileOpenOpts();
@@ -127,6 +131,10 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
 
             // Partition to update
             int partitionIndex = -1;
+            // The timestamps of the first and the last partition the update rewrites. The cursor returns rows in
+            // ascending row id order, so the partitions come in ascending timestamp order.
+            long rewrittenPartitionTimestampLo = Numbers.LONG_NULL;
+            long rewrittenPartitionTimestampHi = Numbers.LONG_NULL;
             boolean isFatalFlushFailure = false;
             try {
                 final TableRecordMetadata tableMetadata = tableWriter.getMetadata();
@@ -186,6 +194,10 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
 
                         if (rowPartitionIndex != partitionIndex) {
                             checkPartitionCanUpdate(tableToken, rowPartitionIndex);
+                            rewrittenPartitionTimestampHi = tableWriter.getPartitionTimestamp(rowPartitionIndex);
+                            if (rewrittenPartitionTimestampLo == Numbers.LONG_NULL) {
+                                rewrittenPartitionTimestampLo = rewrittenPartitionTimestampHi;
+                            }
                             if (partitionIndex > -1) {
                                 LOG.info()
                                         .$("updating partition [partitionIndex=").$(partitionIndex)
@@ -244,7 +256,17 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
 
                 if (partitionIndex > -1) {
                     op.forceTestTimeout();
-                    tableWriter.commit();
+                    final long committedTxnBefore = tableWriter.getCommittedTxn();
+                    try {
+                        tableWriter.commit();
+                    } finally {
+                        if (tableWriter.getCommittedTxn() != committedTxnBefore) {
+                            tableWriter.recordCommittedChangedPartitionTimestamps(
+                                    rewrittenPartitionTimestampLo,
+                                    rewrittenPartitionTimestampHi
+                            );
+                        }
+                    }
                     tableWriter.openLastPartition();
                     purgingOperator.purge(
                             path.trimTo(rootLen),
@@ -318,6 +340,18 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             // must remain unapplied: skipping one would lose DML already acknowledged at sequencing.
             throw CairoException.partitionManipulationRecoverable()
                     .put("cannot update read-only partition [table=").put(tableToken.getTableName())
+                    .put(", partitionTimestamp=").ts(
+                            tableWriter.getTimestampType(),
+                            tableWriter.getPartitionTimestamp(rowPartitionIndex))
+                    .put(']');
+        }
+        if (tableWriter.isPartitionDeltaActive(rowPartitionIndex)) {
+            // Like the read-only case, the UPDATE stays unapplied: the apply fails and suspends the
+            // WAL. The delta-write bit is set only by the replicated delta-switch event, so every
+            // instance fails identically. The insert-only commit-run model cannot express an
+            // in-place update of the frozen base.
+            throw CairoException.partitionManipulationRecoverable()
+                    .put("cannot update delta-active partition [table=").put(tableToken.getTableName())
                     .put(", partitionTimestamp=").ts(
                             tableWriter.getTimestampType(),
                             tableWriter.getPartitionTimestamp(rowPartitionIndex))
@@ -427,7 +461,10 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                     break;
                 case ColumnType.TIMESTAMP:
                     TimestampDriver driver = ColumnType.getTimestampDriver(toType);
-                    dstFixMem.putLong(driver.from(masterRecord.getTimestamp(i), ColumnType.getTimestampType(metadata.getColumnType(i))));
+                    final int fromType = metadata.getColumnType(i);
+                    dstFixMem.putLong(fromType == ColumnType.DATE
+                            ? driver.fromDate(masterRecord.getDate(i))
+                            : driver.from(masterRecord.getTimestamp(i), ColumnType.getTimestampType(fromType)));
                     break;
                 case ColumnType.DATE:
                     dstFixMem.putLong(masterRecord.getDate(i));
@@ -571,7 +608,8 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                     dstFixMem,
                     dstVarMem,
                     columnType,
-                    shl
+                    shl,
+                    0
             );
         }
 
@@ -584,7 +622,8 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                         srcVarMem, dstFixMem,
                         dstVarMem,
                         columnType,
-                        shl
+                        shl,
+                        oldColumnTop - newColumnTop
                 );
             } else {
                 // prevRow < oldColumnTop
@@ -619,7 +658,8 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                             dstFixMem,
                             dstVarMem,
                             columnType,
-                            shl
+                            shl,
+                            oldColumnTop - newColumnTop
                     );
                 }
             }
@@ -665,7 +705,8 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             MemoryCMARW dstFixMem,
             MemoryCMARW dstDataMem,
             int columnType,
-            int shl
+            int shl,
+            long dstRowShift
     ) {
         if (ColumnType.isVarSize(columnType)) {
             final ColumnTypeDriver columnTypeDriver = ColumnType.getDriver(columnType);
@@ -674,9 +715,11 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             long srcDataAddr = srcDataMem.addressOf(dataOffsetLo);
             long copyToOffset = dstDataMem.getAppendOffset();
             dstDataMem.putBlockOfBytes(srcDataAddr, srcDataSize);
-            dstFixMem.jumpTo(columnTypeDriver.getAuxVectorSize(rowHi));
+            // The destination file starts at the new column top, the source file at the old one,
+            // so the same partition row sits dstRowShift rows further into the destination.
+            dstFixMem.jumpTo(columnTypeDriver.getAuxVectorSize(rowHi + dstRowShift));
             long dstAddrLimit = dstFixMem.getAppendAddress();
-            dstFixMem.jumpTo(columnTypeDriver.getAuxVectorOffset(rowLo));
+            dstFixMem.jumpTo(columnTypeDriver.getAuxVectorOffset(rowLo + dstRowShift));
             long dstAddr = dstFixMem.getAppendAddress();
             long dstAddrSize = dstAddrLimit - dstAddr;
 
@@ -688,7 +731,7 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                     dstAddr,
                     dstAddrSize
             );
-            dstFixMem.jumpTo(columnTypeDriver.getAuxVectorSize(rowHi));
+            dstFixMem.jumpTo(columnTypeDriver.getAuxVectorSize(rowHi + dstRowShift));
         } else {
             dstFixMem.putBlockOfBytes(
                     srcFixMem.addressOf(rowLo << shl),

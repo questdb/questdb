@@ -67,8 +67,7 @@ public interface TimeFrameCursor extends SymbolTableSource, QuietCloseable {
     }
 
     /**
-     * Gets the bitmap index reader for the specified column in the current frame (partition).
-     * This method enables efficient symbol-based lookups in ASOF JOIN operations.
+     * Returns the index reader for the current frame's partition.
      * <p>
      * Not available on concurrent implementation.
      *
@@ -138,6 +137,37 @@ public interface TimeFrameCursor extends SymbolTableSource, QuietCloseable {
      */
     long open();
 
+    /**
+     * Moves to the next frame that has rows and opens it. A frame can open empty when its
+     * declared row count is only an upper bound, for example when dedup on read removes
+     * every row; such frames are skipped.
+     *
+     * @return false when no later frame has rows
+     */
+    default boolean openNext() {
+        while (next()) {
+            if (open() > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Moves to the previous frame that has rows and opens it. Empty frames are skipped,
+     * as in {@link #openNext()}.
+     *
+     * @return false when no earlier frame has rows
+     */
+    default boolean openPrev() {
+        while (prev()) {
+            if (open() > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     boolean prev();
 
     /**
@@ -167,6 +197,13 @@ public interface TimeFrameCursor extends SymbolTableSource, QuietCloseable {
      * @param rowIndex row id of the desired record
      */
     void recordAtRowIndex(Record record, long rowIndex);
+
+    /**
+     * Positions a data record from the current index cursor's timestamp and SourceRowRef.
+     */
+    default boolean recordAtSourceRow(Record record, long sourceRowRef, long timestamp) {
+        throw new UnsupportedOperationException();
+    }
 
     /**
      * Binary search for the last frame whose partition ceiling is at or before

@@ -30,9 +30,13 @@ import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.IndexFrameCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursor;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.std.DirectBitSet;
+import io.questdb.std.DirectLongList;
+import io.questdb.std.Numbers;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 
@@ -70,6 +74,27 @@ public interface IndexReader extends Closeable {
         return -1;
     }
 
+    default int collectDistinctKeysInRange(
+            DirectBitSet foundKeys,
+            long rowLo,
+            long rowHi,
+            long timestampLo,
+            long timestampHi
+    ) {
+        return collectDistinctKeysInRange(foundKeys, rowLo, rowHi);
+    }
+
+    default int collectDistinctKeysInRange(
+            DirectBitSet foundKeys,
+            long rowLo,
+            long rowHi,
+            long timestampLo,
+            long timestampHi,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return collectDistinctKeysInRange(foundKeys, rowLo, rowHi, timestampLo, timestampHi);
+    }
+
     long getColumnTop();
 
     long getColumnTxn();
@@ -84,12 +109,106 @@ public interface IndexReader extends Closeable {
      * @param key      index key
      * @param minValue inclusive minimum value
      * @param maxValue inclusive maximum value
-     * @return index value cursor, relative to the minValue
+     * @return data-row cursor, relative to minValue
      */
     RowCursor getCursor(int key, long minValue, long maxValue);
 
     default RowCursor getCursor(int key, long minValue, long maxValue, int[] requiredCoverColumns) {
         return getCursor(key, minValue, maxValue);
+    }
+
+    /**
+     * Estimates an upper bound on matching rows for the first {@code keyCount} keys within
+     * the inclusive {@code [timestampLo, timestampHi]} range without decoding data windows.
+     * <p>
+     * Returns a non-negative count (at most {@code maxMatches}),
+     * {@link AbstractPostingIndexReader#ESTIMATE_REJECT} when the count, block-hop budget,
+     * or probe budget is exceeded, or {@link Numbers#LONG_NULL} when unsupported.
+     */
+    default long estimateMatches(
+            int[] keys,
+            int keyCount,
+            long timestampLo,
+            long timestampHi,
+            long maxMatches,
+            int maxBlockHops,
+            int maxProbes,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return Numbers.LONG_NULL;
+    }
+
+    default int getLastEstimateBlockHops() {
+        return 0;
+    }
+
+    default int getLastEstimateProbes() {
+        return 0;
+    }
+
+    /**
+     * Opens a source-backed cursor for the inclusive timestamp range.
+     * {@link SourceRowCursor#nextOrdinal()} returns an index-frame ordinal, never
+     * a data-row ID. {@link SourceRowCursor#getCursorRowRef()} identifies the
+     * underlying row. Returns null when this reader uses {@link #getCursor}.
+     */
+    default @Nullable SourceRowCursor getSourceRowCursor(
+            int key,
+            int[] requiredCoverColumns,
+            long timestampLo,
+            long timestampHi
+    ) {
+        return null;
+    }
+
+    default @Nullable SourceRowCursor getSourceRowCursor(
+            int key,
+            int[] requiredCoverColumns,
+            long timestampLo,
+            long timestampHi,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return getSourceRowCursor(key, requiredCoverColumns, timestampLo, timestampHi);
+    }
+
+    /**
+     * Opens one source-backed cursor that merges the first {@code keyCount} keys.
+     * The cursor assigns one ordinal after it merges all key streams.
+     * Returns null when this reader uses one ordinary row cursor per key.
+     */
+    default @Nullable SourceRowCursor getSourceRowCursor(
+            int[] keys,
+            int keyCount,
+            int[] requiredCoverColumns,
+            long timestampLo,
+            long timestampHi
+    ) {
+        return null;
+    }
+
+    default @Nullable SourceRowCursor getSourceRowCursor(
+            int[] keys,
+            int keyCount,
+            int[] requiredCoverColumns,
+            long timestampLo,
+            long timestampHi,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        return getSourceRowCursor(keys, keyCount, requiredCoverColumns, timestampLo, timestampHi);
+    }
+
+    /**
+     * Opens a cursor whose source rows can be resolved to rows in the current data frame.
+     * Ordinary readers ignore the resolver.
+     */
+    default RowCursor getCursor(
+            int key,
+            long minValue,
+            long maxValue,
+            int[] requiredCoverColumns,
+            SourceRowResolver sourceRows
+    ) {
+        return getCursor(key, minValue, maxValue, requiredCoverColumns);
     }
 
     /**
@@ -107,8 +226,38 @@ public interface IndexReader extends Closeable {
         throw new UnsupportedOperationException();
     }
 
+    /**
+     * Opens a cursor over the row IDs of the key from {@code minValue} on, as frames of raw addresses.
+     * A frame is not cut at {@code maxValue}: it may end with row IDs past it, or hold only such row
+     * IDs, so the caller must stop at {@code maxValue} itself.
+     */
     default IndexFrameCursor getFrameCursor(int key, long minValue, long maxValue) {
         throw new UnsupportedOperationException();
+    }
+
+    default IndexFrameCursor getFrameCursor(
+            int key,
+            long minValue,
+            long maxValue,
+            SourceRowResolver sourceRows
+    ) {
+        return getFrameCursor(key, minValue, maxValue);
+    }
+
+    /**
+     * Opens an index-frame cursor with caller-owned storage available to readers that must
+     * materialize row IDs. The caller is responsible for binding the appropriate memory tracker
+     * and closing the storage. It must keep {@code frameRows} open and unchanged until it finishes
+     * consuming the returned frame.
+     */
+    default IndexFrameCursor getFrameCursor(
+            int key,
+            long minValue,
+            long maxValue,
+            SourceRowResolver sourceRows,
+            DirectLongList frameRows
+    ) {
+        return getFrameCursor(key, minValue, maxValue, sourceRows);
     }
 
     long getKeyBaseAddress();
@@ -132,6 +281,16 @@ public interface IndexReader extends Closeable {
 
     long getValueMemorySize();
 
+    /**
+     * Returns true when the frame producer must copy covered values into frame buffers.
+     * A reader may return false only when worker threads can reopen the exact hit range
+     * through {@link #getDetachedCursor} after the reader freezes. In that case, the
+     * producer emits a metadata-only frame and workers decode its covered values later.
+     */
+    default boolean isCoveringFrameMaterializationRequired() {
+        return true;
+    }
+
     boolean isOpen();
 
     /**
@@ -154,6 +313,15 @@ public interface IndexReader extends Closeable {
             ColumnVersionReader columnVersionReader,
             long partitionTimestamp
     );
+
+    /**
+     * Ensures any shared lookup caches and required sidecar mappings are
+     * populated for {@code key} before {@link #setFrozen(boolean) setFrozen(true)}
+     * makes the reader read-only for parallel worker cursors. Readers that hold
+     * no shared worker state (bitmap, null) ignore this call.
+     */
+    default void prepareForFreeze(int key, int[] requiredCoverColumns) {
+    }
 
     void reloadConditionally();
 
@@ -179,5 +347,61 @@ public interface IndexReader extends Closeable {
      * {@link #of}; the setter itself does not re-pick.
      */
     default void setPinnedTableTxn(long pinnedTableTxn) {
+    }
+
+    interface SourceRowResolver {
+        SourceRowResolver NONE = (timestamp, sourceRowRef) -> -1;
+
+        /**
+         * Resolves an opaque, query-local source row reference. Callers must not persist it.
+         */
+        int find(long timestamp, long sourceRowRef);
+
+        /**
+         * Next output slot supplied by the same stored row, strictly after {@code after}.
+         */
+        default int findNext(long timestamp, long sourceRowRef, int after) {
+            return -1;
+        }
+
+        default long getBaseRowHi() {
+            return -1;
+        }
+
+        default long getBaseRowLo() {
+            return 0;
+        }
+
+        /**
+         * Breaker of the query that owns this resolver; readers that scan on open can consult it.
+         */
+        default SqlExecutionCircuitBreaker getCircuitBreaker() {
+            return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+        }
+
+        /**
+         * Inclusive timestamp maximum represented by this resolver.
+         */
+        default long getTimestampHi() {
+            return Long.MAX_VALUE;
+        }
+
+        /**
+         * Inclusive timestamp minimum represented by this resolver.
+         */
+        default long getTimestampLo() {
+            return Long.MIN_VALUE;
+        }
+
+        default boolean isAvailable() {
+            return this != NONE;
+        }
+
+        /**
+         * Whether this frame is exact, with each source row occurring at most once.
+         */
+        default boolean isExactRowCount() {
+            return false;
+        }
     }
 }

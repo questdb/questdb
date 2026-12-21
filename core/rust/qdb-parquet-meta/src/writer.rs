@@ -32,7 +32,7 @@ use crate::parquet_meta_err;
 use crate::reader::ParquetMetaReader;
 use crate::row_group::RowGroupBlockBuilder;
 use crate::types::{
-    ColumnFlags, SeqTxn, BLOCK_ALIGNMENT, BLOCK_ALIGNMENT_SHIFT, COLUMN_CHUNK_SIZE,
+    ColumnFlags, FooterFeatureFlags, SeqTxn, BLOCK_ALIGNMENT_SHIFT, COLUMN_CHUNK_SIZE,
     FOOTER_CHECKSUM_SIZE, FOOTER_TRAILER_SIZE, HEADER_CRC_AREA_OFF,
     HEADER_PARQUET_META_FILE_SIZE_OFF,
 };
@@ -59,6 +59,7 @@ pub struct ParquetMetaWriter {
     squash_tracker: i64,
     seq_txn: SeqTxn,
     scratchpad: Vec<(u32, Vec<u8>)>,
+    is_written_by_questdb: bool,
 }
 
 impl Default for ParquetMetaWriter {
@@ -78,6 +79,7 @@ impl ParquetMetaWriter {
             squash_tracker: -1,
             seq_txn: SeqTxn::UNSET,
             scratchpad: Vec::new(),
+            is_written_by_questdb: false,
         }
     }
 
@@ -137,6 +139,12 @@ impl ParquetMetaWriter {
     /// recreates the header builder). Passing `-1` omits the section.
     pub fn squash_tracker(&mut self, value: i64) -> &mut Self {
         self.squash_tracker = value;
+        self
+    }
+
+    /// Records in the footer that QuestDB's parquet writer wrote every row group of the file.
+    pub fn written_by_questdb(&mut self, value: bool) -> &mut Self {
+        self.is_written_by_questdb = value;
         self
     }
 
@@ -223,11 +231,14 @@ impl ParquetMetaWriter {
         // and bloom filter header section if applicable).
         self.header_builder.write_to(&mut buf);
 
-        // Write row group blocks (8-byte aligned).
+        // Write row group blocks (8-byte aligned), appending each block's out-of-line
+        // dedup boundary keys once when present.
         let mut block_offsets: Vec<u64> = Vec::with_capacity(self.row_groups.len());
+        let mut dedup_sort_key_offsets: Vec<u32> = Vec::with_capacity(self.row_groups.len());
         for rg in &self.row_groups {
-            let offset = rg.write_to(&mut buf);
-            block_offsets.push(offset as u64);
+            let (offset, key_offset) = rg.write_block_at(&mut buf, 0)?;
+            block_offsets.push(offset);
+            dedup_sort_key_offsets.push(key_offset);
         }
 
         // Build the bloom filter footer section if applicable.
@@ -244,6 +255,7 @@ impl ParquetMetaWriter {
 
         // Write footer.
         let mut fb = FooterBuilder::new(self.parquet_footer_offset, self.parquet_footer_length);
+        fb.feature_flags(footer_flags(self.is_written_by_questdb));
         fb.unused_bytes(self.unused_bytes);
         for &offset in &block_offsets {
             fb.add_row_group_offset(offset)?;
@@ -252,6 +264,14 @@ impl ParquetMetaWriter {
         fb.set_seq_txn(self.seq_txn);
         fb.set_scratchpad_entries(self.scratchpad.clone());
         fb.validate_scratchpad()?;
+        fb.set_dedup_sort_versions(
+            self.row_groups
+                .iter()
+                .map(RowGroupBlockBuilder::dedup_sort_version)
+                .collect(),
+        );
+        fb.set_dedup_sort_key_offsets(dedup_sort_key_offsets);
+        fb.validate_dedup_sort_versions()?;
         fb.write_to(&mut buf);
 
         // Compute and write CRC32 over [HEADER_CRC_AREA_OFF, checksum_field_offset).
@@ -315,6 +335,14 @@ fn build_bloom_filter_footer_section(
     section
 }
 
+fn footer_flags(is_written_by_questdb: bool) -> FooterFeatureFlags {
+    if is_written_by_questdb {
+        FooterFeatureFlags::new().with_written_by_questdb()
+    } else {
+        FooterFeatureFlags::new()
+    }
+}
+
 // ── ParquetMetaUpdateWriter (update mode) ─────────────────────────────────────
 
 /// Produces bytes to append to an existing `_pm` file for an incremental
@@ -330,7 +358,7 @@ pub struct ParquetMetaUpdateWriter<'a> {
     existing_parquet_meta_file_size: u64,
     existing_footer_offset: u64,
     existing_footer_length: u32,
-    /// (original_offset | None for new/replaced, builder)
+    /// Final row-group list: reused committed blocks and new blocks.
     entries: Vec<RowGroupEntry>,
     parquet_footer_offset: u64,
     parquet_footer_length: u32,
@@ -354,20 +382,45 @@ pub struct ParquetMetaUpdateWriter<'a> {
     /// on the next chunk GET.
     scratchpad: Option<Vec<(u32, Vec<u8>)>>,
     prior_scratchpad: Vec<(u32, Vec<u8>)>,
+    /// Caller-set writer identity for the new footer; `None` inherits the prior footer's, which
+    /// describes the same file.
+    is_written_by_questdb: Option<bool>,
+    prior_is_written_by_questdb: bool,
     prior_block_offsets: Vec<u64>,
     prior_num_rows: Vec<u64>,
+    /// Dedup sort version of each committed row group, unset resolved.
+    prior_dedup_sort_versions: Vec<i64>,
+    /// Shifted (`>> BLOCK_ALIGNMENT_SHIFT`) out-of-line boundary key offset of each
+    /// committed row group, `0` when it stores none.
+    prior_dedup_sort_key_offsets: Vec<u32>,
     /// First index row of each committed row group, identity map resolved.
     prior_index_row_lo: Vec<u64>,
     /// Index rows the committed footer covers, identity map resolved.
     prior_index_row_count: u64,
     /// Set by [`Self::drop_index_row_map`]: the new footer carries the identity map.
     is_index_row_map_dropped: bool,
+    /// Caller's answer for the new footer, see [`Self::header_ascii_valid`].
+    is_header_ascii_valid: Option<bool>,
+    /// Whether the header's `IS_ASCII` column flags hold for the committed snapshot.
+    is_prior_header_ascii_valid: bool,
+    /// Whether the header flags any column ASCII: without one the new footer needs no bit.
+    has_header_ascii: bool,
 }
 
 enum RowGroupEntry {
     /// Reuse committed row group `src`: its block, bloom filters and index rows.
+    /// Its bloom-section entries are copied through from `src`, independent of
+    /// the entry's position in the new footer.
     Existing { src: usize },
     /// Write a new block. Its rows get fresh index rows.
+    New(RowGroupBlockBuilder),
+}
+
+/// One row group of the new footer, for [`ParquetMetaUpdateWriter::set_row_groups`].
+pub enum RowGroupSlot {
+    /// Reuse the committed block (bloom entries and index rows) of original row group `i`.
+    Existing(usize),
+    /// Write a new block.
     New(RowGroupBlockBuilder),
 }
 
@@ -396,6 +449,8 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
         let mut entries = Vec::with_capacity(rg_count);
         let mut prior_block_offsets = Vec::with_capacity(rg_count);
         let mut prior_num_rows = Vec::with_capacity(rg_count);
+        let mut prior_dedup_sort_versions = Vec::with_capacity(rg_count);
+        let mut prior_dedup_sort_key_offsets = Vec::with_capacity(rg_count);
         let mut prior_index_row_lo = Vec::with_capacity(rg_count);
         let mut cumulative_rows = 0u64;
         for i in 0..rg_count {
@@ -403,6 +458,9 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
             prior_block_offsets.push(footer.row_group_block_offset(i)?);
             let num_rows = reader.row_group(i)?.num_rows();
             prior_num_rows.push(num_rows);
+            prior_dedup_sort_versions.push(footer.row_group_dedup_sort_version(i)?);
+            let key_abs_off = footer.row_group_dedup_sort_key_offset_in_pm(i)?;
+            prior_dedup_sort_key_offsets.push((key_abs_off >> BLOCK_ALIGNMENT_SHIFT) as u32);
             prior_index_row_lo.push(footer.row_group_index_row_lo(i)?.unwrap_or(cumulative_rows));
             cumulative_rows = cumulative_rows.saturating_add(num_rows);
         }
@@ -438,10 +496,15 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
         }
 
         let prior_seq_txn = footer.seq_txn();
+        let prior_is_written_by_questdb = footer.feature_flags().is_written_by_questdb();
         let prior_scratchpad: Vec<(u32, Vec<u8>)> = footer
             .scratchpad_entries()
             .map(|(code, content)| (code, content.to_vec()))
             .collect();
+        let mut has_header_ascii = false;
+        for i in 0..reader.column_count() as usize {
+            has_header_ascii |= reader.column_descriptor(i)?.flags().is_ascii();
+        }
 
         Ok(Self {
             existing,
@@ -460,12 +523,41 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
             prior_seq_txn,
             scratchpad: None,
             prior_scratchpad,
+            is_written_by_questdb: None,
+            prior_is_written_by_questdb,
             prior_block_offsets,
             prior_num_rows,
+            prior_dedup_sort_versions,
+            prior_dedup_sort_key_offsets,
             prior_index_row_lo,
             prior_index_row_count,
             is_index_row_map_dropped: false,
+            is_header_ascii_valid: None,
+            is_prior_header_ascii_valid: reader.is_header_ascii_valid(),
+            has_header_ascii,
         })
+    }
+
+    /// Reused row groups keep their committed dedup sort version; new blocks carry their
+    /// builder's value.
+    fn resolve_dedup_sort_versions(&self) -> Vec<i64> {
+        self.entries
+            .iter()
+            .map(|entry| match entry {
+                RowGroupEntry::Existing { src } => self.prior_dedup_sort_versions[*src],
+                RowGroupEntry::New(builder) => builder.dedup_sort_version(),
+            })
+            .collect()
+    }
+
+    /// Says whether the header's `IS_ASCII` column flags hold for every row group of the new
+    /// snapshot, see [`FooterFeatureFlags::HEADER_ASCII_VALID_BIT`]. A caller that adds or replaces
+    /// row groups must call it: without the call such a footer leaves the flags unproven and
+    /// readers ignore them. A footer that only keeps committed row groups inherits the answer of
+    /// the footer before it.
+    pub fn header_ascii_valid(&mut self, is_valid: bool) -> &mut Self {
+        self.is_header_ascii_valid = Some(is_valid);
+        self
     }
 
     /// Writes the identity index row map whatever the row groups do: index rows start over as partition rows.
@@ -537,6 +629,13 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
         self
     }
 
+    /// Records in the new footer whether QuestDB's parquet writer wrote every row group of the
+    /// file. Without it the new footer keeps the prior footer's answer.
+    pub fn written_by_questdb(&mut self, value: bool) -> &mut Self {
+        self.is_written_by_questdb = Some(value);
+        self
+    }
+
     /// Sets the per-footer `seqTxn` for the new footer. Production paths
     /// must call this on every append: a forgotten setter silently
     /// desynchronizes downstream HEAD-and-skip checks. Missing it triggers
@@ -576,6 +675,42 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
             )
         })?;
         *slot = RowGroupEntry::New(builder);
+        Ok(self)
+    }
+
+    /// Replaces the entry list wholesale, in final row-group order.
+    /// `Existing(i)` reuses committed block `i` (its offset, bloom entries and
+    /// index rows); each `i` may appear at most once. Errors on an out-of-range or
+    /// duplicate index, leaving the entry list unchanged.
+    pub fn set_row_groups(&mut self, slots: Vec<RowGroupSlot>) -> ParquetMetaResult<&mut Self> {
+        let committed_count = self.prior_block_offsets.len();
+        let mut used = vec![false; committed_count];
+        let mut entries = Vec::with_capacity(slots.len());
+        for slot in slots {
+            match slot {
+                RowGroupSlot::Existing(orig_idx) => {
+                    if orig_idx >= committed_count {
+                        return Err(parquet_meta_err!(
+                            ParquetMetaErrorKind::InvalidValue,
+                            "existing row group index {} out of range [0, {})",
+                            orig_idx,
+                            committed_count
+                        ));
+                    }
+                    if used[orig_idx] {
+                        return Err(parquet_meta_err!(
+                            ParquetMetaErrorKind::InvalidValue,
+                            "existing row group index {} referenced more than once",
+                            orig_idx
+                        ));
+                    }
+                    used[orig_idx] = true;
+                    entries.push(RowGroupEntry::Existing { src: orig_idx });
+                }
+                RowGroupSlot::New(builder) => entries.push(RowGroupEntry::New(builder)),
+            }
+        }
+        self.entries = entries;
         Ok(self)
     }
 
@@ -669,31 +804,18 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
 
         // Write new/replaced row group blocks and collect final offsets.
         let mut final_offsets: Vec<u64> = Vec::with_capacity(self.entries.len());
+        let mut final_dedup_sort_key_offsets: Vec<u32> = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
             match entry {
                 RowGroupEntry::Existing { src } => {
                     final_offsets.push(self.prior_block_offsets[*src]);
+                    final_dedup_sort_key_offsets.push(self.prior_dedup_sort_key_offsets[*src]);
                 }
                 RowGroupEntry::New(builder) => {
-                    // Pad relative to the absolute file position.
-                    let abs_len = append_start + append_buf.len();
-                    let padding = (BLOCK_ALIGNMENT - (abs_len % BLOCK_ALIGNMENT)) % BLOCK_ALIGNMENT;
-                    append_buf.extend(std::iter::repeat_n(0u8, padding));
-
-                    let abs_offset = append_start + append_buf.len();
-                    // Write the block content directly (no extra alignment since
-                    // we already padded).
-                    append_buf.extend_from_slice(&builder.num_rows.to_le_bytes());
-                    for chunk in &builder.chunks {
-                        let bytes: &[u8; 64] = unsafe {
-                            &*(chunk as *const super::column_chunk::ColumnChunkRaw
-                                as *const [u8; 64])
-                        };
-                        append_buf.extend_from_slice(bytes);
-                    }
-                    append_buf.extend_from_slice(&builder.out_of_line);
-
-                    final_offsets.push(abs_offset as u64);
+                    let (abs_offset, key_offset) =
+                        builder.write_block_at(&mut append_buf, append_start)?;
+                    final_offsets.push(abs_offset);
+                    final_dedup_sort_key_offsets.push(key_offset);
                 }
             }
         }
@@ -708,8 +830,10 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
             for (rg_idx, entry) in self.entries.iter().enumerate() {
                 match entry {
                     RowGroupEntry::Existing { src } => {
-                        // Copy through existing bloom filter entries.
-                        // existing_bloom_* is indexed by committed position, i.e. `src`.
+                        // Copy through the committed bloom entries. Read them at
+                        // src (existing_bloom_* is indexed by committed row
+                        // group) and write them at rg_idx (the final position):
+                        // the two differ once a split or an insert shifts groups.
                         if self.is_bloom_external {
                             if let Some(ext) = self.existing_bloom_external.get(*src) {
                                 for (pos, &(off, len)) in ext.iter().enumerate() {
@@ -774,6 +898,22 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
         let mut fb = FooterBuilder::new(self.parquet_footer_offset, self.parquet_footer_length);
         fb.unused_bytes(self.unused_bytes);
         fb.prev_parquet_meta_file_size(self.existing_parquet_meta_file_size);
+        let has_new_row_groups = self
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, RowGroupEntry::New(_)));
+        let is_header_ascii_valid = self
+            .is_header_ascii_valid
+            .unwrap_or(!has_new_row_groups && self.is_prior_header_ascii_valid);
+        let feature_flags = footer_flags(
+            self.is_written_by_questdb
+                .unwrap_or(self.prior_is_written_by_questdb),
+        );
+        fb.feature_flags(if self.has_header_ascii && is_header_ascii_valid {
+            feature_flags.with_header_ascii_valid()
+        } else {
+            feature_flags
+        });
         for &offset in &final_offsets {
             fb.add_row_group_offset(offset)?;
         }
@@ -796,6 +936,9 @@ impl<'a> ParquetMetaUpdateWriter<'a> {
         };
         fb.set_scratchpad_entries(effective_scratchpad);
         fb.validate_scratchpad()?;
+        fb.set_dedup_sort_versions(self.resolve_dedup_sort_versions());
+        fb.set_dedup_sort_key_offsets(final_dedup_sort_key_offsets);
+        fb.validate_dedup_sort_versions()?;
         fb.set_index_row_map(if self.is_index_row_map_dropped {
             None
         } else {
@@ -1094,6 +1237,298 @@ mod tests {
         assert_eq!(index_row_map_of(&first, first_size), None);
     }
 
+    fn dedup_sort_versions_of(file: &[u8], file_size: u64) -> (bool, Vec<i64>) {
+        let reader = ParquetMetaReader::from_file_size(file, file_size).unwrap();
+        reader.verify_checksum().unwrap();
+        let footer = reader.footer();
+        let versions = (0..reader.row_group_count() as usize)
+            .map(|i| footer.row_group_dedup_sort_version(i).unwrap())
+            .collect();
+        (footer.has_dedup_sort_version(), versions)
+    }
+
+    #[test]
+    fn dedup_sort_version_omitted_when_unset() {
+        let (bytes, size) = make_simple_file();
+        assert_eq!(dedup_sort_versions_of(&bytes, size), (false, vec![-1]));
+        let (full, new_size) = index_row_map_apply(&bytes, size, |u| {
+            u.add_row_group(index_row_map_rg(10));
+        });
+        assert_eq!(
+            dedup_sort_versions_of(&full, new_size),
+            (false, vec![-1, -1])
+        );
+    }
+
+    #[test]
+    fn dedup_sort_version_round_trips_on_create() {
+        let mut w = ParquetMetaWriter::new();
+        w.designated_timestamp(0);
+        w.add_column("ts", 0, 8, ColumnFlags::new(), 0, 0, 0, 0);
+        w.add_column("val", 1, 10, ColumnFlags::new(), 0, 0, 0, 0);
+        let mut sorted = index_row_map_rg(100);
+        sorted.set_dedup_sort_version(7);
+        w.add_row_group(sorted);
+        w.add_row_group(index_row_map_rg(200));
+        let mut zero = index_row_map_rg(300);
+        zero.set_dedup_sort_version(0);
+        w.add_row_group(zero);
+        w.parquet_footer(4096, 256);
+        let (bytes, size) = w.finish().unwrap();
+        assert_eq!(dedup_sort_versions_of(&bytes, size), (true, vec![7, -1, 0]));
+    }
+
+    #[test]
+    fn dedup_sort_version_follows_row_groups_across_updates() {
+        let (original, size) = make_simple_file();
+        // Replace the only group with a sorted one, keep the old block in front of it.
+        let (first, first_size) = index_row_map_apply(&original, size, |u| {
+            let mut rg = index_row_map_rg(200);
+            rg.set_dedup_sort_version(3);
+            u.replace_row_group(0, rg).unwrap();
+            u.reuse_row_group(1, 0).unwrap();
+        });
+        assert_eq!(
+            dedup_sort_versions_of(&first, first_size),
+            (true, vec![3, -1])
+        );
+        // A later update keeps the committed version on the reused block and makes no claim
+        // for a new block that did not set one.
+        let (second, second_size) = index_row_map_apply(&first, first_size, |u| {
+            u.reuse_row_group(0, 1).unwrap();
+            u.reuse_row_group(1, 0).unwrap();
+            u.add_row_group(index_row_map_rg(10));
+        });
+        assert_eq!(
+            dedup_sort_versions_of(&second, second_size),
+            (true, vec![-1, 3, -1])
+        );
+        // The earlier snapshot still resolves its own versions.
+        assert_eq!(
+            dedup_sort_versions_of(&second, first_size),
+            (true, vec![3, -1])
+        );
+        // Replacing the last sorted block drops the section again.
+        let (third, third_size) = index_row_map_apply(&second, second_size, |u| {
+            u.replace_row_group(1, index_row_map_rg(5)).unwrap();
+        });
+        assert_eq!(
+            dedup_sort_versions_of(&third, third_size),
+            (false, vec![-1, -1, -1])
+        );
+    }
+
+    fn dedup_sort_keys_of(file: &[u8], file_size: u64) -> Vec<Option<(Vec<u8>, Vec<u8>)>> {
+        let reader = ParquetMetaReader::from_file_size(file, file_size).unwrap();
+        reader.verify_checksum().unwrap();
+        (0..reader.row_group_count() as usize)
+            .map(|i| {
+                reader
+                    .row_group_dedup_sort_keys(i)
+                    .unwrap()
+                    .map(|(first, last)| (first.to_vec(), last.to_vec()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dedup_sort_keys_follow_row_groups_across_updates() {
+        let (original, size) = make_simple_file();
+        let (first, first_size) = index_row_map_apply(&original, size, |u| {
+            let mut rg = index_row_map_rg(200);
+            rg.set_dedup_sort_version(3);
+            rg.set_dedup_sort_keys(vec![1, 2], vec![3, 4, 5]);
+            u.replace_row_group(0, rg).unwrap();
+            u.reuse_row_group(1, 0).unwrap();
+            let mut tail = index_row_map_rg(10);
+            tail.set_dedup_sort_version(3);
+            tail.set_dedup_sort_keys(vec![6], vec![7]);
+            u.add_row_group(tail);
+        });
+        assert_eq!(
+            dedup_sort_versions_of(&first, first_size),
+            (true, vec![3, -1, 3])
+        );
+        assert_eq!(
+            dedup_sort_keys_of(&first, first_size),
+            vec![
+                Some((vec![1, 2], vec![3, 4, 5])),
+                None,
+                Some((vec![6], vec![7]))
+            ]
+        );
+        // A reused block keeps its committed keys at its new position.
+        let (second, second_size) = index_row_map_apply(&first, first_size, |u| {
+            u.reuse_row_group(0, 2).unwrap();
+            u.reuse_row_group(1, 0).unwrap();
+        });
+        assert_eq!(
+            dedup_sort_versions_of(&second, second_size),
+            (true, vec![3, 3, 3])
+        );
+        assert_eq!(
+            dedup_sort_keys_of(&second, second_size),
+            vec![
+                Some((vec![6], vec![7])),
+                Some((vec![1, 2], vec![3, 4, 5])),
+                Some((vec![6], vec![7]))
+            ]
+        );
+        // The index row map after the section still resolves.
+        assert!(index_row_map_of(&second, second_size).is_some());
+    }
+
+    #[test]
+    fn dedup_sort_keys_not_repeated_on_in_place_update() {
+        use crate::types::{DEDUP_SORT_SCRATCHPAD_HEADER_SIZE, MAX_DEDUP_SORT_KEY_BYTES};
+
+        let rg_count = 50usize;
+        let key_len = MAX_DEDUP_SORT_KEY_BYTES;
+        let mut w = ParquetMetaWriter::new();
+        w.add_column("ts", 0, 8, ColumnFlags::new(), 0, 0, 0, 0);
+        w.add_column("k", 1, 26, ColumnFlags::new(), 0, 0, 0, 0);
+        w.designated_timestamp(0);
+        w.parquet_footer(1024, 128);
+        for i in 0..rg_count {
+            let mut rg = RowGroupBlockBuilder::new(2);
+            rg.set_num_rows(4096);
+            rg.set_dedup_sort_version(5);
+            rg.set_dedup_sort_keys(
+                vec![i as u8; key_len],
+                vec![(i as u8).wrapping_add(1); key_len],
+            );
+            w.add_row_group(rg);
+        }
+        let (first, first_size) = w.finish().unwrap();
+
+        // Append a new snapshot that reuses all 50 row groups (footer-only update).
+        let mut updater = ParquetMetaUpdateWriter::new(&first, first_size).unwrap();
+        updater.parquet_footer(2048, 128);
+        let (append_bytes, second_size) = updater.finish().unwrap();
+
+        // Fixed footer size: 40 (fixed) + 4*50 (rg offsets) + 24 (scratchpad header + dedup binding)
+        // + 12*50 (dedup offsets+versions) + 8 (crc+trailer) = 872 B.
+        // Keys (50 * 2 * 4096 = 409,600 B) must NOT be repeated.
+        assert_eq!(
+            append_bytes.len(),
+            40 + 4 * rg_count + 4 + 8 + DEDUP_SORT_SCRATCHPAD_HEADER_SIZE + 12 * rg_count + 8
+        );
+
+        let mut second = first.clone();
+        second.extend_from_slice(&append_bytes);
+        second[HEADER_PARQUET_META_FILE_SIZE_OFF..HEADER_PARQUET_META_FILE_SIZE_OFF + 8]
+            .copy_from_slice(&second_size.to_le_bytes());
+
+        let reader = ParquetMetaReader::from_file_size(&second, second_size).unwrap();
+        reader.verify_checksum().unwrap();
+        for i in 0..rg_count {
+            assert_eq!(reader.footer().row_group_dedup_sort_version(i).unwrap(), 5);
+            let (f, l) = reader.row_group_dedup_sort_keys(i).unwrap().unwrap();
+            assert_eq!(f.len(), key_len);
+            assert_eq!(l.len(), key_len);
+            assert!(f.iter().all(|&b| b == i as u8));
+            assert!(l.iter().all(|&b| b == (i as u8).wrapping_add(1)));
+        }
+        // Prior MVCC snapshot still resolves cleanly.
+        let prev = ParquetMetaReader::from_file_size(&second, first_size).unwrap();
+        prev.verify_checksum().unwrap();
+        assert_eq!(
+            prev.row_group_dedup_sort_keys(0).unwrap(),
+            reader.row_group_dedup_sort_keys(0).unwrap()
+        );
+    }
+
+    #[test]
+    fn dedup_sort_keys_capped_at_max_bytes() {
+        use crate::types::MAX_DEDUP_SORT_KEY_BYTES;
+
+        let mut w = ParquetMetaWriter::new();
+        w.add_column("ts", 0, 8, ColumnFlags::new(), 0, 0, 0, 0);
+
+        let mut at_limit = RowGroupBlockBuilder::new(1);
+        at_limit.set_num_rows(10);
+        at_limit.set_dedup_sort_version(7);
+        at_limit.set_dedup_sort_keys(
+            vec![0x11; MAX_DEDUP_SORT_KEY_BYTES],
+            vec![0x22; MAX_DEDUP_SORT_KEY_BYTES],
+        );
+        w.add_row_group(at_limit);
+
+        let mut over_limit = RowGroupBlockBuilder::new(1);
+        over_limit.set_num_rows(10);
+        over_limit.set_dedup_sort_version(7);
+        over_limit.set_dedup_sort_keys(vec![0x33; MAX_DEDUP_SORT_KEY_BYTES + 1], vec![0x44; 4]);
+        w.add_row_group(over_limit);
+
+        let (bytes, size) = w.finish().unwrap();
+        let reader = ParquetMetaReader::from_file_size(&bytes, size).unwrap();
+        reader.verify_checksum().unwrap();
+        assert_eq!(reader.footer().row_group_dedup_sort_version(0).unwrap(), 7);
+        assert_eq!(reader.footer().row_group_dedup_sort_version(1).unwrap(), 7);
+        assert_eq!(
+            reader.row_group_dedup_sort_keys(0).unwrap(),
+            Some((
+                &vec![0x11; MAX_DEDUP_SORT_KEY_BYTES][..],
+                &vec![0x22; MAX_DEDUP_SORT_KEY_BYTES][..]
+            ))
+        );
+        assert_eq!(reader.row_group_dedup_sort_keys(1).unwrap(), None);
+    }
+
+    #[test]
+    fn dedup_sort_keys_coexist_with_out_of_line_stats_and_bloom() {
+        let mut w = ParquetMetaWriter::new();
+        w.add_column("a", 0, 26, ColumnFlags::new(), 0, 0, 0, 0);
+
+        let mut rg = RowGroupBlockBuilder::new(1);
+        rg.set_num_rows(50);
+        rg.add_out_of_line_stat(0, true, b"min_varchar_value_12345")
+            .unwrap();
+        rg.add_out_of_line_stat(0, false, b"max_varchar_value_99999")
+            .unwrap();
+        rg.add_bloom_filter(0, &[0xAB_u8; 32]).unwrap();
+        rg.set_dedup_sort_version(11);
+        rg.set_dedup_sort_keys(b"first_key".to_vec(), b"last_key".to_vec());
+        w.add_row_group(rg);
+
+        let (bytes, size) = w.finish().unwrap();
+        let reader = ParquetMetaReader::from_file_size(&bytes, size).unwrap();
+        reader.verify_checksum().unwrap();
+
+        let block = reader.row_group(0).unwrap();
+        let chunk = block.column_chunk(0).unwrap();
+        let ool = block.out_of_line_region();
+        let min_off = (chunk.min_stat >> 16) as usize;
+        let min_len = (chunk.min_stat & 0xFFFF) as usize;
+        assert_eq!(&ool[min_off..min_off + min_len], b"min_varchar_value_12345");
+
+        let bf_off = reader.bloom_filter_offset_in_pm(0, 0).unwrap() as usize;
+        let bf_len = i32::from_le_bytes(bytes[bf_off..bf_off + 4].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[bf_off + 4..bf_off + 4 + bf_len], &[0xAB_u8; 32]);
+
+        assert_eq!(reader.footer().row_group_dedup_sort_version(0).unwrap(), 11);
+        assert_eq!(
+            reader.row_group_dedup_sort_keys(0).unwrap(),
+            Some((&b"first_key"[..], &b"last_key"[..]))
+        );
+    }
+
+    #[test]
+    fn dedup_sort_version_and_index_row_map_share_a_footer() {
+        let (original, size) = make_simple_file();
+        let (full, new_size) = index_row_map_apply(&original, size, |u| {
+            let mut rg = index_row_map_rg(200);
+            rg.set_dedup_sort_version(9);
+            u.replace_row_group(0, rg).unwrap();
+            u.reuse_row_group(1, 0).unwrap();
+        });
+        assert_eq!(
+            index_row_map_of(&full, new_size),
+            Some((1200, vec![1000, 0]))
+        );
+        assert_eq!(dedup_sort_versions_of(&full, new_size), (true, vec![9, -1]));
+    }
+
     #[test]
     fn index_row_map_reuse_rejects_out_of_range() {
         let (original, size) = make_simple_file();
@@ -1343,6 +1778,140 @@ mod tests {
         }
     }
 
+    /// Commits `append_bytes` onto `original` by patching the header size.
+    fn commit_update(original: &[u8], append_bytes: &[u8], new_size: u64) -> Vec<u8> {
+        let mut full = original.to_vec();
+        full.extend_from_slice(append_bytes);
+        full[super::HEADER_PARQUET_META_FILE_SIZE_OFF
+            ..super::HEADER_PARQUET_META_FILE_SIZE_OFF + 8]
+            .copy_from_slice(&new_size.to_le_bytes());
+        full
+    }
+
+    #[test]
+    fn set_row_groups_moves_inlined_bloom_with_existing_group() {
+        // Three committed groups, each with a distinct inlined bloom filter.
+        let blooms = [vec![0xAA_u8; 64], vec![0xBB_u8; 64], vec![0xCC_u8; 64]];
+        let mut w = ParquetMetaWriter::new();
+        w.add_column("a", 0, 5, ColumnFlags::new(), 0, 0, 0, 0);
+        for (i, bf) in blooms.iter().enumerate() {
+            let mut rg = RowGroupBlockBuilder::new(1);
+            rg.set_num_rows(100 * (i as u64 + 1));
+            rg.add_bloom_filter(0, bf).unwrap();
+            w.add_row_group(rg);
+        }
+        let (original, original_size) = w.finish().unwrap();
+
+        // Final: [new, rg0, rg2, rg1]. rg1 and rg2 swap positions; rg0 shifts.
+        let bf_new = vec![0xDD_u8; 64];
+        let mut new_rg = RowGroupBlockBuilder::new(1);
+        new_rg.set_num_rows(7);
+        new_rg.add_bloom_filter(0, &bf_new).unwrap();
+        let mut updater = ParquetMetaUpdateWriter::new(&original, original_size).unwrap();
+        updater
+            .set_row_groups(vec![
+                RowGroupSlot::New(new_rg),
+                RowGroupSlot::Existing(0),
+                RowGroupSlot::Existing(2),
+                RowGroupSlot::Existing(1),
+            ])
+            .unwrap();
+        let (append_bytes, new_size) = updater.finish().unwrap();
+        let full = commit_update(&original, &append_bytes, new_size);
+
+        let old_reader = ParquetMetaReader::from_file_size(&original, original_size).unwrap();
+        let reader = ParquetMetaReader::from_file_size(&full, new_size).unwrap();
+        reader.verify_checksum().unwrap();
+        assert_eq!(reader.row_group_count(), 4);
+        let expected: [(u64, &Vec<u8>); 4] = [
+            (7, &bf_new),
+            (100, &blooms[0]),
+            (300, &blooms[2]),
+            (200, &blooms[1]),
+        ];
+        for (rg_idx, (rows, bf)) in expected.iter().enumerate() {
+            assert_eq!(reader.row_group(rg_idx).unwrap().num_rows(), *rows);
+            let off = reader.bloom_filter_offset_in_pm(rg_idx, 0).unwrap() as usize;
+            assert_ne!(off, 0, "rg {rg_idx} lost its bloom filter");
+            let len = i32::from_le_bytes(full[off..off + 4].try_into().unwrap()) as usize;
+            assert_eq!(&full[off + 4..off + 4 + len], bf.as_slice(), "rg {rg_idx}");
+        }
+        // Existing groups reuse their committed block and bloom bytes: nothing
+        // is rewritten for them, so their offsets equal the committed ones.
+        for (rg_idx, orig_idx) in [(1, 0), (2, 2), (3, 1)] {
+            assert_eq!(
+                reader.bloom_filter_offset_in_pm(rg_idx, 0).unwrap(),
+                old_reader.bloom_filter_offset_in_pm(orig_idx, 0).unwrap()
+            );
+        }
+        // MVCC: the old footer still resolves to the old layout.
+        let old_view = ParquetMetaReader::from_file_size(&full, original_size).unwrap();
+        assert_eq!(old_view.row_group_count(), 3);
+        assert_eq!(old_view.row_group(1).unwrap().num_rows(), 200);
+    }
+
+    #[test]
+    fn set_row_groups_moves_external_bloom_with_existing_group() {
+        let mut w = ParquetMetaWriter::new();
+        w.add_column("a", 0, 5, ColumnFlags::new(), 0, 0, 0, 0);
+        w.set_bloom_filters_external(true);
+        for i in 0..2u64 {
+            let mut rg = RowGroupBlockBuilder::new(1);
+            rg.set_num_rows(10 + i);
+            rg.add_external_bloom_filter(0, 1000 * (i + 1), 32 + i)
+                .unwrap();
+            w.add_row_group(rg);
+        }
+        let (original, original_size) = w.finish().unwrap();
+
+        let mut new_rg = RowGroupBlockBuilder::new(1);
+        new_rg.set_num_rows(5);
+        new_rg.add_external_bloom_filter(0, 9000, 64).unwrap();
+        let mut updater = ParquetMetaUpdateWriter::new(&original, original_size).unwrap();
+        updater
+            .set_row_groups(vec![
+                RowGroupSlot::Existing(1),
+                RowGroupSlot::New(new_rg),
+                RowGroupSlot::Existing(0),
+            ])
+            .unwrap();
+        let (append_bytes, new_size) = updater.finish().unwrap();
+        let full = commit_update(&original, &append_bytes, new_size);
+
+        let reader = ParquetMetaReader::from_file_size(&full, new_size).unwrap();
+        reader.verify_checksum().unwrap();
+        assert_eq!(reader.bloom_filter_parquet_ref(0, 0).unwrap(), (2000, 33));
+        assert_eq!(reader.bloom_filter_parquet_ref(1, 0).unwrap(), (9000, 64));
+        assert_eq!(reader.bloom_filter_parquet_ref(2, 0).unwrap(), (1000, 32));
+        assert_eq!(reader.row_group(0).unwrap().num_rows(), 11);
+        assert_eq!(reader.row_group(2).unwrap().num_rows(), 10);
+    }
+
+    #[test]
+    fn set_row_groups_rejects_bad_existing_index() {
+        let (original, original_size) = make_simple_file();
+        let mut updater = ParquetMetaUpdateWriter::new(&original, original_size).unwrap();
+
+        let err = updater
+            .set_row_groups(vec![RowGroupSlot::Existing(1)])
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("out of range"), "{err}");
+
+        let err = updater
+            .set_row_groups(vec![RowGroupSlot::Existing(0), RowGroupSlot::Existing(0)])
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("more than once"), "{err}");
+
+        // A rejected call leaves the entry list unchanged.
+        let (append_bytes, new_size) = updater.finish().unwrap();
+        let full = commit_update(&original, &append_bytes, new_size);
+        let reader = ParquetMetaReader::from_file_size(&full, new_size).unwrap();
+        assert_eq!(reader.row_group_count(), 1);
+        assert_eq!(reader.row_group(0).unwrap().num_rows(), 1000);
+    }
+
     #[test]
     fn default_creates_same_as_new() {
         let mut w = ParquetMetaWriter::default();
@@ -1395,6 +1964,35 @@ mod tests {
         let reader = ParquetMetaReader::from_file_size(&bytes, parquet_meta_file_size).unwrap();
         assert!(!reader.footer_feature_flags().has_seq_txn());
         assert_eq!(reader.seq_txn(), None);
+    }
+
+    #[test]
+    fn update_writer_records_or_inherits_written_by_questdb() {
+        let mut w = ParquetMetaWriter::new();
+        w.add_column("x", 0, 5, ColumnFlags::new(), 0, 0, 0, 0);
+        w.written_by_questdb(true);
+        let (original, existing_size) = w.finish().unwrap();
+        let reader = ParquetMetaReader::from_file_size(&original, existing_size).unwrap();
+        assert!(reader.footer_feature_flags().is_written_by_questdb());
+
+        for (value, expected) in [(None, true), (Some(false), false), (Some(true), true)] {
+            let mut updater = ParquetMetaUpdateWriter::new(&original, existing_size).unwrap();
+            updater.inherit_seq_txn();
+            if let Some(value) = value {
+                updater.written_by_questdb(value);
+            }
+            let (append_bytes, new_size) = updater.finish().unwrap();
+            let mut full = original.clone();
+            full.extend_from_slice(&append_bytes);
+            full[super::HEADER_PARQUET_META_FILE_SIZE_OFF
+                ..super::HEADER_PARQUET_META_FILE_SIZE_OFF + 8]
+                .copy_from_slice(&new_size.to_le_bytes());
+            let reader = ParquetMetaReader::from_file_size(&full, new_size).unwrap();
+            assert_eq!(
+                expected,
+                reader.footer_feature_flags().is_written_by_questdb()
+            );
+        }
     }
 
     #[test]
@@ -1735,5 +2333,185 @@ mod tests {
             ParquetMetaReader::find_footer_for_parquet_size(&full, new_size, original_parquet_size)
                 .unwrap();
         assert_eq!(prior_footer.seq_txn(), Some(SeqTxn::new(10)));
+    }
+
+    /// Columns: `ts`, `a` flagged ASCII, `b` not flagged; `row_groups` row groups.
+    fn make_ascii_file(row_groups: usize, is_a_ascii: bool) -> (Vec<u8>, u64) {
+        let mut w = ParquetMetaWriter::new();
+        w.designated_timestamp(0);
+        w.add_column("ts", 0, 8, ColumnFlags::new(), 0, 0, 0, 0);
+        let a_flags = if is_a_ascii {
+            ColumnFlags::new().with_ascii()
+        } else {
+            ColumnFlags::new()
+        };
+        w.add_column("a", 1, 26, a_flags, 0, 0, 0, 0);
+        w.add_column("b", 2, 26, ColumnFlags::new(), 0, 0, 0, 0);
+        for _ in 0..row_groups {
+            w.add_row_group(make_ascii_row_group(false));
+        }
+        w.parquet_footer(4096, 256);
+        w.finish().unwrap()
+    }
+
+    fn make_ascii_row_group(is_a_ascii: bool) -> RowGroupBlockBuilder {
+        let mut rg = RowGroupBlockBuilder::new(3);
+        rg.set_num_rows(10);
+        for col in 0..3 {
+            let mut chunk = ColumnChunkRaw::zeroed();
+            chunk.num_values = 10;
+            rg.set_column_chunk(col, chunk).unwrap();
+        }
+        if is_a_ascii {
+            rg.set_column_chunk_ascii(1).unwrap();
+        }
+        rg
+    }
+
+    /// Appends the footer `update` prepares and publishes it, as the Java writer does.
+    fn append_footer(
+        original: &[u8],
+        size: u64,
+        update: impl FnOnce(&mut ParquetMetaUpdateWriter),
+    ) -> (Vec<u8>, u64) {
+        let mut updater = ParquetMetaUpdateWriter::new(original, size).unwrap();
+        update(&mut updater);
+        let (append_bytes, new_size) = updater.finish().unwrap();
+        let mut full = original[..size as usize].to_vec();
+        full.extend_from_slice(&append_bytes);
+        full[HEADER_PARQUET_META_FILE_SIZE_OFF..HEADER_PARQUET_META_FILE_SIZE_OFF + 8]
+            .copy_from_slice(&new_size.to_le_bytes());
+        let reader = ParquetMetaReader::from_file_size(&full, new_size).unwrap();
+        reader.verify_checksum().unwrap();
+        (full, new_size)
+    }
+
+    fn is_chunk_ascii(reader: &ParquetMetaReader, row_group: usize, column: usize) -> bool {
+        let chunk = reader
+            .row_group(row_group)
+            .unwrap()
+            .column_chunk(column)
+            .unwrap();
+        chunk.flags().is_ascii()
+    }
+
+    #[test]
+    fn create_flags_only_the_chunks_the_caller_flags() {
+        // `a` is flagged in the header, but a header flag describes the whole column and flags
+        // no chunk: row group 0 is flagged by its writer, row group 1 is not
+        let mut w = ParquetMetaWriter::new();
+        w.designated_timestamp(0);
+        w.add_column("ts", 0, 8, ColumnFlags::new(), 0, 0, 0, 0);
+        w.add_column("a", 1, 26, ColumnFlags::new().with_ascii(), 0, 0, 0, 0);
+        w.add_column("b", 2, 26, ColumnFlags::new(), 0, 0, 0, 0);
+        w.add_row_group(make_ascii_row_group(true));
+        w.add_row_group(make_ascii_row_group(false));
+        w.parquet_footer(4096, 256);
+        let (bytes, size) = w.finish().unwrap();
+        let reader = ParquetMetaReader::from_file_size(&bytes, size).unwrap();
+        assert!(reader.is_header_ascii_valid());
+        assert!(!reader.footer_feature_flags().has_header_ascii_valid());
+        assert!(is_chunk_ascii(&reader, 0, 1));
+        assert!(!is_chunk_ascii(&reader, 1, 1));
+        for row_group in 0..2 {
+            assert!(!is_chunk_ascii(&reader, row_group, 0));
+            assert!(!is_chunk_ascii(&reader, row_group, 2));
+        }
+    }
+
+    #[test]
+    fn update_that_keeps_row_groups_inherits_header_ascii_validity() {
+        let (original, size) = make_ascii_file(2, true);
+
+        // first footer -> valid, by the bit from now on
+        let (second, second_size) = append_footer(&original, size, |updater| {
+            updater.parquet_footer(8192, 256);
+        });
+        let reader = ParquetMetaReader::from_file_size(&second, second_size).unwrap();
+        assert!(reader.footer_feature_flags().has_header_ascii_valid());
+        assert!(reader.is_header_ascii_valid());
+
+        // a footer with the bit -> valid
+        let (third, third_size) = append_footer(&second, second_size, |updater| {
+            updater.reuse_row_group(0, 1).unwrap();
+            updater.reuse_row_group(1, 0).unwrap();
+        });
+        let reader = ParquetMetaReader::from_file_size(&third, third_size).unwrap();
+        assert!(reader.is_header_ascii_valid());
+
+        // a footer without the bit -> stays unproven
+        let (unproven, unproven_size) = append_footer(&third, third_size, |updater| {
+            updater.header_ascii_valid(false);
+        });
+        let reader = ParquetMetaReader::from_file_size(&unproven, unproven_size).unwrap();
+        assert!(!reader.footer_feature_flags().has_header_ascii_valid());
+        assert!(!reader.is_header_ascii_valid());
+        let (last, last_size) = append_footer(&unproven, unproven_size, |updater| {
+            updater.parquet_footer(16384, 256);
+        });
+        let reader = ParquetMetaReader::from_file_size(&last, last_size).unwrap();
+        assert!(!reader.is_header_ascii_valid());
+    }
+
+    #[test]
+    fn update_that_adds_row_group_leaves_header_ascii_unproven_unless_told() {
+        let (original, size) = make_ascii_file(1, true);
+
+        let (appended, appended_size) = append_footer(&original, size, |updater| {
+            updater.add_row_group(make_ascii_row_group(false));
+        });
+        let reader = ParquetMetaReader::from_file_size(&appended, appended_size).unwrap();
+        assert!(!reader.is_header_ascii_valid());
+        // neither block is flagged: the header flag flags no chunk, the added block is not ASCII
+        assert!(!is_chunk_ascii(&reader, 0, 1));
+        assert!(!is_chunk_ascii(&reader, 1, 1));
+        // the snapshot before the update still reads its flags
+        let before = ParquetMetaReader::from_file_size(&appended, size).unwrap();
+        assert!(before.is_header_ascii_valid());
+
+        let (told, told_size) = append_footer(&original, size, |updater| {
+            updater.add_row_group(make_ascii_row_group(true));
+            updater.header_ascii_valid(true);
+        });
+        let reader = ParquetMetaReader::from_file_size(&told, told_size).unwrap();
+        assert!(reader.is_header_ascii_valid());
+        assert!(is_chunk_ascii(&reader, 1, 1));
+    }
+
+    #[test]
+    fn update_that_replaces_row_group_leaves_header_ascii_unproven_unless_told() {
+        let (original, size) = make_ascii_file(2, true);
+
+        let (replaced, replaced_size) = append_footer(&original, size, |updater| {
+            updater
+                .replace_row_group(0, make_ascii_row_group(false))
+                .unwrap();
+        });
+        let reader = ParquetMetaReader::from_file_size(&replaced, replaced_size).unwrap();
+        assert!(!reader.is_header_ascii_valid());
+        // the replacement is not ASCII, and the kept block has no flag of its own
+        assert!(!is_chunk_ascii(&reader, 0, 1));
+        assert!(!is_chunk_ascii(&reader, 1, 1));
+
+        // an update of the unproven snapshot can prove the flags again
+        let (proven, proven_size) = append_footer(&replaced, replaced_size, |updater| {
+            updater
+                .replace_row_group(0, make_ascii_row_group(true))
+                .unwrap();
+            updater.header_ascii_valid(true);
+        });
+        let reader = ParquetMetaReader::from_file_size(&proven, proven_size).unwrap();
+        assert!(reader.is_header_ascii_valid());
+    }
+
+    #[test]
+    fn update_sets_no_bit_when_header_flags_no_column_ascii() {
+        let (original, size) = make_ascii_file(1, false);
+        let (appended, appended_size) = append_footer(&original, size, |updater| {
+            updater.add_row_group(make_ascii_row_group(false));
+            updater.header_ascii_valid(true);
+        });
+        let reader = ParquetMetaReader::from_file_size(&appended, appended_size).unwrap();
+        assert_eq!(reader.footer_feature_flags(), FooterFeatureFlags::new());
     }
 }

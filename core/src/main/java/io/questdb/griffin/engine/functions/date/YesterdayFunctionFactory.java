@@ -26,9 +26,11 @@ package io.questdb.griffin.engine.functions.date;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
@@ -36,8 +38,28 @@ public class YesterdayFunctionFactory implements FunctionFactory {
     private static final String SIGNATURE = "yesterday()";
 
     @Override
+    public Constness getConstness() {
+        return Constness.RUNTIME_CONSTANT;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
+    public boolean isRuntimeConstant() {
+        return true;
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return false;
     }
 
     @Override
@@ -49,6 +71,17 @@ public class YesterdayFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) {
         return new Func(sqlExecutionContext.getIntervalFunctionType());
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return bindContext.getExecutionContext().getIntervalFunctionType();
     }
 
     private static class Func extends AbstractDayIntervalFunction {

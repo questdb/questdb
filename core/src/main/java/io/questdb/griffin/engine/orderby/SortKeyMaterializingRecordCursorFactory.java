@@ -51,12 +51,17 @@ public class SortKeyMaterializingRecordCursorFactory extends AbstractRecordCurso
         assert base.recordCursorSupportsRandomAccess()
                 : "SortKeyMaterializingRecordCursorFactory requires a base factory that supports random access";
         this.base = base;
-        this.cursor = new SortKeyMaterializingRecordCursor(
-                metadata.getColumnCount(),
-                materializedColIndices,
-                materializedColTypes,
-                configuration.getSqlSortKeyMaxBytes()
-        );
+        try {
+            this.cursor = new SortKeyMaterializingRecordCursor(
+                    metadata.getColumnCount(),
+                    materializedColIndices,
+                    materializedColTypes,
+                    configuration.getSqlSortKeyMaxBytes()
+            );
+        } catch (Throwable th) {
+            Misc.free(base, th);
+            throw th;
+        }
     }
 
     @Override
@@ -79,6 +84,20 @@ public class SortKeyMaterializingRecordCursorFactory extends AbstractRecordCurso
     @Override
     public int getScanDirection() {
         return base.getScanDirection();
+    }
+
+    // The metadata is the one of the sort above, which may mark another column as the timestamp than the base does.
+    @Override
+    public boolean hasTableScanTimestamp() {
+        final int timestampIndex = getMetadata().getTimestampIndex();
+        return timestampIndex > -1
+                && timestampIndex == base.getMetadata().getTimestampIndex()
+                && base.hasTableScanTimestamp();
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
     }
 
     @Override

@@ -29,12 +29,12 @@ import io.questdb.Telemetry;
 import io.questdb.TelemetryEvent;
 import io.questdb.TelemetryOrigin;
 import io.questdb.cairo.file.BlockFileWriter;
+import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.lv.LiveViewDefinition;
 import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.pool.WriterPool;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableMetadata;
@@ -50,8 +50,6 @@ import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.vm.api.MemoryMR;
 import io.questdb.cairo.vm.api.MemoryMW;
 import io.questdb.cairo.vm.api.MemoryR;
-import io.questdb.griffin.AnyRecordMetadata;
-import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.parquet.MappedMemoryPartitionDescriptor;
@@ -59,7 +57,6 @@ import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -72,7 +69,6 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -122,6 +118,9 @@ public final class TableUtils {
     // UPSERT: a new row replaces the existing row with the same dedup key values, the latest write wins.
     public static final int DEDUP_MODE_UPSERT = 0;
     public static final String DEFAULT_PARTITION_NAME = "default";
+    // Delta state of one partition version: <partition>/_delta/_catalog.
+    public static final String DELTA_CATALOG_FILE_NAME = "_catalog";
+    public static final String DELTA_DIR_NAME = "_delta";
     public static final String DETACHED_DIR_MARKER = ".detached";
     // A DETACH's temporary name, <partition>.<txn of its commit>.detaching, until the commit is final.
     public static final String DETACHING_DIR_MARKER = ".detaching";
@@ -136,7 +135,17 @@ public final class TableUtils {
     public static final String LEGACY_CHECKPOINT_DIRECTORY = "snapshot";
     public static final int LONGS_PER_TX_ATTACHED_PARTITION = 4;
     public static final int LONGS_PER_TX_ATTACHED_PARTITION_MSB = Numbers.msb(LONGS_PER_TX_ATTACHED_PARTITION);
+    public static final int MAX_INDEX_VALUE_BLOCK_SIZE = Numbers.ceilPow2(8 * 1024 * 1024);
+    // 255 (POSIX/NTFS per-component NAME_MAX) minus 22 bytes for ".d.<Long.MAX_VALUE>" and "~<Integer.MAX_VALUE>.lock".
+    public static final int MAX_SAFE_FILE_NAME_LENGTH = 233;
+    // The longest column name CREATE VIEW and ALTER VIEW accept from their SELECT. Logical views
+    // store no column files on disk, while TableUtils.isValidColumnName caps every column name at
+    // MAX_SAFE_FILE_NAME_LENGTH; table-backed statements (CREATE TABLE AS SELECT, materialized
+    // views, live views and export temp tables) enforce CairoConfiguration#getMaxFileNameLength().
+    public static final int MAX_SELECT_COLUMN_NAME_LENGTH = MAX_SAFE_FILE_NAME_LENGTH;
     public static final int MAX_SYMBOL_NULL_SCAN_ROWS = 1 << 20;
+    // Largest data file of a var-size column (STRING, BINARY, VARCHAR, arrays) that readers accept
+    public static final long MAX_VAR_COLUMN_DATA_SIZE = 32 * Numbers.SIZE_1TB;
     public static final long META_COLUMN_DATA_SIZE = 32;
     public static final String META_FILE_NAME = "_meta";
     // The dedup mode header field came after the EXPIRE ROWS trailing section (v3), so a v3 _meta that a
@@ -161,6 +170,7 @@ public final class TableUtils {
     public static final short META_FORMAT_MINOR_VERSION_EXPIRE_ROWS = 3;
     public static final long META_OFFSET_COLUMN_TYPES = 128;
     public static final long META_OFFSET_COUNT = 0;
+    public static final long META_OFFSET_DEDUP_VERSION = 64; // LONG, last dedup-setting metadata version
     public static final long META_OFFSET_MAX_UNCOMMITTED_ROWS = 20; // INT
     public static final long META_OFFSET_METADATA_VERSION = 32; // LONG
     public static final long META_OFFSET_O3_MAX_LAG = 24; // LONG
@@ -181,6 +191,7 @@ public final class TableUtils {
     // 24-byte header left empty for possible future use
     // in case we decide to support ALTER MAT VIEW, and modify mat view metadata
     public static final int NULL_LEN = -1;
+    public static final String PARQUET_METADATA_B_FILE_NAME = "_pm.b";
     public static final String PARQUET_METADATA_FILE_NAME = "_pm";
     public static final String PARQUET_METADATA_STAGING_FILE_NAME = "_pm.staging";
     public static final String PARQUET_PARTITION_NAME = "data.parquet";
@@ -246,11 +257,17 @@ public final class TableUtils {
     // bytes [116,128). The txn-derived stamp distinguishes this layout from files written by older binaries.
     public static final long TX_BASE_OFFSET_GEOMETRY_VERSION_A_32 = TX_BASE_OFFSET_PARTITIONS_SIZE_A_32 + 4;
     public static final long TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_A_32 = TX_BASE_OFFSET_GEOMETRY_VERSION_A_32 + 4;
+    // Per-slot writer-version stamp in the remaining 4 bytes of base-header padding (bytes 28..31 for A, 52..55 for B).
+    // Each release generation that introduces a new _txn bit or invariant stamps mix32(areaTxn) ^ XOR_V<n> here before
+    // the storeFence() and baseVersion bump; older binaries never touch these offsets, so their commits leave the stamp
+    // behind areaTxn and let newer binaries invalidate hints the older binary does not maintain (e.g. bit 57).
+    public static final long TX_BASE_OFFSET_WRITER_STAMP_A_32 = TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_A_32 + 4;
     public static final long TX_BASE_OFFSET_B_32 = TX_BASE_OFFSET_PARTITIONS_SIZE_A_32 + 4 + TX_BASE_HEADER_SECTION_PADDING;
     public static final long TX_BASE_OFFSET_SYMBOLS_SIZE_B_32 = TX_BASE_OFFSET_B_32 + 4;
     public static final long TX_BASE_OFFSET_PARTITIONS_SIZE_B_32 = TX_BASE_OFFSET_SYMBOLS_SIZE_B_32 + 4;
     public static final long TX_BASE_OFFSET_GEOMETRY_VERSION_B_32 = TX_BASE_OFFSET_PARTITIONS_SIZE_B_32 + 4;
     public static final long TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_B_32 = TX_BASE_OFFSET_GEOMETRY_VERSION_B_32 + 4;
+    public static final long TX_BASE_OFFSET_WRITER_STAMP_B_32 = TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_B_32 + 4;
     public static final int TX_BASE_HEADER_SIZE = (int) Math.max(TX_BASE_OFFSET_PARTITIONS_SIZE_B_32 + 4 + TX_BASE_HEADER_SECTION_PADDING, 64);
     public static final long TX_OFFSET_MAP_WRITER_COUNT_32 = 128;
     public static final long TX_OFFSET_TXN_64 = 0;
@@ -281,6 +298,11 @@ public final class TableUtils {
     public static final int TX_BODY_CHECKSUM_LEGACY_STAMP_XOR = 0x8000_0000;
     public static final int TX_BODY_CHECKSUM_STAMP_XOR = 0xA13F_7C29;
     public static final int TX_GEOMETRY_VERSION_STAMP_XOR = 0x4745_4F4D;
+    // Writer version 1 maintains PARTITION_DEDUP_SORTED_BIT (bit 57) in _txn. Future writer versions reuse
+    // TX_BASE_OFFSET_WRITER_STAMP_A_32/_B_32 with a new distinct 32-bit XOR constant.
+    public static final int TX_WRITER_VERSION_DEDUP_SORT = 1;
+    public static final int TX_WRITER_VERSION_CURRENT = TX_WRITER_VERSION_DEDUP_SORT;
+    public static final int TX_WRITER_STAMP_V1_XOR = 0x5458_5731; // "TXW1"
     // @formatter:on
     public static final int TX_RECORD_HEADER_SIZE = (int) TX_OFFSET_MAP_WRITER_COUNT_32 + Integer.BYTES;
     // Magic of the 16-byte checksum trailer after each _cv area; spells " CVCHKSM" little-endian.
@@ -330,7 +352,6 @@ public final class TableUtils {
     private static final long HASH_MEM_M2_POW3 = HASH_MEM_M2_POW2 * HASH_MEM_M2;
     private static final long HASH_MEM_M2_POW4 = HASH_MEM_M2_POW2 * HASH_MEM_M2_POW2;
     private static final Log LOG = LogFactory.getLog(TableUtils.class);
-    private static final int MAX_INDEX_VALUE_BLOCK_SIZE = Numbers.ceilPow2(8 * 1024 * 1024);
     private static final int MAX_SYMBOL_CAPACITY = Numbers.ceilPow2(Integer.MAX_VALUE);
     private static final int MAX_SYMBOL_CAPACITY_CACHED = Numbers.ceilPow2(30_000_000);
     private static final int MIN_SYMBOL_CAPACITY = 2;
@@ -343,6 +364,8 @@ public final class TableUtils {
     private static final int PARQUET_CONFIG_EXPLICIT_FLAG = 1 << 24;
     private static final int PARQUET_CONFIG_LEVEL_MASK = 0xFF;
     private static final int PARQUET_CONFIG_LEVEL_SHIFT = 16;
+    // The column name txn of an index file name isSupersededIndexFile() cannot classify; such a file is not superseded.
+    private static final long UNKNOWN_COLUMN_NAME_TXN = Long.MIN_VALUE;
     private static final long XXH3_PRIME_MX1 = 0x165667919E3779F9L;
     // Counts _txn partition-table hash terms; TxnBodyChecksumCacheTest relies on it. It lives in TableUtils
     // because every partition-table hash passes through this class, whatever the caller: a full hash through
@@ -799,6 +822,30 @@ public final class TableUtils {
         }
     }
 
+    /**
+     * Collects into {@code ids} the column ids (original writer indexes) of the non-timestamp dedup keys, in column id
+     * order. A {@code _pm} dedup sort claim records the keys of these columns for the first and last row of a row
+     * group, see {@link ParquetMetaFileReader#getRowGroupDedupSortVersion}. The parquet encoders take the column id as
+     * the descriptor id of a column.
+     */
+    public static void collectDedupKeyIds(RecordMetadata metadata, DirectIntList ids) {
+        ids.clear();
+        final int timestampIndex = metadata.getTimestampIndex();
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (i == timestampIndex || metadata.getColumnType(i) <= 0 || !metadata.isDedupKey(i)) {
+                continue;
+            }
+            final int id = metadata.getColumnMetadata(i).getOriginalWriterIndex();
+            long at = ids.size();
+            ids.add(id);
+            while (at > 0 && ids.get(at - 1) > id) {
+                ids.set(at, ids.get(at - 1));
+                at--;
+            }
+            ids.set(at, id);
+        }
+    }
+
     public static int compressColumnCount(RecordMetadata metadata) {
         int count = 0;
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
@@ -836,33 +883,6 @@ public final class TableUtils {
             }
             ff.close(fd);
         }
-    }
-
-    @NotNull
-    public static Function createCursorFunction(
-            FunctionParser functionParser,
-            @NotNull IQueryModel model,
-            @NotNull SqlExecutionContext executionContext
-    ) throws SqlException {
-        final ExpressionNode tableNameExpr = model.getTableNameExpr();
-        final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
-        final ExpressionNode viewNameExpr = model.getViewNameExpr();
-        if (viewNameExpr != null) {
-            executionContext.setTableFunctionView(getTableFunctionView(viewNameExpr, executionContext));
-        }
-        final Function function;
-        try {
-            function = functionParser.parseFunction(tableNameExpr, AnyRecordMetadata.INSTANCE, executionContext);
-        } finally {
-            if (viewNameExpr != null) {
-                executionContext.setTableFunctionView(previousView);
-            }
-        }
-        if (!ColumnType.isCursor(function.getType())) {
-            Misc.free(function);
-            throw SqlException.$(tableNameExpr.position, "function must return CURSOR");
-        }
-        return function;
     }
 
     public static void createDirsOrFail(FilesFacade ff, Path path, int mkDirMode) {
@@ -1198,8 +1218,10 @@ public final class TableUtils {
         txMem.putInt(TX_BASE_OFFSET_PARTITIONS_SIZE_A_32, 0);
         txMem.putInt(TX_BASE_OFFSET_GEOMETRY_VERSION_A_32, 0);
         txMem.putInt(TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_A_32, 0);
+        txMem.putInt(TX_BASE_OFFSET_WRITER_STAMP_A_32, 0);
         txMem.putInt(TX_BASE_OFFSET_GEOMETRY_VERSION_B_32, 0);
         txMem.putInt(TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_B_32, 0);
+        txMem.putInt(TX_BASE_OFFSET_WRITER_STAMP_B_32, 0);
         resetTxn(
                 txMem,
                 TX_BASE_HEADER_SIZE,
@@ -1260,6 +1282,10 @@ public final class TableUtils {
             }
             descriptorIndex++;
         }
+    }
+
+    public static int effectiveMaxFileNameLength(int configuredLimit) {
+        return Math.min(configuredLimit, MAX_SAFE_FILE_NAME_LENGTH);
     }
 
     public static long estimateAvgRecordSize(RecordMetadata metadata) {
@@ -1514,6 +1540,46 @@ public final class TableUtils {
     }
 
     /**
+     * The dedup version that parquet row groups claim, see {@link ParquetMetaFileReader#getRowGroupDedupSortVersion},
+     * for rows in the key order of dedup {@code dedupVersion} of a table with the given metadata: that version, or no
+     * claim when the table does not deduplicate, or when a key has a type that parquet does not give back as the rows
+     * were sorted.
+     * <p>
+     * The claim is for the rows as a reader decodes them, while the writer orders the values it holds in memory. The
+     * two orders are the same when the parquet encoder and decoder give every key back with the bytes it had, as they
+     * do for the types listed below: the NULL of each, if it has one, is a single value, which the decoder restores.
+     * FLOAT and DOUBLE are among them although the encoder stores every NaN as a NULL and the decoder gives one NaN for
+     * a NULL: WAL apply compares every NaN as that one NaN. A type that is not listed makes no claim.
+     */
+    public static long getParquetDedupSortVersion(RecordMetadata metadata, long dedupVersion) {
+        final int timestampIndex = metadata.getTimestampIndex();
+        if (dedupVersion == ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET
+                || timestampIndex < 0
+                || !metadata.isDedupKey(timestampIndex)) {
+            return ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+        }
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            final int columnType = metadata.getColumnType(i);
+            if (i != timestampIndex && columnType > 0 && metadata.isDedupKey(i)) {
+                final boolean isKeyOrderKept = switch (ColumnType.tagOf(columnType)) {
+                    case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                         ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DATE, ColumnType.TIMESTAMP,
+                         ColumnType.SYMBOL, ColumnType.IPv4, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
+                         ColumnType.GEOLONG,
+                         ColumnType.UUID, ColumnType.LONG256, ColumnType.STRING, ColumnType.VARCHAR,
+                         ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                         ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> true;
+                    default -> false;
+                };
+                if (!isKeyOrderKept) {
+                    return ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+                }
+            }
+        }
+        return dedupVersion;
+    }
+
+    /**
      * Reads the packed Parquet encoding config for a column from table metadata memory.
      * See {@link #packParquetConfig(int, int, int, boolean)} for the bit layout.
      */
@@ -1618,7 +1684,8 @@ public final class TableUtils {
         if (viewDefinition == null) {
             throw SqlException.viewDoesNotExist(viewNameExpr.position, viewNameExpr.token);
         }
-        return new SqlExecutionContext.TableFunctionView(viewDefinition);
+        // no scan reads through a view name the parser did not stamp, see SqlBinder.bindScan()
+        return new SqlExecutionContext.TableFunctionView(viewDefinition, false);
     }
 
     public static int getTableIdFromTableDir(CharSequence dirName) throws NumericException {
@@ -1680,6 +1747,15 @@ public final class TableUtils {
         } else {
             throw ex;
         }
+    }
+
+    public static boolean hasDedupKeys(RecordMetadata metadata) {
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (metadata.isDedupKey(i)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1767,6 +1843,75 @@ public final class TableUtils {
     }
 
     /**
+     * Whether the rows of a native partition are in the key order of the table's dedup keys within each designated
+     * timestamp, the non-timestamp keys in column id order, see {@link PartitionEncoder#isDedupKeyOrdered}. Maps the
+     * designated timestamp and the key columns only. False when the table does not deduplicate.
+     *
+     * @param partitionDir the partition directory; trimmed back to it on return
+     */
+    public static boolean isNativePartitionDedupKeyOrdered(
+            FilesFacade ff,
+            Path partitionDir,
+            TableRecordMetadata metadata,
+            ColumnVersionReader columnVersionReader,
+            long partitionTimestamp,
+            long partitionRowCount
+    ) {
+        final int timestampIndex = metadata.getTimestampIndex();
+        if (timestampIndex < 0 || !metadata.isDedupKey(timestampIndex)) {
+            return false;
+        }
+        final int partitionDirLen = partitionDir.size();
+        final int memoryTag = MemoryTag.MMAP_PARQUET_PARTITION_CONVERTER;
+        try (
+                PartitionDescriptor descriptor = new MappedMemoryPartitionDescriptor(ff);
+                DirectIntList keyIds = new DirectIntList(8, MemoryTag.NATIVE_DEFAULT)
+        ) {
+            descriptor.of(metadata.getTableToken().getTableName(), partitionRowCount, metadata.getColumnMetadata(timestampIndex).getOriginalWriterIndex());
+            for (int columnIndex = 0, n = metadata.getColumnCount(); columnIndex < n; columnIndex++) {
+                final int columnType = metadata.getColumnType(columnIndex);
+                if (columnType <= 0 || !metadata.isDedupKey(columnIndex)) {
+                    continue;
+                }
+                final String columnName = metadata.getColumnName(columnIndex);
+                final TableColumnMetadata columnMetadata = metadata.getColumnMetadata(columnIndex);
+                // _cv is keyed by the writer index, the descriptor and the key ids by the original one
+                final int writerIndex = columnMetadata.getWriterIndex();
+                final int versionRecordIndex = columnVersionReader.getRecordIndex(partitionTimestamp, writerIndex);
+                final long columnNameTxn = versionRecordIndex > -1
+                        ? columnVersionReader.getColumnNameTxnByIndex(versionRecordIndex)
+                        : columnVersionReader.getDefaultColumnNameTxn(writerIndex);
+                final long columnTop = columnVersionReader.getColumnTopByIndexOrDefault(versionRecordIndex, partitionTimestamp, writerIndex, -1L);
+                final long columnRowCount = columnTop > -1 ? partitionRowCount - columnTop : 0;
+                // a column without rows in the partition reads NULL in every row
+                descriptor.addColumn(columnName, columnType, columnMetadata.getOriginalWriterIndex(), columnRowCount > 0 ? columnTop : partitionRowCount, 0);
+                if (columnRowCount <= 0) {
+                    continue;
+                }
+                if (ColumnType.isVarSize(columnType)) {
+                    final ColumnTypeDriver columnTypeDriver = ColumnType.getDriver(columnType);
+                    final long auxVectorSize = columnTypeDriver.getAuxVectorSize(columnRowCount);
+                    final long auxVectorAddr = mapRONoCache(ff, iFile(partitionDir.trimTo(partitionDirLen), columnName, columnNameTxn), LOG, auxVectorSize, memoryTag);
+                    descriptor.setSecondaryColumnAddr(auxVectorAddr, auxVectorSize);
+                    final long dataSize = columnTypeDriver.getDataVectorSizeAt(auxVectorAddr, columnRowCount - 1);
+                    if (dataSize > 0) {
+                        final long dataAddr = mapRONoCache(ff, dFile(partitionDir.trimTo(partitionDirLen), columnName, columnNameTxn), LOG, dataSize, memoryTag);
+                        descriptor.setColumnAddr(dataAddr, dataSize);
+                    }
+                } else {
+                    final long dataSize = columnRowCount * ColumnType.sizeOf(columnType);
+                    final long dataAddr = mapRONoCache(ff, dFile(partitionDir.trimTo(partitionDirLen), columnName, columnNameTxn), LOG, dataSize, memoryTag);
+                    descriptor.setColumnAddr(dataAddr, dataSize);
+                }
+            }
+            collectDedupKeyIds(metadata, keyIds);
+            return PartitionEncoder.isDedupKeyOrdered(descriptor, keyIds.getAddress(), (int) keyIds.size());
+        } finally {
+            partitionDir.trimTo(partitionDirLen);
+        }
+    }
+
+    /**
      * Returns true when bit 25 (the bloom filter flag) is set, meaning
      * this column should have a bloom filter written when converted to parquet.
      */
@@ -1780,6 +1925,55 @@ public final class TableUtils {
      */
     public static boolean isParquetConfigExplicit(int packed) {
         return (packed & PARQUET_CONFIG_EXPLICIT_FLAG) != 0;
+    }
+
+    /**
+     * Whether {@code fileName} is an index file of an indexed column of {@code metadata} under a column name txn other
+     * than the one {@code columnVersionReader} names for the column in the partition at {@code partitionTimestamp}.
+     * Unclassifiable names do not count as superseded.
+     */
+    public static boolean isSupersededIndexFile(
+            CharSequence fileName,
+            RecordMetadata metadata,
+            ColumnVersionReader columnVersionReader,
+            long partitionTimestamp
+    ) {
+        // Column names cannot contain a dot, so the first one ends the column name.
+        final int nameHi = Chars.indexOf(fileName, '.');
+        if (nameHi < 1) {
+            return false;
+        }
+        final int columnIndex = metadata.getColumnIndexQuiet(fileName, 0, nameHi);
+        if (columnIndex < 0 || !metadata.isColumnIndexed(columnIndex)) {
+            return false;
+        }
+        final long liveColumnNameTxn = columnVersionReader.getColumnNameTxn(
+                partitionTimestamp,
+                metadata.getWriterIndex(columnIndex)
+        );
+        final int len = fileName.length();
+        final int kindLo = nameHi + 1;
+        int kindHi = Chars.indexOf(fileName, kindLo, len, '.');
+        if (kindHi < 0) {
+            kindHi = len;
+        }
+        final long fileColumnNameTxn;
+        if (isUnsealedIndexFileKind(fileName, kindLo, kindHi)) {
+            fileColumnNameTxn = parseUnsealedIndexFileColumnNameTxn(fileName, kindHi);
+        } else {
+            // The sealed posting files, .pv and .pc<N>
+            final long sealedFileColumnNameTxn = PostingIndexUtils.sealedFileColumnNameTxn(fileName, kindLo);
+            if (sealedFileColumnNameTxn == PostingIndexUtils.PARSE_FAIL) {
+                fileColumnNameTxn = UNKNOWN_COLUMN_NAME_TXN;
+            } else if (fileName.charAt(kindLo + 1) == 'c'
+                    && sealedFileColumnNameTxn == PostingIndexUtils.coverFileHostTxn(liveColumnNameTxn)) {
+                // A cover data file spells COLUMN_NAME_TXN_NONE and txn 0 alike, as 0.
+                fileColumnNameTxn = liveColumnNameTxn;
+            } else {
+                fileColumnNameTxn = sealedFileColumnNameTxn;
+            }
+        }
+        return fileColumnNameTxn != UNKNOWN_COLUMN_NAME_TXN && fileColumnNameTxn != liveColumnNameTxn;
     }
 
     public static boolean isSymbolCached(MemoryR metaMem, int columnIndex) {
@@ -1804,13 +1998,15 @@ public final class TableUtils {
 
     public static boolean isValidColumnName(CharSequence columnName, int fsFileNameLimit) {
         final int length = columnName.length();
-        if (length > fsFileNameLimit) {
+        if (length == 0 || length > effectiveMaxFileNameLength(fsFileNameLimit)) {
             // Most file systems do not support file names longer than 255 bytes
             return false;
         }
 
+        char or = 0;
         for (int i = 0; i < length; i++) {
             char c = columnName.charAt(i);
+            or |= c;
             switch (c) {
                 case '?':
                 case '.':
@@ -1850,18 +2046,20 @@ public final class TableUtils {
                     break;
             }
         }
-        return length > 0;
+        return (or & ~0x7f) == 0 || Utf8s.utf8Bytes(columnName) <= MAX_SAFE_FILE_NAME_LENGTH;
     }
 
     public static boolean isValidTableName(CharSequence tableName, int fsFileNameLimit) {
         final int length = tableName.length();
-        if (length > fsFileNameLimit) {
+        if (length == 0 || length > effectiveMaxFileNameLength(fsFileNameLimit)) {
             // Most file systems do not support file names longer than 255 bytes
             return false;
         }
 
+        char or = 0;
         for (int i = 0; i < length; i++) {
             char c = tableName.charAt(i);
+            or |= c;
             switch (c) {
                 case '.':
                     if (i == 0 || i == length - 1 || tableName.charAt(i - 1) == '.') {
@@ -1908,7 +2106,9 @@ public final class TableUtils {
                     return false;
             }
         }
-        return length > 0 && tableName.charAt(0) != ' ' && tableName.charAt(length - 1) != ' ';
+        return tableName.charAt(0) != ' '
+                && tableName.charAt(length - 1) != ' '
+                && ((or & ~0x7f) == 0 || Utf8s.utf8Bytes(tableName) <= MAX_SAFE_FILE_NAME_LENGTH);
     }
 
     public static boolean isViewDefinitionFileExists(CairoConfiguration configuration, Path path, CharSequence dirName) {
@@ -2140,10 +2340,7 @@ public final class TableUtils {
         final long page = ff.mremap(fd, prevAddress, prevSize, newSize, offset, mapMode, memoryTag);
         if (page == FilesFacade.MAP_FAILED) {
             int errno = ff.errno();
-            // Closing memory will truncate size to current append offset.
-            // Since the failed resize can occur before append offset can be
-            // explicitly set, we must assume that file size should be
-            // equal to previous memory size
+            // The mapping at prevAddress stays valid and the caller still owns it: see Files.mremap0()
             throw CairoException.critical(errno).put("could not remap file [previousSize=").put(prevSize)
                     .put(", newSize=").put(newSize)
                     .put(", offset=").put(offset)
@@ -2189,10 +2386,6 @@ public final class TableUtils {
             path.put('.').put(columnNameTxn);
         }
         return path.$();
-    }
-
-    public static void oldPartitionName(Path path, long txn) {
-        path.put("-x-").put(txn);
     }
 
     public static long openAppend(FilesFacade ff, LPSZ path, Log log) {
@@ -2431,6 +2624,12 @@ public final class TableUtils {
      *                            callers should keep a single instance and pass it on every call to avoid
      *                            per-invocation allocation. The function clears it on entry and leaves the
      *                            allocation for the caller to free.
+     * @param dedupSortVersion    the dedup version that the row groups of the Parquet file claim, with the keys of their
+     *                            first and last rows, see {@link #getParquetDedupSortVersion}.
+     *                            {@link ParquetMetaFileReader#DEDUP_SORT_VERSION_UNSET} makes no claim.
+     * @param isDedupSortChecked  false when the native rows are in the key order of {@code dedupSortVersion}, see
+     *                            {@link TxReader#isPartitionDedupSorted}, so every row group claims it; true to claim it
+     *                            only for the row groups whose rows the encoder finds in that order
      * @return The length of the produced Parquet file
      */
     public static long produceParquetFromNative(
@@ -2451,7 +2650,9 @@ public final class TableUtils {
             double bloomFilterFpp,
             DirectIntList bloomFilterIndexes,
             long squashTracker,
-            long seqTxn
+            long seqTxn,
+            long dedupSortVersion,
+            boolean isDedupSortChecked
     ) {
         try {
             setPathForNativePartition(other.trimTo(pathSize), metadata.getTimestampType(), metadata.getPartitionBy(), partitionTimestamp, parquetNameTxn);
@@ -2472,7 +2673,9 @@ public final class TableUtils {
                     bloomFilterFpp,
                     bloomFilterIndexes,
                     squashTracker,
-                    seqTxn
+                    seqTxn,
+                    dedupSortVersion,
+                    isDedupSortChecked
             );
         } finally {
             other.trimTo(pathSize);
@@ -2499,7 +2702,9 @@ public final class TableUtils {
             double bloomFilterFpp,
             DirectIntList bloomFilterIndexes,
             long squashTracker,
-            long seqTxn
+            long seqTxn,
+            long dedupSortVersion,
+            boolean isDedupSortChecked
     ) {
         final FilesFacade ff = configuration.getFilesFacade();
         final int partitionBy = metadata.getPartitionBy();
@@ -2556,10 +2761,9 @@ public final class TableUtils {
                     final int writerIndex = tableColumnMetadata.getWriterIndex();
 
                     final int versionRecordIndex = columnVersionReader.getRecordIndex(partitionTimestamp, writerIndex);
-                    long columnNameTxn = columnVersionReader.getColumnNameTxnByIndex(versionRecordIndex);
-                    if (columnNameTxn == -1) {
-                        columnNameTxn = columnVersionReader.getDefaultColumnNameTxn(writerIndex);
-                    }
+                    final long columnNameTxn = versionRecordIndex > -1
+                            ? columnVersionReader.getColumnNameTxnByIndex(versionRecordIndex)
+                            : columnVersionReader.getDefaultColumnNameTxn(writerIndex);
                     final long columnTop = columnVersionReader.getColumnTopByIndexOrDefault(versionRecordIndex, partitionTimestamp, writerIndex, -1L);
                     final long columnRowCount = (columnTop != -1) ? partitionRowCount - columnTop : 0;
                     final int parquetEncodingConfig = tableColumnMetadata.getParquetEncodingConfig();
@@ -2623,7 +2827,7 @@ public final class TableUtils {
                             partitionDescriptor.setSecondaryColumnAddr(auxVectorAddr, auxVectorSize);
 
                             final long dataSize = columnTypeDriver.getDataVectorSizeAt(auxVectorAddr, columnRowCount - 1);
-                            if (dataSize < columnTypeDriver.getDataVectorMinEntrySize() || dataSize >= (1L << 40)) {
+                            if (dataSize < columnTypeDriver.getDataVectorMinEntrySize() || dataSize >= MAX_VAR_COLUMN_DATA_SIZE) {
                                 LOG.critical().$("Invalid var len column size [column=").$safe(columnName)
                                         .$(", size=").$(dataSize)
                                         .$(", path=").$(path)
@@ -2704,23 +2908,32 @@ public final class TableUtils {
                 // Restore parquet file path for encoding.
                 other.trimTo(dstDirLen).concat(PARQUET_PARTITION_NAME).$();
 
-                PartitionEncoder.encodeWithOptions(
-                        partitionDescriptor,
-                        other,
-                        ParquetCompression.packCompressionCodecLevel(compressionCodec, compressionLevel),
-                        statisticsEnabled,
-                        rawArrayEncoding,
-                        rowGroupSize,
-                        dataPageSize,
-                        parquetVersion,
-                        bloomFilterColumnIndexesPtr,
-                        bloomFilterColumnCount,
-                        fpp,
-                        minCompressionRatio,
-                        Files.toOsFd(parquetMetaFd),
-                        squashTracker,
-                        seqTxn
-                );
+                try (DirectIntList dedupKeyIds = new DirectIntList(8, MemoryTag.NATIVE_DEFAULT)) {
+                    if (dedupSortVersion != ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET) {
+                        collectDedupKeyIds(metadata, dedupKeyIds);
+                    }
+                    PartitionEncoder.encodeWithOptions(
+                            partitionDescriptor,
+                            other,
+                            ParquetCompression.packCompressionCodecLevel(compressionCodec, compressionLevel),
+                            statisticsEnabled,
+                            rawArrayEncoding,
+                            rowGroupSize,
+                            dataPageSize,
+                            parquetVersion,
+                            bloomFilterColumnIndexesPtr,
+                            bloomFilterColumnCount,
+                            fpp,
+                            minCompressionRatio,
+                            Files.toOsFd(parquetMetaFd),
+                            squashTracker,
+                            seqTxn,
+                            dedupSortVersion,
+                            dedupKeyIds.getAddress(),
+                            (int) dedupKeyIds.size(),
+                            isDedupSortChecked
+                    );
+                }
                 // Persist _pm before the caller commits _txn. _txn field 3 will reference
                 // a parquet_meta_file_size that resolves only if the _pm bytes survive a
                 // crash. fsync the parent dir too because _pm is a brand-new file in a
@@ -3329,6 +3542,16 @@ public final class TableUtils {
         return symbolKey == SymbolTable.VALUE_IS_NULL ? 0 : symbolKey + 1;
     }
 
+    /**
+     * Computes the non-zero 32-bit base-header writer stamp binding a {@code _txn} slot to {@code areaTxn}
+     * and the writer-version XOR constant. Remaps {@code 0} to {@code 1} so untouched zero padding bytes
+     * from older binaries never match.
+     */
+    public static int txnWriterStamp(long areaTxn, int xor) {
+        final int stamp = ((int) (areaTxn ^ (areaTxn >>> 32))) ^ xor;
+        return stamp != 0 ? stamp : 1;
+    }
+
     public static void validateIndexValueBlockSize(int position, int indexValueBlockSize) throws SqlException {
         if (indexValueBlockSize < MIN_INDEX_VALUE_BLOCK_SIZE) {
             throw SqlException.$(position, "min index block capacity is ").put(MIN_INDEX_VALUE_BLOCK_SIZE);
@@ -3433,8 +3656,9 @@ public final class TableUtils {
 
     public static void validateMetaVersion(Utf8Sequence metaPath, MemoryMR metaMem, long metaVersionOffset, int expectedVersion, int maxVersion) {
         final int metaVersion = metaMem.getInt(metaVersionOffset);
-        // A table that currently holds composite partitions carries ColumnType.MAX_STORAGE_VERSION
-        // rather than ColumnType.VERSION; both are readable by this binary, so accept the whole
+        // A table that currently holds composite or Delta partitions, or is downgrade-locked because its _cv
+        // carries checksum trailers, carries a version in (ColumnType.VERSION, ColumnType.MAX_STORAGE_VERSION]
+        // rather than ColumnType.VERSION; all are readable by this binary, so accept the whole
         // [expectedVersion, maxVersion] range. A version below expectedVersion is a table
         // that predates a migration (migrations bring it up before it is opened), and a version
         // above maxVersion comes from a newer binary this one cannot read.
@@ -3547,6 +3771,8 @@ public final class TableUtils {
         mem.putInt(tableStruct.getTtlHoursOrMonths());
         mem.putInt(tableStruct.getTableFormat());
         mem.putInt(tableStruct.getDedupMode());
+        mem.jumpTo(META_OFFSET_DEDUP_VERSION);
+        mem.putLong(0);
 
         mem.jumpTo(TableUtils.META_OFFSET_COLUMN_TYPES);
         assert count > 0;
@@ -3676,6 +3902,37 @@ public final class TableUtils {
             return false;
         }
         return maxTimestamp - partitionBoundary >= timestampDriver.fromHours(ttl);
+    }
+
+    /**
+     * Whether {@code fileName[kindLo, kindHi)} is the kind of an index file that carries one version per column name
+     * txn and no seal txn: bitmap {@code .k} and {@code .v}, posting {@code .pk} and {@code .pci}.
+     */
+    private static boolean isUnsealedIndexFileKind(CharSequence fileName, int kindLo, int kindHi) {
+        return Chars.equals("k", fileName, kindLo, kindHi)
+                || Chars.equals("v", fileName, kindLo, kindHi)
+                || Chars.equals("pk", fileName, kindLo, kindHi)
+                || Chars.equals("pci", fileName, kindLo, kindHi);
+    }
+
+    /**
+     * Parses the column name txn that follows the kind in an unsealed index file name:
+     * {@code sym.k} gives {@link #COLUMN_NAME_TXN_NONE} and {@code sym.k.12} gives 12.
+     * Returns {@link #UNKNOWN_COLUMN_NAME_TXN} when the rest of the name is not one numeric segment.
+     */
+    private static long parseUnsealedIndexFileColumnNameTxn(CharSequence fileName, int kindHi) {
+        final int len = fileName.length();
+        if (kindHi == len) {
+            return COLUMN_NAME_TXN_NONE;
+        }
+        if (kindHi + 1 == len || Chars.indexOf(fileName, kindHi + 1, len, '.') >= 0) {
+            return UNKNOWN_COLUMN_NAME_TXN;
+        }
+        try {
+            return Numbers.parseLong(fileName, kindHi + 1, len);
+        } catch (NumericException e) {
+            return UNKNOWN_COLUMN_NAME_TXN;
+        }
     }
 
     // Utility method for debugging. This method is not used in production.

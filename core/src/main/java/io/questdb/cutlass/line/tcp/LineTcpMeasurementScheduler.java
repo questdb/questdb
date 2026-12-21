@@ -47,6 +47,7 @@ import io.questdb.mp.SCSequence;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.network.IODispatcher;
+import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -63,6 +64,7 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 import java.util.Arrays;
@@ -98,11 +100,15 @@ public class LineTcpMeasurementScheduler implements Closeable {
     private final ObjList<LineWalAppender> walAppenders;
     private final long writerIdleTimeout;
 
+    /**
+     * @param dispatchers one dispatcher per worker group of {@code sharedPoolNetwork}, or null for
+     *                    a scheduler whose network IO jobs need no dispatcher
+     */
     public LineTcpMeasurementScheduler(
             LineTcpReceiverConfiguration lineConfiguration,
             CairoEngine engine,
             WorkerPool sharedPoolNetwork,
-            IODispatcher<LineTcpConnectionContext> dispatcher,
+            @Nullable ObjList<IODispatcher<LineTcpConnectionContext>> dispatchers,
             WorkerPool sharedPoolWrite
     ) {
         try {
@@ -113,17 +119,33 @@ public class LineTcpMeasurementScheduler implements Closeable {
             this.clock = cairoConfiguration.getMillisecondClock();
             this.spinLockTimeoutMs = cairoConfiguration.getSpinLockTimeout();
             this.defaultColumnTypes = new DefaultColumnTypes(lineConfiguration);
-            final int networkJobCount = getJobCount(
-                    lineConfiguration.getNetworkWorkerPoolConfiguration(),
-                    sharedPoolNetwork
-            );
+            // A dedicated pool runs a network IO job on every worker. A shared pool runs at most
+            // DEFAULT_SHARED_JOB_COUNT in each worker group, on the group's first workers, so that
+            // every group's dispatcher has jobs to serve its connections.
+            final int groupCount = dispatchers != null ? dispatchers.size() : 1;
+            final boolean isDedicatedPool = lineConfiguration.getNetworkWorkerPoolConfiguration().getWorkerCount() > 0;
+            final int[] groupJobCounts = new int[groupCount];
+            // network IO job j runs on worker jobWorkers[j]
+            final IntList jobWorkers = new IntList();
+            for (int w = 0, n = sharedPoolNetwork.getWorkerCount(); w < n; w++) {
+                final int g = groupCount == 1 ? 0 : sharedPoolNetwork.getGroup(w);
+                if (isDedicatedPool || groupJobCounts[g] < DEFAULT_SHARED_JOB_COUNT) {
+                    groupJobCounts[g]++;
+                    jobWorkers.add(w);
+                }
+            }
+            final int networkJobCount = jobWorkers.size();
             this.netIoJobs = new ObjList<>(networkJobCount);
             this.tableNameSinks = new StringSink[networkJobCount];
             for (int i = 0; i < networkJobCount; i++) {
                 tableNameSinks[i] = new StringSink();
+                final int worker = jobWorkers.getQuick(i);
+                final IODispatcher<LineTcpConnectionContext> dispatcher = dispatchers != null
+                        ? dispatchers.getQuick(groupCount == 1 ? 0 : sharedPoolNetwork.getGroup(worker))
+                        : null;
                 NetworkIOJob netIoJob = createNetworkIOJob(dispatcher, i);
                 netIoJobs.add(netIoJob);
-                sharedPoolNetwork.assign(i, netIoJob);
+                sharedPoolNetwork.assign(worker, netIoJob);
                 sharedPoolNetwork.freeOnExit(netIoJob);
             }
 
@@ -333,11 +355,15 @@ public class LineTcpMeasurementScheduler implements Closeable {
                     // continue to next line
                     return false;
                 }
+                if (TableUpdateDetails.isCleanRowRefusal(ex.getReason())) {
+                    // The table refused the sender's rows at the max-uncommitted-rows commit and rolled them back: bad
+                    // data, not a writer fault, so the line that met the commit is refused like any other bad line.
+                    tud.setWriterInError();
+                    throw refusedLine(measurementName, ((CairoException) ex.getReason()).getFlyweightMessage());
+                }
                 handleWriterException(measurementName, tud, ex);
             } catch (LineProtocolException ex) {
-                throw CairoException.nonCritical().put("could not write ILP message [tableName=").put(measurementName)
-                        .put(", error=").put(ex.getFlyweightMessage())
-                        .put(']');
+                throw refusedLine(measurementName, ex.getFlyweightMessage());
             } catch (Throwable ex) {
                 handleWriterException(measurementName, tud, ex);
             }
@@ -378,7 +404,14 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 .$(", ex=").$(ex)
                 .I$();
         throw CairoException.critical(0).put("could not write ILP message to WAL [tableName=").put(measurementName)
-                .put(", error=").put(ex.getMessage())
+                .put(", error=").put(Misc.getMessageOrClassName(ex))
+                .put(']');
+    }
+
+    // A non-critical error, so that the connection logs the refused line as an error, not as a server fault.
+    private static CairoException refusedLine(DirectUtf8Sequence measurementName, CharSequence error) {
+        return CairoException.nonCritical().put("could not write ILP message [tableName=").put(measurementName)
+                .put(", error=").put(error)
                 .put(']');
     }
 
@@ -557,7 +590,9 @@ public class LineTcpMeasurementScheduler implements Closeable {
                             }
                             continue; // go for another spin
                         }
-                        if (tableToken.getType() != TableToken.Type.TABLE) {
+                        // A mat view with a REFRESH LIMIT accepts direct backfill into its frozen
+                        // zone, so it is the one non-TABLE kind this gate lets through.
+                        if (tableToken.getType() != TableToken.Type.TABLE && !engine.isBackfillableMatView(tableToken)) {
                             throw CairoException.nonCritical()
                                     .put("cannot modify ").put(tableToken.getType().keyword()).put(" [view=")
                                     .put(tableToken.getTableName())

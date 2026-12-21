@@ -34,6 +34,8 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.wal.WalUtils;
@@ -41,6 +43,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Path;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.TestServerMain;
@@ -521,6 +524,227 @@ public class AlterTableSetTypeRestartTest extends AbstractAlterTableSetTypeResta
     }
 
     @Test
+    public void testDedupVersionMonotonicAcrossWalConversionRoundTrip() throws Exception {
+        // SET TYPE WAL resets metadataVersion to 0 while keeping _meta's dedupVersion and existing
+        // parquet _pm claims. The next dedup change must advance strictly past dedupVersion so it
+        // cannot collide with stale claims (both SKIP and multi-row-group UPSERT).
+        assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE.getEnvVarName(), "2"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                serverMain.execute("CREATE TABLE t_skip (ts TIMESTAMP, a INT, b INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("ALTER TABLE t_skip DEDUP ENABLE UPSERT KEYS(ts, b)");
+                serverMain.execute("INSERT INTO t_skip VALUES ('2024-01-01', 2, 1), ('2024-01-01', 1, 2), ('2024-01-02', 0, 0)");
+                drainWalQueue(engine);
+                serverMain.execute("ALTER TABLE t_skip CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                drainWalQueue(engine);
+                serverMain.execute("ALTER TABLE t_skip SET TYPE BYPASS WAL");
+
+                serverMain.execute("CREATE TABLE t_upsert (ts TIMESTAMP, a INT, b INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("ALTER TABLE t_upsert DEDUP ENABLE UPSERT KEYS(ts, b)");
+                serverMain.execute(
+                        "INSERT INTO t_upsert VALUES " +
+                                "('2024-01-01', 4, 1), ('2024-01-01', 3, 2), " +
+                                "('2024-01-01', 2, 3), ('2024-01-01', 1, 4), " +
+                                "('2024-01-02', 0, 0)"
+                );
+                drainWalQueue(engine);
+                serverMain.execute("ALTER TABLE t_upsert CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                drainWalQueue(engine);
+                serverMain.execute("ALTER TABLE t_upsert SET TYPE BYPASS WAL");
+            }
+
+            try (TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE.getEnvVarName(), "2"
+            )) {
+                serverMain.execute("ALTER TABLE t_skip SET TYPE WAL");
+                serverMain.execute("ALTER TABLE t_upsert SET TYPE WAL");
+            }
+
+            try (TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE.getEnvVarName(), "2"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                serverMain.execute("ALTER TABLE t_skip DEDUP ENABLE SKIP KEYS(ts, a)");
+                serverMain.execute("ALTER TABLE t_upsert DEDUP ENABLE UPSERT KEYS(ts, a)");
+                drainWalQueue(engine);
+
+                try (TableReader reader = engine.getReader("t_skip")) {
+                    assertEquals(2L, reader.getMetadata().getDedupVersion());
+                }
+                try (TableReader reader = engine.getReader("t_upsert")) {
+                    assertEquals(2L, reader.getMetadata().getDedupVersion());
+                }
+
+                serverMain.execute("INSERT INTO t_skip VALUES ('2024-01-01', 1, 99)");
+                serverMain.execute("INSERT INTO t_upsert VALUES ('2024-01-01', 1, 99)");
+                drainWalQueue(engine);
+
+                assertQuery(
+                        engine,
+                        "SELECT * FROM t_skip WHERE ts IN '2024-01-01' ORDER BY ts, a",
+                        """
+                                ts\ta\tb
+                                2024-01-01T00:00:00.000000Z\t1\t2
+                                2024-01-01T00:00:00.000000Z\t2\t1
+                                """
+                );
+                assertQuery(
+                        engine,
+                        "SELECT * FROM t_upsert WHERE ts IN '2024-01-01' ORDER BY ts, a",
+                        """
+                                ts\ta\tb
+                                2024-01-01T00:00:00.000000Z\t1\t99
+                                2024-01-01T00:00:00.000000Z\t2\t3
+                                2024-01-01T00:00:00.000000Z\t3\t2
+                                2024-01-01T00:00:00.000000Z\t4\t1
+                                """
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testNonWalInOrderAppendClearsDedupSortedBit() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startWithWalApplyDisabled()) {
+                serverMain.execute("CREATE TABLE t (ts TIMESTAMP, k INT, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k)");
+                serverMain.execute("INSERT INTO t VALUES ('2024-01-01', 1, 10), ('2024-01-02', 1, 10)");
+                drainWalQueue(serverMain.getEngine());
+                assertSortedBits(serverMain.getEngine(), "t", true, true);
+                serverMain.execute("ALTER TABLE t SET TYPE BYPASS WAL");
+            }
+
+            try (TestServerMain serverMain = startWithWalApplyDisabled()) {
+                final CairoEngine engine = serverMain.getEngine();
+                // Non-WAL in-order append at maxTimestamp with a smaller key clears the bit on 2024-01-02
+                // while leaving untouched partition 2024-01-01 sorted.
+                serverMain.execute("INSERT INTO t VALUES ('2024-01-02', 0, 20)");
+                assertSortedBits(engine, "t", true, false);
+                serverMain.execute("ALTER TABLE t SET TYPE WAL");
+            }
+
+            try (TestServerMain serverMain = startWithWalApplyDisabled()) {
+                final CairoEngine engine = serverMain.getEngine();
+                assertSortedBits(engine, "t", true, false);
+                serverMain.execute("INSERT INTO t VALUES ('2024-01-02', 0, 30)");
+                drainWalQueue(engine);
+                assertQuery(
+                        engine,
+                        "SELECT * FROM t WHERE ts IN '2024-01-02' ORDER BY ts, k",
+                        """
+                                ts\tk\tv
+                                2024-01-02T00:00:00.000000Z\t0\t30
+                                2024-01-02T00:00:00.000000Z\t1\t10
+                                """
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testNonWalO3DoesNotSetOrKeepDedupSortedBit() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startWithWalApplyDisabled()) {
+                serverMain.execute("CREATE TABLE t (ts TIMESTAMP, k INT, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k)");
+                serverMain.execute("INSERT INTO t VALUES ('2024-01-03', 1, 10)");
+                drainWalQueue(serverMain.getEngine());
+                assertSortedBits(serverMain.getEngine(), "t", true);
+                serverMain.execute("ALTER TABLE t SET TYPE BYPASS WAL");
+            }
+
+            try (TestServerMain serverMain = startWithWalApplyDisabled()) {
+                final CairoEngine engine = serverMain.getEngine();
+                // O3 insert creates an earlier partition with reverse key order and appends unsorted keys to 2024-01-03.
+                serverMain.execute(
+                        "INSERT INTO t VALUES " +
+                                "('2024-01-01', 1, 10), ('2024-01-01', 0, 20), " +
+                                "('2024-01-03T01:00:00', 1, 10), ('2024-01-03T01:00:00', 0, 20)"
+                );
+                assertSortedBits(engine, "t", false, false);
+                serverMain.execute("ALTER TABLE t SET TYPE WAL");
+            }
+
+            try (TestServerMain serverMain = startWithWalApplyDisabled()) {
+                final CairoEngine engine = serverMain.getEngine();
+                serverMain.execute("INSERT INTO t VALUES ('2024-01-01', 0, 30), ('2024-01-03T01:00:00', 0, 30)");
+                drainWalQueue(engine);
+                assertRows(
+                        engine,
+                        "SELECT * FROM t ORDER BY ts, k",
+                        """
+                                ts\tk\tv
+                                2024-01-01T00:00:00.000000Z\t0\t30
+                                2024-01-01T00:00:00.000000Z\t1\t10
+                                2024-01-03T00:00:00.000000Z\t1\t10
+                                2024-01-03T01:00:00.000000Z\t0\t30
+                                2024-01-03T01:00:00.000000Z\t1\t10
+                                """
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testNonWalSwitchThenO3ClearsPreExistingDedupSortedBit() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startWithWalApplyDisabled()) {
+                serverMain.execute("CREATE TABLE t (ts TIMESTAMP, k INT, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k)");
+                serverMain.execute("INSERT INTO t VALUES ('2024-01-01', 1, 10)");
+                drainWalQueue(serverMain.getEngine());
+                assertSortedBits(serverMain.getEngine(), "t", true);
+                serverMain.execute("ALTER TABLE t SET TYPE BYPASS WAL");
+            }
+
+            try (TestServerMain serverMain = startWithWalApplyDisabled()) {
+                final CairoEngine engine = serverMain.getEngine();
+                // Single non-WAL transaction: append in-order to pre-existing 2024-01-01, switch to 2024-01-02,
+                // then take an O3 row inside 2024-01-02 so o3MoveUncommitted() leaves 2024-01-01's rows in place.
+                final TableToken token = engine.verifyTableName("t");
+                try (TableWriter writer = engine.getWriter(token, "test")) {
+                    TableWriter.Row row = writer.newRow(MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z"));
+                    row.putInt(1, 0);
+                    row.putInt(2, 20);
+                    row.append();
+
+                    row = writer.newRow(MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:05.000000Z"));
+                    row.putInt(1, 1);
+                    row.putInt(2, 10);
+                    row.append();
+
+                    row = writer.newRow(MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:01.000000Z"));
+                    row.putInt(1, 0);
+                    row.putInt(2, 20);
+                    row.append();
+
+                    writer.commit();
+                }
+                assertSortedBits(engine, "t", false, false);
+                serverMain.execute("ALTER TABLE t SET TYPE WAL");
+            }
+
+            try (TestServerMain serverMain = startWithWalApplyDisabled()) {
+                final CairoEngine engine = serverMain.getEngine();
+                serverMain.execute("INSERT INTO t VALUES ('2024-01-01', 0, 30)");
+                drainWalQueue(engine);
+                assertQuery(
+                        engine,
+                        "SELECT * FROM t WHERE ts IN '2024-01-01' ORDER BY ts, k",
+                        """
+                                ts\tk\tv
+                                2024-01-01T00:00:00.000000Z\t0\t30
+                                2024-01-01T00:00:00.000000Z\t1\t10
+                                """
+                );
+            }
+        });
+    }
+
+    @Test
     public void testWalConversionCompletesInterruptedMetaStamp() throws Exception {
         // The conversion to WAL resets the metadata version in _meta: it writes the checksum for the new version,
         // then the version. A process that dies between the two writes leaves the old version next to the new
@@ -897,6 +1121,17 @@ public class AlterTableSetTypeRestartTest extends AbstractAlterTableSetTypeResta
     // The memory usage check reads process-wide counters per memory tag, which the threads of a running
     // server change on their own (e.g. NATIVE_HTTP_CONN when the HTTP server sets up connections), so
     // the assertions against a live server skip it.
+    private static void assertQuery(CairoEngine engine, String query, String expected) throws Exception {
+        try (SqlExecutionContext context = createSqlExecutionContext(engine)) {
+            new QueryAssertion(engine, context, () -> {
+            }, query)
+                    .noLeakCheck()
+                    .noMemoryUsageCheck()
+                    .timestamp("ts")
+                    .returns(expected);
+        }
+    }
+
     private static void assertRows(CairoEngine engine, String tableName, String expected) throws Exception {
         try (SqlExecutionContext context = createSqlExecutionContext(engine)) {
             new QueryAssertion(engine, context, () -> {
@@ -906,6 +1141,16 @@ public class AlterTableSetTypeRestartTest extends AbstractAlterTableSetTypeResta
                     .timestamp("ts")
                     .expectSize()
                     .returns(expected);
+        }
+    }
+
+    private static void assertSortedBits(CairoEngine engine, String tableName, boolean... expected) {
+        try (TableReader reader = engine.getReader(tableName)) {
+            final TxReader tx = reader.getTxFile();
+            assertEquals("partition count", expected.length, tx.getPartitionCount());
+            for (int i = 0; i < expected.length; i++) {
+                assertEquals("partition " + i, expected[i], tx.isPartitionDedupSorted(i));
+            }
         }
     }
 

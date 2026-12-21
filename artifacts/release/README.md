@@ -97,15 +97,20 @@ once:
   `aws-actions/aws-secretsmanager-get-secrets@a9a7eb4e2f2871d30dc5b892576fde60a2ecc802`.
   GitHub validates action policy before evaluating job conditions, so even a
   package-only dispatch fails at startup until both exact pins are allowed.
-  The AMI job uses the same `configure-aws-credentials` pin.
+  The AMI and Marketplace jobs use the same `configure-aws-credentials` pin.
 - Repository secret `AMI_RELEASE_AWS_ROLE_ARN`, the role the AMI job assumes
-  (`github_ami_publisher_questdb` in `questdb/ci-infra`).
+  (`github_ami_publisher_questdb` in `questdb/kanedias`).
+- Repository secret `MARKETPLACE_RELEASE_AWS_ROLE_ARN`, the role the AWS
+  Marketplace job assumes (`github_marketplace_publisher_questdb` in
+  `questdb/kanedias`).
 
-The role's trust policy admits only GitHub OIDC tokens for this repository,
-the `maven-release` environment, this workflow, and a tag ref
-(`github_releaser_questdb` in `questdb/ci-infra`). Leave the `maven-release`
+The Maven Central role's trust policy admits only GitHub OIDC tokens for this
+repository, the `maven-release` environment, this workflow, and a tag ref
+(`github_releaser_questdb` in `questdb/kanedias`). Leave the `maven-release`
 environment without required reviewers: a reviewer gate pauses every release
-on a manual approval, and the tag push is already the release decision.
+on a manual approval, and the tag push is already the release decision. The
+AMI and Marketplace roles run without a GitHub environment and restrict OIDC
+tokens to this repository, `github-binaries-release.yml`, and `refs/tags/*`.
 
 The job needs no human step between the tag push and the published artifact.
 It checks out the immutable tagged SHA, downloads the same run's verified
@@ -146,10 +151,18 @@ GitHub asset publication uploads absent assets and reuses an existing asset
 only after a byte-for-byte SHA-256 match. AMI publication obtains short-lived
 AWS credentials through GitHub OIDC: the job assumes the role named by the
 repository secret `AMI_RELEASE_AWS_ROLE_ARN` after checkout and the Packer
-install. The workflow holds no long-lived AWS access keys. AMI publication
-inventories the source and every release destination region for same-version
-AMIs before Packer. Release-mode Packer disables force deregistration and force snapshot
-deletion.
+install. The workflow holds no long-lived AWS access keys. AMI publication inventories the source and every release destination region for
+same-version AMIs before Packer. Release-mode Packer disables force
+deregistration and force snapshot deletion.
+
+After `publish-ami` succeeds, `publish-marketplace` assumes
+`MARKETPLACE_RELEASE_AWS_ROLE_ARN` via GitHub OIDC, resolves the newly copied
+`us-east-1` AMI, checks that neither the version nor an in-flight change set
+already exists on the OSS Marketplace product
+(`4f5319bd-6c55-47f6-86d8-c1786f470cc6`), and submits a fire-and-forget
+`AddDeliveryOptions` change set templated from the latest Public version.
+AWS Marketplace scans and publishes asynchronously (~60–70 minutes) and emits
+completion and security-scan notifications via EventBridge.
 
 ## Recovery
 
@@ -163,6 +176,9 @@ has begun. Inventory side effects and resume only identified missing work.
 | A source or workflow defect exists in the tagged commit | Cancel that version and prepare a new patch after correcting the defect. Do not use substitute branch/local artifacts, repoint the tag, or treat an exact-tag package-only dispatch as a fix. |
 | GitHub asset upload started | Inventory every asset. Retry only missing assets. Reuse an existing asset only when its checksum equals the verified archive; stop on a mismatch. |
 | AMI creation started | Inventory same-version AMIs and snapshots in the source and every configured destination region. Existing AMIs stop automated duplicate publication. Preserve evidence and resume only explicit missing work after review. |
+| Marketplace submission failed before `start-change-set` (e.g., transient AWS error or active unrelated change set) | Re-run only the failed `publish-marketplace` job (or confirm no sibling publish job such as `publish-maven-central` also failed before using **Re-run failed jobs**; never use **Re-run all jobs**). |
+| Marketplace `start-change-set` failed with an ambiguous transport timeout | Check `aws marketplace-catalog list-change-sets` or the AWS Marketplace Seller Portal first to confirm whether AWS accepted the change set before retrying. |
+| Marketplace async scan failed after `publish-marketplace` succeeded | Inspect the EventBridge/Slack alert and Seller Portal failure reason. If transient AWS failure, resolve the `us-east-1` AMI via `.github/scripts/publish-marketplace-release.sh preflight <version>` and submit via `.github/scripts/publish-marketplace-release.sh publish <version> <ami-id>`; if the AMI itself failed security scanning, cut a new patch version. |
 | Central fails before it reports a deployment ID | Confirm in the Central Portal that no `questdb-<version>` deployment and no published artifact exist for the version before retrying only the failed Central job. An upload request that timed out may still have created a deployment. |
 | Central reports a deployment ID but fails before the publish request succeeds | Inspect that exact deployment in the Central Portal. Publish or drop it deliberately; do not rerun the upload and create a second deployment. |
 | Central accepts the publish request but the job later fails or times out | Do not rerun or delete the tag. Monitor the recorded deployment ID; Central owns the asynchronous publication. |

@@ -179,9 +179,12 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                     final long previousSupplementalCancellationSignalGeneration = isFiberSuspendable
                             ? SuspensionScope.getSupplementalCancellationSignalGeneration()
                             : CancellationBinding.NO_GENERATION;
+                    final CancellationBinding.Source previousCancellationSource = isFiberSuspendable
+                            ? SuspensionScope.getCancellationSource()
+                            : null;
                     try {
                         if (isFiberSuspendable) {
-                            frameSequence.enterReducerCancellationScope();
+                            frameSequence.enterReducerCancellationScope(frameSequence == stealingFrameSequence);
                         }
                         if (frameSequence.isActive()) {
                             circuitBreaker.init(frameSequence.getCircuitBreaker());
@@ -196,13 +199,13 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                         }
                     } catch (Throwable th) {
                         if (frameSequence.isReducerFailureReportable(th)) {
+                            frameSequence.setError(th);
                             LOG.error()
                                     .$("reduce error [error=").$(th)
                                     .$(", id=").$(frameSequence.getId())
                                     .$(", frameIndex=").$(frameIndex)
                                     .$(", frameCount=").$(frameSequence.getFrameCount())
                                     .I$();
-                            frameSequence.setError(th);
                         }
                     } finally {
                         try {
@@ -215,6 +218,7 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                                         previousSupplementalCancellationSignal,
                                         previousSupplementalCancellationSignalGeneration
                                 );
+                                SuspensionScope.enterCancellationSource(previousCancellationSource);
                             } else {
                                 SuspensionScope.restoreMode(suspensionScope, previousMode);
                             }

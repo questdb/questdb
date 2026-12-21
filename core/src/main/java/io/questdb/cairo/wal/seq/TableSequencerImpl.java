@@ -312,6 +312,8 @@ public class TableSequencerImpl implements TableSequencer {
 
     @Override
     public int getNextWalId() {
+        // A local writer can start before the first WAL scan after a restart.
+        seqTxnTracker.initWalRowCountFloor(engine.getRecentWriteTracker(), tableToken, seqTxnTracker.getWriterTxn(), lastTxn());
         return (int) walIdGenerator.getNextId();
     }
 
@@ -591,6 +593,7 @@ public class TableSequencerImpl implements TableSequencer {
 
     @Override
     public TableToken reload() {
+        walIdGenerator.resync();
         tableTransactionLog.reload(path);
         if (tableTransactionLog.isDropped()) {
             return null;
@@ -613,6 +616,10 @@ public class TableSequencerImpl implements TableSequencer {
     public void resumeTable() {
         notifyTxnCommitted(Long.MAX_VALUE);
         seqTxnTracker.setUnsuspended();
+    }
+
+    public void resyncWalIdGenerator() {
+        walIdGenerator.resync();
     }
 
     @TestOnly

@@ -30,6 +30,60 @@ import org.junit.Test;
 public class CountDistinctSymbolGroupByFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
+    public void testCastOfComputedSymbolCountsText() throws Exception {
+        // A SYMBOL computed from text has no static symbol table, so count_distinct() keeps counting the text.
+        assertQuery("SELECT d, count_distinct(str::SYMBOL::STRING) c FROM x ORDER BY d")
+                .ddl("CREATE TABLE x AS (SELECT x % 2 d, CASE x % 3 WHEN 0 THEN 'b' WHEN 1 THEN 'a' END str FROM long_sequence(9))")
+                .expectSize()
+                .withPlanContaining("count_distinct(str::symbol::string)")
+                .returns("""
+                        d\tc
+                        0\t2
+                        1\t2
+                        """);
+    }
+
+    @Test
+    public void testCastOfDeferredComputedSymbolCountsText() throws Exception {
+        // The binder builds l::SYMBOL with the call over it, and a SYMBOL computed from a value has no static symbol
+        // table, so count_distinct() keeps counting the text.
+        assertQuery("SELECT d, count_distinct(l::SYMBOL::STRING) c FROM x ORDER BY d")
+                .ddl("CREATE TABLE x AS (SELECT x % 2 d, CASE x % 3 WHEN 0 THEN '0x02'::LONG256 WHEN 1 THEN '0x01'::LONG256 END l FROM long_sequence(9))")
+                .expectSize()
+                .withPlanContaining("count_distinct(l::symbol::string)")
+                .returns("""
+                        d\tc
+                        0\t2
+                        1\t2
+                        """);
+    }
+
+    @Test
+    public void testCastOfNonStaticSymbolCountsText() throws Exception {
+        // 'a' has two rnd_symbol keys; the key column avoids the rewrite into GROUP BY.
+        assertQuery("SELECT x % 1 k, count_distinct(rnd_symbol('a', 'a', 'b')::STRING) c FROM long_sequence(100)")
+                .expectSize()
+                .withPlanContaining("count_distinct(rnd_symbol")
+                .returns("""
+                        k\tc
+                        0\t2
+                        """);
+    }
+
+    @Test
+    public void testCastToStringUsesKeyComparison() throws Exception {
+        assertQuery("SELECT d, count_distinct(s::STRING) c FROM x ORDER BY d")
+                .ddl("CREATE TABLE x AS (SELECT x % 2 d, (CASE x % 3 WHEN 0 THEN 'b' WHEN 1 THEN 'a' END)::SYMBOL s FROM long_sequence(9))")
+                .expectSize()
+                .withPlanContaining("count_distinct(s)")
+                .returns("""
+                        d\tc
+                        0\t2
+                        1\t2
+                        """);
+    }
+
+    @Test
     public void testConstant() throws Exception {
         String expected = """
                 a\tcount_distinct

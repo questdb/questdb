@@ -11,6 +11,11 @@ rust-version = "nightly"
 name = "questdbr"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["jni-exports"]
+# Rust consumers disable JVM entry points and own their decoder resources.
+jni-exports = []
+
 [dependencies]
 qdb-core = { path = "../qdb-core" }
 qdb-parquet-meta = { path = "../qdb-parquet-meta" }
@@ -74,4 +79,8 @@ harness = false
 
 [[bench]]
 name = "bench_row_group"
+harness = false
+
+[[bench]]
+name = "dedup_sort"
 harness = false

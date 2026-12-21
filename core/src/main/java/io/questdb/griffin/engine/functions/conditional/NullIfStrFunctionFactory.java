@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.conditional;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -36,6 +37,11 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
 public class NullIfStrFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
 
     @Override
     public String getSignature() {
@@ -60,6 +66,11 @@ public class NullIfStrFunctionFactory implements FunctionFactory {
         public Func(Function strFunc1, Function strFunc2) {
             this.strFunc1 = strFunc1;
             this.strFunc2 = strFunc2;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_NONE;
         }
 
         @Override

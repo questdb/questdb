@@ -34,8 +34,12 @@ import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.frm.file.FrameFactory;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointLifecycle;
+import io.questdb.cairo.lv.LiveViewCheckpointPurgeState;
+import io.questdb.cairo.lv.LiveViewCheckpointOutputUniqueness;
+import io.questdb.cairo.lv.LiveViewCheckpointSuperblock;
 import io.questdb.cairo.lv.LiveViewCompiledPlan;
 import io.questdb.cairo.lv.LiveViewDefinition;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewLifecycleState;
 import io.questdb.cairo.lv.LiveViewRegistry;
@@ -47,6 +51,7 @@ import io.questdb.cairo.lv.LiveViewTableStructure;
 import io.questdb.cairo.lv.NoOpLiveViewStateStore;
 import io.questdb.cairo.mig.EngineMigration;
 import io.questdb.cairo.mv.DependentViewGraph;
+import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewRefreshTask;
 import io.questdb.cairo.mv.MatViewState;
@@ -55,7 +60,6 @@ import io.questdb.cairo.mv.MatViewStateStore;
 import io.questdb.cairo.mv.MatViewStateStoreImpl;
 import io.questdb.cairo.mv.MatViewTimerTask;
 import io.questdb.cairo.mv.NoOpMatViewStateStore;
-import io.questdb.cairo.mv.WalTxnRangeLoader;
 import io.questdb.cairo.pool.AbstractMultiTenantPool;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.pool.ReaderPool;
@@ -104,16 +108,20 @@ import io.questdb.cairo.wal.UnsupportedWalTxnTypeHandler;
 import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalDirectoryPolicy;
 import io.questdb.cairo.wal.WalGroupCommitFlushQueue;
+import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalEventReader;
 import io.questdb.cairo.wal.WalListener;
 import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalReader;
+import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalTxnTypeHandler;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.SequencerMetadata;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
+import io.questdb.cairo.wal.seq.TableTransactionLogFile;
+import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
 import io.questdb.cutlass.text.CopyExportContext;
 import io.questdb.cutlass.text.CopyImportContext;
@@ -124,7 +132,8 @@ import io.questdb.griffin.ExpiryReadPolicy;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryCacheBuilder;
-import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.LegacyPlanner;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerFactory;
@@ -133,19 +142,15 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionLease;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.engine.functions.BinaryFunction;
-import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.functions.MultiArgFunction;
-import io.questdb.griffin.engine.functions.TernaryFunction;
-import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.ops.CreateLiveViewOperation;
 import io.questdb.griffin.engine.ops.CreateMatViewOperation;
 import io.questdb.griffin.engine.ops.CreateViewOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
+import io.questdb.griffin.engine.window.LiveViewLegacyAnchor;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -170,6 +175,7 @@ import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.MemoryTrackerProvider;
 import io.questdb.std.Misc;
+import io.questdb.std.NativeMemoryBudget;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjHashSet;
@@ -177,6 +183,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
+import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.MutableCharSink;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -253,7 +260,12 @@ public class CairoEngine implements Closeable, WriterSource {
     public static final String REASON_BUSY_SEQUENCER_METADATA_POOL = "busySequencerMetaPool";
     public static final String REASON_BUSY_TABLE_READER_METADATA_POOL = "busyTableReaderMetaPool";
     public static final String REASON_CHECKPOINT_IN_PROGRESS = "checkpointInProgress";
-    private static final Log LOG = LogFactory.getLog(CairoEngine.class);
+    public static final String REASON_TABLE_EXISTS = "table exists";
+    private static final long LOCK_ALL_RETRY_MAX_SLEEP_MILLIS = 32;
+    // Not final: LogFactory.enableGuaranteedLogging() swaps in a logger that never drops a line, so a
+    // test can assert a line the async log would drop when its ring is full.
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(CairoEngine.class);
     // Every engine between construction and close: a failed flush is told to the engines whose files facade ran it.
     private static final CopyOnWriteArrayList<CairoEngine> LIVE_ENGINES = new CopyOnWriteArrayList<>();
     // Hard cap on TableReferenceOutOfDateException recompile retries in execute(). A
@@ -300,11 +312,12 @@ public class CairoEngine implements Closeable, WriterSource {
     private final DatabaseCheckpointAgent checkpointAgent;
     private final CopyExportContext copyExportContext;
     private final CopyImportContext copyImportContext;
-    private final ConcurrentHashMap<TableToken> createTableLock = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<TableToken> createTableLock = new ConcurrentHashMap<>(false);
     private final DataID dataID;
     private final DependentViewGraph dependentViewGraph;
     private final AtomicReference<DurabilityFailure> durabilityFailure = new AtomicReference<>();
     private final FunctionFactoryCache ffCache;
+    private final LiveViewCheckpointPurgeState liveViewCheckpointPurgeState = new LiveViewCheckpointPurgeState();
     private final LiveViewRegistry liveViewRegistry = new LiveViewRegistry();
     // Bumped by every setLocalDurabilityPolicy(), after the new policy is published. A TableWriter compares it
     // with the version it last reconciled its adaptive durable-epoch anchor against, so it re-checks the anchor
@@ -313,6 +326,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final Queue<MatViewTimerTask> matViewTimerQueue;
     private final MessageBusImpl messageBus;
     private final Metrics metrics;
+    private final AtomicLong nextLiveViewLifecycleIdentity = new AtomicLong(1);
     private final PartitionCompactionRequestQueue partitionCompactionRequestQueue = new PartitionCompactionRequestQueue(PARTITION_COMPACTION_REQUEST_QUEUE_CAPACITY);
     private final PartitionOverwriteControl partitionOverwriteControl = new PartitionOverwriteControl();
     // Tables, by directory name, that a writer has opened in this process; see isPartitionPurgeSafe().
@@ -328,6 +342,8 @@ public class CairoEngine implements Closeable, WriterSource {
     private final SqlExecutionContext rootExecutionContext;
     private final TxnScoreboardPool scoreboardPool;
     private final SequencerMetadataPool sequencerMetadataPool;
+    private final SymbolMapCachePool symbolMapCachePool;
+    private final TableDiskSizeCache tableDiskSizeCache;
     private final TableFlagResolver tableFlagResolver;
     private final IDGenerator tableIdGenerator;
     private final TableMetadataPool tableMetadataPool;
@@ -377,8 +393,12 @@ public class CairoEngine implements Closeable, WriterSource {
     private volatile @NotNull DurableAckRegistry durableAckRegistry;
     private FrameFactory frameFactory;
     private volatile boolean isCompleteInitDone;
+    private volatile LegacyPlanner legacyPlanner;
     private boolean isSqlExecutionCooperativePollingEnabled;
     private @NotNull LiveViewStateStore liveViewStateStore = NoOpLiveViewStateStore.INSTANCE;
+    // volatile: a test thread arms these while createLiveView reads them on a worker thread.
+    private volatile @Nullable Runnable liveViewCreateRollbackAfterResetHook;
+    private volatile @Nullable Runnable liveViewCreateRollbackBeforeFenceHook;
     // Governs the adaptive durable epoch on the apply side (ApplyWal2TableJob.maybeAdvanceDurableEpoch).
     // ALWAYS_ON unless Enterprise installs REPLICA_SKIP while the node is a live replica. Role changes swap it on
     // the lifecycle thread and apply workers read it, hence volatile.
@@ -398,6 +418,9 @@ public class CairoEngine implements Closeable, WriterSource {
     private volatile SqlCompilerPool sqlCompilerPool;
     // volatile: see metadataCache comment above.
     private volatile TableNameRegistry tableNameRegistry;
+    private volatile Runnable viewCompileHolderLookupCallback;
+    private volatile Runnable viewCompileHolderScanCallback;
+    private volatile Runnable viewCompileRetryCallback;
     private @NotNull ViewStateStore viewStateStore = NoOpViewStateStore.INSTANCE;
     private @NotNull WalDirectoryPolicy walDirectoryPolicy = DefaultWalDirectoryPolicy.INSTANCE;
     // volatile: walListener is reassigned by PrimaryRoleState.openLoops on the lifecycle thread
@@ -470,7 +493,8 @@ public class CairoEngine implements Closeable, WriterSource {
             this.writerPool = new WriterPool(configuration, this, recentWriteTracker);
             // The adaptive durable-epoch pin outlives any pooled scoreboard instance: see restoreEpochPin().
             this.scoreboardPool = new TxnScoreboardPoolV2(configuration, this::restoreEpochPin);
-            this.readerPool = new ReaderPool(configuration, scoreboardPool, messageBus, partitionOverwriteControl);
+            this.symbolMapCachePool = new SymbolMapCachePool(new NativeMemoryBudget(configuration.getSymbolCacheMaxSize()));
+            this.readerPool = new ReaderPool(configuration, scoreboardPool, symbolMapCachePool, messageBus, partitionOverwriteControl);
             this.sequencerMetadataPool = new SequencerMetadataPool(configuration, this);
             this.tableMetadataPool = new TableMetadataPool(configuration);
             this.walWriterPool = new WalWriterPool(configuration, this);
@@ -490,6 +514,7 @@ public class CairoEngine implements Closeable, WriterSource {
             this.matViewTimerQueue = createMatViewTimerQueue();
             this.dependentViewGraph = createDependentViewGraph();
             this.viewGraph = createViewGraph();
+            this.tableDiskSizeCache = createTableDiskSizeCache();
             this.frameFactory = new FrameFactory(configuration, messageBus);
             this.dataID = DataID.open(configuration);
 
@@ -529,7 +554,16 @@ public class CairoEngine implements Closeable, WriterSource {
                 insert(cq, sqlExecutionContext);
                 break;
             case SELECT:
+            case EXPLAIN:
+                freeCompiledQuery(cq);
                 throw SqlException.$(0, "use select()");
+            case PSEUDO_SELECT:
+                try (OperationFuture future = cq.execute(eventSubSeq)) {
+                    future.await();
+                } finally {
+                    freeCompiledQuery(cq);
+                }
+                break;
             default:
                 try (OperationFuture future = cq.execute(eventSubSeq)) {
                     future.await();
@@ -576,8 +610,8 @@ public class CairoEngine implements Closeable, WriterSource {
      * through MapValue setters that cover only narrow fixed-width types, so
      * {@code supportsCheckpointState()} stays false even though it does carry a partition Map. The
      * pass-count reject, by contrast, is
-     * defensive - multi-pass / lead / percent_rank shapes compile to a cached factory and
-     * are caught upstream by {@link #validateLiveViewFactory}, so no GA function reaches
+     * defensive - multi-pass / lead / percent_rank shapes compile to a cached window, which
+     * the shape check refuses first, see {@link #validateLiveViewFactory}, so no GA function reaches
      * it; a ZERO_PASS stub lacking snapshot support is the only way to exercise its wording.
      * <p>
      * A non-{@link WindowFunction#ZERO_PASS} function needs caching or a lookahead pass
@@ -589,7 +623,7 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public static void validateLiveViewWindowFunction(WindowFunction f, int position) throws SqlException {
         // unreachable in practice: a multi-pass / lead / percent_rank shape compiles to
-        // a cached factory and is caught upstream by validateLiveViewFactory; only a
+        // a cached window, which the shape check refuses first; only a
         // ZERO_PASS stub reaches here (see the javadoc). Kept as a defensive backstop.
         if (f.getPassCount() != WindowFunction.ZERO_PASS) {
             throw SqlException.$(position, "live view select may only use window functions that support incremental refresh");
@@ -610,6 +644,15 @@ public class CairoEngine implements Closeable, WriterSource {
         if (f.checkpointFunctionIdentity() == null || f.checkpointDependency() == null) {
             throw SqlException.$(position, "live view checkpoint compiler metadata is missing for window function ")
                     .put(f.getName()).put("()");
+        }
+        final int fixedStateLength = f.checkpointStateFixedLength();
+        if (fixedStateLength != -1
+                && (fixedStateLength <= 0 || !f.supportsCheckpointState() || f.supportsCheckpointRingState())) {
+            // A leaf-inlined entry is sized by the declared width, so only a whole-state, non-ring
+            // function may declare one, and it must be positive.
+            throw SqlException.$(position, "live view window function ")
+                    .put(f.getName())
+                    .put("() declares an invalid fixed checkpoint state width");
         }
     }
 
@@ -715,7 +758,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         blockFileWriter
                 );
             } catch (Throwable t) {
-                LOG.error().$("could not persist live view consumed seqTxn [view=").$(liveViewToken)
+                LiveViewEvent.CONSUMED_SEQTXN_PERSIST_FAILED.error(LOG).$("could not persist live view consumed seqTxn [view=").$(liveViewToken)
                         .$(", maxBaseSeqTxn=").$(maxBaseSeqTxn)
                         .$(", error=").$(t).I$();
                 throw CairoException.critical(0).put("could not persist live view consumed seqTxn [view=")
@@ -786,7 +829,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         blockFileWriter
                 );
             } catch (Throwable t) {
-                LOG.error().$("could not persist live view state on replica apply [view=").$(liveViewToken)
+                LiveViewEvent.REPLICA_STATE_PERSIST_FAILED.error(LOG).$("could not persist live view state on replica apply [view=").$(liveViewToken)
                         .$(", maxBaseSeqTxn=").$(maxBaseSeqTxn)
                         .$(", error=").$(t).I$();
                 throw CairoException.critical(0).put("could not persist live view state on replica apply [view=")
@@ -935,7 +978,8 @@ public class CairoEngine implements Closeable, WriterSource {
                             }
                         }
                     } catch (Throwable th) {
-                        final LogRecord rec = LOG.error().$("could not load view [view=").$(tableToken);
+                        // errorW: a full log ring must not drop the only record of why the view is missing
+                        final LogRecord rec = LOG.errorW().$("could not load view [view=").$(tableToken);
                         if (th instanceof CairoException ce) {
                             rec.$(", msg=").$(ce.getFlyweightMessage())
                                     .$(", errno=").$(ce.getErrno());
@@ -949,7 +993,8 @@ public class CairoEngine implements Closeable, WriterSource {
                     // Boot path: read the on-disk definition when the graph has not seen this view yet,
                     // adding it to the graph and creating its state. createState=false here so a view
                     // already present in the graph keeps its existing state -- buildViewGraphs runs once
-                    // at boot before the store has any state.
+                    // at boot before the store has any state. The load also walks the view's unapplied WAL, see
+                    // loadMatViewUnappliedWal().
                     loadMatViewIntoStore(
                             matViewStateStore,
                             tableToken,
@@ -970,11 +1015,11 @@ public class CairoEngine implements Closeable, WriterSource {
                         // and re-register as a healthy LV. Best-effort: a
                         // failure here only delays cleanup; the sentinel stays
                         // and the next start retries.
-                        LOG.info().$("reaping live view with _lv.drop sentinel [view=").$(tableToken).I$();
+                        LiveViewEvent.DROPPED_VIEW_REAPED.info(LOG).$("reaping live view with _lv.drop sentinel [view=").$(tableToken).I$();
                         try {
                             reapLiveView(path, tableToken);
                         } catch (Throwable th) {
-                            LOG.error().$("could not reap dropped live view [view=").$(tableToken)
+                            LiveViewEvent.DROPPED_VIEW_REAP_FAILED.error(LOG).$("could not reap dropped live view [view=").$(tableToken)
                                     .$(", msg=").$safe(th.getMessage()).I$();
                         }
                         continue;
@@ -988,11 +1033,11 @@ public class CairoEngine implements Closeable, WriterSource {
                         // with no definition cannot be loaded, refreshed or recreated under its own
                         // name, and leaving it strands the directory as an undroppable zombie.
                         // Best-effort: a failure here only delays cleanup.
-                        LOG.info().$("reaping half-created live view [view=").$(tableToken).I$();
+                        LiveViewEvent.HALF_CREATED_VIEW_REAPED.info(LOG).$("reaping half-created live view [view=").$(tableToken).I$();
                         try {
                             reapLiveView(path, tableToken);
                         } catch (Throwable th) {
-                            LOG.error().$("could not reap half-created live view [view=").$(tableToken)
+                            LiveViewEvent.HALF_CREATED_VIEW_REAP_FAILED.error(LOG).$("could not reap half-created live view [view=").$(tableToken)
                                     .$(", msg=").$safe(th.getMessage()).I$();
                         }
                         continue;
@@ -1039,7 +1084,17 @@ public class CairoEngine implements Closeable, WriterSource {
                                     baseTableToken,
                                     metadata
                             );
-                            LiveViewInstance instance = new LiveViewInstance(definition, tableToken);
+                            // The dedup flags come from the table's own _meta, not the
+                            // configuration: a view CREATEd with the identity keeps it however the
+                            // switch moves afterwards.
+                            LiveViewInstance instance = new LiveViewInstance(
+                                    definition,
+                                    tableToken,
+                                    nextLiveViewLifecycleIdentity(),
+                                    metadata.getTimestampIndex() > -1
+                                            && metadata.isDedupKey(metadata.getTimestampIndex()),
+                                    dedupKeyColumnIndexOf(metadata)
+                            );
                             // _lv is written before _txn and _lv.s after it, so a definition with no
                             // state is the shape a CREATE that crashed mid-way leaves behind (and,
                             // equally, an _lv.s lost out of band). Either way there is no resume
@@ -1091,7 +1146,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                 }
                                 final long appliedFloor = readLiveViewAppliedMaxBaseSeqTxn(tableToken);
                                 if (appliedFloor < 0) {
-                                    LOG.error().$("live view state unreadable and no recoverable floor, surfacing as state_unreadable [view=")
+                                    LiveViewEvent.STATE_UNREADABLE_NO_FLOOR.error(LOG).$("live view state unreadable and no recoverable floor, surfacing as state_unreadable [view=")
                                             .$(tableToken)
                                             .$(", errno=").$(stateErrno)
                                             .$(", msg=").$safe(stateMsg)
@@ -1099,7 +1154,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                     registerLiveViewStubIfAbsent(tableToken, LiveViewLifecycleState.STATE_UNREADABLE);
                                     continue;
                                 }
-                                LOG.info().$("live view state unreadable, recovering durable floor from applied WAL [view=")
+                                LiveViewEvent.STATE_UNREADABLE_RECOVERING_FLOOR.info(LOG).$("live view state unreadable, recovering durable floor from applied WAL [view=")
                                         .$(tableToken)
                                         .$(", appliedMaxBaseSeqTxn=").$(appliedFloor)
                                         .$(", errno=").$(stateErrno)
@@ -1130,17 +1185,17 @@ public class CairoEngine implements Closeable, WriterSource {
                                     // (object-store ordering). Invalidating is terminal here (no DROP+CREATE
                                     // on a replica), so leave the token null for scanForLaggingViews to
                                     // re-resolve once the base lands. A primary keeps invalidating below.
-                                    LOG.info().$("live view base table not yet resolved on read-only node, deferring to runtime heal [table=")
+                                    LiveViewEvent.BASE_TABLE_UNRESOLVED_ON_READ_ONLY_NODE.info(LOG).$("live view base table not yet resolved on read-only node, deferring to runtime heal [table=")
                                             .$safe(definition.getBaseTableName())
                                             .$(", view=").$(tableToken)
                                             .I$();
                                 } else if (!baseTableExists) {
-                                    LOG.info().$("base table for live view does not exist [table=").$safe(definition.getBaseTableName())
+                                    LiveViewEvent.BASE_TABLE_MISSING.info(LOG).$("base table for live view does not exist [table=").$safe(definition.getBaseTableName())
                                             .$(", view=").$(tableToken)
                                             .I$();
                                     instance.markInvalid("base table does not exist", nowUs);
                                 } else if (!baseTableToken.isWal()) {
-                                    LOG.info().$("base table for live view is not WAL table [table=").$safe(definition.getBaseTableName())
+                                    LiveViewEvent.BASE_TABLE_NOT_WAL.info(LOG).$("base table for live view is not WAL table [table=").$safe(definition.getBaseTableName())
                                             .$(", view=").$(tableToken)
                                             .I$();
                                     instance.markInvalid("base table is not WAL table", nowUs);
@@ -1184,6 +1239,43 @@ public class CairoEngine implements Closeable, WriterSource {
                                                 0,
                                                 true
                                         );
+                                if (reconciliation.isFormatUpgrade()) {
+                                    // An older layout version, written while live views were beta:
+                                    // the view rebuilds from its base table on its first refresh
+                                    // and stays active and queryable until then. The older
+                                    // superblock stays on disk until the rebuild retires it.
+                                    // Checked ahead of isFormatBlocked(), which an upgrade refines.
+                                    LiveViewEvent.STARTUP_TIMELINE_OLDER_FORMAT_REBUILDING.info(LOG).$("live view checkpoint timeline was written by an older format, rebuilding from base [view=")
+                                            .$(tableToken)
+                                            .$(", version=").$(reconciliation.getForeignFormatVersion())
+                                            .$(", supported=").$(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION)
+                                            .I$();
+                                    instance.markCheckpointUpgradeRebuildPending(reconciliation.getForeignFormatVersion());
+                                    continue;
+                                }
+                                if (reconciliation.isFormatBlocked()) {
+                                    // A newer layout version than this build implements. The
+                                    // directory, rows and watermarks stay as the other build left
+                                    // them; the view stays queryable and droppable, reports itself
+                                    // invalid and releases its base WAL floor - see
+                                    // LiveViewCheckpointRecoveryPhase.
+                                    LiveViewEvent.STARTUP_TIMELINE_UNSUPPORTED_FORMAT.error(LOG).$("live view checkpoint timeline declares an unsupported format version, blocking refresh [view=")
+                                            .$(tableToken)
+                                            .$(", version=").$(reconciliation.getForeignFormatVersion())
+                                            .$(", supported=").$(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION)
+                                            .I$();
+                                    final StringSink blockedReason = Misc.getThreadLocalSink();
+                                    blockedReason
+                                            .put("checkpoint timeline format version ")
+                                            .put(reconciliation.getForeignFormatVersion())
+                                            .put(" is not supported by this build (supported version ")
+                                            .put(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION)
+                                            .put("); refresh is stopped and the view's checkpoints, rows and watermarks are retained. ")
+                                            .put("Start a build that implements this version to resume the view, ")
+                                            .put("or DROP and re-create it to rebuild from the base rows available today");
+                                    instance.markCheckpointRecoveryBlocked(blockedReason);
+                                    continue;
+                                }
                                 if (reconciliation.isFormatReset()) {
                                     // A development build with a different
                                     // on-disk layout owned this directory.
@@ -1191,7 +1283,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                     // worker rebuilds derived state from the
                                     // applied base, as it would for a view
                                     // that never checkpointed.
-                                    LOG.info().$("live view checkpoint directory was written by another format, rebuilding [view=")
+                                    LiveViewEvent.STARTUP_CHECKPOINT_DIRECTORY_FOREIGN_FORMAT.info(LOG).$("live view checkpoint directory was written by another format, rebuilding [view=")
                                             .$(tableToken)
                                             .I$();
                                 }
@@ -1204,13 +1296,17 @@ public class CairoEngine implements Closeable, WriterSource {
                                 // purge sweep found while walking its segment
                                 // catalogue. Both stay NULL/empty when no valid
                                 // slot was adopted, which is the disposition of a
-                                // view that has never sealed a root.
+                                // view that has never sealed a root. A sweep that
+                                // failed counted nothing, so its counts stay NULL
+                                // until the next sweep reports them.
                                 if (reconciliation.getStats() != null) {
                                     instance.recordCheckpointTimelineStats(reconciliation.getStats());
-                                    instance.recordCheckpointGcSweep(
-                                            reconciliation.getLiveSegmentCount(),
-                                            reconciliation.getObsoleteSegmentBytes()
-                                    );
+                                    if (!reconciliation.isPurgeFailed()) {
+                                        instance.recordCheckpointGcSweep(
+                                                reconciliation.getLiveSegmentCount(),
+                                                reconciliation.getObsoleteSegmentBytes()
+                                        );
+                                    }
                                 }
                                 // Publish the durable checkpoint head from the
                                 // generation's base coordinate so live_views()
@@ -1232,7 +1328,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                     );
                                 }
                             } catch (Exception e) {
-                                LOG.error().$("could not validate live view checkpoint timeline [view=")
+                                LiveViewEvent.STARTUP_TIMELINE_VALIDATION_FAILED.error(LOG).$("could not validate live view checkpoint timeline [view=")
                                         .$(tableToken)
                                         .$(", msg=").$safe(e.getMessage())
                                         .I$();
@@ -1246,7 +1342,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             // operators see it exists and why it will not load. The
                             // refresh worker never starts for the stub; the row
                             // data stays intact and DROP LIVE VIEW still works.
-                            LOG.error().$("live view on-disk format not supported, surfacing as version_unsupported [view=")
+                            LiveViewEvent.STARTUP_FORMAT_UNSUPPORTED.error(LOG).$("live view on-disk format not supported, surfacing as version_unsupported [view=")
                                     .$(tableToken)
                                     .$(", errno=").$(ce.getErrno())
                                     .$(", msg=").$safe(ce.getFlyweightMessage())
@@ -1258,7 +1354,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             // reconstruct a floor). Surface it as a droppable state_unreadable
                             // stub rather than silently skipping it, which would strand the
                             // directory as an invisible, undroppable zombie.
-                            LOG.error().$("could not load live view, surfacing as state_unreadable [view=").$(tableToken)
+                            LiveViewEvent.STARTUP_LOAD_FAILED.error(LOG).$("could not load live view, surfacing as state_unreadable [view=").$(tableToken)
                                     .$(", errno=").$(ce.getErrno())
                                     .$(", msg=").$safe(ce.getFlyweightMessage())
                                     .I$();
@@ -1277,7 +1373,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             // through to the droppable stub below.
                             throw th;
                         }
-                        LOG.error().$("could not load live view, surfacing as state_unreadable [view=").$(tableToken)
+                        LiveViewEvent.STARTUP_LOAD_FAILED.error(LOG).$("could not load live view, surfacing as state_unreadable [view=").$(tableToken)
                                 .$(", msg=").$safe(th.getMessage())
                                 .I$();
                         registerLiveViewStubIfAbsent(tableToken, LiveViewLifecycleState.STATE_UNREADABLE);
@@ -1359,9 +1455,11 @@ public class CairoEngine implements Closeable, WriterSource {
         }
         viewGraph.clear();
         dependentViewGraph.clear();
+        tableDiskSizeCache.clear();
         matViewStateStore.clear();
         matViewTimerQueue.clear();
         liveViewRegistry.clear();
+        liveViewCheckpointPurgeState.clear();
         liveViewStateStore.clear();
         boolean b1 = readerPool.releaseAll();
         boolean b2 = writerPool.releaseAll();
@@ -1371,6 +1469,7 @@ public class CairoEngine implements Closeable, WriterSource {
         boolean b6 = viewWalWriterPool.releaseAll();
         boolean b7 = tableMetadataPool.releaseAll();
         scoreboardPool.clear();
+        symbolMapCachePool.clear();
         partitionCompactionRequestQueue.clear();
         partitionOverwriteControl.clear();
         frameFactory.clear();
@@ -1429,9 +1528,17 @@ public class CairoEngine implements Closeable, WriterSource {
             // one pooled handle to LiveViewInstance would otherwise turn the old order into a
             // use-after-free that no test catches.
             failure = Misc.freeBestEffort(failure, liveViewRegistry);
+            try {
+                liveViewCheckpointPurgeState.clear();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
             failure = Misc.freeBestEffort(failure, liveViewStateStore);
             failure = Misc.freeBestEffort(failure, sqlCompilerPool);
+            // after the compilers, which return the legacy compilers they lease
+            failure = Misc.freeBestEffort(failure, legacyPlanner);
             failure = Misc.freeBestEffort(failure, writerPool);
+            failure = Misc.freeBestEffort(failure, symbolMapCachePool);
             failure = Misc.freeBestEffort(failure, readerPool);
             failure = Misc.freeBestEffort(failure, sequencerMetadataPool);
             failure = Misc.freeBestEffort(failure, tableMetadataPool);
@@ -1476,6 +1583,7 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public void completeInit() {
         initDataID();
+        saveLastRunVersion();
         settingsStore = new SettingsStore(configuration);
         tableIdGenerator.open();
         checkpointRecover();
@@ -1515,7 +1623,7 @@ public class CairoEngine implements Closeable, WriterSource {
         return null;
     }
 
-    public void createLiveView(
+    public @NotNull CreateTableResult createLiveView(
             CreateLiveViewOperation op,
             TableToken baseTableToken,
             SqlExecutionContext executionContext
@@ -1584,11 +1692,14 @@ public class CairoEngine implements Closeable, WriterSource {
                 throw SqlException.$(op.getViewNamePosition(), "live view START FROM is unset");
         }
 
-        // compile the SELECT to validate and get metadata. The live-view-compile flag
-        // suppresses indexed-symbol key extraction in WhereClauseParser so the planner
+        // compile the SELECT to validate and get metadata. The live view compile mode
+        // suppresses indexed-symbol key extraction so the planner
         // emits a plain FilteredRecordCursorFactory shape that the incremental refresh
         // path can handle.
         GenericRecordMetadata metadata;
+        // The non-timestamp output column a sparse repair publication upserts on, or NO_KEY_COLUMN.
+        // A CREATE-time schema decision: the flags stay in the view's _meta.
+        int sparsePublicationKeyColumnIndex = LiveViewCheckpointOutputUniqueness.NO_KEY_COLUMN;
         // Base-column names the SELECT's filter + window inputs + designated ts
         // depend on. ApplyWal2TableJob's schema-change hook narrows invalidation
         // using this set: only changes that touch one of these columns mark the
@@ -1611,30 +1722,58 @@ public class CairoEngine implements Closeable, WriterSource {
             outputSymbolCacheFlags.clear();
             try (SqlCompiler compiler = getSqlCompiler()) {
                 // Arm the shared non-determinism guard for the LV body, mirroring the
-                // mat-view compile (SqlCompilerImpl.compileCreateMatView). With it armed,
-                // FunctionParser rejects now()/sysdate()/systimestamp()/rnd_*/etc. anywhere
-                // in the SELECT - projection, WHERE filter, and window-function arguments -
+                // mat-view compile (SqlCompilerImpl.compileCreateSelect). With it armed,
+                // NonDeterministicCalls rejects now()/sysdate()/systimestamp()/rnd_*/etc. that
+                // the optimised SELECT keeps - projection, WHERE filter, and window-function arguments -
                 // so the view can never produce non-reproducible results that diverge on a
-                // re-refresh, O3 replay, or checkpoint restore. The ANCHOR EXPRESSION is
-                // covered separately by validateAnchorPurity below.
+                // re-refresh, O3 replay, or checkpoint restore. The binder holds the ANCHOR
+                // clause to its own, stricter checks.
                 final boolean ogAllowNonDeterministic = executionContext.allowNonDeterministicFunctions();
                 final ExpiryReadPolicy previousExpiryReadPolicy = executionContext.getExpiryReadPolicy();
                 final CharSequence previousMaterializingViewName = executionContext.getExpiryMaterializingViewName();
-                executionContext.setLiveViewCompile(true);
+                executionContext.setLiveViewCompileMode(LiveViewCompileMode.CREATE);
                 executionContext.setAllowNonDeterministicFunction(false);
                 executionContext.setExpiryReadPolicy(ExpiryReadPolicy.REJECT, op.getViewName());
                 CompiledQuery cq;
                 try {
                     cq = compiler.compile(op.getSelectSql(), executionContext);
+                } catch (SqlException e) {
+                    // compile() reads the stored SELECT text alone: map its positions into the CREATE statement
+                    e.setPosition(e.getPosition() + op.getSelectSqlPosition());
+                    throw e;
+                } catch (ImplicitCastException e) {
+                    throw e.position(e.getPosition() + op.getSelectSqlPosition());
+                } catch (CairoException e) {
+                    // Only CairoException itself is created per throw and positioned in the SELECT text. Its
+                    // subclasses carry no position of the text, and some are shared: PoolClosedException.INSTANCE
+                    // and the fiber-local EntryLockedException / LimitOverflowException flyweights never reset
+                    // their position, so writing one would leak into later throws.
+                    if (e.getClass() == CairoException.class) {
+                        e.position(e.getPosition() + op.getSelectSqlPosition());
+                    }
+                    throw e;
                 } finally {
-                    executionContext.setLiveViewCompile(false);
+                    executionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
                     executionContext.setAllowNonDeterministicFunction(ogAllowNonDeterministic);
                     executionContext.setExpiryReadPolicy(previousExpiryReadPolicy, previousMaterializingViewName);
                 }
                 try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
-                    final LiveViewCompiledPlan plan = validateLiveViewFactory(factory, baseTableToken, op.getViewNamePosition());
+                    final boolean isCompiledByLegacyPlanner = !cq.isCompiledByLogicalPlanner();
+                    final LiveViewCompiledPlan plan = validateLiveViewFactory(factory, baseTableToken, op.getViewNamePosition(),
+                            isCompiledByLegacyPlanner);
                     metadata = GenericRecordMetadata.copyOfNew(factory.getMetadata());
-                    validateLiveViewTimestamp(metadata, baseTimestampName, op.getViewNamePosition());
+                    if (isCompiledByLegacyPlanner) {
+                        validateLiveViewTimestamp(metadata, baseTimestampName, op.getViewNamePosition());
+                    }
+                    validateLiveViewColumnNames(metadata, op.getSelectColumnPositions(), configuration.getMaxFileNameLength());
+                    validateLiveViewColumnTypes(metadata, op.getSelectColumnPositions());
+
+                    // Resolved by the same helper the repair's uniqueness check reads, so the pair the
+                    // table deduplicates on and the pair a repair proves unique always match.
+                    if (configuration.isLiveViewCheckpointRepairSparsePublicationEnabled()) {
+                        sparsePublicationKeyColumnIndex =
+                                LiveViewCheckpointOutputUniqueness.outputKeyColumnIndex(plan);
+                    }
 
                     // Capture each base-column name the SELECT projects. Resolving
                     // against the base table here also catches the rare case of an LV
@@ -1689,57 +1828,31 @@ public class CairoEngine implements Closeable, WriterSource {
                         }
                     }
 
-                    // Authorize reading the base columns the view projects. CREATE LIVE VIEW
-                    // never opens a cursor over the compiled factory - unlike CREATE
-                    // MATERIALIZED VIEW, which does and thereby triggers the cursor-open
-                    // authorizeSelect in AbstractPartitionFrameCursorFactory - so the write-side
-                    // authorizeLiveViewCreate would otherwise be the only check. A principal
-                    // holding live-view-create but no SELECT on the base could then read the
-                    // base's columns through the view it creates. dependencyColumnNames is the
-                    // base-scan read set (projection + filter columns), so this grants exactly
-                    // the per-column precision the cursor-open path applies to a plain SELECT.
-                    // Runs before the table is created, so a denial leaves nothing behind.
-                    final SecurityContext securityContext = executionContext.getSecurityContext();
-                    if (dependencyColumnNames.size() > 0) {
-                        // Widen to the authorizeSelect signature; CREATE is not a hot path.
-                        final ObjList<CharSequence> authorizeColumnNames = new ObjList<>(dependencyColumnNames.size());
-                        for (int i = 0, n = dependencyColumnNames.size(); i < n; i++) {
-                            authorizeColumnNames.add(dependencyColumnNames.getQuick(i));
+                    // The new planner checked that the principal may read what its plan reads during the compile
+                    // of the SELECT, as a SELECT does when its cursor opens, see QueryPlanner.optimise(). The
+                    // legacy planner runs no such check, and CREATE LIVE VIEW opens no cursor over the compiled
+                    // factory, so authorize reading the base columns here for a legacy-compiled SELECT. Runs
+                    // before the table is created, so a denial leaves nothing behind.
+                    if (isCompiledByLegacyPlanner) {
+                        final SecurityContext securityContext = executionContext.getSecurityContext();
+                        if (dependencyColumnNames.size() > 0) {
+                            // Widen to the authorizeSelect signature; CREATE is not a hot path.
+                            final ObjList<CharSequence> authorizeColumnNames = new ObjList<>(dependencyColumnNames.size());
+                            for (int i = 0, n = dependencyColumnNames.size(); i < n; i++) {
+                                authorizeColumnNames.add(dependencyColumnNames.getQuick(i));
+                            }
+                            securityContext.authorizeSelect(baseTableToken, authorizeColumnNames);
+                        } else {
+                            securityContext.authorizeSelectOnAnyColumn(baseTableToken);
                         }
-                        securityContext.authorizeSelect(baseTableToken, authorizeColumnNames);
-                    } else {
-                        securityContext.authorizeSelectOnAnyColumn(baseTableToken);
                     }
 
-                    // Pass 2 of the ANCHOR EXPRESSION validator. Pass 1 (AST-level rejects of subqueries,
-                    // bind variables, rnd_*/now()/etc.) ran in the parser; this is the
-                    // function-property half that needs the compiled tree so it can see
-                    // post-constant-fold flags and runtime-state predicates per-fn.
-                    // Runs at CREATE only, never at restart.
+                    // The new planner binds the anchor into the plan and checks it there; the legacy planner
+                    // compiles no anchor, so its CREATE checks the stored anchor text.
                     final LiveViewDefinition.LvAnchorSpec anchor = op.getAnchorSpec();
-                    if (anchor != null && anchor.anchorExpressionSql != null) {
-                        final ExpressionNode anchorNode = compiler.parseExpression(anchor.anchorExpressionSql);
-                        if (anchorNode != null) {
-                            Function anchorFn = null;
-                            try {
-                                FunctionParser fp = new FunctionParser(configuration, getFunctionFactoryCache());
-                                executionContext.setLiveViewCompile(true);
-                                try {
-                                    anchorFn = fp.parseFunction(anchorNode, baseProjMeta, executionContext);
-                                } finally {
-                                    executionContext.setLiveViewCompile(false);
-                                }
-                                // Anchor the reject position in the user's CREATE SQL (the
-                                // ANCHOR keyword) rather than in the re-parsed desugared
-                                // expression. anchorNode.position is an offset into the
-                                // synthesized timestamp_floor* text for DAILY, and into a
-                                // toSink-roundtripped expression for ANCHOR EXPRESSION; in
-                                // both cases it diverges from what the user typed.
-                                validateAnchorPurity(anchorFn, anchor.anchorPosition, true);
-                            } finally {
-                                Misc.free(anchorFn);
-                            }
-                        }
+                    assert anchor == null || anchor.anchorExpressionSql != null : "SqlParser stores the text of every anchor it captures";
+                    if (anchor != null && isCompiledByLegacyPlanner) {
+                        LiveViewLegacyAnchor.validate(configuration, getFunctionFactoryCache(), compiler, anchor, baseProjMeta, executionContext);
                     }
                 }
             } catch (TableReferenceOutOfDateException e) {
@@ -1858,8 +1971,15 @@ public class CairoEngine implements Closeable, WriterSource {
                 partitionBy,
                 metadata,
                 definition,
-                outputSymbolCacheFlags
+                outputSymbolCacheFlags,
+                sparsePublicationKeyColumnIndex
         );
+        if (sparsePublicationKeyColumnIndex != LiveViewCheckpointOutputUniqueness.NO_KEY_COLUMN) {
+            LiveViewEvent.SPARSE_PUBLICATION_DEDUP_KEYS.info(LOG).$("live view carries sparse publication dedup keys [view=").$safe(op.getViewName())
+                    .$(", timestamp=").$safe(metadata.getColumnName(metadata.getTimestampIndex()))
+                    .$(", key=").$safe(metadata.getColumnName(sparsePublicationKeyColumnIndex))
+                    .I$();
+        }
         try (
                 MemoryMARW mem = Vm.getCMARWInstance();
                 BlockFileWriter blockFileWriter = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode());
@@ -1870,11 +1990,10 @@ public class CairoEngine implements Closeable, WriterSource {
             // below. The registry commit is the LV's atomic CREATE point - a
             // concurrent reader that resolves the name will get
             // "table does not exist" until commitDeferredTableNameAndRelease
-            // runs, so it cannot see a half-built LV. A null return signals
-            // that no deferred handoff happened: IF NOT EXISTS hit the
-            // pre-existing token path, or lockAll lost the race to a concurrent
-            // CREATE. Either way the caller has nothing left to finalise.
-            final TableToken liveViewToken = createTableOrViewOrMatViewUnsecure(
+            // runs, so it cannot see a half-built LV. When IF NOT EXISTS finds
+            // the name taken, no deferred handoff happened, and there is
+            // nothing left to finalise.
+            final CreateTableResult result = createTableOrViewOrMatViewUnsecure(
                     executionContext.getSecurityContext(),
                     mem,
                     blockFileWriter,
@@ -1886,12 +2005,14 @@ public class CairoEngine implements Closeable, WriterSource {
                     TableUtils.TABLE_KIND_REGULAR_TABLE,
                     true
             );
-            if (liveViewToken == null) {
-                return;
+            if (!result.isCreated()) {
+                return result;
             }
+            final TableToken liveViewToken = result.tableToken();
 
             // From here on, any failure must roll back the table to avoid orphan
             // LV-typed directories the startup loader skips and never reclaims.
+            LiveViewInstance instance = null;
             try {
                 // TableUtils.createTable already wrote the table-dir _lv (definition), BEFORE _txn -
                 // see the note there. _txn is what exists() keys on, so a crash between them leaves
@@ -1940,7 +2061,13 @@ public class CairoEngine implements Closeable, WriterSource {
                 );
 
                 // _lv is written by TableUtils.createTable, before _txn - see the note there.
-                LiveViewInstance instance = new LiveViewInstance(definition, liveViewToken);
+                instance = new LiveViewInstance(
+                        definition,
+                        liveViewToken,
+                        nextLiveViewLifecycleIdentity(),
+                        sparsePublicationKeyColumnIndex != LiveViewCheckpointOutputUniqueness.NO_KEY_COLUMN,
+                        sparsePublicationKeyColumnIndex
+                );
                 instance.setSubscribeFromSeqTxn(subscribeFromSeqTxn);
                 instance.setLastProcessedSeqTxn(subscribeFromSeqTxn - 1);
                 instance.setAppliedWatermark(-1L);
@@ -1964,19 +2091,35 @@ public class CairoEngine implements Closeable, WriterSource {
                     // freed instance after the table-drop below succeeds. The
                     // graph-side entry is removed in the same pass so a retried
                     // CREATE does not see a stale dependent.
-                    LiveViewInstance partial = liveViewRegistry.removeView(op.getViewName());
-                    dependentViewGraph.removeLiveView(liveViewToken, op.getBaseTableName());
+                    final LiveViewInstance partial = instance;
                     // registerView already published the instance to getViews, so a
                     // refresh worker may hold its latch. Free via the DROP path's
                     // latch-aware teardown, not close() (which frees off-latch and
                     // would race the worker into a UAF/leak): tryCloseIfDropped frees
                     // only if unlatched, else defers to the worker's finally hook.
                     if (partial != null) {
+                        // markAsDropped takes the view's monitor, which an invalidation holds while it checks for
+                        // the mark and writes _lv.s, so none writes over the teardown below.
                         partial.markAsDropped();
+                        final Runnable beforeFenceHook = liveViewCreateRollbackBeforeFenceHook;
+                        if (beforeFenceHook != null) {
+                            beforeFenceHook.run();
+                        }
+                        partial.fenceRefresh();
+                        liveViewCheckpointPurgeState.reset(partial.getLifecycleIdentity());
+                        final Runnable afterResetHook = liveViewCreateRollbackAfterResetHook;
+                        if (afterResetHook != null) {
+                            afterResetHook.run();
+                        }
+                        partial.clearCheckpointTimelineOwnership();
+                    }
+                    liveViewRegistry.removeView(op.getViewName());
+                    dependentViewGraph.removeLiveView(liveViewToken, op.getBaseTableName());
+                    if (partial != null) {
                         partial.tryCloseIfDropped();
                     }
                 } catch (Throwable rollbackErr) {
-                    LOG.error().$("could not unregister partially-created live view [view=").$(liveViewToken)
+                    LiveViewEvent.PARTIAL_CREATE_UNREGISTER_FAILED.error(LOG).$("could not unregister partially-created live view [view=").$(liveViewToken)
                             .$(", error=").$(rollbackErr).I$();
                 }
                 try {
@@ -1990,15 +2133,16 @@ public class CairoEngine implements Closeable, WriterSource {
                     blockFileWriter.close();
                     rollbackDeferredLiveViewCreate(path, liveViewToken);
                 } catch (Throwable rollbackErr) {
-                    LOG.error().$("could not roll back partially-created live view [view=").$(liveViewToken)
+                    LiveViewEvent.PARTIAL_CREATE_ROLLBACK_FAILED.error(LOG).$("could not roll back partially-created live view [view=").$(liveViewToken)
                             .$(", error=").$(rollbackErr).I$();
                 }
                 throw t;
             }
+            return result;
         }
     }
 
-    public @NotNull MatViewDefinition createMatView(
+    public @NotNull CreateTableResult createMatView(
             SecurityContext securityContext,
             MemoryMARW mem,
             BlockFileWriter blockFileWriter,
@@ -2009,7 +2153,11 @@ public class CairoEngine implements Closeable, WriterSource {
             boolean inVolume
     ) {
         securityContext.authorizeMatViewCreate();
-        final TableToken matViewToken = createTableOrViewOrMatViewUnsecure(securityContext, mem, blockFileWriter, path, ifNotExists, operation, keepLock, inVolume, TableUtils.TABLE_KIND_REGULAR_TABLE, false);
+        final CreateTableResult result = createTableOrViewOrMatViewUnsecure(securityContext, mem, blockFileWriter, path, ifNotExists, operation, keepLock, inVolume, TableUtils.TABLE_KIND_REGULAR_TABLE, false);
+        if (!result.isCreated()) {
+            return result;
+        }
+        final TableToken matViewToken = result.tableToken();
         final MatViewDefinition matViewDefinition = operation.getMatViewDefinition();
         try {
             if (dependentViewGraph.addView(matViewDefinition)) {
@@ -2022,7 +2170,7 @@ public class CairoEngine implements Closeable, WriterSource {
             dropTableOrViewOrMatView(path, matViewToken);
             throw e;
         }
-        return matViewDefinition;
+        return result;
     }
 
     public @NotNull TableToken createTable(
@@ -2033,7 +2181,7 @@ public class CairoEngine implements Closeable, WriterSource {
             TableStructure struct,
             boolean keepLock
     ) {
-        return createTable(securityContext, mem, path, ifNotExists, struct, keepLock, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+        return createTable(securityContext, mem, path, ifNotExists, struct, keepLock, false, TableUtils.TABLE_KIND_REGULAR_TABLE).tableToken();
     }
 
     public @NotNull TableToken createTable(
@@ -2045,10 +2193,10 @@ public class CairoEngine implements Closeable, WriterSource {
             boolean keepLock,
             int tableKind
     ) {
-        return createTable(securityContext, mem, path, ifNotExists, struct, keepLock, false, tableKind);
+        return createTable(securityContext, mem, path, ifNotExists, struct, keepLock, false, tableKind).tableToken();
     }
 
-    public @NotNull TableToken createTable(
+    public @NotNull CreateTableResult createTable(
             SecurityContext securityContext,
             MemoryMARW mem,
             Path path,
@@ -2067,7 +2215,7 @@ public class CairoEngine implements Closeable, WriterSource {
         return createTableOrViewOrMatViewUnsecure(securityContext, mem, null, path, ifNotExists, struct, keepLock, inVolume, tableKind, false);
     }
 
-    public @NotNull ViewDefinition createView(
+    public @NotNull CreateTableResult createView(
             SecurityContext securityContext,
             MemoryMARW mem,
             BlockFileWriter blockFileWriter,
@@ -2077,7 +2225,11 @@ public class CairoEngine implements Closeable, WriterSource {
             @Nullable RecordMetadata metadata
     ) {
         securityContext.authorizeViewCreate();
-        final TableToken viewToken = createTableOrViewOrMatViewUnsecure(securityContext, mem, blockFileWriter, path, ifNotExists, operation, false, false, TableUtils.TABLE_KIND_REGULAR_TABLE, false);
+        final CreateTableResult result = createTableOrViewOrMatViewUnsecure(securityContext, mem, blockFileWriter, path, ifNotExists, operation, false, false, TableUtils.TABLE_KIND_REGULAR_TABLE, false);
+        if (!result.isCreated()) {
+            return result;
+        }
+        final TableToken viewToken = result.tableToken();
         final ViewDefinition viewDefinition = operation.getViewDefinition();
         try {
             if (viewGraph.addView(viewDefinition)) {
@@ -2087,7 +2239,7 @@ public class CairoEngine implements Closeable, WriterSource {
             dropTableOrViewOrMatView(path, viewToken);
             throw e;
         }
-        return viewDefinition;
+        return result;
     }
 
     public ViewCompilerExecutionContext createViewCompilerContext(int workerCount) {
@@ -2156,6 +2308,9 @@ public class CairoEngine implements Closeable, WriterSource {
             instance.fenceRefresh();
         }
         if (instance != null) {
+            liveViewCheckpointPurgeState.reset(instance.getLifecycleIdentity());
+        }
+        if (instance != null) {
             instance.clearCheckpointTimelineOwnership();
         }
         // Role-agnostic, like every other write to _checkpoints/: the timeline this drop
@@ -2172,7 +2327,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         null,
                         true
                 )) {
-                    LOG.error().$("could not retire dropped live view checkpoint timeline [view=").$(token).I$();
+                    LiveViewEvent.DROPPED_VIEW_TIMELINE_RETIRE_FAILED.error(LOG).$("could not retire dropped live view checkpoint timeline [view=").$(token).I$();
                 }
             }
         }
@@ -2221,26 +2376,39 @@ public class CairoEngine implements Closeable, WriterSource {
                 LOG.info().$("table is already dropped [table=").$(tableToken).I$();
             }
         } else {
-            CharSequence lockedReason = lockAll(tableToken, "removeTable", false);
+            CharSequence lockedReason = lockAllAfterViewCompiles(tableToken, "removeTable");
             if (lockedReason == null) {
                 try {
-                    path.of(configuration.getDbRoot()).concat(tableToken).$();
-                    if (!configuration.getFilesFacade().unlinkOrRemove(path, LOG)) {
-                        throw CairoException.critical(configuration.getFilesFacade().errno())
-                                .put("could not remove table [table=").put(tableToken).put(", thread=").put(Thread.currentThread().threadId()).put(']');
+                    verifyTableToken(tableToken);
+                    while (!lockTableCreate(tableToken)) {
+                        Os.pause();
                     }
-
-                    tableNameRegistry.dropTable(tableToken);
-                    // Remove the scoreboard after dropping the table from the registry
-                    // Otherwise someone (like Column Purge Job) can create pooled instances of the scoreboard
-                    // it from the registry without knowing that the table is being dropped.
-                    // Then it can push the scoreboard max txn value into incorrect state.
-                    scoreboardPool.remove(tableToken);
-                    notifyViewStoresAboutDrop(tableToken);
-                    invalidateLiveViewsForBaseTable(tableToken, "base table drop");
-                    recentWriteTracker.removeTable(tableToken);
-                } finally {
+                } catch (Throwable th) {
                     unlockTableUnsafe(tableToken, null, false);
+                    throw th;
+                }
+                try {
+                    try {
+                        path.of(configuration.getDbRoot()).concat(tableToken).$();
+                        if (!configuration.getFilesFacade().unlinkOrRemove(path, LOG)) {
+                            throw CairoException.critical(configuration.getFilesFacade().errno())
+                                    .put("could not remove table [table=").put(tableToken).put(", thread=").put(Thread.currentThread().threadId()).put(']');
+                        }
+
+                        tableNameRegistry.dropTable(tableToken);
+                        // Remove the scoreboard after dropping the table from the registry
+                        // Otherwise someone (like Column Purge Job) can create pooled instances of the scoreboard
+                        // it from the registry without knowing that the table is being dropped.
+                        // Then it can push the scoreboard max txn value into incorrect state.
+                        scoreboardPool.remove(tableToken);
+                        notifyViewStoresAboutDrop(tableToken);
+                        invalidateLiveViewsForBaseTable(tableToken, "base table drop");
+                        recentWriteTracker.removeTable(tableToken);
+                    } finally {
+                        unlockTableUnsafe(tableToken, null, false);
+                    }
+                } finally {
+                    unlockTableCreate(tableToken);
                 }
                 return;
             }
@@ -2390,6 +2558,13 @@ public class CairoEngine implements Closeable, WriterSource {
         return frameFactory;
     }
 
+    /**
+     * Creates the function factories the engine's {@link FunctionFactoryCache} holds, for a cache of their own.
+     */
+    public Iterable<FunctionFactory> getFunctionFactories() {
+        return new FunctionFactoryCacheBuilder().scan(LOG).build();
+    }
+
     public FunctionFactoryCache getFunctionFactoryCache() {
         return ffCache;
     }
@@ -2413,8 +2588,39 @@ public class CairoEngine implements Closeable, WriterSource {
         return getSequencerMetadata(tableToken, desiredVersion);
     }
 
+    /**
+     * The planner {@link io.questdb.griffin.SqlCompilerImpl} falls back to while
+     * {@link CairoConfiguration#isSqlLegacyPlannerEnabled()} holds, created on first use.
+     */
+    public LegacyPlanner getLegacyPlanner() {
+        LegacyPlanner planner = legacyPlanner;
+        if (planner == null) {
+            synchronized (this) {
+                planner = legacyPlanner;
+                if (planner == null) {
+                    planner = SqlCompilerFactory.createLegacyPlanner(getSqlCompilerFactory(), this);
+                    legacyPlanner = planner;
+                }
+            }
+        }
+        return planner;
+    }
+
+    public LiveViewCheckpointPurgeState getLiveViewCheckpointPurgeState() {
+        return liveViewCheckpointPurgeState;
+    }
+
     public LiveViewRegistry getLiveViewRegistry() {
         return liveViewRegistry;
+    }
+
+    @TestOnly
+    public void setLiveViewCreateRollbackHooks(
+            @Nullable Runnable beforeFenceHook,
+            @Nullable Runnable afterResetHook
+    ) {
+        this.liveViewCreateRollbackBeforeFenceHook = beforeFenceHook;
+        this.liveViewCreateRollbackAfterResetHook = afterResetHook;
     }
 
     public LiveViewStateStore getLiveViewStateStore() {
@@ -2540,14 +2746,15 @@ public class CairoEngine implements Closeable, WriterSource {
      * Returns a pooled table reader that is pointed at the same transaction number
      * as the source reader.
      * <p>
-     * If the source reader is detached and not in use, returns the source reader.
+     * If the source reader is detached, not in use, and has no Delta rows, returns it.
      * The source reader must be used only through calling this method.
      */
     public TableReader getReaderAtTxn(TableReader srcReader, SqlExecutionContext executionContext) {
         assert srcReader.isOpen() && srcReader.isActive();
         // Fast path: go with the base reader if it's not in-use. It was borrowed before the
         // current query, so it is intentionally not attributed to the query's supervisor.
-        if (readerPool.isDetached(srcReader) && readerPool.getDetachedRefCount(srcReader) == 0) {
+        // Delta readers need pooled copies so cursor close frees checkpoints before tracker recycling.
+        if (readerPool.isDetached(srcReader) && readerPool.getDetachedRefCount(srcReader) == 0 && !srcReader.hasAnyDelta()) {
             readerPool.incDetachedRefCount(srcReader);
             return srcReader;
         }
@@ -2565,6 +2772,9 @@ public class CairoEngine implements Closeable, WriterSource {
         try {
             return getReader(tableToken);
         } catch (CairoException e) {
+            if (!isRepairable(e)) {
+                throw e;
+            }
             // Cannot open reader on existing table is pretty bad.
             // In some messed states, for example after _meta file swap failure Reader cannot be opened
             // but writer can be. Opening writer fixes the table mess.
@@ -2658,6 +2868,15 @@ public class CairoEngine implements Closeable, WriterSource {
         return sqlCompilerPool;
     }
 
+    @TestOnly
+    public SymbolMapCachePool getSymbolMapCachePool() {
+        return symbolMapCachePool;
+    }
+
+    public TableDiskSizeCache getTableDiskSizeCache() {
+        return tableDiskSizeCache;
+    }
+
     public TableFlagResolver getTableFlagResolver() {
         return tableFlagResolver;
     }
@@ -2701,11 +2920,10 @@ public class CairoEngine implements Closeable, WriterSource {
             validateDesiredMetadataVersion(tableToken, metadata, desiredVersion);
             return metadata;
         } catch (CairoException e) {
-            if (tableToken.isWal()) {
+            if (tableToken.isWal() || !isRepairable(e)) {
                 throw e;
-            } else {
-                tryRepairTable(tableToken, e);
             }
+            tryRepairTable(tableToken, e);
         }
         TableMetadata metadata = tableMetadataPool.get(tableToken);
         validateDesiredMetadataVersion(tableToken, metadata, desiredVersion);
@@ -2760,12 +2978,6 @@ public class CairoEngine implements Closeable, WriterSource {
             return null;
         }
         return token;
-    }
-
-    public TableToken getTableTokenIfExists(CharSequence tableName, int lo, int hi) {
-        final StringSink sink = Misc.getThreadLocalSink();
-        sink.put(tableName, lo, hi);
-        return getTableTokenIfExists(sink);
     }
 
     public void getTableTokens(ObjHashSet<TableToken> bucket, boolean includeDropped) {
@@ -2985,6 +3197,22 @@ public class CairoEngine implements Closeable, WriterSource {
         hydrateMatViewStateStore(matViewStateStore);
     }
 
+    public long readMatViewAppliedSeqTxn(TableToken viewToken) {
+        final Path path = Path.PATH2.get().of(configuration.getDbRoot());
+        return readMatViewAppliedSeqTxn(viewToken, path, path.size());
+    }
+
+    public boolean isMatViewWalApplied(@NotNull TableToken viewToken, @NotNull MatViewState viewState, long seqTxn) {
+        if (viewState.getWalAppliedSeqTxn() >= seqTxn) {
+            return true;
+        }
+        final long writerTxn = tableSequencerAPI.getTxnTracker(viewToken).getWriterTxn();
+        if (writerTxn >= seqTxn) {
+            return true;
+        }
+        return writerTxn == SeqTxnTracker.UNINITIALIZED_TXN && readMatViewAppliedSeqTxn(viewToken) >= seqTxn;
+    }
+
     /**
      * Repopulates {@code target} from the view graph and the on-disk {@code _mv} state, for every
      * mat-view already present in {@code dependentViewGraph}. Unlike {@link #buildViewGraphs()} (which
@@ -2992,6 +3220,10 @@ public class CairoEngine implements Closeable, WriterSource {
      * each graph view that has no state yet, so a freshly built store on a role promote ends up
      * populated rather than empty. Idempotent: a view that already has state is re-initialized from
      * disk, not duplicated.
+     * <p>
+     * Each view's state also records the user backfills that the view's WAL holds unapplied, as the boot load does,
+     * but not the pending definition, see {@code loadMatViewUnappliedWal()}: on a replica, and on a demoted primary,
+     * nothing recorded the old primary's accepted backfills in memory.
      * <p>
      * Used by the enterprise role switch: a promote hydrates a PRIVATE, not-yet-installed
      * {@link MatViewStateStore} and installs it into the engine only after hydration completes
@@ -3121,7 +3353,8 @@ public class CairoEngine implements Closeable, WriterSource {
                                 sequencerTxn,
                                 walTimestamp,
                                 minTimestamp == Long.MAX_VALUE ? Numbers.LONG_NULL : minTimestamp,
-                                maxTimestamp
+                                maxTimestamp,
+                                RecentWriteTracker.RowCountSource.of(txReader)
                         )) {
                             hydratedCount++;
                         }
@@ -3150,6 +3383,10 @@ public class CairoEngine implements Closeable, WriterSource {
      * instance — notably the refresh worker on flush retry budget exhaustion.
      * Mirrors the lock + persist pattern
      * of {@link #invalidateLiveViewsForBaseTable0}.
+     * <p>
+     * An invalidation never replaces another: the view keeps the first one's reason and
+     * time, and a view that DROP LIVE VIEW or the rollback of a failed CREATE LIVE VIEW
+     * has marked dropped is left to them.
      */
     public void invalidateLiveView(LiveViewInstance instance, String reason) {
         final long invalidationTimestampUs = configuration.getMicrosecondClock().getTicks();
@@ -3158,7 +3395,20 @@ public class CairoEngine implements Closeable, WriterSource {
             // the snapshot reflects the pre-invalidation state and the agent's
             // _lv.s copy is not raced by this rewrite.
             instance.waitForUnfrozen();
+            // DROP LIVE VIEW and the rollback of a failed CREATE LIVE VIEW mark the view dropped under
+            // this monitor before they tear its files down, so a view found dropped here is theirs:
+            // write nothing over the teardown.
+            if (instance.isDropped()) {
+                return;
+            }
             final LiveViewStateReader reader = instance.getStateReader();
+            // The first invalidation stands. Callers decide while the view is still valid and get here
+            // later, off the refresh latch, so another invalidation can have landed in between: keep its
+            // reason and time, in memory and in _lv.s. The rewrite still runs, so the view is durably
+            // invalid even when the first one's write failed.
+            final boolean isInvalid = reader.isInvalid();
+            final CharSequence persistedReason = isInvalid ? reader.getInvalidationReason() : reason;
+            final long persistedTimestampUs = isInvalid ? reader.getInvalidationTimestampUs() : invalidationTimestampUs;
             // Persist _lv.s BEFORE flipping the in-memory invalid bit. WalPurgeJob releases this
             // view's base-WAL purge floor as soon as it observes the in-memory bit (an unsynchronized
             // read), so writing the durable state first closes the window where a concurrent purge
@@ -3168,8 +3418,11 @@ public class CairoEngine implements Closeable, WriterSource {
             // On persist failure the view still flips invalid in-memory: invalidation is a terminal
             // circuit-breaker that must stop the refresh worker even when _lv.s is unwritable (a broken
             // disk is exactly what exhausts the flush-retry budget driving this call). A view
-            // invalidated in-memory only re-derives the same invalid state on restart - it loads valid,
-            // resumes, and hits the same failure - so the terminal outcome is unchanged.
+            // invalidated in-memory only loads valid on restart and resumes, unless a later
+            // invalidation rewrites _lv.s with its reason. Both callers' causes are re-checked there:
+            // the ahead-of-base guard runs on every scan, and a fault that persists exhausts the
+            // flush-retry budget again. A fault that has cleared lets the view refresh on from its
+            // durable state, which is consistent.
             try (
                     BlockFileWriter blockFileWriter = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode());
                     Path path = new Path()
@@ -3178,8 +3431,8 @@ public class CairoEngine implements Closeable, WriterSource {
                 blockFileWriter.of(path.$());
                 LiveViewState.append(
                         true,
-                        reason,
-                        invalidationTimestampUs,
+                        persistedReason,
+                        persistedTimestampUs,
                         reader.getSubscribeFromSeqTxn(),
                         reader.getLastProcessedSeqTxn(),
                         reader.getAppliedWatermark(),
@@ -3189,13 +3442,15 @@ public class CairoEngine implements Closeable, WriterSource {
                         blockFileWriter
                 );
             } catch (Throwable t) {
-                LOG.error().$("could not persist live view invalidation [view=").$(instance.getLiveViewToken())
-                        .$(", reason=").$safe(reason)
+                LiveViewEvent.INVALIDATION_PERSIST_FAILED.error(LOG).$("could not persist live view invalidation [view=").$(instance.getLiveViewToken())
+                        .$(", reason=").$safe(persistedReason)
                         .$(", error=").$(t).I$();
             }
             // Publish the in-memory flip after the persist attempt: on the happy path the durable
             // state already leads it; if the persist failed the terminal circuit-breaker still fires.
-            instance.markInvalid(reason, invalidationTimestampUs);
+            if (!isInvalid) {
+                instance.markInvalid(reason, invalidationTimestampUs);
+            }
         }
         // Free refresh-worker-internal runtime state now that the view is
         // INVALID. Best-effort: if a refresh cycle is in flight the latch CAS
@@ -3213,7 +3468,8 @@ public class CairoEngine implements Closeable, WriterSource {
      * For each affected view the persisted {@code invalidation_reason} appends the
      * offending dependency column name (e.g. {@code drop column operation
      * [column=value]}), so an operator can tell from {@code live_views()} exactly
-     * which dependency broke without cross-reading the view's SELECT.
+     * which dependency broke without cross-reading the view's SELECT, unless the view
+     * is already invalid, which keeps its first reason.
      */
     public void invalidateLiveViewsForBaseSchemaChange(
             TableToken baseTableToken,
@@ -3234,6 +3490,67 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public boolean isCloseReady(long deadlineNanos) {
         return deadlineNanos - System.nanoTime() > 0;
+    }
+
+    /**
+     * Shared backfill gate for mat views: returns {@code true} when {@code matViewToken}
+     * is a materialized view that has a non-zero {@code REFRESH LIMIT} set and the
+     * frozen-zone feature is enabled (i.e. the wall-clock escape-hatch config is off).
+     * In that case direct user INSERT, ILP, QWP and HTTP /imp into it are allowed in principle.
+     * Returns {@code false} for non-mat-views (caller's existing path applies), for
+     * mat views without {@code REFRESH LIMIT} (caller rejects with its existing
+     * "cannot modify materialized view" error, or, when it has a status the client
+     * retries and {@link #isMatViewBackfillOpening(TableToken)} finds a limit on its
+     * way, with the refusal a later write can pass), and whenever the escape-hatch is on
+     * (the entire feature is meant to be off).
+     * <p>
+     * Backfill is allowed even before the first refresh (bootstrap workflow). The
+     * commit-time validator records each accepted backfill's anchor in the
+     * {@link MatViewState#getAcceptedBackfillFrontier() accepted-backfill frontier} before
+     * the commit is sequenced, and the WAL apply job records it in the persisted
+     * {@link MatViewState#getBackfillFrontier() backfill frontier} once the backfill applies.
+     * The refresh job folds both into its boundary anchor, so a subsequently-retreating
+     * {@code max(base_ts)} or clock cannot pull the boundary back over an accepted backfill.
+     * <p>
+     * This is only the entry-point gate. Per-row bucket-whole enforcement happens later
+     * at write/apply time using the boundary computed at commit time -- the compile-time
+     * boundary cannot be trusted because the boundary keeps moving.
+     */
+    public boolean isBackfillableMatView(@NotNull TableToken matViewToken) {
+        if (!matViewToken.isMatView()) {
+            return false;
+        }
+        if (configuration.isMatViewRefreshLimitWallClockEnabled()) {
+            // Escape-hatch on: the whole frozen-zone feature is meant to be off.
+            return false;
+        }
+        final MatViewState state = matViewStateStore.getViewState(matViewToken);
+        if (state == null) {
+            return false;
+        }
+        final MatViewDefinition def = syncMatViewDefinition(matViewToken, state);
+        return def.getRefreshLimitHoursOrMonths() != 0;
+    }
+
+    /**
+     * Tells a refusal of backfill for want of a REFRESH LIMIT that a later write of the same rows can pass from one
+     * that repeats until a DDL or a config change: returns {@code true} when {@code matViewToken} is a materialized view
+     * that has a REFRESH LIMIT, or gains one without user action once its WAL applies an ALTER MATERIALIZED VIEW ...
+     * SET REFRESH LIMIT that a statement on this node is writing or sequenced, or that its WAL held unapplied at boot,
+     * see {@link MatViewState#isBackfillOpening()}. Returns {@code false} for non-mat-views and with the wall-clock
+     * escape hatch on. A caller that found no limit through {@link #isBackfillableMatView(TableToken)} calls it after
+     * that read: its own read of the definition sees a limit that the WAL apply installed in between.
+     */
+    public boolean isMatViewBackfillOpening(@NotNull TableToken matViewToken) {
+        if (!matViewToken.isMatView() || configuration.isMatViewRefreshLimitWallClockEnabled()) {
+            return false;
+        }
+        final MatViewState state = matViewStateStore.getViewState(matViewToken);
+        if (state == null) {
+            return false;
+        }
+        syncMatViewDefinition(matViewToken, state);
+        return state.isBackfillOpening();
     }
 
     public boolean isClosing() {
@@ -3295,6 +3612,16 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public boolean isReadOnlyMode() {
         return configuration.isReadOnlyInstance();
+    }
+
+    /**
+     * Returns true when the calling execution holds the role-switch read lock while a role switch, such as a demote,
+     * waits for the write lock. The role switch cannot proceed until that read hold goes away, and every fenced commit
+     * that starts meanwhile waits behind it, so a statement that waits under the read lock for something another thread
+     * produces stops waiting then: the other thread may itself wait for the role switch at the commit fence.
+     */
+    public boolean isRoleSwitchWaitingForCurrentReadHold() {
+        return roleSwitchLock.isWriterWaitingForCurrentReadHold();
     }
 
     public final boolean isSqlExecutionCooperativePollingEnabled() {
@@ -3393,9 +3720,29 @@ public class CairoEngine implements Closeable, WriterSource {
         return lockedReason;
     }
 
+    /**
+     * Locks the readers of a non-WAL table for TRUNCATE. When the lock fails while only view
+     * compile runs hold the table's readers, it waits until those runs have ended and tries again,
+     * see {@link #awaitViewCompiles}. The caller holds the table's writer, so no other session can
+     * drop or rename the table while the lock waits, and the token stays current.
+     */
     public boolean lockReaders(TableToken tableToken) {
         verifyTableToken(tableToken);
-        return lockReadersByTableToken(tableToken);
+        long timeoutStartMs = Numbers.LONG_NULL;
+        while (true) {
+            if (checkpointAgent.isInProgress()) {
+                // prevent reader locking before checkpoint is released
+                return false;
+            }
+            final long compileRunActivity = viewStateStore.getCompileRunActivity();
+            if (readerPool.lock(tableToken)) {
+                return true;
+            }
+            timeoutStartMs = awaitViewCompiles(tableToken, readerPool, null, compileRunActivity, timeoutStartMs);
+            if (timeoutStartMs == Numbers.LONG_NULL) {
+                return false;
+            }
+        }
     }
 
     public boolean lockReadersAndMetadata(TableToken tableToken) {
@@ -3455,6 +3802,18 @@ public class CairoEngine implements Closeable, WriterSource {
         return tableNameRegistry.lockTableName(tableNameStr, dirName, tableId, isView, isMatView, isLiveView, isWal);
     }
 
+    /**
+     * Locks the table's writer pool entry, closing a pooled writer, so that no writer opens until
+     * {@link #unlockTableWriter(TableToken)}. See {@link WriterPool#lock(TableToken, String)}.
+     *
+     * @return null when locked, otherwise the reason it could not lock: the reason of the thread that owns the
+     * entry, or {@link WriterPool#OWNERSHIP_REASON_MISSING} when the table lock file cannot be locked
+     * @throws io.questdb.cairo.pool.ex.PoolClosedException when the pool has closed
+     */
+    public String lockTableWriter(TableToken tableToken, String lockReason) {
+        return writerPool.lock(tableToken, lockReason);
+    }
+
     public boolean lockWalWriters(TableToken tableToken) {
         return walWriterPool.lock(tableToken);
     }
@@ -3473,6 +3832,19 @@ public class CairoEngine implements Closeable, WriterSource {
     public void mountSqlExecution(long ownerId, SqlExecutionContext executionContext) {
     }
 
+    /**
+     * Issues the next process-local live view lifecycle identity. Every registration of a
+     * {@link LiveViewInstance}, a replica's included, must draw its identity from here, so that
+     * {@link LiveViewCheckpointPurgeState} never binds two views to one slot.
+     */
+    public long nextLiveViewLifecycleIdentity() {
+        final long identity = nextLiveViewLifecycleIdentity.getAndIncrement();
+        if (identity <= 0) {
+            throw CairoException.critical(0).put("live view lifecycle identity space exhausted");
+        }
+        return identity;
+    }
+
     public boolean notifyDropped(TableToken tableToken) {
         if (tableNameRegistry.dropTable(tableToken)) {
             notifyPoolsTableDropped(tableToken, false);
@@ -3486,6 +3858,14 @@ public class CairoEngine implements Closeable, WriterSource {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Runs before a dropped WAL table's files are deleted, while its readers and writer are locked out.
+     * Returns false when background work must drain before a later purge attempt.
+     */
+    public boolean notifyDroppedTablePurge(TableToken tableToken) {
+        return true;
     }
 
     public void notifyLiveViewBaseTableCommit(TableToken baseTableToken, long seqTxn) {
@@ -3526,6 +3906,14 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Asks CheckWalTransactionsJob to rescan the WAL tables at its paced interval, leaving every transaction
+     * tracker as it is. A table whose initialised tracker lags its sequencer is notified again from that scan.
+     */
+    public void notifyWalTxnRepublisher() {
+        unpublishedWalTxnCount.incrementAndGet();
+    }
+
+    /**
      * This is a workaround for notification queue full and other off-piste events. It includes a hack to
      * prevent repeated notifications by uninitializing the writer's transaction tracker.
      *
@@ -3533,7 +3921,7 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public void notifyWalTxnRepublisher(TableToken tableToken) {
         tableSequencerAPI.updateWriterTxns(tableToken, SeqTxnTracker.UNINITIALIZED_TXN, SeqTxnTracker.UNINITIALIZED_TXN);
-        unpublishedWalTxnCount.incrementAndGet();
+        notifyWalTxnRepublisher();
     }
 
     /**
@@ -3711,6 +4099,35 @@ public class CairoEngine implements Closeable, WriterSource {
         return walWriterPool.releaseCrashOrphanedTenants() + viewWalWriterPool.releaseCrashOrphanedTenants();
     }
 
+    public boolean releaseIdleUnpoolableWalWriters() {
+        boolean isRemoved = false;
+        Throwable failure = null;
+        try {
+            isRemoved = walWriterPool.releaseIdleUnpoolable();
+        } catch (Throwable th) {
+            failure = th;
+        }
+        try {
+            isRemoved |= viewWalWriterPool.releaseIdleUnpoolable();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
+        return isRemoved;
+    }
+
+    /**
+     * Closes the WAL writers, view WAL writers included, that sit idle in their pools, and leaves the writers
+     * in use alone. A pooled WAL writer holds the lock of its WAL until it closes.
+     */
+    public void releaseIdleWalWriters() {
+        try {
+            walWriterPool.releaseIdle();
+        } finally {
+            viewWalWriterPool.releaseIdle();
+        }
+    }
+
     public boolean releaseInactive() {
         boolean useful = writerPool.releaseInactive();
         useful |= readerPool.releaseInactive();
@@ -3721,6 +4138,12 @@ public class CairoEngine implements Closeable, WriterSource {
         useful |= viewWalWriterPool.releaseInactive();
         useful |= scoreboardPool.releaseInactive();
         return useful;
+    }
+
+    public boolean releaseInactiveCompilers() {
+        // completeInit() builds the compiler pool, and maintenance can start before it runs
+        final SqlCompilerPool compilerPool = sqlCompilerPool;
+        return compilerPool != null && compilerPool.releaseInactive();
     }
 
     @TestOnly
@@ -3832,23 +4255,36 @@ public class CairoEngine implements Closeable, WriterSource {
                             .put(']');
                 }
             } else {
-                String lockedReason = lockAll(fromTableToken, "renameTable", false);
+                String lockedReason = lockAllAfterViewCompiles(fromTableToken, "renameTable");
                 if (lockedReason == null) {
                     try {
-                        // No readers exist for the table, no checkpoint
-                        // it is ok to remove the scoreboard in case it's in memory implementation
-                        scoreboardPool.remove(fromTableToken);
-                        toTableToken = rename0(fromPath, fromTableToken, toPath, toTableName);
-                        TableUtils.overwriteTableNameFile(
-                                fromPath.of(configuration.getDbRoot()).concat(toTableToken),
-                                memory,
-                                configuration.getFilesFacade(),
-                                toTableToken.getTableName()
-                        );
-                    } finally {
-                        unlock(securityContext, fromTableToken, null, false);
+                        verifyTableToken(fromTableToken);
+                        while (!lockTableCreate(fromTableToken)) {
+                            Os.pause();
+                        }
+                    } catch (Throwable th) {
+                        unlockTableUnsafe(fromTableToken, null, false);
+                        throw th;
                     }
-                    tableNameRegistry.dropTable(fromTableToken);
+                    try {
+                        try {
+                            // No readers exist for the table, no checkpoint
+                            // it is ok to remove the scoreboard in case it's in memory implementation
+                            scoreboardPool.remove(fromTableToken);
+                            toTableToken = rename0(fromPath, fromTableToken, toPath, toTableName);
+                            TableUtils.overwriteTableNameFile(
+                                    fromPath.of(configuration.getDbRoot()).concat(toTableToken),
+                                    memory,
+                                    configuration.getFilesFacade(),
+                                    toTableToken.getTableName()
+                            );
+                            tableNameRegistry.dropTable(fromTableToken);
+                        } finally {
+                            unlockTableUnsafe(fromTableToken, null, false);
+                        }
+                    } finally {
+                        unlockTableCreate(fromTableToken);
+                    }
                 } else {
                     LOG.error()
                             .$("could not lock and rename [from=").$safe(fromTableName)
@@ -3870,6 +4306,8 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    // Records the definition in the format version this build records, which the view WAL event carries, so a replica
+    // records it in the same version, see ApplyWal2TableJob.
     public void replaceViewDefinition(
             TableToken viewToken,
             @NotNull String viewSql,
@@ -3879,8 +4317,8 @@ public class CairoEngine implements Closeable, WriterSource {
     ) {
         final long seqTxn;
         try (ViewWalWriter walWriter = getViewWalWriter(viewToken)) {
-            seqTxn = walWriter.replaceViewDefinition(viewSql, dependencies);
-            updateViewDefinition(viewToken, viewSql, dependencies, seqTxn, blockFileWriter, path);
+            seqTxn = walWriter.replaceViewDefinition(viewSql, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+            updateViewDefinition(viewToken, viewSql, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION, seqTxn, blockFileWriter, path);
         }
     }
 
@@ -3970,6 +4408,42 @@ public class CairoEngine implements Closeable, WriterSource {
     public void setUp() {
     }
 
+    /**
+     * Sets a callback that a DROP, RENAME or TRUNCATE of a non-WAL table runs each time after it
+     * scanned the pools for the threads that hold its table, see {@link #awaitViewCompiles}, and
+     * before it looks these threads up among the threads that run view compile runs.
+     *
+     * @param callback the callback to invoke, or null to clear
+     */
+    @TestOnly
+    public void setViewCompileHolderLookupCallback(Runnable callback) {
+        this.viewCompileHolderLookupCallback = callback;
+    }
+
+    /**
+     * Sets a callback that a DROP, RENAME or TRUNCATE of a non-WAL table runs after a failed lock
+     * attempt that a view compile run overlapped, each time before it scans the pools for the
+     * threads that hold its table, see {@link #awaitViewCompiles}.
+     *
+     * @param callback the callback to invoke, or null to clear
+     */
+    @TestOnly
+    public void setViewCompileHolderScanCallback(Runnable callback) {
+        this.viewCompileHolderScanCallback = callback;
+    }
+
+    /**
+     * Sets a callback that a DROP or RENAME of a non-WAL table runs after it waited for view
+     * compile runs, or found that nothing holds its table any more, and found its table under the
+     * same name, right before it tries the lock again.
+     *
+     * @param callback the callback to invoke, or null to clear
+     */
+    @TestOnly
+    public void setViewCompileRetryCallback(Runnable callback) {
+        this.viewCompileRetryCallback = callback;
+    }
+
     public void setWalDirectoryPolicy(@NotNull WalDirectoryPolicy walDirectoryPolicy) {
         this.walDirectoryPolicy = walDirectoryPolicy;
     }
@@ -3981,6 +4455,10 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public void setWalLocker(@NotNull WalLocker walLocker) {
         this.walLocker = walLocker;
+    }
+
+    public boolean shouldPoolWalWriter(TableToken tableToken) {
+        return true;
     }
 
     public void signalClose() {
@@ -4002,6 +4480,41 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public void snapshotCreate(SqlExecutionCircuitBreaker circuitBreaker) throws SqlException {
         checkpointAgent.checkpointCreate(circuitBreaker, true, false);
+    }
+
+    /**
+     * Reconciles {@code state}'s cached {@link MatViewDefinition} against {@code dependentViewGraph}
+     * when they differ. After a role-promote Window P2 race where {@code ApplyWal2TableJob} applies
+     * an {@code ALTER MATERIALIZED VIEW} ({@code WalTxnType.SQL} or {@code WalTxnType.MAT_VIEW_DEFINITION})
+     * against {@code NoOpMatViewStateStore} before {@code ForwardingMatViewStateStore.swapDelegate(target)},
+     * {@code dependentViewGraph} holds the applied definition while {@code state.viewDefinition} remains
+     * stale even when {@code pendingRefreshWalSeqTxn == -1} (for example, {@code MAT_VIEW_DEFINITION} on
+     * promote or a transaction that replicates after {@code loadMatViewUnappliedWal()} returns early).
+     * <p>
+     * In steady state ({@code graphDef == stateDef}), this method performs one lock-free map lookup and a
+     * reference-equality check with zero allocation and zero calls to
+     * {@link MatViewStateStore#syncViewDefinition}. When they differ, updating {@code state.viewDefinition}
+     * via CAS publishes the newer definition before the caller uses it (preserving
+     * {@code MatViewRefreshJob.readFullRefreshDefinition()} and {@code findRefreshIntervals()} Dekker
+     * ordering) while leaving {@code pendingRefreshWalSeqTxn} intact so the next refresh still overlays
+     * {@code _mv.s}.
+     */
+    public @NotNull MatViewDefinition syncMatViewDefinition(@NotNull TableToken viewToken, @NotNull MatViewState state) {
+        return syncMatViewDefinition(viewToken, state, matViewStateStore);
+    }
+
+    public @NotNull MatViewDefinition syncMatViewDefinition(
+            @NotNull TableToken viewToken,
+            @NotNull MatViewState state,
+            @NotNull MatViewStateStore targetStore
+    ) {
+        final MatViewDefinition stateDef = state.getViewDefinition();
+        final MatViewDefinition graphDef = dependentViewGraph.getViewDefinition(viewToken);
+        if (graphDef != null && graphDef != stateDef) {
+            targetStore.syncViewDefinition(viewToken, state, stateDef, graphDef);
+            return state.getViewDefinition();
+        }
+        return stateDef;
     }
 
     public boolean tryLockWalPurgeJob(long timeout, TimeUnit timeUnit) {
@@ -4039,6 +4552,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public void unlockTableName(TableToken tableToken) {
         tableNameRegistry.unlockTableName(tableToken);
+    }
+
+    public void unlockTableWriter(TableToken tableToken) {
+        writerPool.unlock(tableToken);
     }
 
     public void unlockWalPurgeJob() {
@@ -4134,11 +4651,20 @@ public class CairoEngine implements Closeable, WriterSource {
                                 return future.getAffectedRowsCount();
                             }
                         case INSERT:
+                        case INSERT_AS_SELECT:
+                            freeCompiledQuery(cc);
                             throw SqlException.$(0, "use insert()");
                         case DROP:
+                            freeCompiledQuery(cc);
                             throw SqlException.$(0, "use drop()");
                         case SELECT:
+                        case EXPLAIN:
+                        case PSEUDO_SELECT:
+                            freeCompiledQuery(cc);
                             throw SqlException.$(0, "use select()");
+                        default:
+                            freeCompiledQuery(cc);
+                            throw SqlException.$(0, "use execute()");
                     }
                 } catch (TableReferenceOutOfDateException ex) {
                     // retry, e.g. continue
@@ -4156,12 +4682,13 @@ public class CairoEngine implements Closeable, WriterSource {
             TableToken viewToken,
             @NotNull String viewSql,
             @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+            int formatVersion,
             long seqTxn,
             BlockFileWriter blockFileWriter,
             Path path
     ) {
         path.of(configuration.getDbRoot());
-        if (viewGraph.updateView(viewToken, viewSql, dependencies, seqTxn, blockFileWriter, path)) {
+        if (viewGraph.updateView(viewToken, viewSql, dependencies, formatVersion, seqTxn, blockFileWriter, path)) {
             viewStateStore.enqueueCompile(viewToken);
         }
     }
@@ -4188,10 +4715,7 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public void verifyTableToken(TableToken tableToken) {
         TableToken tt = tableNameRegistry.getTableToken(tableToken.getTableName());
-        if (tt == null || TableNameRegistry.isLocked(tt)) {
-            throw CairoException.tableDoesNotExist(tableToken.getTableName());
-        }
-        if (!tt.equals(tableToken)) {
+        if (!isTableTokenCurrent(tableToken, tt)) {
             throw TableReferenceOutOfDateException.of(tableToken, tableToken.getTableId(), tt.getTableId(), tt.getTableId(), -1);
         }
     }
@@ -4214,6 +4738,27 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    /**
+     * The non-timestamp dedup key of a live view's own table, or
+     * {@link LiveViewCheckpointOutputUniqueness#NO_KEY_COLUMN} when it carries none or more than
+     * one. A restart reads it from {@code _meta} because a view keeps the identity however the
+     * configuration moves. More than one flag yields no key: an upsert on a pair that is not the
+     * table's whole key would collapse rows the repair never checked.
+     */
+    private static int dedupKeyColumnIndexOf(RecordMetadata metadata) {
+        int keyColumnIndex = LiveViewCheckpointOutputUniqueness.NO_KEY_COLUMN;
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (i == metadata.getTimestampIndex() || !metadata.isDedupKey(i)) {
+                continue;
+            }
+            if (keyColumnIndex != LiveViewCheckpointOutputUniqueness.NO_KEY_COLUMN) {
+                return LiveViewCheckpointOutputUniqueness.NO_KEY_COLUMN;
+            }
+            keyColumnIndex = i;
+        }
+        return keyColumnIndex;
+    }
+
     private static TableReader checkReaderVersion(TableToken tableToken, long metadataVersion, TableReader reader) {
         final int tableId = tableToken.getTableId();
         if ((metadataVersion > -1 && reader.getMetadataVersion() != metadataVersion)
@@ -4229,6 +4774,12 @@ public class CairoEngine implements Closeable, WriterSource {
             throw ex;
         }
         return reader;
+    }
+
+    private static void freeCompiledQuery(CompiledQuery cq) {
+        cq.closeAllButSelect();
+        Misc.free(cq.getOperation());
+        Misc.free(cq.getRecordCursorFactory());
     }
 
     private static void insert(
@@ -4247,12 +4798,33 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
                 break;
             case SELECT:
+                freeCompiledQuery(cq);
                 throw SqlException.$(0, "use select()");
             case DROP:
+                freeCompiledQuery(cq);
                 throw SqlException.$(0, "use drop()");
             default:
+                freeCompiledQuery(cq);
                 throw SqlException.$(0, "use ddl()");
         }
+    }
+
+    // Tells whether an open of a table failed in a way that opening the table's writer may repair,
+    // such as a crash during a _meta swap. A locked pool means that another thread holds the table,
+    // as DROP, RENAME and the purge of a dropped table do, and a missing table directory means that
+    // a DROP or RENAME moved it away. A repair fixes neither: it would fail and log a critical
+    // error, or take the writer that the lock holder or a later INSERT needs.
+    private static boolean isRepairable(CairoException e) {
+        return !(e instanceof EntryLockedException) && !e.isTableDoesNotExist();
+    }
+
+    // Tells whether the token's name still maps to the token in the name registry. Throws when the
+    // name maps to no table, or to a name that a DROP or a CREATE in progress has reserved.
+    private static boolean isTableTokenCurrent(TableToken tableToken, @Nullable TableToken registeredToken) {
+        if (registeredToken == null || TableNameRegistry.isLocked(registeredToken)) {
+            throw CairoException.tableDoesNotExist(tableToken.getTableName());
+        }
+        return registeredToken.equals(tableToken);
     }
 
     private static boolean isUnderRoot(CharSequence path, @Nullable CharSequence root) {
@@ -4271,93 +4843,88 @@ public class CairoEngine implements Closeable, WriterSource {
                 && (path.length() == len || path.charAt(len) == Files.SEPARATOR);
     }
 
+    private static void logMatViewLoadFailure(TableToken tableToken, Throwable th) {
+        // errorW: a full log ring must not drop the only record of why the view is missing
+        final LogRecord rec = LOG.errorW().$("could not load materialized view [view=").$(tableToken);
+        if (th instanceof CairoException ce) {
+            rec.$(", msg=").$safe(ce.getFlyweightMessage())
+                    .$(", errno=").$(ce.getErrno());
+        } else {
+            rec.$(", msg=").$safe(th.getMessage());
+        }
+        rec.I$();
+    }
+
     /**
-     * Pass 2 of the ANCHOR EXPRESSION validator — the function-property half applied to
-     * the post-constant-fold
-     * Function tree. Rejects fold-to-constant top-level expressions, runtime-state
-     * functions ({@code now()}, {@code current_timestamp}, ...), random functions,
-     * non-deterministic functions, and aggregations. Pass 1 (AST-level rejects of
-     * subqueries, bind variables, and well-known runtime/random function names by
-     * token) lives in {@code SqlParser.walkAnchorExpressionForPurity}.
-     * <p>
-     * Walks the Function tree in pre-order: checks fire on the parent before
-     * recursing into args. {@code BinaryFunction} / {@code UnaryFunction} et al.
-     * propagate {@code isRandom} / {@code isNonDeterministic} from children, so the
-     * recursion descends to surface the offending leaf's name in the error message.
-     * <p>
-     * The {@code isConstant()} check is gated by {@code isTopLevel} since constant
-     * subexpressions are routine (e.g. the {@code '1d'} stride in
-     * {@code timestamp_floor('1d', ts)}). The semantic guarantee is "the top-level
-     * value depends on row data," which equals "the top-level expression is not
-     * constant" post-fold.
+     * Rejects an output column whose name a physical table cannot store, enforcing
+     * {@link CairoConfiguration#getMaxFileNameLength()} for both planners.
      */
-    private static void validateAnchorPurity(Function fn, int rootPosition, boolean isTopLevel) throws SqlException {
-        if (fn == null) {
-            return;
-        }
-        if (isTopLevel) {
-            if (fn.isConstant()) {
-                throw SqlException.$(rootPosition, "ANCHOR EXPRESSION must not be a constant");
+    private static void validateLiveViewColumnNames(
+            RecordMetadata metadata,
+            IntList columnPositions,
+            int maxColumnNameLength
+    ) throws SqlException {
+        assert columnPositions.size() == metadata.getColumnCount();
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            final CharSequence columnName = metadata.getColumnName(i);
+            if (!TableUtils.isValidColumnName(columnName, maxColumnNameLength)) {
+                throw SqlException.position(columnPositions.getQuick(i))
+                        .put("invalid column name [name=")
+                        .put(columnName)
+                        .put(", position=")
+                        .put(i)
+                        .put(']');
             }
-            validateAnchorReturnType(fn, rootPosition);
         }
-        if (fn.isRandom() || fn.isRuntimeConstant() || fn.isNonDeterministic()) {
-            throw SqlException.$(rootPosition, "ANCHOR EXPRESSION must be deterministic; ")
-                    .put(fn.getName()).put("() is not allowed");
-        }
-        if (fn instanceof GroupByFunction) {
-            throw SqlException.$(rootPosition, "ANCHOR EXPRESSION must not contain aggregation; ")
-                    .put(fn.getName()).put("() is not allowed");
-        }
-        if (fn instanceof UnaryFunction u) {
-            validateAnchorPurity(u.getArg(), rootPosition, false);
-        } else if (fn instanceof BinaryFunction b) {
-            validateAnchorPurity(b.getLeft(), rootPosition, false);
-            validateAnchorPurity(b.getRight(), rootPosition, false);
-        } else if (fn instanceof TernaryFunction t) {
-            validateAnchorPurity(t.getLeft(), rootPosition, false);
-            validateAnchorPurity(t.getCenter(), rootPosition, false);
-            validateAnchorPurity(t.getRight(), rootPosition, false);
-        } else if (fn instanceof MultiArgFunction m) {
-            ObjList<Function> args = m.args();
-            if (args != null) {
-                for (int i = 0, n = args.size(); i < n; i++) {
-                    validateAnchorPurity(args.getQuick(i), rootPosition, false);
+    }
+
+    /**
+     * Rejects an output column whose type no table can store. The view's table takes the
+     * SELECT's metadata as is, and its WAL writer refuses such a column
+     * (WalWriter.configureNullSetters), so every refresh would fault until the view
+     * invalidates itself. The message advises a replacement only where one keeps the value:
+     * a cast to any type for an untyped NULL (CREATE TABLE AS SELECT's wording), and the two
+     * bounds for an INTERVAL, which keep its precision where a cast to a string keeps
+     * milliseconds only. Nothing takes the place of a text[].
+     */
+    private static void validateLiveViewColumnTypes(RecordMetadata metadata, IntList columnPositions) throws SqlException {
+        // one top-level projection item per output column: the parser rejects wildcards, and
+        // validateLiveViewFactory every shape but a projection over the window over the base scan
+        assert columnPositions.size() == metadata.getColumnCount();
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            final int columnType = metadata.getColumnType(i);
+            // isPersisted() takes a tag: an INTERVAL carries its timestamp kind above the tag
+            final short columnTag = ColumnType.tagOf(columnType);
+            if (!ColumnType.isPersisted(columnTag)) {
+                final CharSequence columnName = metadata.getColumnName(i);
+                final SqlException e = SqlException.$(columnPositions.getQuick(i), "cannot create ")
+                        .put(ColumnType.nameOf(columnType)).put("-type column");
+                switch (columnTag) {
+                    case ColumnType.NULL -> e.put(", please use type cast, e.g. ").put(columnName).put("::type");
+                    case ColumnType.INTERVAL -> e.put(", please use interval_start(").put(columnName)
+                            .put("), interval_end(").put(columnName).put(')');
+                    default -> e.put(" [column=").put(columnName).put(']');
                 }
+                throw e;
             }
         }
     }
 
     /**
-     * Rejects anchor expressions whose top-level return type is not TIMESTAMP,
-     * LONG, or INT. Other scalar primitives (BOOLEAN, DOUBLE, STRING, SYMBOL)
-     * and composite types (ARRAY, GEOHASH, BINARY, INTERVAL, ...) cannot flow
-     * through the anchor map's LONG slot. Catching the type mismatch at
-     * CREATE keeps the failure visible to the operator instead of waiting for
-     * the first refresh cycle to surface it.
-     */
-    private static void validateAnchorReturnType(Function fn, int position) throws SqlException {
-        final int tag = ColumnType.tagOf(fn.getType());
-        if (tag != ColumnType.TIMESTAMP && tag != ColumnType.LONG && tag != ColumnType.INT) {
-            throw SqlException.$(position, "ANCHOR EXPRESSION must return TIMESTAMP, LONG, or INT; got ")
-                    .put(ColumnType.nameOf(fn.getType()));
-        }
-    }
-
-    /**
-     * Validates the compiled SELECT shape against the live-view contract and returns the
-     * decomposed plan, so the caller can resolve the base scan's column dependencies and
-     * the refresh path can rebuild the same chain over WAL segment rows.
+     * Decomposes the compiled SELECT into the nodes the refresh path rebuilds over WAL segment rows, so the caller
+     * can resolve the base scan's column dependencies, and checks the window functions against the per-function
+     * contract.
      * <p>
-     * The shape grammar itself lives in {@link LiveViewCompiledPlan}, which both this
-     * validator and {@code LiveViewRefreshJob} walk; what stays here is everything that
-     * needs more than the tree's shape - the per-window-function contract, and the leaf
-     * scan's own properties.
+     * The new planner checks the plan's shape, its scan and its designated timestamp before it generates the
+     * factories, see {@code LiveViewPlanShape}. The legacy planner builds no plan, so for a SELECT it compiled the
+     * factories answer instead: {@link LiveViewCompiledPlan} rejects a shape it cannot decompose, and this rejects a
+     * scan the refresh cannot drive.
      */
     private static LiveViewCompiledPlan validateLiveViewFactory(
             RecordCursorFactory factory,
             TableToken baseTableToken,
-            int position
+            int position,
+            boolean isCompiledByLegacyPlanner
     ) throws SqlException {
         final LiveViewCompiledPlan plan = LiveViewCompiledPlan.of(factory, position);
 
@@ -4369,8 +4936,17 @@ public class CairoEngine implements Closeable, WriterSource {
         }
 
         final PageFrameRecordCursorFactory pfrcf = plan.getPageFrameFactory();
+        TableToken scannedToken = pfrcf.getTableToken();
+        // The SELECT resolves the base table by name, after the caller resolved it: a
+        // concurrent RENAME can put another table under that name in between.
+        if (scannedToken == null || !scannedToken.equals(baseTableToken)) {
+            throw SqlException.$(position, "live view select must read from the declared base table");
+        }
+        if (!isCompiledByLegacyPlanner) {
+            return plan;
+        }
         if (pfrcf.hasFilter() || pfrcf.usesIndex()) {
-            // Defensive: WhereClauseParser is supposed to have suppressed indexed-symbol key
+            // Defensive: the planner is supposed to have suppressed indexed-symbol key
             // extraction for live view compiles, so the planner shouldn't produce an indexed
             // row cursor factory here. If it ever does, the intrinsic predicate lives in the
             // row cursor, invisible to the incremental refresh path (which applies only the
@@ -4390,12 +4966,6 @@ public class CairoEngine implements Closeable, WriterSource {
             // refresh drives rows in ascending WAL arrival order, so an order-sensitive window
             // would compute in the opposite order and silently persist.
             throw SqlException.$(position, "live view select cannot ORDER BY the designated timestamp in descending order");
-        }
-        TableToken scannedToken = pfrcf.getTableToken();
-        // unreachable in practice: the SELECT is compiled against the declared base
-        // table, so the scanned token always matches it. Kept as a defensive backstop.
-        if (scannedToken == null || !scannedToken.equals(baseTableToken)) {
-            throw SqlException.$(position, "live view select must read from the declared base table");
         }
         return plan;
     }
@@ -4422,10 +4992,8 @@ public class CairoEngine implements Closeable, WriterSource {
      * disk row below it from both tiers. Reject at CREATE: the alternative is a view that
      * silently corrupts its own reads.
      * <p>
-     * Comparing names is exact here. An alias or an expression in the projection fronts the
-     * scan with a {@code SelectedRecordCursorFactory} / {@code VirtualRecordCursorFactory},
-     * which {@link #validateLiveViewFactory} already rejects, so every projected column is a
-     * plain base column carrying its base name.
+     * Checks a SELECT the legacy planner compiled, by the names the factories carry. The new
+     * planner checks its plan by column id instead, see {@code LiveViewPlanShape}.
      */
     private static void validateLiveViewTimestamp(
             RecordMetadata metadata,
@@ -4455,6 +5023,107 @@ public class CairoEngine implements Closeable, WriterSource {
             throw SqlException.$(position, "live view select cannot override the designated timestamp; expected '")
                     .put(baseTimestampName).put("', got '").put(timestampName).put('\'');
         }
+    }
+
+    /**
+     * Called after a lock attempt of a non-WAL table failed on a busy reader or busy metadata. A
+     * view compile run borrows both, on behalf of the statement that queued it, on the thread that
+     * runs the run. When a run overlapped the attempt, this tells the runs that hold the table from
+     * its other holders by the thread that holds each slot of the table in the pools that the
+     * caller locks:
+     * <ul>
+     *     <li>when anything but a run holds the table, such as a query, it gives up at once, as
+     *     without views;</li>
+     *     <li>when only runs hold the table, it waits until each of these runs has ended, so the
+     *     DDL never locks the table in the middle of such a run;</li>
+     *     <li>when nothing holds the table any more, the caller tries the lock again at once.</li>
+     * </ul>
+     * All of it, over all lock attempts of the DDL, stays within
+     * {@link CairoConfiguration#getWriterAsyncCommandBusyWaitTimeout()} counted from the first time
+     * the DDL tells the holders apart.
+     *
+     * @param pool      a pool that the caller locks
+     * @param otherPool another pool that the caller locks, or null
+     * @return the start of the timeout, when the caller should try the lock again, or
+     * {@link Numbers#LONG_NULL} when it should give up
+     */
+    private long awaitViewCompiles(
+            TableToken tableToken,
+            AbstractMultiTenantPool<?> pool,
+            @Nullable AbstractMultiTenantPool<?> otherPool,
+            long compileRunActivityBeforeAttempt,
+            long timeoutStartMs
+    ) {
+        long compileRunActivity = viewStateStore.getCompileRunActivity();
+        if (!ViewStateStore.hasCompileRunOverlapped(compileRunActivityBeforeAttempt, compileRunActivity)) {
+            return Numbers.LONG_NULL;
+        }
+        final long timeoutMs = configuration.getWriterAsyncCommandBusyWaitTimeout();
+        if (timeoutMs <= 0) {
+            return Numbers.LONG_NULL;
+        }
+        final MillisecondClock clock = configuration.getMillisecondClock();
+        // an earlier call of the DDL returned the start of the timeout once it logged its wait
+        final boolean isWaitLogged = timeoutStartMs != Numbers.LONG_NULL;
+        if (!isWaitLogged) {
+            timeoutStartMs = clock.getTicks();
+        }
+        // the threads that hold a slot of the table, then the runs among them, each as its thread
+        // followed by the number of its run
+        final LongList holderThreads = new LongList();
+        final LongList holderRuns = new LongList();
+        while (true) {
+            final Runnable scanCallback = viewCompileHolderScanCallback;
+            if (scanCallback != null) {
+                scanCallback.run();
+            }
+            holderThreads.clear();
+            pool.getOwnerThreads(tableToken, holderThreads);
+            if (otherPool != null) {
+                otherPool.getOwnerThreads(tableToken, holderThreads);
+            }
+            final Runnable lookupCallback = viewCompileHolderLookupCallback;
+            if (lookupCallback != null) {
+                lookupCallback.run();
+            }
+            holderRuns.clear();
+            boolean isHeldOutsideRuns = false;
+            for (int i = 0, n = holderThreads.size(); i < n; i++) {
+                final long thread = holderThreads.getQuick(i);
+                final long run = viewStateStore.getCompileRunOfThread(thread);
+                if (run == 0) {
+                    isHeldOutsideRuns = true;
+                    break;
+                }
+                holderRuns.add(thread, run);
+            }
+            final long activityAfterScan = viewStateStore.getCompileRunActivity();
+            if (activityAfterScan == compileRunActivity) {
+                if (isHeldOutsideRuns) {
+                    // waiting for the runs cannot make the lock succeed
+                    return Numbers.LONG_NULL;
+                }
+                break;
+            }
+            // A run started or ended during the scan, so the threads of the runs may not match the
+            // slots that the scan saw: the slot of a run that ended looks like a query's.
+            compileRunActivity = activityAfterScan;
+            if (clock.getTicks() - timeoutStartMs >= timeoutMs) {
+                return Numbers.LONG_NULL;
+            }
+        }
+        if (!isWaitLogged) {
+            LOG.info().$("waiting for view compilation to release table [table=").$safe(tableToken.getTableName()).I$();
+        }
+        // Waits for the end of the runs, not for the release of the table: a view compile borrows
+        // a table more than once, and a drain can compile more views over the table.
+        while (clock.getTicks() - timeoutStartMs < timeoutMs) {
+            if (!isAnyCompileRunRunning(holderRuns)) {
+                return timeoutStartMs;
+            }
+            Os.pause();
+        }
+        return Numbers.LONG_NULL;
     }
 
     // Commits the registry name for a table created via the deferred-register
@@ -4523,18 +5192,26 @@ public class CairoEngine implements Closeable, WriterSource {
      * Creates the on-disk filesystem skeleton for a table / view / mat view /
      * live view and reserves the registry name. When deferRegisterName is
      * false (the default for CREATE TABLE / VIEW / MAT VIEW), the registry
-     * commit is the last step before return and the result is always non-null.
+     * commit is the last step before return.
      * <p>
      * When deferRegisterName is true (CREATE LIVE VIEW), the registry commit
      * is held back: the caller now owns the name + create locks and must
      * invoke {@link #commitDeferredTableNameAndRelease} after fsyncing any
      * follow-up artifacts (e.g. {@code _lv.s} / {@code _lv}), or
-     * {@link #rollbackDeferredLiveViewCreate} on failure. In deferred mode the
-     * result is null when no deferred handoff took place - the IF NOT EXISTS
-     * pre-existing path or the IF NOT EXISTS lock-race-lost path - so the
-     * caller has no follow-up work in that case.
+     * {@link #rollbackDeferredLiveViewCreate} on failure.
+     * <p>
+     * With ifNotExists, a name that is taken creates nothing: the result is
+     * not created, and carries the token of what holds the name, which the
+     * struct is not initialised with. The caller then owns no lock, and has
+     * nothing to follow up, even when it asked to keep the lock.
+     * <p>
+     * When the pools of the new table's directory stay busy through the wait
+     * of {@link #lockAllOfNewTable}, it fails with a non-critical
+     * {@link CairoException} that carries the busy reason. Not with an
+     * {@link EntryUnavailableException}: that tells callers to retry a busy
+     * table, and the wait for the pools was the retry.
      */
-    private TableToken createTableOrViewOrMatViewUnsecure(
+    private CreateTableResult createTableOrViewOrMatViewUnsecure(
             SecurityContext securityContext,
             MemoryMARW mem,
             @Nullable BlockFileWriter blockFileWriter,
@@ -4555,7 +5232,7 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
-    private TableToken createTableOrViewOrMatViewUnsecure0(
+    private CreateTableResult createTableOrViewOrMatViewUnsecure0(
             SecurityContext securityContext,
             MemoryMARW mem,
             @Nullable BlockFileWriter blockFileWriter,
@@ -4574,21 +5251,17 @@ public class CairoEngine implements Closeable, WriterSource {
         final int tableId = (int) tableIdGenerator.getNextId();
 
         while (true) {
-            TableToken tableToken = lockTableName(tableName, tableId, struct.isView(), struct.isMatView(), struct.isLiveView(), struct.isWalEnabled());
+            final TableToken tableToken = lockTableName(tableName, tableId, struct.isView(), struct.isMatView(), struct.isLiveView(), struct.isWalEnabled());
             if (tableToken == null) {
                 if (ifNotExists) {
-                    tableToken = getTableTokenIfExists(tableName);
-                    if (tableToken != null) {
-                        struct.init(tableToken);
-                        // Deferred mode: the LV already exists - no handoff,
-                        // no follow-up. Returning null tells the caller to
-                        // skip the FS writes and the commit step.
-                        return deferRegisterName ? null : tableToken;
+                    final TableToken existingToken = getTableTokenIfExists(tableName);
+                    if (existingToken != null) {
+                        return new CreateTableResult(existingToken, false);
                     }
                     Os.pause();
                     continue;
                 }
-                throw EntryUnavailableException.instance("table exists");
+                throw EntryUnavailableException.instance(REASON_TABLE_EXISTS);
             }
             struct.init(tableToken);
             while (!lockTableCreate(tableToken)) {
@@ -4598,12 +5271,10 @@ public class CairoEngine implements Closeable, WriterSource {
             // Tracks whether the deferred caller now owns the name lock and the
             // per-token create lock. Stays false on every error path so the
             // outer finally unwinds the locks the same way as a non-deferred
-            // create, and stays false on the lockedReason+ifNotExists fall-
-            // through path so deferred callers see a null return instead of a
-            // token whose name was never registered.
+            // create.
             boolean deferredHandoff = false;
             try {
-                String lockedReason = lockAll(tableToken, "createTable", true);
+                final String lockedReason = lockAllOfNewTable(tableToken);
                 boolean locked = true;
                 if (lockedReason == null) {
                     try {
@@ -4666,9 +5337,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         }
                     }
                 } else {
-                    if (!ifNotExists) {
-                        throw EntryUnavailableException.instance(lockedReason);
-                    }
+                    throw CairoException.nonCritical().put("table busy [reason=").put(lockedReason).put(']');
                 }
             } catch (Throwable th) {
                 if (struct.isWalEnabled()) {
@@ -4713,14 +5382,9 @@ public class CairoEngine implements Closeable, WriterSource {
             }
 
             if (!deferredHandoff) {
-                if (deferRegisterName) {
-                    // IF NOT EXISTS lost the lockAll race - the helper did no
-                    // work the deferred caller can finalise.
-                    return null;
-                }
                 enqueueCompileView(tableToken);
             }
-            return tableToken;
+            return new CreateTableResult(tableToken, true);
         }
     }
 
@@ -4730,44 +5394,6 @@ public class CairoEngine implements Closeable, WriterSource {
             throw CairoException.viewDoesNotExist(tableToken.getTableName());
         }
         return state.getViewMetadata();
-    }
-
-    // Scans the base-table WAL gap (lastRefreshBaseTxn, baseTableLastTxn] for a TRUNCATE, using the
-    // same range and loader an incremental refresh would use (so there is no off-by-one vs interval
-    // planning). A truncate in the gap means a resumed incremental refresh would keep stale
-    // pre-truncate rows, so the caller must invalidate the view instead. Runs only on the cold
-    // load/hydrate path, so a transient loader is fine.
-    private boolean hasBaseTableTruncateInWalGap(TableToken baseTableToken, long lastRefreshBaseTxn, long baseTableLastTxn) {
-        if (lastRefreshBaseTxn >= baseTableLastTxn) {
-            return false;
-        }
-        // This load-time probe scans the same (lastRefreshBaseTxn, baseTableLastTxn] gap that the
-        // enqueued incremental refresh re-scans to build its intervals, so the no-truncate promote path
-        // reads the gap twice (and allocates a fresh loader per view). It is bounded to lagging views on
-        // the cold boot/promote path, so the redundant scan is a tracked optimization, not a steady-state
-        // cost.
-        try (
-                Path path = new Path();
-                WalTxnRangeLoader loader = new WalTxnRangeLoader(configuration)
-        ) {
-            final LongList intervals = new LongList();
-            loader.load(this, path, baseTableToken, intervals, lastRefreshBaseTxn, baseTableLastTxn);
-            return loader.hasTruncate();
-        } catch (CairoException e) {
-            // Missing or purged WAL files in the gap. Treat as "no truncate found" so the caller
-            // still schedules the normal incremental refresh. The refresh path's own interval planning
-            // hits the same read failure and falls back to a full refresh; note that fallback is a
-            // REPLACE_RANGE over the current range, so if the purged gap held a truncate, pre-truncate
-            // buckets outside the current range can survive (a stale-valid view). That purge-during-the-
-            // pending-window residual is a known, tracked deferral. Letting the exception escape would
-            // cause loadMatViewIntoStore's logging-only catch to swallow it, skipping
-            // enqueueIncrementalRefresh and leaving the view silently unscheduled after a promote-hydrate.
-            LOG.info().$("could not scan base WAL gap for truncate, scheduling refresh [baseTable=").$(baseTableToken)
-                    .$(", errno=").$(e.getErrno())
-                    .$(", msg=").$safe(e.getFlyweightMessage())
-                    .I$();
-            return false;
-        }
     }
 
     private boolean holdsPath(CharSequence path) {
@@ -4830,20 +5456,35 @@ public class CairoEngine implements Closeable, WriterSource {
                     // state and the agent's _lv.s copy is not raced by this
                     // rewrite.
                     instance.waitForUnfrozen();
+                    // As in invalidateLiveView: DROP LIVE VIEW and the rollback of a failed CREATE
+                    // LIVE VIEW mark the view dropped under this monitor before they tear its files
+                    // down, so write nothing over the teardown of a view found dropped here; and the
+                    // first invalidation's reason and time stand, in memory and in _lv.s, which is
+                    // still rewritten.
+                    if (instance.isDropped()) {
+                        continue;
+                    }
                     final LiveViewStateReader reader = instance.getStateReader();
+                    final boolean isInvalid = reader.isInvalid();
+                    final CharSequence persistedReason = isInvalid ? reader.getInvalidationReason() : viewReason;
+                    final long persistedTimestampUs = isInvalid ? reader.getInvalidationTimestampUs() : invalidationTimestampUs;
                     // Persist _lv.s before flipping the in-memory invalid bit, matching
                     // invalidateLiveView: WalPurgeJob releases the floor on the in-memory bit, so
                     // writing the durable state first keeps a concurrent purge from releasing the
                     // floor while _lv.s still records the view as valid. On persist failure the view
-                    // still flips invalid in-memory (best-effort, terminal) and re-derives the same
-                    // state on restart.
+                    // still flips invalid in-memory (best-effort, terminal), but a restart loads it
+                    // valid, unless a later invalidation rewrites _lv.s with its reason. Only a
+                    // cause the restart can see again re-derives the invalidation: buildViewGraphs
+                    // synthesizes one for a dropped or renamed base, and drainBaseWal for a mat
+                    // view TRUNCATE the base already applied. A one-shot cause that the apply job
+                    // never revisits, such as an UPDATE, is lost, and the view resumes.
                     path.of(configuration.getDbRoot()).concat(instance.getLiveViewToken()).concat(LiveViewState.LIVE_VIEW_STATE_FILE_NAME);
                     try {
                         blockFileWriter.of(path.$());
                         LiveViewState.append(
                                 true,
-                                viewReason,
-                                invalidationTimestampUs,
+                                persistedReason,
+                                persistedTimestampUs,
                                 reader.getSubscribeFromSeqTxn(),
                                 reader.getLastProcessedSeqTxn(),
                                 reader.getAppliedWatermark(),
@@ -4853,11 +5494,18 @@ public class CairoEngine implements Closeable, WriterSource {
                                 blockFileWriter
                         );
                     } catch (Throwable t) {
-                        LOG.error().$("could not persist live view invalidation [view=").$(instance.getLiveViewToken())
-                                .$(", reason=").$safe(viewReason)
+                        LiveViewEvent.INVALIDATION_PERSIST_FAILED.error(LOG).$("could not persist live view invalidation [view=").$(instance.getLiveViewToken())
+                                .$(", reason=").$safe(persistedReason)
                                 .$(", error=").$(t).I$();
+                    } finally {
+                        // Let _lv.s go before this monitor does, as invalidateLiveView's try-with-resources
+                        // does: a failed CREATE LIVE VIEW's rollback marks the view dropped under this monitor
+                        // and then deletes its directory, which Windows refuses while a file in it is open.
+                        blockFileWriter.close();
                     }
-                    instance.markInvalid(viewReason, invalidationTimestampUs);
+                    if (!isInvalid) {
+                        instance.markInvalid(viewReason, invalidationTimestampUs);
+                    }
                 }
                 // Free refresh-worker-internal runtime state now that the view
                 // is INVALID. Best-effort: a refresh cycle in flight defers the
@@ -4872,13 +5520,24 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    // tells whether any of the view compile runs, each as its thread followed by its number, still runs
+    private boolean isAnyCompileRunRunning(LongList threadsAndRuns) {
+        for (int i = 0, n = threadsAndRuns.size(); i < n; i += 2) {
+            if (viewStateStore.getCompileRunOfThread(threadsAndRuns.getQuick(i)) == threadsAndRuns.getQuick(i + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Loads one mat-view's definition and persisted state into {@code target}.
      * Shared by {@link #buildViewGraphs()} (boot, {@code forceCreateState=false}) and
      * {@link #hydrateMatViewStateStore(MatViewStateStore)} (role promote, {@code forceCreateState=true}).
      * When {@code forceCreateState} is true, a view already present in the graph still has its state
      * created so a freshly built store on promote is populated; when false, only a brand-new graph
-     * entry gets its state created (the boot semantics).
+     * entry gets its state created (the boot semantics). Between the two, it walks the view's unapplied
+     * WAL, see {@code loadMatViewUnappliedWal()}.
      */
     private void loadMatViewIntoStore(
             MatViewStateStore target,
@@ -4891,110 +5550,564 @@ public class CairoEngine implements Closeable, WriterSource {
             MatViewStateReader matViewStateReader,
             boolean forceCreateState
     ) {
+        final MatViewState state;
         try {
-            MatViewDefinition viewDefinition = dependentViewGraph.getViewDefinition(tableToken);
-            if (viewDefinition == null) {
-                viewDefinition = new MatViewDefinition();
+            MatViewDefinition definition = dependentViewGraph.getViewDefinition(tableToken);
+            if (definition == null) {
+                definition = new MatViewDefinition();
                 MatViewDefinition.readFrom(
                         this,
-                        viewDefinition,
+                        definition,
                         reader,
                         path,
                         pathLen,
                         tableToken
                 );
-                if (dependentViewGraph.addView(viewDefinition)) {
-                    target.createViewState(viewDefinition);
+                // A view on a dependency loop, which two concurrent base changes of ALTER MATERIALIZED VIEW ...
+                // WITH BASE can leave, still loads with its edge and state, and goes invalid below.
+                if (dependentViewGraph.addView(definition, true)) {
+                    target.createViewState(definition);
                 }
             } else if (forceCreateState && target.getViewState(tableToken) == null) {
                 // The graph already knows this view but the (freshly built) store has no state for
                 // it yet -- the role-promote rehydration case. Create the state from the graph
                 // definition so the store is populated rather than empty.
-                target.createViewState(viewDefinition);
+                target.createViewState(definition);
             }
-
-            final MatViewState state = target.getViewState(tableToken);
-            // Can be null if the state store implementation is no-op.
-            // The no-op state store does nothing on view creation and other operations
-            // and is used when mat views are disabled.
-            if (state != null) {
-                final TableToken baseTableToken = tableNameRegistry.getTableToken(viewDefinition.getBaseTableName());
-                final boolean baseTableExists = baseTableToken != null && !tableNameRegistry.isTableDropped(baseTableToken);
-                if (!baseTableExists) {
-                    // Print a warning, but let the mat view load in invalid state.
-                    LOG.info().$("base table for materialized view does not exist [table=").$safe(viewDefinition.getBaseTableName())
-                            .$(", view=").$(tableToken)
-                            .I$();
-                    target.enqueueInvalidate(tableToken, "base table does not exist");
-                    return;
-                }
-
-                if (!baseTableToken.isWal()) {
-                    // Print a warning, but let the mat view load in invalid state.
-                    LOG.info().$("base table for materialized view is not WAL table [table=").$safe(viewDefinition.getBaseTableName())
-                            .$(", view=").$(tableToken)
-                            .I$();
-                    target.enqueueInvalidate(tableToken, "base table is not WAL table");
-                    return;
-                }
-
-                path.trimTo(pathLen).concat(tableToken);
-                if (!WalUtils.readMatViewState(path, tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader)) {
-                    LOG.info().$("could not find materialized view state, default values will be used [table=")
-                            .$safe(viewDefinition.getBaseTableName())
-                            .$(", view=").$(tableToken)
-                            .I$();
-                    // No persisted state means the view has never refreshed (default watermark -1). On a
-                    // role-promote rehydrate the freshly built store must still schedule the initial
-                    // incremental refresh, otherwise a view that was created but never refreshed before a
-                    // demote is rebuilt as a valid, empty, watermark -1 view that nothing ever kickstarts
-                    // -- it never converges to the base table (#310). Mirror the REFRESH_TYPE_IMMEDIATE
-                    // kickstart on the persisted-state path below; timer/period views are driven by the
-                    // timer job and need no incremental kickstart here.
-                    if (viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+            state = target.getViewState(tableToken);
+        } catch (Throwable th) {
+            logMatViewLoadFailure(tableToken, th);
+            return;
+        }
+        // Can be null if the state store implementation is no-op.
+        // The no-op state store does nothing on view creation and other operations
+        // and is used when mat views are disabled.
+        if (state == null) {
+            return;
+        }
+        // Only the boot load records a pending definition: the WAL apply job starts once the engine is READY
+        // (ServerMain), so it applies or skips the event on the state this load created. A promote hydrates a store
+        // while the WAL apply runs, which resolves an event it applies before the install on no state of that store,
+        // and would leave the recorded event pending, see MatViewState.isDefinitionPending(). A caller of this method
+        // with running jobs breaks that order.
+        // The walk runs before the state file read below: a promote hydrates while the WAL apply runs, and the apply
+        // writes a backfill's record to the state file before it commits the backfill. So a backfill that the walk
+        // finds applied, or whose purged event it cannot read, is in the file that the read below takes, and one
+        // that applies after the walk is in the walk's records. The other order loses a backfill that applies
+        // between the read and the walk.
+        loadMatViewUnappliedWal(target, state, tableToken, path, pathLen, walEventReader, !forceCreateState);
+        try {
+            // Read persisted state before checking base-table existence or WAL mode so a missing/non-WAL base
+            // preserves _mv.s fields (lastRefreshBaseTxn, baseTableId, lastPeriodHi, lastRefreshFrozenBoundaryFloor,
+            // backlogLostReason) instead of leaving defaults and overwriting _mv.s with -1 on invalidation.
+            // The view's base table id comes from a view state event that the view's WAL has not applied yet,
+            // or else from the state file, so the scan stops at the applied transactions.
+            final long appliedSeqTxn = readMatViewAppliedSeqTxn(tableToken, path, pathLen);
+            path.trimTo(pathLen).concat(tableToken);
+            final boolean isStateLoaded = WalUtils.readMatViewState(
+                    path,
+                    tableToken,
+                    configuration,
+                    txnMem,
+                    walEventReader,
+                    reader,
+                    matViewStateReader,
+                    appliedSeqTxn
+            );
+            if (isStateLoaded) {
+                state.initFromReader(matViewStateReader);
+            }
+            // Re-sync viewDefinition after reading persisted state so a Window P2 MAT_VIEW_DEFINITION applied
+            // concurrently on promote is observed before checking base existence or baseTableLastTxn.
+            final MatViewDefinition viewDefinition = syncMatViewDefinition(tableToken, state, target);
+            final boolean hasPendingDefinition = state.isDefinitionPending()
+                    || state.getPendingPromoteDefinitionSeqTxn() >= 0;
+            final TableToken baseTableToken = tableNameRegistry.getTableToken(viewDefinition.getBaseTableName());
+            final boolean baseTableExists = baseTableToken != null && !tableNameRegistry.isTableDropped(baseTableToken);
+            final int stateBaseTableId = state.getBaseTableId();
+            final boolean isBaseTableMismatch = baseTableToken != null
+                    && stateBaseTableId != MatViewState.BASE_TABLE_ID_UNKNOWN
+                    && stateBaseTableId != baseTableToken.getTableId();
+            if (!baseTableExists) {
+                if (hasPendingDefinition || isBaseTableMismatch) {
+                    if (!state.isInvalid() && viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
                         target.enqueueIncrementalRefresh(tableToken);
                     }
                     return;
                 }
+                // Print a warning, but let the mat view load in invalid state.
+                LOG.info().$("base table for materialized view does not exist [table=").$safe(viewDefinition.getBaseTableName())
+                        .$(", view=").$(tableToken)
+                        .I$();
+                if (!state.isInvalid()) {
+                    target.enqueueInvalidate(tableToken, "base table does not exist");
+                }
+                return;
+            }
 
-                state.initFromReader(matViewStateReader);
-                if (state.isInvalid()) {
+            if (!baseTableToken.isWal()) {
+                if (hasPendingDefinition || isBaseTableMismatch) {
+                    if (!state.isInvalid() && viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                        target.enqueueIncrementalRefresh(tableToken);
+                    }
                     return;
                 }
-                long baseTableLastTxn = getTableSequencerAPI().lastTxn(baseTableToken);
-                if (state.getLastRefreshBaseTxn() > baseTableLastTxn) {
-                    LOG.info().$("materialized view is ahead of base table and cannot be synchronized [table=")
-                            .$safe(viewDefinition.getBaseTableName())
-                            .$(", view=").$(tableToken)
-                            .$(", matViewBaseTxn=").$(state.getLastRefreshBaseTxn())
-                            .$(", baseTableTxn=").$(baseTableLastTxn)
-                            .I$();
-                    target.enqueueInvalidate(tableToken, "materialized view is ahead of base table and cannot be synchronized");
-                } else if (state.getLastRefreshBaseTxn() > -1 && hasBaseTableTruncateInWalGap(baseTableToken, state.getLastRefreshBaseTxn(), baseTableLastTxn)) {
-                    // A truncate in the base WAL gap (lastRefreshBaseTxn, baseTableLastTxn] carries no
-                    // data interval, so resuming an incremental refresh would silently advance past it
-                    // and keep stale pre-truncate rows. Invalidate instead, the same way a primary
-                    // already invalidates dependents on a truncate. Only for a view that has refreshed
-                    // at least once (a never-refreshed view has nothing stale to retain).
-                    LOG.info().$("materialized view base table was truncated, invalidating on load [table=")
-                            .$safe(viewDefinition.getBaseTableName())
-                            .$(", view=").$(tableToken)
-                            .I$();
-                    target.enqueueInvalidate(tableToken, "truncate operation");
-                } else if (viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
-                    // Kickstart immediate refresh.
+                // Print a warning, but let the mat view load in invalid state.
+                LOG.info().$("base table for materialized view is not WAL table [table=").$safe(viewDefinition.getBaseTableName())
+                        .$(", view=").$(tableToken)
+                        .I$();
+                if (!state.isInvalid()) {
+                    target.enqueueInvalidate(tableToken, "base table is not WAL table");
+                }
+                return;
+            }
+
+            if (!isStateLoaded) {
+                LOG.info().$("could not find materialized view state, default values will be used [table=")
+                        .$safe(viewDefinition.getBaseTableName())
+                        .$(", view=").$(tableToken)
+                        .I$();
+                // No persisted state means the view has never refreshed (default watermark -1). On a
+                // role-promote rehydrate the freshly built store must still schedule the initial
+                // incremental refresh, otherwise a view that was created but never refreshed before a
+                // demote is rebuilt as a valid, empty, watermark -1 view that nothing ever kickstarts
+                // -- it never converges to the base table (#310). Mirror the REFRESH_TYPE_IMMEDIATE
+                // kickstart on the persisted-state path below; timer/period views are driven by the
+                // timer job and need no incremental kickstart here.
+                if (viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
                     target.enqueueIncrementalRefresh(tableToken);
+                }
+                return;
+            }
+
+            if (dependentViewGraph.isOnDependencyLoop(viewDefinition)) {
+                if (hasPendingDefinition) {
+                    if (!state.isInvalid() && viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                        target.enqueueIncrementalRefresh(tableToken);
+                    }
+                    return;
+                }
+                // No refresh can follow a loop; RESUME and REFRESH ... FULL refuse the view until ALTER
+                // MATERIALIZED VIEW ... WITH BASE moves it off the loop.
+                LOG.info().$("materialized view is on a dependency loop [view=").$(tableToken)
+                        .$(", baseTable=").$safe(viewDefinition.getBaseTableName())
+                        .I$();
+                if (!state.isInvalid()) {
+                    target.enqueueInvalidate(tableToken, "circular dependency");
+                }
+                return;
+            }
+            if (state.isInvalid()) {
+                return;
+            }
+            if (hasPendingDefinition || isBaseTableMismatch) {
+                if (viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                    target.enqueueIncrementalRefresh(tableToken);
+                }
+                return;
+            }
+            long baseTableLastTxn = getTableSequencerAPI().lastTxn(baseTableToken);
+            if (state.getLastRefreshBaseTxn() > baseTableLastTxn) {
+                LOG.info().$("materialized view is ahead of base table and cannot be synchronized [table=")
+                        .$safe(viewDefinition.getBaseTableName())
+                        .$(", view=").$(tableToken)
+                        .$(", matViewBaseTxn=").$(state.getLastRefreshBaseTxn())
+                        .$(", baseTableTxn=").$(baseTableLastTxn)
+                        .I$();
+                target.enqueueInvalidate(tableToken, "materialized view is ahead of base table and cannot be synchronized");
+            } else if (viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                // Kickstart immediate refresh. A base TRUNCATE in the gap the refresh scans keeps the view
+                // valid: the scan's TRUNCATE cut drops the intervals queued before it.
+                target.enqueueIncrementalRefresh(tableToken);
+            }
+        } catch (Throwable th) {
+            logMatViewLoadFailure(tableToken, th);
+        }
+    }
+
+    // Reads the transactions that the view's WAL holds committed and not applied, newest first, down to the view's
+    // applied seqTxn, and records in the view's state:
+    // - at boot, the newest MAT_VIEW_DEFINITION event, where the walk stops, see
+    //   MatViewState#getPendingDefinitionSeqTxn();
+    // - the user backfills above it, in the accepted-backfill frontier and its bucket end, see
+    //   MatViewState#getAcceptedBackfillFrontier() and MatViewState#getAcceptedBackfillBucketEnd():
+    //   the commit-time check recorded them in memory, which the restart lost, and the persisted backfill frontier
+    //   covers them only once they apply. A backfill below the definition applies before any refresh runs, since every
+    //   refresh waits for the definition, so the persisted frontier covers it in time. A promote records no pending
+    //   definition, so no refresh waits for it, and the walk goes on past it: on a replica, and on a demoted
+    //   primary, nothing recorded the old primary's accepted backfills. The frontier is seeded under the loaded
+    //   definition's REFRESH LIMIT, which the WAL apply job uses for the persisted frontier, and only when the
+    //   view has a frozen zone: without REFRESH LIMIT, or with the wall-clock escape hatch on, no refresh folds it.
+    // - at boot, the newest SQL transaction or MAT_VIEW_DEFINITION event, as a pending REFRESH LIMIT, see
+    //   MatViewState#isBackfillOpening(): every SQL transaction of a view's WAL is an ALTER, which may set a REFRESH
+    //   LIMIT, and the event stands for the ALTERs below it, which the walk does not read. A promote claims none.
+    // - a pending refresh WAL barrier, see MatViewState#getPendingRefreshWalSeqTxn():
+    //   on promote, an unapplied MAT_VIEW_DEFINITION event sets the barrier so refreshes wait until it applies
+    //   (and reconcilePendingRefreshWal() syncs state.viewDefinition even if it applied in Window P2), even when
+    //   wall-clock mode is on. When wall-clock mode is off, an unapplied SQL transaction may add or change REFRESH
+    //   LIMIT, so it sets the barrier to cover itself and any user backfill or unreadable record above it, and an
+    //   unapplied MAT_VIEW_DEFINITION on promote covers any backfill or unreadable record above it as well. An
+    //   unreadable record (WalTxnType.NONE) clears candidate seeding and sets the barrier on promote (where
+    //   concurrent WAL apply updates dependentViewGraph against a no-op store, so reconcilePendingRefreshWal()
+    //   must re-sync state.viewDefinition after install) and at boot whenever a REFRESH LIMIT is active, a user
+    //   backfill sits above it, or a second unreadable record appears. At boot on a REFRESH LIMIT == 0 view, a
+    //   single unreadable record with no SQL, user backfill, or second unreadable record leaves the barrier unset
+    //   so refreshes can still commit into a suspended WAL.
+    // It reads the sequencer's log, whose open drops a torn tail whose seqTxns later commits take, and opens the event
+    // files of each segment once, for its newest transaction that the walk reads. A record whose log entry or event
+    // cannot be read, or whose event is not its own, claims no pending definition: the consumers of the pending
+    // definition release it only when the WAL apply applies or skips a definition event there. At boot the newest such
+    // record counts as a pending REFRESH LIMIT, since it may be one, and the apply run that passes it ends the claim. An
+    // unknown applied seqTxn or log records nothing.
+    private void loadMatViewUnappliedWal(
+            MatViewStateStore target,
+            MatViewState state,
+            TableToken viewToken,
+            Path path,
+            int pathLen,
+            WalEventReader walEventReader,
+            boolean isRecordingPendingDefinition
+    ) {
+        final boolean isWallClockEnabled = configuration.isMatViewRefreshLimitWallClockEnabled();
+        // built on the first backfill the walk seeds; null when the stored sampler params are unreadable
+        TimestampSampler backfillSampler = null;
+        // a cursor that missed its record, asserted past the catch below, which would swallow the assertion
+        boolean isCursorMisstepped = false;
+        // a user backfill that the walk could not seed, asserted past the catch below as well
+        boolean isBackfillUnseeded = false;
+        // the newest SQL transaction or definition event is claimed as a pending REFRESH LIMIT, the older ones are below it
+        boolean isRefreshLimitClaimed = false;
+        try {
+            MatViewDefinition bootDefinition = state.getViewDefinition();
+            long appliedSeqTxn = -1;
+            if (!isRecordingPendingDefinition) {
+                // On promote, ApplyWal2TableJob runs concurrently and updates dependentViewGraph before committing _txn.
+                // Sandwich readMatViewAppliedSeqTxn between dependentViewGraph reads so bootDefinition matches appliedSeqTxn.
+                boolean isDefinitionConsistent = false;
+                for (int attempt = 0; attempt < 4; attempt++) {
+                    final MatViewDefinition defBefore = dependentViewGraph.getViewDefinition(viewToken);
+                    if (defBefore != null && defBefore != bootDefinition) {
+                        target.syncViewDefinition(viewToken, state, bootDefinition, defBefore);
+                        bootDefinition = state.getViewDefinition();
+                    }
+                    appliedSeqTxn = readMatViewAppliedSeqTxn(viewToken, path, pathLen);
+                    if (appliedSeqTxn < 0) {
+                        return;
+                    }
+                    final MatViewDefinition defAfter = dependentViewGraph.getViewDefinition(viewToken);
+                    if (defAfter == null || defAfter == bootDefinition) {
+                        isDefinitionConsistent = true;
+                        break;
+                    }
+                    target.syncViewDefinition(viewToken, state, bootDefinition, defAfter);
+                    bootDefinition = state.getViewDefinition();
+                }
+                if (!isDefinitionConsistent) {
+                    final long lastTxn = tableSequencerAPI.lastTxn(viewToken);
+                    if (lastTxn > -1) {
+                        state.recordPendingRefreshWalSeqTxn(lastTxn);
+                        state.recordPendingPromoteDefinitionSeqTxn(lastTxn);
+                    }
+                    return;
+                }
+            } else {
+                appliedSeqTxn = readMatViewAppliedSeqTxn(viewToken, path, pathLen);
+                if (appliedSeqTxn < 0) {
+                    return;
+                }
+            }
+            final int refreshLimitHoursOrMonths = bootDefinition.getRefreshLimitHoursOrMonths();
+            final boolean isSeedingAcceptedBackfill = refreshLimitHoursOrMonths != 0 && !isWallClockEnabled;
+            // The header counts at least every committed record, so a view with nothing above its applied seqTxn opens
+            // no sequencer. A short read gives -1.
+            final FilesFacade ff = configuration.getFilesFacade();
+            path.trimTo(pathLen).concat(viewToken).concat(WalUtils.SEQ_DIR).concat(WalUtils.TXNLOG_FILE_NAME);
+            final long fd = TableUtils.openRO(ff, path.$(), LOG);
+            final long publishedTxn;
+            try {
+                publishedTxn = ff.readNonNegativeLong(fd, TableTransactionLogFile.MAX_TXN_OFFSET_64);
+            } finally {
+                ff.close(fd);
+            }
+            if (publishedTxn <= appliedSeqTxn) {
+                return;
+            }
+            final long lastTxn = tableSequencerAPI.lastTxn(viewToken);
+            if (lastTxn <= appliedSeqTxn) {
+                return;
+            }
+            long unreadSeqTxn = -1;
+            long candidateMaxBucketEnd = Long.MIN_VALUE;
+            long newestBackfillSeqTxn = -1;
+            long pendingRefreshWalSeqTxn = -1;
+            long pendingPromoteDefinitionSeqTxn = -1;
+            boolean hasPendingDefinition = false;
+            try (TransactionLogCursor cursor = tableSequencerAPI.getCursor(viewToken, appliedSeqTxn)) {
+                for (long seqTxn = Math.min(lastTxn, cursor.getMaxTxn()); seqTxn > appliedSeqTxn; seqTxn--) {
+                    cursor.setPosition(seqTxn - 1);
+                    boolean isUnreadable = false;
+                    boolean hasRecord = false;
+                    try {
+                        // moves the cursor onto record seqTxn; on a log in parts, it maps the record's part and checks
+                        // the record's checksum
+                        hasRecord = cursor.hasNext();
+                    } catch (CairoException e) {
+                        isUnreadable = true;
+                    }
+                    byte type = WalTxnType.NONE;
+                    WalEventCursor eventCursor = null;
+                    if (!isUnreadable) {
+                        if (!hasRecord || cursor.getTxn() != seqTxn) {
+                            // Within the cursor's count, hasNext() lands on record seqTxn or throws. A cursor anywhere else
+                            // would pin this seqTxn on another record's event, so nothing is recorded.
+                            isCursorMisstepped = true;
+                            LOG.error().$("materialized view WAL cursor is not on the expected transaction, recording no pending definition [view=")
+                                    .$(viewToken)
+                                    .$(", seqTxn=").$(seqTxn)
+                                    .$(", cursorTxn=").$(cursor.getTxn())
+                                    .I$();
+                            break;
+                        }
+                        final int walId = cursor.getWalId();
+                        if (walId <= 0) {
+                            // a structural change or a drop carries no event
+                            continue;
+                        }
+                        final int segmentId = cursor.getSegmentId();
+                        final int segmentTxn = cursor.getSegmentTxn();
+                        path.trimTo(pathLen).concat(viewToken).concat(WalUtils.WAL_NAME_BASE).put(walId).slash().put(segmentId);
+                        try {
+                            // The reader keeps the segment's files mapped for the segment's older transactions, which the
+                            // walk reads next, so it opens each segment once.
+                            eventCursor = walEventReader.of(path, walId, segmentId, segmentTxn);
+                            // An event stores the segment txn it was written at, so another value is another record's
+                            // event, which a damaged event index can point at.
+                            type = eventCursor.getTxn() == segmentTxn ? eventCursor.getType() : WalTxnType.NONE;
+                        } catch (CairoException e) {
+                            type = WalTxnType.NONE;
+                        }
+                    }
+                    if (type == WalTxnType.NONE) {
+                        final boolean hasPriorUnread = unreadSeqTxn > -1;
+                        unreadSeqTxn = Math.max(unreadSeqTxn, seqTxn);
+                        candidateMaxBucketEnd = Long.MIN_VALUE;
+                        if (!isWallClockEnabled
+                                && (!isRecordingPendingDefinition || refreshLimitHoursOrMonths != 0 || newestBackfillSeqTxn > -1 || hasPriorUnread)) {
+                            pendingRefreshWalSeqTxn = Math.max(pendingRefreshWalSeqTxn, Math.max(unreadSeqTxn, newestBackfillSeqTxn));
+                        }
+                        if (hasPendingDefinition) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (isRecordingPendingDefinition && !isRefreshLimitClaimed
+                            && (type == WalTxnType.SQL || type == WalTxnType.MAT_VIEW_DEFINITION)) {
+                        state.recordPendingRefreshLimitSeqTxn(seqTxn);
+                        isRefreshLimitClaimed = true;
+                    }
+                    if (type == WalTxnType.SQL) {
+                        candidateMaxBucketEnd = Long.MIN_VALUE;
+                        if (!isWallClockEnabled) {
+                            pendingRefreshWalSeqTxn = Math.max(
+                                    pendingRefreshWalSeqTxn,
+                                    Math.max(seqTxn, Math.max(newestBackfillSeqTxn, unreadSeqTxn))
+                            );
+                        }
+                        if (hasPendingDefinition) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (type == WalTxnType.DATA) {
+                        // A user backfill carries the default dedup mode; the refresh's range replace commits carry
+                        // REPLACE_RANGE, and its last commit MAT_VIEW_DATA.
+                        final WalEventCursor.DataInfo dataInfo = eventCursor.getDataInfo();
+                        if (dataInfo.getDedupMode() == WalUtils.WAL_DEDUP_MODE_DEFAULT) {
+                            newestBackfillSeqTxn = Math.max(newestBackfillSeqTxn, seqTxn);
+                            if (isSeedingAcceptedBackfill && !hasPendingDefinition) {
+                                if (backfillSampler == null) {
+                                    backfillSampler = MatViewBackfillValidator.createBucketSampler(bootDefinition);
+                                }
+                                final long maxTimestamp = dataInfo.getMaxTimestamp();
+                                // The check mirrors ApplyWal2TableJob.reconstructBackfillFrontier(), and neither side
+                                // fails: MatViewDefinition.initDefinition() refuses the sampler params that
+                                // createBucketSampler() cannot read, and a user commit writes its record only with rows,
+                                // whose timestamps are never before 1970.
+                                if (backfillSampler != null && maxTimestamp >= 0) {
+                                    final long bucketEnd = backfillSampler.nextTimestamp(backfillSampler.round(maxTimestamp));
+                                    candidateMaxBucketEnd = Math.max(candidateMaxBucketEnd, bucketEnd);
+                                } else {
+                                    isBackfillUnseeded = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (type == WalTxnType.MAT_VIEW_DEFINITION) {
+                        if (isRecordingPendingDefinition) {
+                            if (!hasPendingDefinition) {
+                                state.recordPendingDefinitionSeqTxn(seqTxn);
+                                hasPendingDefinition = true;
+                                LOG.info().$("materialized view definition waits in its WAL, refreshes and view ALTERs wait for it [view=")
+                                        .$(viewToken)
+                                        .$(", definitionSeqTxn=").$(seqTxn)
+                                        .$(", appliedSeqTxn=").$(appliedSeqTxn)
+                                        .I$();
+                                if (newestBackfillSeqTxn < 0 && unreadSeqTxn < 0) {
+                                    // every refresh waits for this definition, and no backfill or unreadable record sits above it
+                                    break;
+                                }
+                            }
+                        } else {
+                            // Promote records no pendingDefinitionSeqTxn (Window P2 apply would never clear it).
+                            // Record pendingPromoteDefinitionSeqTxn (checked via isMatViewWalApplied) so post-promote
+                            // REFRESH ... RANGE and view ALTERs wait or refuse until WAL apply passes this event, and
+                            // pendingRefreshWalSeqTxn so FULL/INCREMENTAL/PERIOD/IMMEDIATE refreshes defer and reconcile.
+                            pendingPromoteDefinitionSeqTxn = Math.max(pendingPromoteDefinitionSeqTxn, seqTxn);
+                            final long barrier = isWallClockEnabled
+                                    ? seqTxn
+                                    : Math.max(seqTxn, Math.max(newestBackfillSeqTxn, unreadSeqTxn));
+                            pendingRefreshWalSeqTxn = Math.max(pendingRefreshWalSeqTxn, barrier);
+                            if (isWallClockEnabled) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!isCursorMisstepped) {
+                    if (candidateMaxBucketEnd != Long.MIN_VALUE) {
+                        state.advanceAcceptedBackfillFrontier(MatViewBackfillValidator.safeBackfillAnchor(
+                                bootDefinition.getBaseTableTimestampDriver(),
+                                candidateMaxBucketEnd,
+                                refreshLimitHoursOrMonths
+                        ));
+                        state.advanceAcceptedBackfillBucketEnd(candidateMaxBucketEnd);
+                    }
+                    if (pendingRefreshWalSeqTxn > -1) {
+                        state.recordPendingRefreshWalSeqTxn(pendingRefreshWalSeqTxn);
+                    }
+                    if (pendingPromoteDefinitionSeqTxn > -1) {
+                        state.recordPendingPromoteDefinitionSeqTxn(pendingPromoteDefinitionSeqTxn);
+                    }
+                }
+            } finally {
+                if (unreadSeqTxn > -1) {
+                    if (isRecordingPendingDefinition) {
+                        state.recordPendingRefreshLimitSeqTxn(unreadSeqTxn);
+                    }
+                    LOG.info().$("could not read materialized view WAL transaction, it counts as no pending definition, and at boot as a pending REFRESH LIMIT [view=")
+                            .$(viewToken)
+                            .$(", seqTxn=").$(unreadSeqTxn)
+                            .I$();
                 }
             }
         } catch (Throwable th) {
-            final LogRecord rec = LOG.error().$("could not load materialized view [view=").$(tableToken);
-            if (th instanceof CairoException ce) {
-                rec.$(", msg=").$safe(ce.getFlyweightMessage())
-                        .$(", errno=").$(ce.getErrno());
-            } else {
-                rec.$(", msg=").$safe(th.getMessage());
+            LOG.error().$("could not read pending definition of materialized view, recording none [view=")
+                    .$(viewToken)
+                    .$(", ex=").$(th)
+                    .I$();
+        } finally {
+            walEventReader.close();
+            path.trimTo(pathLen);
+        }
+        assert !isCursorMisstepped : viewToken;
+        assert !isBackfillUnseeded : viewToken;
+    }
+
+    /**
+     * Locks a non-WAL table for DROP or RENAME, see {@link #lockAll}. When the lock fails while only
+     * view compile runs hold the table, it waits for those runs and tries again, see
+     * {@link #awaitViewCompiles}, but only on the table the statement resolved: after each wait it
+     * checks that the name still maps to that table, and checks again under the lock of a retry.
+     * The DDL then never acts on a table that another session created under the same name.
+     *
+     * @return null when the table is locked, or the reason of a failed lock attempt
+     * @throws CairoException when the name maps to no table after a wait
+     */
+    private String lockAllAfterViewCompiles(TableToken tableToken, String lockReason) {
+        long timeoutStartMs = Numbers.LONG_NULL;
+        // the reason of the last attempt that a wait followed
+        String waitedReason = null;
+        while (true) {
+            final long compileRunActivity = viewStateStore.getCompileRunActivity();
+            final String reason = lockAll(tableToken, lockReason, false);
+            if (reason == null) {
+                // While this thread holds the locks, no session can drop or rename the table that
+                // owns the directory, so the name cannot change before the DDL is done.
+                if (waitedReason != null && !tableToken.equals(tableNameRegistry.getTableToken(tableToken.getTableName()))) {
+                    // another session changed the name after the check that followed the wait,
+                    // and this lock took the pools of whatever owns the directory name now
+                    unlockTableUnsafe(tableToken, null, false);
+                    return waitedReason;
+                }
+                return null;
             }
-            rec.I$();
+            // a view compile borrows readers and, for table_partitions(), table metadata
+            //noinspection StringEquality
+            if (reason != REASON_BUSY_READER && reason != REASON_BUSY_TABLE_READER_METADATA_POOL) {
+                return reason;
+            }
+            timeoutStartMs = awaitViewCompiles(tableToken, readerPool, tableMetadataPool, compileRunActivity, timeoutStartMs);
+            if (timeoutStartMs == Numbers.LONG_NULL) {
+                return reason;
+            }
+            if (!isTableTokenCurrent(tableToken, tableNameRegistry.getTableToken(tableToken.getTableName()))) {
+                // another session replaced the table during the wait
+                return reason;
+            }
+            waitedReason = reason;
+            final Runnable callback = viewCompileRetryCallback;
+            if (callback != null) {
+                callback.run();
+            }
+        }
+    }
+
+    /**
+     * Locks the pools of the directory of a table that CREATE makes, under the name it reserved. A dropped non-WAL
+     * table of the same name had the same directory, and its pools may still be busy: the DROP gives the name back
+     * before it lets go of them, and a borrow that resolved the table before the DROP can take a pool slot after it,
+     * until opening the table fails. Retries a busy lock with a growing sleep, because every failed pool lock logs,
+     * for at most the spin lock timeout. The caller keeps the name throughout, so that no other session makes a table
+     * of that name in the meantime.
+     * <p>
+     * Stops retrying as soon as a role switch, such as a demote, waits for the role-switch read lock that the calling
+     * execution holds, as pg-wire and HTTP run DDL, see {@link #isRoleSwitchWaitingForCurrentReadHold()}: the switch,
+     * and every fenced commit queued behind it, would otherwise wait for the pools too.
+     *
+     * @return null when the pools are locked, or the reason of the last failed attempt
+     */
+    private String lockAllOfNewTable(TableToken tableToken) {
+        final MillisecondClock clock = configuration.getMillisecondClock();
+        final long deadline = clock.getTicks() + configuration.getSpinLockTimeout();
+        long sleepMillis = 1;
+        while (true) {
+            final String lockedReason = lockAll(tableToken, "createTable", true);
+            if (lockedReason == null || clock.getTicks() > deadline || isRoleSwitchWaitingForCurrentReadHold()) {
+                return lockedReason;
+            }
+            Os.sleep(sleepMillis);
+            sleepMillis = Math.min(sleepMillis * 2, LOCK_ALL_RETRY_MAX_SLEEP_MILLIS);
+        }
+    }
+
+    // Returns the seqTxn that the view's table has applied up to, or -1 when its _txn file cannot be read. Then the load
+    // scans every transaction of the view's WAL for its base table id, and the boot load records no pending definition,
+    // since it cannot tell an applied definition event from one that waits.
+    private long readMatViewAppliedSeqTxn(TableToken viewToken, Path path, int pathLen) {
+        try (TableMetadata metadata = getTableMetadata(viewToken); TxReader txReader = new TxReader(configuration.getFilesFacade())) {
+            path.trimTo(pathLen).concat(viewToken).concat(TableUtils.TXN_FILE_NAME);
+            txReader.ofRO(path.$(), metadata.getTimestampType(), metadata.getPartitionBy());
+            TableUtils.safeReadTxn(txReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+            return txReader.getSeqTxn();
+        } catch (Throwable th) {
+            LOG.info().$("could not read applied seqTxn of materialized view [view=")
+                    .$(viewToken)
+                    .$(", ex=").$(th)
+                    .I$();
+            return -1;
+        } finally {
+            path.trimTo(pathLen);
         }
     }
 
@@ -5119,8 +6232,8 @@ public class CairoEngine implements Closeable, WriterSource {
         final String newDirName;
         if (suppliedDir != null) {
             // Replica variant: adopt the primary's dir (and the tableId encoded in it) verbatim so both
-            // nodes converge on the same identity. The id generator is not consulted - replicated tables
-            // always take their id from the primary, never from the local generator.
+            // nodes converge on the same identity; the local table-id generator is floored to at least
+            // newTableId once validation and rename succeed below.
             try {
                 newTableId = TableUtils.getTableIdFromTableDir(suppliedDir);
             } catch (NumericException e) {
@@ -5167,6 +6280,17 @@ public class CairoEngine implements Closeable, WriterSource {
             // it on isReadOnlyMode(). The plain variant keeps the read-only-refusing getWriter acquire so a
             // client REBASE WAL on a demoting primary is refused (the demote write-fence).
             oldWriter = replicaVariant ? getWriterUnsafe(oldToken, "rebase") : getWriter(oldToken, "rebase");
+
+            // Delta catalogs retain transaction numbers that a WAL rebase resets to zero.
+            if (oldWriter.getTxWriter().hasDeltaState()) {
+                throw CairoException.nonCritical()
+                        .put("cannot rebase WAL, table has a delta-active partition or delta data [table=")
+                        .put(tableName).put(']');
+            }
+
+            // Trim and close cached merge-append partition frames before hard-linking directories into the rebased
+            // table so newToken inherits no preallocated tail slack and oldWriter retains no open partition FDs.
+            oldWriter.releaseCompositeFramesBeforeRebase();
 
             try (Path src = new Path(); Path dst = new Path()) {
                 // Build the clone in a hidden ".rebase/" staging dir (mirrors ".download"/".checkpoint").
@@ -5216,6 +6340,9 @@ public class CairoEngine implements Closeable, WriterSource {
                 // unconditional because the swap's durability is. A crash before it leaves the old table live,
                 // with the new directory as a duplicate-name orphan.
                 TableUtils.fsyncDirDurable(ff, dst.of(root).$());
+                if (suppliedDir != null) {
+                    tableIdGenerator.ensureAtLeast(newTableId);
+                }
 
                 // Drop the old table and register the rebuilt directory in one durable step (one tables.d sync in
                 // logSwapTable), so a power loss cannot leave the old table dropped and the new one unregistered.
@@ -5294,7 +6421,8 @@ public class CairoEngine implements Closeable, WriterSource {
                     final int mvRootLen = p.of(root).size();
                     final MatViewDefinition def = new MatViewDefinition();
                     MatViewDefinition.readFrom(this, def, blockReader, p, mvRootLen, newToken);
-                    if (dependentViewGraph.addView(def)) {
+                    // the rebased view keeps its edge also on a dependency loop
+                    if (dependentViewGraph.addView(def, true)) {
                         matViewStateStore.createViewState(def);
                     }
                 } catch (Throwable mvEx) {
@@ -5330,7 +6458,7 @@ public class CairoEngine implements Closeable, WriterSource {
             try {
                 invalidateLiveViewsForBaseTable(newToken, "base table rebase");
             } catch (Throwable lvEx) {
-                LOG.error().$("could not invalidate live views after base table rebase, they may need manual recreation [base=")
+                LiveViewEvent.REBASE_INVALIDATION_FAILED.error(LOG).$("could not invalidate live views after base table rebase, they may need manual recreation [base=")
                         .$(newToken).$(", e=").$(lvEx).I$();
             }
 
@@ -5360,16 +6488,21 @@ public class CairoEngine implements Closeable, WriterSource {
             // dropped entry lets WalPurgeJob sweep the dir like any dropped table (and it is WalPurgeJob
             // that calls removeTableToken once the dir is actually deleted).
             notifyPoolsTableDropped(oldToken, false);
+            // Drop the entries the mat view state store keys by the old dir name: a mat view's state, and the TRUNCATE
+            // record of a table some view uses as its base, as a drop does.
+            matViewStateStore.removeViewState(oldToken);
             if (oldToken.isMatView()) {
-                // Drop the old mat view's graph/state entries (keyed by the old dir name).
-                matViewStateStore.removeViewState(oldToken);
+                // Drop the old mat view's graph entries (keyed by the old dir name).
                 dependentViewGraph.removeView(oldToken);
             }
         } finally {
-            if (oldWriter != null) {
-                oldWriter.close();
+            try {
+                if (oldWriter != null) {
+                    oldWriter.close();
+                }
+            } finally {
+                unlockTableCreate(oldToken);
             }
-            unlockTableCreate(oldToken);
         }
         enqueueCompileView(newToken);
         return newToken;
@@ -5385,7 +6518,7 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     private void registerLiveViewStubIfAbsent(TableToken liveViewToken, LiveViewLifecycleState stubState) {
         if (liveViewRegistry.getViewInstance(liveViewToken.getTableName()) == null) {
-            liveViewRegistry.registerStubView(new LiveViewInstance(liveViewToken, stubState));
+            liveViewRegistry.registerStubView(new LiveViewInstance(liveViewToken, stubState, nextLiveViewLifecycleIdentity()));
         }
     }
 
@@ -5492,18 +6625,18 @@ public class CairoEngine implements Closeable, WriterSource {
             try {
                 tableSequencerAPI.dropTable(tableToken, true);
             } catch (Throwable th) {
-                LOG.error().$("could not drop sequencer entry for partial live view [view=").$(tableToken)
+                LiveViewEvent.PARTIAL_CREATE_SEQUENCER_DROP_FAILED.error(LOG).$("could not drop sequencer entry for partial live view [view=").$(tableToken)
                         .$(", err=").$(th).I$();
             }
             try {
                 final FilesFacade ff = configuration.getFilesFacade();
                 path.of(configuration.getDbRoot()).concat(tableToken).$();
                 if (ff.exists(path.$()) && !ff.unlinkOrRemove(path, LOG)) {
-                    LOG.error().$("could not clean up partial live view fs [view=").$(tableToken)
+                    LiveViewEvent.PARTIAL_CREATE_CLEANUP_FAILED.error(LOG).$("could not clean up partial live view fs [view=").$(tableToken)
                             .$(", errno=").$(ff.errno()).I$();
                 }
             } catch (Throwable th) {
-                LOG.error().$("could not clean up partial live view fs [view=").$(tableToken)
+                LiveViewEvent.PARTIAL_CREATE_CLEANUP_FAILED.error(LOG).$("could not clean up partial live view fs [view=").$(tableToken)
                         .$(", err=").$(th).I$();
             }
         } finally {
@@ -5518,6 +6651,14 @@ public class CairoEngine implements Closeable, WriterSource {
                 unlockTableCreate(tableToken);
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    // Records the release that starts on the database directory, before it changes anything there: see
+    // LastRunVersion. A read-only instance writes nothing to the directory.
+    private void saveLastRunVersion() {
+        if (!configuration.isReadOnlyInstance()) {
+            LastRunVersion.save(configuration, getOssVersion(), getEnterpriseVersion());
         }
     }
 
@@ -5625,6 +6766,10 @@ public class CairoEngine implements Closeable, WriterSource {
         return new SqlExecutionContextImpl(this, 0).with(AllowAllSecurityContext.INSTANCE);
     }
 
+    protected @NotNull TableDiskSizeCache createTableDiskSizeCache() {
+        return new TableDiskSizeCache(this);
+    }
+
     protected @NotNull TableNameRegistry createTableNameRegistry(CairoConfiguration configuration, TableFlagResolver tableFlagResolver) {
         return configuration.isReadOnlyInstance()
                 ? new TableNameRegistryRO(this, tableFlagResolver)
@@ -5650,8 +6795,23 @@ public class CairoEngine implements Closeable, WriterSource {
         isSqlExecutionCooperativePollingEnabled = true;
     }
 
-    protected Iterable<FunctionFactory> getFunctionFactories() {
-        return new FunctionFactoryCacheBuilder().scan(LOG).build();
+    /**
+     * The QuestDB Enterprise version this engine runs as, for {@link LastRunVersion}: {@code null} in OSS,
+     * which has none. {@link #completeInit()} may call it from the constructor, so an override must not read
+     * the fields of its own class.
+     */
+    protected @Nullable CharSequence getEnterpriseVersion() {
+        return null;
+    }
+
+    /**
+     * The QuestDB (OSS) version this engine runs as, for {@link LastRunVersion}. In OSS it is the version of
+     * the build; Enterprise, whose build information names the Enterprise release, overrides it.
+     * {@link #completeInit()} may call it from the constructor, so an override must not read the fields of
+     * its own class.
+     */
+    protected CharSequence getOssVersion() {
+        return configuration.getBuildInformation().getSwVersion();
     }
 
     protected void initDataID() {

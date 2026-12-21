@@ -26,28 +26,59 @@ package io.questdb.griffin.engine.functions.regex;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.BindCallContext;
+import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
-import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.TernaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.regex.Matcher;
 
-public class RegexpReplaceStrFunctionFactory implements FunctionFactory {
+public class RegexpReplaceStrFunctionFactory implements FallibleFunctionFactory {
     private static final String SIGNATURE = "regexp_replace(SSS)";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        validateBoundInputs(args.getQuick(1), argPositions.getQuick(1), args.getQuick(2), argPositions.getQuick(2));
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
 
     @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isNullPropagating() {
+        return true;
     }
 
     @Override
@@ -69,6 +100,15 @@ public class RegexpReplaceStrFunctionFactory implements FunctionFactory {
         return new RegexpReplaceStrFunction(value, pattern, patternPos, replacement, maxLength, position);
     }
 
+    protected void validateBoundInputs(BoundExpression pattern, int patternPos, BoundExpression replacement, int replacementPos) throws SqlException {
+        if (!pattern.isConstantOrRuntimeConstant()) {
+            throw SqlException.$(patternPos, "not implemented: dynamic pattern would be very slow to execute");
+        }
+        if (!replacement.isConstantOrRuntimeConstant()) {
+            throw SqlException.$(replacementPos, "not implemented: dynamic replacement would be very slow to execute");
+        }
+    }
+
     protected void validateInputs(Function pattern, int patternPos, Function replacement, int replacementPos) throws SqlException {
         if (!pattern.isConstant() && !pattern.isRuntimeConstant()) {
             throw SqlException.$(patternPos, "not implemented: dynamic pattern would be very slow to execute");
@@ -78,7 +118,7 @@ public class RegexpReplaceStrFunctionFactory implements FunctionFactory {
         }
     }
 
-    protected static class RegexpReplaceStrFunction extends StrFunction implements UnaryFunction {
+    protected static class RegexpReplaceStrFunction extends StrFunction implements TernaryFunction {
         private final int functionPos;
         private final int maxLength;
         private final Function pattern;
@@ -107,13 +147,23 @@ public class RegexpReplaceStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public Function getArg() {
+        public Function getCenter() {
+            return pattern;
+        }
+
+        @Override
+        public Function getLeft() {
             return value;
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_REGEX, UnaryFunction.super.getComplexity());
+        public Function getRight() {
+            return replacement;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
         }
 
         @Override
@@ -128,10 +178,8 @@ public class RegexpReplaceStrFunctionFactory implements FunctionFactory {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            UnaryFunction.super.init(symbolTableSource, executionContext);
-            pattern.init(symbolTableSource, executionContext);
+            TernaryFunction.super.init(symbolTableSource, executionContext);
             matcher = RegexUtils.createMatcher(pattern, patternPos);
-            replacement.init(symbolTableSource, executionContext);
             CharSequence cs = replacement.getStrA(null);
             if (cs == null) {
                 replacementStr = null;

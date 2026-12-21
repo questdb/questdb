@@ -26,10 +26,11 @@ package io.questdb.griffin.engine.functions.str;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
@@ -38,9 +39,14 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
-public class LPadStrFunctionFactory implements FunctionFactory {
+public class LPadStrFunctionFactory implements FallibleFunctionFactory {
 
     private static final String SIGNATURE = "lpad(SIS)";
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
 
     @Override
     public String getSignature() {
@@ -75,6 +81,11 @@ public class LPadStrFunctionFactory implements FunctionFactory {
         @Override
         public Function getCenter() {
             return lenFunc;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
         }
 
         @Override

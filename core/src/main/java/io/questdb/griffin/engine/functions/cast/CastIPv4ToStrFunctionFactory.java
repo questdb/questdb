@@ -25,16 +25,23 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.std.*;
+import io.questdb.std.IntList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
 public class CastIPv4ToStrFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
 
     @Override
     public String getSignature() {
@@ -45,11 +52,21 @@ public class CastIPv4ToStrFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Function ipv4Func = args.getQuick(0);
         if (ipv4Func.isConstant()) {
-            StringSink sink = Misc.getThreadLocalSink();
-            Numbers.intToIPv4Sink(sink, ipv4Func.getIPv4(null));
-            return new StrConstant(Chars.toString(sink));
+            final Function result = StrConstant.fromValue(toStr(ipv4Func.getIPv4(null), Misc.getThreadLocalSink()));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
+    }
+
+    public static @Nullable CharSequence toStr(int value, StringSink sink) {
+        if (value == Numbers.IPv4_NULL) {
+            return null;
+        }
+        sink.clear();
+        Numbers.intToIPv4Sink(sink, value);
+        return sink;
     }
 
     public static class Func extends AbstractCastToStrFunction {
@@ -62,24 +79,12 @@ public class CastIPv4ToStrFunctionFactory implements FunctionFactory {
 
         @Override
         public CharSequence getStrA(Record rec) {
-            final int value = arg.getIPv4(rec);
-            return toSink(value, sinkA);
+            return toStr(arg.getIPv4(rec), sinkA);
         }
 
         @Override
         public CharSequence getStrB(Record rec) {
-            final int value = arg.getIPv4(rec);
-            return toSink(value, sinkB);
-        }
-
-        @Nullable
-        private StringSink toSink(int value, StringSink sinkB) {
-            if (value != Numbers.IPv4_NULL) {
-                sinkB.clear();
-                Numbers.intToIPv4Sink(sinkB, value);
-                return sinkB;
-            }
-            return null;
+            return toStr(arg.getIPv4(rec), sinkB);
         }
     }
 }

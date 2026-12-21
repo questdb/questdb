@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.str;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -45,6 +46,11 @@ public class QuoteIdentFunctionFactory implements FunctionFactory {
     private static final String NAME = "quote_ident";
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
+
+    @Override
     public String getSignature() {
         return NAME + "(S)";
     }
@@ -61,10 +67,13 @@ public class QuoteIdentFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             CharSequence val = arg.getStrA(null);
             if (val == null) {
+                Misc.freeObjList(args);
                 return StrConstant.NULL;
             } else {
                 StringSink quotedVal = QuoteIdentFunction.quote(Misc.getThreadLocalSink(), val);
-                return new StrConstant(quotedVal.toString());
+                final Function result = new StrConstant(quotedVal.toString());
+                Misc.freeObjList(args);
+                return result;
             }
         }
         return new QuoteIdentFunction(arg);

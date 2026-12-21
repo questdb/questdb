@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.sql;
 
+import io.questdb.cairo.idx.IndexReader;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 
@@ -93,6 +94,14 @@ public interface PageFrameMemory {
     int getFrameIndex();
 
     /**
+     * Returns the decoded byte size of this frame when it holds a full-projection,
+     * full-window, non-row-filtered decode, or {@code -1} otherwise.
+     */
+    default long getFullWindowDecodedBytes() {
+        return -1L;
+    }
+
+    /**
      * Returns data vector address for a column.
      */
     long getPageAddress(int columnIndex);
@@ -124,9 +133,26 @@ public interface PageFrameMemory {
     PageFrameMemoryPool getPool();
 
     /**
+     * Returns the exact number of rows this frame holds once materialized, including
+     * zero. Every loop over the frame's column buffers must bound itself by this value.
+     * <p>
+     * It equals the declared span ({@link PageFrame#getRowCountHi()}) when the frame's
+     * count is exact ({@link PageFrame#isExactRowCount()}); otherwise it is whatever the
+     * decoder actually produced, which is only known after decode.
+     */
+    long getRowCount();
+
+    /**
      * Returns row ID offset used to compute real row IDs.
      */
     long getRowIdOffset();
+
+    /**
+     * Returns the source-row resolver for the current decoded frame.
+     */
+    default IndexReader.SourceRowResolver getSourceRowResolver() {
+        return IndexReader.SourceRowResolver.NONE;
+    }
 
     /**
      * Returns the source column type tag for a type-cast column, or -1 if

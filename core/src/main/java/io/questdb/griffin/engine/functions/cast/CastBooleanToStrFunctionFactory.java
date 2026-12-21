@@ -25,15 +25,23 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.Utf8Sequence;
 
 public class CastBooleanToStrFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
 
     @Override
     public String getSignature() {
@@ -44,8 +52,11 @@ public class CastBooleanToStrFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Function func = args.getQuick(0);
         if (func.isConstant()) {
-            return new StrConstant(func.getStrA(null));
+            final Function result = new StrConstant(func.getStrA(null));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 
@@ -64,6 +75,22 @@ public class CastBooleanToStrFunctionFactory implements FunctionFactory {
             return arg.getStrB(rec);
         }
 
+        @Override
+        public Utf8Sequence getVarcharA(Record rec) {
+            return arg.getVarcharA(rec);
+        }
+
+        @Override
+        public Utf8Sequence getVarcharB(Record rec) {
+            return arg.getVarcharB(rec);
+        }
+
+        @Override
+        public int getVarcharSize(Record rec) {
+            return arg.getVarcharSize(rec);
+        }
+
+        // Every getter reads the BOOLEAN's immutable "true" or "false", so no state is shared.
         @Override
         public boolean isThreadSafe() {
             return arg.isThreadSafe();

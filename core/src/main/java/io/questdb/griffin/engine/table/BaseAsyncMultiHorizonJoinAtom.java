@@ -115,7 +115,7 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
     private final ObjList<Record> ownerMatchedSlaveRecords;
     private final ObjList<ObjList<Record>> perWorkerMatchedSlaveRecords;
     private final ObjList<HorizonJoinSlaveState> slaveStates;
-    private int initializedSlaveFilterCount;
+    private int initializedSlaveCount;
 
     protected BaseAsyncMultiHorizonJoinAtom(
             @Transient @NotNull BytecodeAssembler asm,
@@ -195,6 +195,7 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
             this.perWorkerSlaveTimeFrameHelpers = new ObjList<>(workerCount * slaveCount);
             for (int s = 0; s < slaveCount; s++) {
                 HorizonJoinSlaveState state = slaveStates.getQuick(s);
+                assert state.getFactory().supportsConcurrentTimeFrameCursor();
                 ownerSlaveTimeFrameCursors.add(state.getFactory().newTimeFrameCursor());
                 ownerSlaveTimeFrameHelpers.add(new HorizonJoinTimeFrameHelper(
                         configuration,
@@ -204,7 +205,8 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
                         bwdScanMinGap,
                         bwdScanSwitchFactor,
                         state.getFilter(),
-                        state.getAsOfJoinKeyTypes()
+                        state.getAsOfJoinKeyTypes(),
+                        state.getKeyCheck()
                 ));
             }
             // Per-worker flat lists use worker-major order so that element at
@@ -220,8 +222,9 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
                             bwdScanAbsoluteThreshold,
                             bwdScanMinGap,
                             bwdScanSwitchFactor,
-                            state.getPerWorkerFilters() == null ? state.getFilter() : state.getPerWorkerFilters().getQuick(w),
-                            state.getAsOfJoinKeyTypes()
+                            state.getFilter(w),
+                            state.getAsOfJoinKeyTypes(),
+                            state.getKeyCheck(w)
                     ));
                 }
             }
@@ -270,14 +273,9 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
             // Worker-major order: index = slotId * slaveCount + slaveIndex
             for (int w = 0; w < workerCount; w++) {
                 for (int s = 0; s < slaveCount; s++) {
-                    HorizonJoinSlaveState state = slaveStates.getQuick(s);
-                    if (state.getMasterSymbolKeyColumnIndices() != null) {
-                        perWorkerSymbolTranslatingRecords.add(new SymbolTranslatingRecord(
-                                configuration,
-                                state.getMasterColumnCount(),
-                                state.getMasterSymbolKeyColumnIndices(),
-                                state.getSlaveSymbolKeyColumnIndices()
-                        ));
+                    SymbolTranslatingRecord ownerRecord = ownerSymbolTranslatingRecords.getQuick(s);
+                    if (ownerRecord != null) {
+                        perWorkerSymbolTranslatingRecords.add(new SymbolTranslatingRecord(ownerRecord));
                     } else {
                         perWorkerSymbolTranslatingRecords.add(null);
                     }
@@ -381,11 +379,15 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
         } catch (Throwable th) {
             cleanupFailure = th;
         }
-        final int count = initializedSlaveFilterCount;
-        initializedSlaveFilterCount = 0;
+        final int count = initializedSlaveCount;
+        initializedSlaveCount = 0;
         for (int s = 0; s < count; s++) {
             cleanupFailure = slaveStates.getQuick(s).cursorClosed(cleanupFailure);
         }
+        // The page frame sequence clears the atom only once no task runs, so no worker still reads
+        // the aggregates here.
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, ownerGroupByFunctions);
+        cleanupFailure = PerWorkerFunctionList.cursorClosedEachBestEffort(cleanupFailure, perWorkerGroupByFunctions);
         memoryTracker = null;
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
@@ -411,21 +413,7 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, perWorkerAllocators);
         // ownerGroupByFunctions are freed by the owning factory via
         // recordFunctions/groupByFunctions field, so we only free per-worker clones here.
-        if (perWorkerGroupByFunctions != null) {
-            for (int i = 0, n = perWorkerGroupByFunctions.size(); i < n; i++) {
-                final ObjList<GroupByFunction> workerFunctions = perWorkerGroupByFunctions.getQuick(i);
-                perWorkerGroupByFunctions.setQuick(i, null);
-                try {
-                    PerWorkerFunctionList.close(workerFunctions);
-                } catch (Throwable th) {
-                    if (cleanupFailure == null) {
-                        cleanupFailure = th;
-                    } else if (cleanupFailure != th) {
-                        cleanupFailure.addSuppressed(th);
-                    }
-                }
-            }
-        }
+        cleanupFailure = PerWorkerFunctionList.closePerWorker(cleanupFailure, perWorkerGroupByFunctions);
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, ownerAsOfJoinMaps);
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, perWorkerAsOfJoinMaps);
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, ownerSlaveTimeFrameHelpers);
@@ -597,22 +585,7 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
             ObjList<SymbolTableSource> slaveSources
     ) throws SqlException {
         horizonJoinSymbolTableSource.of(masterSource, slaveSources);
-        if (perWorkerGroupByFunctions != null) {
-            final boolean current = executionContext.getCloneSymbolTables();
-            executionContext.setCloneSymbolTables(true);
-            try {
-                for (int i = 0, n = perWorkerGroupByFunctions.size(); i < n; i++) {
-                    PerWorkerFunctionList.init(
-                            perWorkerGroupByFunctions.getQuick(i),
-                            ownerGroupByFunctions,
-                            horizonJoinSymbolTableSource,
-                            executionContext
-                    );
-                }
-            } finally {
-                executionContext.setCloneSymbolTables(current);
-            }
-        }
+        PerWorkerFunctionList.initPerWorker(perWorkerGroupByFunctions, ownerGroupByFunctions, horizonJoinSymbolTableSource, executionContext);
     }
 
     /**
@@ -643,21 +616,8 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
             TablePageFrameCursor slavePageFrameCursor,
             ConcurrentTimeFrameState sharedState
     ) throws SqlException {
-        initializedSlaveFilterCount = slaveIndex + 1;
-        final HorizonJoinSlaveState state = slaveStates.getQuick(slaveIndex);
-        final Function slaveFilter = state.getFilter();
-        if (slaveFilter != null) {
-            slaveFilter.init(slavePageFrameCursor, executionContext);
-        }
-        if (state.getPerWorkerFilters() != null) {
-            final boolean current = executionContext.getCloneSymbolTables();
-            executionContext.setCloneSymbolTables(true);
-            try {
-                Function.init(state.getPerWorkerFilters(), slavePageFrameCursor, executionContext, slaveFilter);
-            } finally {
-                executionContext.setCloneSymbolTables(current);
-            }
-        }
+        initializedSlaveCount = slaveIndex + 1;
+        slaveStates.getQuick(slaveIndex).init(masterSymbolTableSource, slavePageFrameCursor, executionContext);
         // Initialize owner cursor for this slave. Each owner and per-worker pool is sized to the
         // configured budget, so a fan-out over a parquet slave would multiply peak RSS by the pool
         // count (here workerCount * slaveCount); MONOTONIC caps each effective budget to a quarter.
@@ -748,14 +708,8 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
     }
 
     public void toTop() {
-        for (int s = 0; s < initializedSlaveFilterCount; s++) {
-            final HorizonJoinSlaveState state = slaveStates.getQuick(s);
-            if (state.getFilter() != null) {
-                state.getFilter().toTop();
-            }
-            if (state.getPerWorkerFilters() != null) {
-                GroupByUtils.toTop(state.getPerWorkerFilters());
-            }
+        for (int s = 0; s < initializedSlaveCount; s++) {
+            slaveStates.getQuick(s).toTop();
         }
         if (perWorkerGroupByFunctions != null) {
             for (int i = 0, n = perWorkerGroupByFunctions.size(); i < n; i++) {

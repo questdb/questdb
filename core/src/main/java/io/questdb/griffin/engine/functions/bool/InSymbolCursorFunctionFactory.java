@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -40,23 +41,71 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
-import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.CharSequenceHashSet;
-import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 public class InSymbolCursorFunctionFactory implements FunctionFactory {
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression valueExpr = args.getQuick(0);
+        final BoundExpression cursorExpr = args.getQuick(1);
+        final int zeroColumnType;
+        if (cursorExpr instanceof CursorExpression cursor) {
+            final OutputSchema output = cursor.getPlan().getOutput();
+            if (output.getColumnCount() == 0) {
+                throw SqlException.$(argPositions.getQuick(1), "select must provide exactly one column");
+            }
+            zeroColumnType = output.getColumnType(0);
+        } else {
+            zeroColumnType = ColumnType.NULL;
+        }
+        validateCursorColumn(1, zeroColumnType, position);
+        if (ColumnType.isNull(zeroColumnType)
+                && valueExpr instanceof ConstantExpression valConst && valConst.isNull()
+                && cursorExpr.isConstant()) {
+            return bindContext.nextConstant().ofBoolean(true, position);
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    @Override
     public String getSignature() {
         return "in(KC)";
+    }
+
+    @Override
+    public SymbolRead getSymbolReadBound(@Transient ObjList<BoundExpression> args) {
+        return SymbolRead.KEY_OR_TEXT;
+    }
+
+    @Override
+    public boolean isMembershipTest() {
+        return true;
     }
 
     @Override
@@ -73,51 +122,67 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         final int zeroColumnType = !cursorFunction.isNullConstant()
                 ? cursorFunction.getRecordCursorFactory().getMetadata().getColumnType(0)
                 : ColumnType.NULL;
+        validateCursorColumn(1, zeroColumnType, position);
         if (ColumnType.isNull(zeroColumnType)) {
-            if (valueFunction.isNullConstant()) {
+            // only NULL matches a column of NULLs, and only when the sub-query returns a row; a NULL constant in place
+            // of the sub-query is one NULL
+            if (valueFunction.isNullConstant() && cursorFunction.isConstant()) {
+                Misc.freeObjList(args);
                 return BooleanConstant.TRUE;
             }
-            final SymbolFunction symbolFunction = (SymbolFunction) args.getQuick(0);
-            if (symbolFunction.isSymbolTableStatic()) {
-                return new SymbolInNullCursorFunc(symbolFunction);
+            if (valueFunction instanceof SymbolFunction symbolFunction && symbolFunction.isSymbolTableStatic()) {
+                return new SymbolInNullCursorFunc(symbolFunction, cursorFunction);
             }
-            return new StrInNullCursorFunc(symbolFunction);
+            return new StrInNullCursorFunc(valueFunction, cursorFunction);
         }
 
         // use first column to create list of values (over multiple records)
-        // supported column types are VARCHAR, STRING and SYMBOL
-        final Record.CharSequenceFunction func = switch (zeroColumnType) {
+        final Record.CharSequenceFunction func = switch (ColumnType.tagOf(zeroColumnType)) {
             case ColumnType.STRING -> Record.GET_STR;
             case ColumnType.SYMBOL -> Record.GET_SYM;
-            case ColumnType.VARCHAR -> Record.GET_VARCHAR;
-            default ->
-                    throw SqlException.position(position).put("supported column types are VARCHAR, SYMBOL and STRING, found: ").put(ColumnType.nameOf(zeroColumnType));
+            default -> Record.GET_VARCHAR;
         };
 
         if (valueFunction.isNullConstant()) {
+            Misc.free(valueFunction);
             return new StrInCursorFunc(NullConstant.NULL, cursorFunction, func);
         }
 
-        final SymbolFunction symbolFunction = (SymbolFunction) args.getQuick(0);
-        if (symbolFunction.isSymbolTableStatic()) {
+        if (valueFunction instanceof SymbolFunction symbolFunction && symbolFunction.isSymbolTableStatic()) {
             return new SymbolInCursorFunc(symbolFunction, cursorFunction, func);
         }
-        return new StrInCursorFunc(symbolFunction, cursorFunction, func);
+        return new StrInCursorFunc(valueFunction, cursorFunction, func);
     }
 
-    private static class StrInCursorFunc extends BooleanFunction implements BinaryFunction {
+    /**
+     * Rejects a sub-query whose first column holds no text. The index, LATEST ON and the function read the column as
+     * text, and only NULL matches a column of untyped NULLs.
+     */
+    @Override
+    public void validateCursorColumn(int argIndex, int columnType, int position) throws SqlException {
+        switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR, ColumnType.NULL -> {
+            }
+            default -> throw SqlException.position(position)
+                    .put("supported column types are VARCHAR, SYMBOL and STRING, found: ")
+                    .put(ColumnType.nameOf(columnType));
+        }
+    }
+
+    public static class StrInCursorFunc extends BooleanFunction implements BinaryFunction {
         private final Function cursorArg;
         private final Record.CharSequenceFunction func;
         private final StringSink sink = new StringSink();
         private final Function valueArg;
         private final CharSequenceHashSet valueSet = new CharSequenceHashSet();
-        private boolean stateInherited = false;
-        private boolean stateShared = false;
+        private boolean isStateInherited = false;
+        private boolean isStateShared = false;
 
         public StrInCursorFunc(Function valueArg, Function cursorArg, Record.CharSequenceFunction func) {
             this.valueArg = valueArg;
             this.cursorArg = cursorArg;
             this.func = func;
+            cursorArg.markShareableWithWorkers();
         }
 
         @Override
@@ -135,16 +200,23 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
             return cursorArg;
         }
 
+        @TestOnly
+        public CharSequenceHashSet getValueSet() {
+            return valueSet;
+        }
+
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             valueArg.init(symbolTableSource, executionContext);
             cursorArg.init(symbolTableSource, executionContext);
 
-            if (stateInherited) {
+            if (isStateInherited) {
                 return;
             }
 
-            stateShared = false;
+            isStateShared = false;
+            // Each run copies its values afresh. Carrying the previous run's Strings over would take a
+            // second set, sized for the largest subquery result and kept for the life of the cached factory.
             valueSet.clear();
 
             RecordCursorFactory factory = cursorArg.getRecordCursorFactory();
@@ -154,11 +226,12 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
                 while (cursor.hasNext()) {
                     CharSequence value = func.get(record, 0, sink);
                     if (value == null) {
-                        this.valueSet.addNull();
+                        valueSet.addNull();
                     } else {
-                        int toIndex = this.valueSet.keyIndex(value);
+                        int toIndex = valueSet.keyIndex(value);
                         if (toIndex > -1) {
-                            this.valueSet.addAt(toIndex, Chars.toString(value));
+                            // addAt() stores an immutable copy of the flyweight
+                            valueSet.addAt(toIndex, value);
                         }
                     }
                 }
@@ -175,7 +248,7 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
             if (that instanceof StrInCursorFunc thatF) {
                 thatF.valueSet.clear();
                 thatF.valueSet.addAll(valueSet);
-                thatF.stateInherited = this.stateShared = true;
+                thatF.isStateInherited = this.isStateShared = true;
             }
             BinaryFunction.super.offerStateTo(that);
         }
@@ -183,32 +256,91 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         @Override
         public void toPlan(PlanSink sink) {
             sink.val(valueArg).val(" in ").val(cursorArg);
-            if (stateShared) {
+            if (isStateShared) {
                 sink.val(" [state-shared]");
             }
         }
     }
 
-    private static class StrInNullCursorFunc extends BooleanFunction implements UnaryFunction {
-        private final Function valueArg;
+    /**
+     * A value IN a sub-query of a NULL column, which holds NULL once the sub-query returns a row and nothing when it
+     * returns none.
+     */
+    private abstract static class InNullCursorFunc extends BooleanFunction implements BinaryFunction {
+        protected final Function valueArg;
+        private final Function cursorArg;
+        private boolean hasNull;
+        private boolean isStateInherited;
+        private boolean isStateShared;
 
-        public StrInNullCursorFunc(Function valueArg) {
+        private InNullCursorFunc(Function valueArg, Function cursorArg) {
             this.valueArg = valueArg;
-        }
-
-        @Override
-        public Function getArg() {
-            return valueArg;
+            this.cursorArg = cursorArg;
+            this.hasNull = cursorArg.isNullConstant();
         }
 
         @Override
         public boolean getBool(Record rec) {
-            return valueArg.getSymbol(rec) == null;
+            return hasNull && isNull(rec);
+        }
+
+        @Override
+        public Function getLeft() {
+            return valueArg;
+        }
+
+        @Override
+        public Function getRight() {
+            return cursorArg;
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            valueArg.init(symbolTableSource, executionContext);
+            cursorArg.init(symbolTableSource, executionContext);
+            if (isStateInherited || cursorArg.isNullConstant()) {
+                return;
+            }
+            isStateShared = false;
+            try (RecordCursor cursor = cursorArg.getRecordCursorFactory().getCursor(executionContext)) {
+                hasNull = cursor.hasNext();
+            }
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return valueArg.isThreadSafe();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof InNullCursorFunc thatF) {
+                thatF.hasNull = hasNull;
+                thatF.isStateInherited = isStateShared = true;
+            }
+            BinaryFunction.super.offerStateTo(that);
         }
 
         @Override
         public void toPlan(PlanSink sink) {
-            sink.val(valueArg).val(" in null");
+            sink.val(valueArg).val(" in ").val(cursorArg);
+            if (isStateShared) {
+                sink.val(" [state-shared]");
+            }
+        }
+
+        protected abstract boolean isNull(Record rec);
+    }
+
+    private static class StrInNullCursorFunc extends InNullCursorFunc {
+
+        public StrInNullCursorFunc(Function valueArg, Function cursorArg) {
+            super(valueArg, cursorArg);
+        }
+
+        @Override
+        protected boolean isNull(Record rec) {
+            return valueArg.getSymbol(rec) == null;
         }
     }
 
@@ -224,6 +356,7 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
             this.valueArg = valueArg;
             this.cursorArg = cursorArg;
             this.func = func;
+            cursorArg.markShareableWithWorkers();
         }
 
         @Override
@@ -289,31 +422,15 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class SymbolInNullCursorFunc extends BooleanFunction implements UnaryFunction {
-        private final Function valueArg;
+    private static class SymbolInNullCursorFunc extends InNullCursorFunc {
 
-        public SymbolInNullCursorFunc(Function valueArg) {
-            this.valueArg = valueArg;
+        public SymbolInNullCursorFunc(Function valueArg, Function cursorArg) {
+            super(valueArg, cursorArg);
         }
 
         @Override
-        public Function getArg() {
-            return valueArg;
-        }
-
-        @Override
-        public boolean getBool(Record rec) {
+        protected boolean isNull(Record rec) {
             return valueArg.getInt(rec) == SymbolTable.VALUE_IS_NULL;
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return valueArg.isThreadSafe();
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(valueArg).val(" in null");
         }
     }
 }

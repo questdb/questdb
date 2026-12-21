@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
@@ -78,23 +79,47 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
         this.recordCursorFactory = recordCursorFactory;
         this.filter = filter;
         this.func = func;
-        cursorFactories = new ObjList<>();
-        cursorFactoriesIdx = new int[]{0};
-        rowCursorFactory = new HeapRowCursorFactory(cursorFactories, cursorFactoriesIdx);
-        final PageFrameRecordCursorImpl pageFrameRecordCursor = new PageFrameRecordCursorImpl(
-                configuration,
-                metadata,
-                rowCursorFactory,
-                false,
-                filter
-        );
-        cursor = new PageFrameRecordCursorWrapper(pageFrameRecordCursor);
         this.columnIndex = columnIndex;
+        try {
+            cursorFactories = new ObjList<>();
+            cursorFactoriesIdx = new int[]{0};
+            rowCursorFactory = new HeapRowCursorFactory(cursorFactories, cursorFactoriesIdx);
+            final PageFrameRecordCursorImpl pageFrameRecordCursor = new PageFrameRecordCursorImpl(
+                    configuration,
+                    metadata,
+                    rowCursorFactory,
+                    false,
+                    filter
+            );
+            try {
+                cursor = new PageFrameRecordCursorWrapper(pageFrameRecordCursor);
+            } catch (Throwable th) {
+                Misc.free(pageFrameRecordCursor, th);
+                throw th;
+            }
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override
     public RecordCursorFactory getBaseFactory() {
         return recordCursorFactory;
+    }
+
+    // The heap cursor merges the rows of the per-key index cursors, which walk forward, in row id order, so the rows
+    // ascend only over frames that ascend, while the factory reports a forward scan whatever frames it reads.
+    @Override
+    public boolean hasTableScanTimestamp() {
+        return partitionFrameCursorFactory.getOrder() == PartitionFrameCursorFactory.ORDER_ASC && isTimestampTableDesignated();
+    }
+
+    // The cursor reads the sub-query and computes its partition frames when it opens, and a rewind replays them.
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return (filter == null || filter.isStableWithinExecution())
+                && recordCursorFactory.isStableAcrossRewinds();
     }
 
     @Override
@@ -126,9 +151,10 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
         } catch (Throwable th) {
             failure = th;
         }
-        failure = Misc.freeBestEffort(failure, filter);
         failure = Misc.freeBestEffort(failure, rowCursorFactory);
+        // the cursor releases the filter's cursor state on close, so it closes before the filter
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, filter);
         failure = Misc.freeBestEffort(failure, recordCursorFactory);
         factoriesA.clear();
         factoriesB.clear();
@@ -169,6 +195,11 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
         public void close() {
             baseCursor = Misc.free(baseCursor);
             delegate.close();
+        }
+
+        @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            delegate.collectFrameMemoryPools(out);
         }
 
         @Override
@@ -218,9 +249,6 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
             cursorFactories.clear();
             targetFactories.clear();
             delegate.of(cursor, executionContext);
-            if (filter != null) {
-                filter.init(delegate, executionContext);
-            }
         }
 
         @Override
@@ -234,13 +262,33 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
         }
 
         @Override
+        public long resolveBaseRowId(long rowId) {
+            return delegate.resolveBaseRowId(rowId);
+        }
+
+        @Override
         public void setParquetDecodeHint(ParquetDecodeHint hint) {
             delegate.setParquetDecodeHint(hint);
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return delegate == null || delegate.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return delegate.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return delegate != null ? delegate.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return delegate != null ? delegate.sizeUpperBound() : -1;
         }
 
         @Override

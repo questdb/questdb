@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -39,6 +40,11 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
 
 public final class CastUuidToVarcharFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.VARCHAR;
+    }
 
     @Override
     public String getSignature() {
@@ -57,11 +63,14 @@ public final class CastUuidToVarcharFunctionFactory implements FunctionFactory {
         if (func.isConstant()) {
             StringSink sink = Misc.getThreadLocalSink();
             if (SqlUtil.implicitCastUuidAsStr(func.getLong128Lo(null), func.getLong128Hi(null), sink)) {
+                Misc.freeObjList(args);
                 return new VarcharConstant(sink);
             } else {
+                Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             }
         }
+        Misc.free(args.getQuick(1));
         return new Func(func);
     }
 

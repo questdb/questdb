@@ -1,0 +1,58 @@
+# An ORDER BY name qualified with the table or its alias reads the table column, even when a
+# projection alias has the same name; a bare name reads the projection alias. Expected rows
+# follow PostgreSQL. See #8889.
+
+statement ok
+CREATE TABLE t (k INT, b INT);
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 5);
+
+query II
+SELECT b AS k, b FROM t ORDER BY t.k DESC
+----
+5	5
+20	20
+10	10
+
+query II
+SELECT b + 1 AS k, b FROM t ORDER BY t.k DESC
+----
+6	5
+21	20
+11	10
+
+query II
+SELECT abs(b) AS k, b FROM t ORDER BY t.k DESC
+----
+5	5
+20	20
+10	10
+
+query II
+SELECT b AS k, b FROM t x ORDER BY x.k DESC
+----
+5	5
+20	20
+10	10
+
+query II
+SELECT b AS k, b FROM t ORDER BY k DESC
+----
+20	20
+10	10
+5	5
+
+query II
+SELECT k AS b, b AS k FROM t ORDER BY t.b DESC, t.k
+----
+2	20
+1	10
+3	5
+
+query II
+SELECT t.b AS k, u.b FROM t JOIN t u ON t.k = u.k ORDER BY t.k DESC
+----
+5	5
+20	20
+10	10

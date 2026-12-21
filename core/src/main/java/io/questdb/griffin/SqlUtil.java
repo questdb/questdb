@@ -36,24 +36,25 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.DoubleArrayParser;
 import io.questdb.cairo.arr.VarcharArrayParser;
-import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.InvalidColumnException;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.engine.functions.constants.Long256Constant;
 import io.questdb.griffin.engine.functions.constants.Long256NullConstant;
-import io.questdb.griffin.engine.functions.date.TimestampFloorFromOffsetUtcFunctionFactory;
-import io.questdb.griffin.engine.functions.date.TimestampFloorFunctionFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetEncoding;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.model.PivotForColumn;
 import io.questdb.griffin.model.QueryColumn;
-import io.questdb.griffin.model.QueryModelWrapper;
+import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.AbstractLowerCaseCharSequenceHashSet;
+import io.questdb.std.CharSequenceIntHashMap;
 import io.questdb.std.Chars;
+import io.questdb.std.Decimals;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.IntList;
@@ -64,6 +65,7 @@ import io.questdb.std.Long256Impl;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjHashSet;
@@ -76,12 +78,11 @@ import io.questdb.std.datetime.millitime.DateFormatCompiler;
 import io.questdb.std.fastdouble.FastFloatParser;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf16Sink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
-
-import java.util.ArrayDeque;
 
 import static io.questdb.std.GenericLexer.unquote;
 import static io.questdb.std.datetime.DateLocaleFactory.EN_LOCALE;
@@ -90,95 +91,20 @@ import static io.questdb.std.datetime.millitime.DateFormatUtils.PG_DATE_Z_FORMAT
 
 public class SqlUtil {
     static final LowerCaseCharSequenceHashSet disallowedAliases = new LowerCaseCharSequenceHashSet();
+    private static final FiberLocal<AliasBaseSink> ALIAS_BASE_SINK = new FiberLocal<>(AliasBaseSink::new);
     private static final DateFormat[] IMPLICIT_CAST_FORMATS;
     private static final int IMPLICIT_CAST_FORMATS_SIZE;
     private static final FiberLocal<StringSink> IMPLICIT_CAST_VARCHAR_SINK = new FiberLocal<>(StringSink::new);
     private static final FiberLocal<Long256ConstantFactory> LONG256_FACTORY = new FiberLocal<>(Long256ConstantFactory::new);
-
-    public static boolean containsWithin(ExpressionNode node, ArrayDeque<ExpressionNode> stack) {
-        stack.clear();
-        if (node != null) {
-            stack.push(node);
-        }
-        try {
-            while (!stack.isEmpty()) {
-                ExpressionNode next = stack.pop();
-                if (next.token != null && SqlKeywords.isWithinKeyword(next.token)) {
-                    return true;
-                }
-                if (next.lhs != null) {
-                    stack.push(next.lhs);
-                }
-                if (next.rhs != null) {
-                    stack.push(next.rhs);
-                }
-                for (int i = 0, n = next.args.size(); i < n; i++) {
-                    stack.push(next.args.getQuick(i));
-                }
-            }
-            return false;
-        } finally {
-            stack.clear();
-        }
-    }
-
-    public static ExpressionNode getEqualsOrColumn(ExpressionNode node, ArrayDeque<ExpressionNode> stack) {
-        if (node == null || node.paramCount != 2 || node.token == null || !SqlKeywords.isOrKeyword(node.token)) {
-            return null;
-        }
-        ExpressionNode column = null;
-        stack.clear();
-        stack.push(node);
-        try {
-            while (!stack.isEmpty()) {
-                ExpressionNode leaf = stack.pop();
-                if (leaf.paramCount == 2 && SqlKeywords.isOrKeyword(leaf.token)) {
-                    stack.push(leaf.lhs);
-                    stack.push(leaf.rhs);
-                    continue;
-                }
-                ExpressionNode key = getEqualsKey(leaf);
-                if (key == null || (column != null && !Chars.equalsIgnoreCase(column.token, key.token))) {
-                    return null;
-                }
-                column = key;
-            }
-            return column;
-        } finally {
-            stack.clear();
-        }
-    }
-
-    public static void rewriteEqualsOrToIn(ExpressionNode node, ArrayDeque<ExpressionNode> stack) {
-        assert node.args.size() == 0;
-        ExpressionNode column = null;
-        stack.clear();
-        stack.push(node);
-        try {
-            while (!stack.isEmpty()) {
-                ExpressionNode leaf = stack.pop();
-                if (leaf.paramCount == 2 && SqlKeywords.isOrKeyword(leaf.token)) {
-                    stack.push(leaf.lhs);
-                    stack.push(leaf.rhs);
-                    continue;
-                }
-                column = getEqualsKey(leaf);
-                assert column != null;
-                node.args.add(column == leaf.lhs ? leaf.rhs : leaf.lhs);
-            }
-        } finally {
-            stack.clear();
-        }
-        node.args.add(column);
-        node.paramCount = node.args.size();
-        node.type = ExpressionNode.FUNCTION;
-        node.token = "in";
-        node.lhs = null;
-        node.rhs = null;
-    }
+    private static final int NOT_OP_AND = 2;
+    private static final int NOT_OP_EQUAL = 4;
+    private static final int NOT_OP_NOT = 1;
+    private static final int NOT_OP_NOT_EQ = 5;
+    private static final int NOT_OP_OR = 3;
+    private static final CharSequenceIntHashMap notOps = new CharSequenceIntHashMap();
 
     public static void addSelectStar(
-            IQueryModel model,
+            QueryModel model,
             ObjectPool<QueryColumn> queryColumnPool,
             ObjectPool<ExpressionNode> expressionNodePool
     ) throws SqlException {
@@ -187,42 +113,19 @@ public class SqlUtil {
 
     // The position is where an error about the implied projection points.
     public static void addSelectStar(
-            IQueryModel model,
+            QueryModel model,
             ObjectPool<QueryColumn> queryColumnPool,
             ObjectPool<ExpressionNode> expressionNodePool,
             int position
     ) throws SqlException {
-        model.addBottomUpColumn(nextColumn(queryColumnPool, expressionNodePool, "*", "*", true, position));
+        model.addColumn(nextColumn(queryColumnPool, expressionNodePool, "*", "*", true, position));
         model.setArtificialStar(true);
     }
 
-    public static long castPGDates(CharSequence value, int fromColumnType, TimestampDriver driver) {
-        try {
-            return driver.fromDate(parsePGDate(value));
-        } catch (NumericException ignore) {
-            throw ImplicitCastException.inconvertibleValue(value, fromColumnType, driver.getTimestampType());
+    public static void checkArrayDimensionsKnown(int type, int position) throws SqlException {
+        if (ColumnType.isArrayWithWeakDims(type)) {
+            throw SqlException.position(position).put("array bind variable argument is not supported");
         }
-    }
-
-    public static long castPGDates(Utf8Sequence value, int fromColumnType, TimestampDriver driver) {
-        try {
-            // The common case needs neither an ASCII scan nor UTF-16 decoding.
-            return driver.fromDate(parsePGDate(value.asAsciiCharSequence()));
-        } catch (NumericException ignore) {
-        }
-        // A failed parse may still be a valid localized time-zone name.
-        // Avoid decoding when the false ASCII hint was merely conservative.
-        if (!Utf8s.isAscii(value)) {
-            final StringSink utf16Sink = IMPLICIT_CAST_VARCHAR_SINK.get();
-            utf16Sink.clear();
-            if (Utf8s.utf8ToUtf16(value, utf16Sink)) {
-                try {
-                    return driver.fromDate(parsePGDate(utf16Sink));
-                } catch (NumericException ignore) {
-                }
-            }
-        }
-        throw ImplicitCastException.inconvertibleValue(value, fromColumnType, driver.getTimestampType());
     }
 
     /**
@@ -238,7 +141,7 @@ public class SqlUtil {
      * ({@code SqlParser#parseSelectFrom}).
      * <p>
      * A sub-query is reached two ways, because one of them is only true some of the time.
-     * {@link IQueryModel#getExpressionModels()} is the parser's index of the sub-queries an expression
+     * {@link QueryModel#getExpressionModels()} is the parser's index of the sub-queries an expression
      * of that model carries, and the optimiser rewrites a model's expressions - moving a WHERE clause
      * down into a model built fresh for it - without carrying the index across, so the index of the
      * model that ends up owning the expression can be empty. The AST walk below is what covers those:
@@ -246,26 +149,22 @@ public class SqlUtil {
      * the node that named the sub-query. The index still earns its place for a sub-query whose
      * expression this method's field list does not name.
      * <p>
-     * The models form a graph, not a tree. Both routes above reach a sub-query that the index lists and
-     * an expression still holds, and the LATERAL rewrite shares a model through a
-     * {@link QueryModelWrapper}. The walk unwraps each wrapper and reads each model once, so its cost
-     * grows linearly with the number of models, however deeply the query nests them.
+     * The models form a graph, not a tree: both routes above reach a sub-query that the index lists and
+     * an expression still holds. The walk reads each model once, so its cost grows linearly with the
+     * number of models, however deeply the query nests them.
      * <p>
      * Names are flyweights over the model's own tokens, so a caller that outlives the model copies them.
      */
     public static void collectAllTableAndViewNames(
-            @NotNull IQueryModel model,
+            @NotNull QueryModel model,
             @NotNull ObjList<CharSequence> outTableNames,
             boolean viewsOnly
     ) {
-        final ObjList<IQueryModel> pending = new ObjList<>();
-        final ObjHashSet<IQueryModel> visited = new ObjHashSet<>();
+        final ObjList<QueryModel> pending = new ObjList<>();
+        final ObjHashSet<QueryModel> visited = new ObjHashSet<>();
         pending.add(model);
         while (pending.size() > 0) {
-            IQueryModel m = pending.popLast();
-            if (m instanceof QueryModelWrapper wrapper) {
-                m = wrapper.getDelegate();
-            }
+            QueryModel m = pending.popLast();
             if (!visited.add(m)) {
                 continue;
             }
@@ -284,9 +183,9 @@ public class SqlUtil {
 
             final ObjList<ExpressionNode> expressionModels = m.getExpressionModels();
             for (int i = 0, n = expressionModels.size(); i < n; i++) {
-                // null once the optimiser has converted the sub-query into a join; the join model
+                // null once the optimiser converts the sub-query into a join; the join model
                 // below then carries the same table.
-                final IQueryModel expressionModel = expressionModels.getQuick(i).queryModel;
+                final QueryModel expressionModel = expressionModels.getQuick(i).queryModel;
                 if (expressionModel != null) {
                     pending.add(expressionModel);
                 }
@@ -294,9 +193,6 @@ public class SqlUtil {
 
             // Every expression a SELECT model can hold that the grammar lets a sub-query appear in.
             collectSubQueryModels(m.getWhereClause(), pending);
-            collectSubQueryModels(m.getPostJoinWhereClause(), pending);
-            collectSubQueryModels(m.getConstWhereClause(), pending);
-            collectSubQueryModels(m.getOuterJoinExpressionClause(), pending);
             collectSubQueryModels(m.getJoinCriteria(), pending);
             collectSubQueryModels(m.getLimitLo(), pending);
             collectSubQueryModels(m.getLimitHi(), pending);
@@ -306,25 +202,27 @@ public class SqlUtil {
             collectSubQueryModels(m.getSampleByFill(), pending);
             collectSubQueryModels(m.getLatestBy(), pending);
             collectSubQueryModels(m.getUnnestExpressions(), pending);
-            // getColumns() is whichever of these two is in play, so the pair covers it at either stage
-            collectSubQueryModelsFromColumns(m.getBottomUpColumns(), pending);
-            collectSubQueryModelsFromColumns(m.getTopDownColumns(), pending);
+            collectSubQueryModelsFromColumns(m.getColumns(), pending);
+            final ObjList<PivotForColumn> pivotForColumns = m.getPivotForColumns();
+            for (int i = 0, n = pivotForColumns.size(); i < n; i++) {
+                collectSubQueryModels(pivotForColumns.getQuick(i).getSelectSubqueryExpr(), pending);
+            }
 
-            final ObjList<IQueryModel> joinModels = m.getJoinModels();
+            final ObjList<QueryModel> joinModels = m.getJoinModels();
             for (int i = 0, n = joinModels.size(); i < n; i++) {
-                final IQueryModel joinModel = joinModels.getQuick(i);
+                final QueryModel joinModel = joinModels.getQuick(i);
                 if (joinModel == m) {
                     continue;
                 }
                 pending.add(joinModel);
             }
 
-            final IQueryModel unionModel = m.getUnionModel();
+            final QueryModel unionModel = m.getUnionModel();
             if (unionModel != null) {
                 pending.add(unionModel);
             }
 
-            final IQueryModel nestedModel = m.getNestedModel();
+            final QueryModel nestedModel = m.getNestedModel();
             if (nestedModel != null) {
                 pending.add(nestedModel);
             }
@@ -332,11 +230,11 @@ public class SqlUtil {
     }
 
     public static void collectAllTableNames(
-            @NotNull IQueryModel model,
+            @NotNull QueryModel model,
             @NotNull LowerCaseCharSequenceHashSet outTableNames,
             @Nullable IntList outTableNamePositions
     ) {
-        IQueryModel m = model;
+        QueryModel m = model;
         do {
             final ExpressionNode tableNameExpr = m.getTableNameExpr();
             if (tableNameExpr != null && tableNameExpr.type == ExpressionNode.LITERAL) {
@@ -345,105 +243,18 @@ public class SqlUtil {
                 }
             }
 
-            final ObjList<IQueryModel> joinModels = m.getJoinModels();
+            final ObjList<QueryModel> joinModels = m.getJoinModels();
             for (int i = 0, n = joinModels.size(); i < n; i++) {
-                final IQueryModel joinModel = joinModels.getQuick(i);
+                final QueryModel joinModel = joinModels.getQuick(i);
                 if (joinModel == m) {
                     continue;
                 }
                 collectAllTableNames(joinModel, outTableNames, outTableNamePositions);
             }
 
-            final IQueryModel unionModel = m.getUnionModel();
+            final QueryModel unionModel = m.getUnionModel();
             if (unionModel != null) {
                 collectAllTableNames(unionModel, outTableNames, outTableNamePositions);
-            }
-
-            m = m.getNestedModel();
-        } while (m != null);
-    }
-
-    public static void collectTableAndColumnReferences(
-            @NotNull CairoEngine engine,
-            @NotNull IQueryModel model,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap
-    ) {
-        IQueryModel m = model;
-        do {
-            // Process columns in SELECT clause
-            final ObjList<QueryColumn> columns = m.getColumns();
-            for (int i = 0, n = columns.size(); i < n; i++) {
-                final QueryColumn column = columns.getQuick(i);
-                if (column != null && column.getAst() != null) {
-                    collectColumnReferencesFromExpression(engine, column.getAst(), m, depMap);
-                }
-            }
-
-            // Process WHERE clause
-            final ExpressionNode whereClause = m.getWhereClause();
-            if (whereClause != null) {
-                collectColumnReferencesFromExpression(engine, whereClause, m, depMap);
-            }
-
-            // Process JOIN conditions
-            final ObjList<ExpressionNode> joinColumns = m.getJoinColumns();
-            collectColumnReferencesFromJoinColumns(engine, joinColumns, m, depMap);
-
-            // Process GROUP BY
-            final ObjList<ExpressionNode> groupBy = m.getGroupBy();
-            for (int i = 0, n = groupBy.size(); i < n; i++) {
-                final ExpressionNode groupByExpr = groupBy.getQuick(i);
-                if (groupByExpr != null) {
-                    collectColumnReferencesFromExpression(engine, groupByExpr, m, depMap);
-                }
-            }
-
-            // Process ORDER BY
-            final ObjList<ExpressionNode> orderBy = m.getOrderBy();
-            for (int i = 0, n = orderBy.size(); i < n; i++) {
-                final ExpressionNode orderByExpr = orderBy.getQuick(i);
-                if (orderByExpr != null) {
-                    collectColumnReferencesFromExpression(engine, orderByExpr, m, depMap);
-                }
-            }
-
-            // Process tables directly referenced, a SHOW statement's object included, and the tables that
-            // table-name functions in the FROM clause name
-            final ExpressionNode tableNameExpr = m.getTableNameExpr();
-            if (tableNameExpr != null) {
-                if (tableNameExpr.type == ExpressionNode.LITERAL) {
-                    String tableName = unquote(tableNameExpr.token).toString();
-                    if (!depMap.contains(tableName)) {
-                        depMap.put(tableName, new LowerCaseCharSequenceHashSet());
-                    }
-                } else {
-                    collectTableNameFunctionReference(engine, tableNameExpr, depMap);
-                }
-            }
-
-            // Process views
-            final ExpressionNode viewNameExpr = m.getOriginatingViewNameExpr();
-            if (viewNameExpr != null) {
-                String viewName = unquote(viewNameExpr.token).toString();
-                if (!depMap.contains(viewName)) {
-                    depMap.put(viewName, new LowerCaseCharSequenceHashSet());
-                }
-            }
-
-            // Process join models
-            final ObjList<IQueryModel> joinModels = m.getJoinModels();
-            for (int i = 0, n = joinModels.size(); i < n; i++) {
-                final IQueryModel joinModel = joinModels.getQuick(i);
-                if (joinModel != m) {
-                    collectColumnReferencesFromJoinColumns(engine, joinModel.getJoinColumns(), m, depMap);
-                    collectTableAndColumnReferences(engine, joinModel, depMap);
-                }
-            }
-
-            // Process union models
-            final IQueryModel unionModel = m.getUnionModel();
-            if (unionModel != null) {
-                collectTableAndColumnReferences(engine, unionModel, depMap);
             }
 
             m = m.getNestedModel();
@@ -622,6 +433,21 @@ public class SqlUtil {
     }
 
     /**
+     * Creates a unique column alias for a non-literal expression, rendering only the part of
+     * its text that the alias depends on.
+     */
+    public static CharSequence createExprColumnAlias(
+            CharacterStore store,
+            ExpressionNode ast,
+            AbstractLowerCaseCharSequenceHashSet aliasToColumnMap,
+            LowerCaseCharSequenceIntHashMap nextAliasSequenceMap,
+            int maxLength
+    ) {
+        final CharSequence base = ALIAS_BASE_SINK.get().render(store, ast, maxLength);
+        return createExprColumnAlias(store, base, aliasToColumnMap, nextAliasSequenceMap, maxLength, true);
+    }
+
+    /**
      * Creates a unique column alias for expressions with O(1) amortized complexity by tracking
      * the next sequence number for each base alias in the provided map.
      */
@@ -703,7 +529,7 @@ public class SqlUtil {
         if (quote) {
             keyEntry.put('"');
         }
-        keyEntry.put(base, start, baseLen);
+        keyEntry.put(base, start, Math.min(baseLen, start + maxLength + 1));
         final CharSequence seqKey = keyEntry.toImmutable();
 
         final int truncatedLen = Math.min(baseLen - start + (quote ? 2 : 0), maxLength - (quote ? 1 : 0));
@@ -991,6 +817,19 @@ public class SqlUtil {
                 continue;
             }
 
+            if (cs.length() == 1) {
+                if (blockCount == 0) {
+                    final char c = cs.charAt(0);
+                    if (c == '"') {
+                        throw SqlException.$(lexer.lastTokenPosition(), "unclosed quotation mark");
+                    }
+                    if (!GenericLexer.WHITESPACE_CH.contains(c)) {
+                        return cs;
+                    }
+                }
+                continue;
+            }
+
             if (Chars.equals("--", cs)) {
                 lineComment = true;
                 continue;
@@ -1011,11 +850,7 @@ public class SqlUtil {
                 continue;
             }
 
-            if (blockCount == 0 && GenericLexer.WHITESPACE.excludes(cs)) {
-                // unclosed quote check
-                if (cs.length() == 1 && cs.charAt(0) == '"') {
-                    throw SqlException.$(lexer.lastTokenPosition(), "unclosed quotation mark");
-                }
+            if (blockCount == 0) {
                 return cs;
             }
         }
@@ -1111,26 +946,21 @@ public class SqlUtil {
         return null;
     }
 
-    public static RecordCursorFactory generateFactory(SqlCompiler compiler, ExecutionModel model, SqlExecutionContext executionContext) throws SqlException {
-        final IQueryModel queryModel = model.getQueryModel();
-        assert queryModel != null;
-        return compiler.generateSelectWithRetries(queryModel, null, executionContext, false);
+    /**
+     * Returns the position of the first reference to the table in the query, in the order
+     * {@link #collectAllTableNames(QueryModel, LowerCaseCharSequenceHashSet, IntList)} walks the models, or -1 when
+     * the query does not reference the table. A reference in the body of a regular view that the parse expanded gives
+     * the position of the query's reference to the outermost such view, since the body's positions point into the
+     * view's own SQL.
+     */
+    public static int findTableNamePosition(@NotNull QueryModel model, @NotNull CharSequence tableName) {
+        return findTableNamePosition(model, tableName, -1);
     }
 
-    @Nullable
-    public static Function getBindVariableFunction(@Nullable BindVariableService bindVariableService, CharSequence token) {
-        if (bindVariableService == null) {
-            return null;
-        }
-        if (Chars.startsWith(token, ':')) {
-            return bindVariableService.getFunction(token);
-        }
-        try {
-            final int index = Numbers.parseInt(token, 1, token.length());
-            return index > 0 ? bindVariableService.getFunction(index - 1) : null;
-        } catch (NumericException e) {
-            return null;
-        }
+    public static RecordCursorFactory generateFactory(SqlCompiler compiler, ExecutionModel model, SqlExecutionContext executionContext) throws SqlException {
+        final QueryModel queryModel = model.getQueryModel();
+        assert queryModel != null;
+        return compiler.generateSelectWithRetries(queryModel, executionContext, false);
     }
 
     /**
@@ -1240,14 +1070,27 @@ public class SqlUtil {
     }
 
     /**
-     * Extracts the interval/stride expression from a timestamp_floor or
-     * timestamp_floor_utc function call, handling 2/3/5-param overloads.
+     * The table name a constant argument of a table function spells.
+     *
+     * @throws SqlException at the argument's position when the name is NULL, of any text type
      */
-    public static ExpressionNode getTimestampFloorInterval(ExpressionNode ast) {
-        if (ast.paramCount == 3 || ast.paramCount == 5) {
-            return ast.args.getQuick(ast.paramCount - 1);
+    public static CharSequence getTableName(Function arg, int argPosition) throws SqlException {
+        final CharSequence tableName = arg.getStrA(null);
+        if (tableName == null) {
+            throw SqlException.$(argPosition, "table name cannot be NULL");
         }
-        return ast.lhs;
+        return tableName;
+    }
+
+    /**
+     * Extracts the expression a timestamp_floor or timestamp_floor_utc function call floors, its second argument,
+     * handling 2/3/5-param overloads.
+     */
+    public static ExpressionNode getTimestampFloorTimestamp(ExpressionNode ast) {
+        if (ast.paramCount == 3 || ast.paramCount == 5) {
+            return ast.args.getQuick(ast.paramCount - 2);
+        }
+        return ast.rhs;
     }
 
     /**
@@ -1256,7 +1099,7 @@ public class SqlUtil {
      * query written without SELECT. An empty select list counts as a wildcard, so a caller that skips a
      * check for wildcard-free queries keeps it for a shape this method cannot see into.
      */
-    public static boolean hasTopLevelWildcard(IQueryModel model) {
+    public static boolean hasTopLevelWildcard(QueryModel model) {
         if (model.isArtificialStar()) {
             return true;
         }
@@ -1354,7 +1197,7 @@ public class SqlUtil {
             return 0;
         }
 
-        throw ImplicitCastException.inconvertibleValue(value, ColumnType.FLOAT, ColumnType.BYTE);
+        throw ImplicitCastException.inconvertibleValue(value, ColumnType.DOUBLE, ColumnType.BYTE);
     }
 
     @SuppressWarnings("unused")
@@ -1374,7 +1217,12 @@ public class SqlUtil {
         if (Numbers.isNull(value)) {
             return Numbers.INT_NULL;
         }
-        return implicitCastAsInt((long) value, ColumnType.LONG);
+        // truncates first, so 2147483647.9 stores 2147483647; the error names the value as written
+        final long truncated = (long) value;
+        if (truncated >= Integer.MIN_VALUE && truncated <= Integer.MAX_VALUE) {
+            return (int) truncated;
+        }
+        throw ImplicitCastException.inconvertibleValue(value, ColumnType.DOUBLE, ColumnType.INT);
     }
 
     @SuppressWarnings("unused")
@@ -1397,7 +1245,12 @@ public class SqlUtil {
         if (Numbers.isNull(value)) {
             return 0;
         }
-        return implicitCastAsShort((long) value, ColumnType.LONG);
+        // truncates first, so 32767.9 stores 32767; the error names the value as written
+        final long truncated = (long) value;
+        if (truncated >= Short.MIN_VALUE && truncated <= Short.MAX_VALUE) {
+            return (short) truncated;
+        }
+        throw ImplicitCastException.inconvertibleValue(value, ColumnType.DOUBLE, ColumnType.SHORT);
     }
 
     @SuppressWarnings("unused")
@@ -1558,7 +1411,6 @@ public class SqlUtil {
         }
     }
 
-
     @SuppressWarnings("unused")
     // used by the row copier
     public static int implicitCastLongAsInt(long value) {
@@ -1584,29 +1436,19 @@ public class SqlUtil {
     }
 
     public static byte implicitCastStrAsByte(CharSequence value) {
-        if (value != null) {
-            try {
-                int res = Numbers.parseInt(value);
-                if (res >= Byte.MIN_VALUE && res <= Byte.MAX_VALUE) {
-                    return (byte) res;
-                }
-            } catch (NumericException ignore) {
-            }
+        try {
+            return parseStrAsByte(value);
+        } catch (NumericException e) {
             throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.BYTE);
         }
-        return 0;
     }
 
     public static char implicitCastStrAsChar(CharSequence value) {
-        if (value == null || value.isEmpty()) {
-            return 0;
+        try {
+            return parseStrAsChar(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.CHAR);
         }
-
-        if (value.length() == 1) {
-            return value.charAt(0);
-        }
-
-        throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.CHAR);
     }
 
     @SuppressWarnings("unused")
@@ -1615,25 +1457,19 @@ public class SqlUtil {
     }
 
     public static double implicitCastStrAsDouble(CharSequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseDouble(value);
-            } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.DOUBLE);
-            }
+        try {
+            return parseStrAsDouble(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.DOUBLE);
         }
-        return Double.NaN;
     }
 
     public static float implicitCastStrAsFloat(CharSequence value) {
-        if (value != null) {
-            try {
-                return FastFloatParser.parseFloat(value, 0, value.length(), true);
-            } catch (NumericException ignored) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.FLOAT);
-            }
+        try {
+            return parseStrAsFloat(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.FLOAT);
         }
-        return Float.NaN;
     }
 
     public static int implicitCastStrAsIPv4(CharSequence value) {
@@ -1659,25 +1495,19 @@ public class SqlUtil {
     }
 
     public static int implicitCastStrAsInt(CharSequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseInt(value);
-            } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.INT);
-            }
+        try {
+            return parseStrAsInt(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.INT);
         }
-        return Numbers.INT_NULL;
     }
 
     public static long implicitCastStrAsLong(CharSequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseLong(value);
-            } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.LONG);
-            }
+        try {
+            return parseStrAsLong(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.LONG);
         }
-        return Numbers.LONG_NULL;
     }
 
     public static Long256Constant implicitCastStrAsLong256(CharSequence value) {
@@ -1714,8 +1544,8 @@ public class SqlUtil {
 
     public static short implicitCastStrAsShort(@Nullable CharSequence value) {
         try {
-            return value != null ? Numbers.parseShort(value) : 0;
-        } catch (NumericException ignore) {
+            return parseStrAsShort(value);
+        } catch (NumericException e) {
             throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, ColumnType.SHORT);
         }
     }
@@ -1772,30 +1602,19 @@ public class SqlUtil {
     }
 
     public static byte implicitCastVarcharAsByte(Utf8Sequence value) {
-        if (value != null) {
-            try {
-                int res = Numbers.parseInt(value);
-                if (res >= Byte.MIN_VALUE && res <= Byte.MAX_VALUE) {
-                    return (byte) res;
-                }
-            } catch (NumericException ignore) {
-            }
+        try {
+            return parseVarcharAsByte(value);
+        } catch (NumericException e) {
             throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.BYTE);
         }
-        return 0;
     }
 
     public static char implicitCastVarcharAsChar(Utf8Sequence value) {
-        if (value == null || value.size() == 0) {
-            return 0;
+        try {
+            return parseVarcharAsChar(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.CHAR);
         }
-
-        int encodedResult = Utf8s.utf8CharDecode(value);
-        short consumedBytes = Numbers.decodeLowShort(encodedResult);
-        if (consumedBytes == value.size()) {
-            return (char) Numbers.decodeHighShort(encodedResult);
-        }
-        throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.CHAR);
     }
 
     public static long implicitCastVarcharAsDate(Utf8Sequence value) {
@@ -1803,14 +1622,11 @@ public class SqlUtil {
     }
 
     public static double implicitCastVarcharAsDouble(Utf8Sequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseDouble(value.asAsciiCharSequence());
-            } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.DOUBLE);
-            }
+        try {
+            return parseVarcharAsDouble(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.DOUBLE);
         }
-        return Double.NaN;
     }
 
     public static ArrayView implicitCastVarcharAsDoubleArray(Utf8Sequence value, DoubleArrayParser parser, int expectedType) {
@@ -1824,43 +1640,33 @@ public class SqlUtil {
     }
 
     public static float implicitCastVarcharAsFloat(Utf8Sequence value) {
-        if (value != null) {
-            try {
-                CharSequence ascii = value.asAsciiCharSequence();
-                return FastFloatParser.parseFloat(ascii, 0, ascii.length(), true);
-            } catch (NumericException ignored) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.FLOAT);
-            }
+        try {
+            return parseVarcharAsFloat(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.FLOAT);
         }
-        return Float.NaN;
     }
 
     public static int implicitCastVarcharAsInt(Utf8Sequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseInt(value);
-            } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.INT);
-            }
+        try {
+            return parseVarcharAsInt(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.INT);
         }
-        return Numbers.INT_NULL;
     }
 
     public static long implicitCastVarcharAsLong(Utf8Sequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseLong(value);
-            } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.LONG);
-            }
+        try {
+            return parseVarcharAsLong(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.LONG);
         }
-        return Numbers.LONG_NULL;
     }
 
     public static short implicitCastVarcharAsShort(@Nullable Utf8Sequence value) {
         try {
-            return value != null ? Numbers.parseShort(value) : 0;
-        } catch (NumericException ignore) {
+            return parseVarcharAsShort(value);
+        } catch (NumericException e) {
             throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, ColumnType.SHORT);
         }
     }
@@ -1888,41 +1694,6 @@ public class SqlUtil {
         return Math.max(lo, Math.min(hi, result));
     }
 
-    public static boolean isNotPlainSelectModel(IQueryModel model) {
-        return model.getTableName() != null
-                || model.getGroupBy().size() > 0
-                || model.getJoinModels().size() > 1
-                || model.getLatestByType() != IQueryModel.LATEST_BY_NONE
-                || model.getUnionModel() != null;
-    }
-
-    public static boolean isParallelismSupported(ObjList<Function> functions) {
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            if (!functions.getQuick(i).supportsParallelism()) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Returns true if the model stands for a SELECT ... FROM tab; or a SELECT ... FROM tab WHERE ...; query.
-     * We're aiming for potential page frame support with this check.
-     */
-    public static boolean isPlainSelect(IQueryModel model) {
-        while (model != null) {
-            if (model.getSelectModelType() != IQueryModel.SELECT_MODEL_NONE
-                    || model.getGroupBy().size() > 0
-                    || model.getJoinModels().size() > 1
-                    || model.getLatestByType() != IQueryModel.LATEST_BY_NONE
-                    || model.getUnionModel() != null) {
-                return false;
-            }
-            model = model.getNestedModel();
-        }
-        return true;
-    }
-
     /**
      * Returns true when the alias carries protective double quotes added by
      * {@link #createExprColumnAlias(CharacterStore, CharSequence, AbstractLowerCaseCharSequenceHashSet, LowerCaseCharSequenceIntHashMap, int, boolean)}
@@ -1943,18 +1714,63 @@ public class SqlUtil {
         return quoteProtectedInteriorDot(alias, lo, hi) != Integer.MIN_VALUE;
     }
 
-    /**
-     * Returns true if the given expression node is a timestamp_floor or
-     * timestamp_floor_utc function call.
-     */
-    public static boolean isTimestampFloorFunction(ExpressionNode ast) {
-        return ast.type == ExpressionNode.FUNCTION
-                && (Chars.equalsIgnoreCase(TimestampFloorFunctionFactory.NAME, ast.token)
-                || Chars.equalsIgnoreCase(TimestampFloorFromOffsetUtcFunctionFactory.NAME, ast.token));
-    }
-
     public static ExpressionNode nextExpr(ObjectPool<ExpressionNode> pool, int exprNodeType, CharSequence token, int position) {
         return pool.next().of(exprNodeType, token, 0, position);
+    }
+
+    /**
+     * Sets the frame offsets of the window from the values of its bounds, {@link Long#MAX_VALUE} for an absent bound:
+     * a PRECEDING value counts back, a CURRENT ROW bound is 0.
+     */
+    public static void normalizeWindowFrame(WindowExpression ac, long rowsLo, long rowsHi) {
+        switch (ac.getRowsLoKind()) {
+            case WindowExpression.PRECEDING:
+                rowsLo = rowsLo != Long.MAX_VALUE ? -rowsLo : Long.MIN_VALUE;
+                break;
+            case WindowExpression.FOLLOWING:
+                break;
+            default:
+                // CURRENT ROW
+                rowsLo = 0;
+                break;
+        }
+
+        switch (ac.getRowsHiKind()) {
+            case WindowExpression.PRECEDING:
+                // A finite Long.MAX_VALUE PRECEDING must not become UNBOUNDED.
+                rowsHi = ac.getRowsHiExpr() != null ? -rowsHi : Long.MIN_VALUE;
+                break;
+            case WindowExpression.FOLLOWING:
+                break;
+            default:
+                // CURRENT ROW
+                rowsHi = 0;
+                break;
+        }
+
+        ac.setRowsLo(rowsLo);
+        ac.setRowsHi(rowsHi);
+    }
+
+    /**
+     * Wraps {@code node} in a {@code not} operation, which {@link #optimiseBooleanNot} pushes down as it pushes down the
+     * {@code NOT} the expression parser builds.
+     */
+    public static ExpressionNode negate(ExpressionNode node, ObjectPool<ExpressionNode> pool) {
+        final ExpressionNode n = pool.next();
+        n.token = "not";
+        n.paramCount = 1;
+        n.rhs = node;
+        n.type = ExpressionNode.OPERATION;
+        return n;
+    }
+
+    /**
+     * Normalizes an owned predicate before overload resolution and join/interval analysis. NOT stays above an
+     * ordering comparison: a NULL operand makes both the comparison and its complement false.
+     */
+    public static ExpressionNode optimiseBooleanNot(ExpressionNode node, ObjectPool<ExpressionNode> pool) {
+        return optimiseBooleanNot(node, false, pool);
     }
 
     public static int parseArrayDimensionality(GenericLexer lexer, int columnType, int typeTagPosition) throws SqlException {
@@ -2035,6 +1851,23 @@ public class SqlUtil {
             throw SqlException.$(dimensionalityFirstPos, "arrays do not have a fixed size, remove the number");
         }
         return dim;
+    }
+
+    /**
+     * Reads text in a PostgreSQL date form, see {@link #IMPLICIT_CAST_FORMATS}, as a timestamp of the driver's type.
+     *
+     * @throws NumericException the flyweight, for text in no such form and for a date outside the range of the
+     *                          driver's type
+     */
+    public static long parsePGDate(CharSequence value, TimestampDriver driver) throws NumericException {
+        return driver.fromDateChecked(parsePGDate(value));
+    }
+
+    /**
+     * {@link #parsePGDate(CharSequence, TimestampDriver)} for VARCHAR text.
+     */
+    public static long parsePGDate(Utf8Sequence value, TimestampDriver driver) throws NumericException {
+        return driver.fromDateChecked(parsePGDate(value));
     }
 
     /**
@@ -2158,6 +1991,369 @@ public class SqlUtil {
     }
 
     /**
+     * Reads text as {@link #implicitCastStrAsByte} does: an INT within the range of a BYTE, 0 for null text.
+     *
+     * @throws NumericException the flyweight, for text that spells no such number
+     */
+    public static byte parseStrAsByte(@Nullable CharSequence value) throws NumericException {
+        return value != null ? checkByte(Numbers.parseInt(value)) : 0;
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsChar} does: its only character, 0 for null or empty text.
+     *
+     * @throws NumericException the flyweight, for text of more than one character
+     */
+    public static char parseStrAsChar(@Nullable CharSequence value) throws NumericException {
+        if (value == null || value.isEmpty()) {
+            return 0;
+        }
+        if (value.length() == 1) {
+            return value.charAt(0);
+        }
+        throw NumericException.instance();
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsDouble} does, NaN for null text.
+     *
+     * @throws NumericException the flyweight, for text that spells no number
+     */
+    public static double parseStrAsDouble(@Nullable CharSequence value) throws NumericException {
+        return value != null ? Numbers.parseDouble(value) : Double.NaN;
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsFloat} does, NaN for null text.
+     *
+     * @throws NumericException the flyweight, for text that spells no number
+     */
+    public static float parseStrAsFloat(@Nullable CharSequence value) throws NumericException {
+        return value != null ? FastFloatParser.parseFloat(value, 0, value.length(), true) : Float.NaN;
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsInt} does, NULL for null text.
+     *
+     * @throws NumericException the flyweight, for text that spells no INT
+     */
+    public static int parseStrAsInt(@Nullable CharSequence value) throws NumericException {
+        return value != null ? Numbers.parseInt(value) : Numbers.INT_NULL;
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsLong} does, NULL for null text.
+     *
+     * @throws NumericException the flyweight, for text that spells no LONG
+     */
+    public static long parseStrAsLong(@Nullable CharSequence value) throws NumericException {
+        return value != null ? Numbers.parseLong(value) : Numbers.LONG_NULL;
+    }
+
+    /**
+     * Reads text as {@link #implicitCastStrAsShort} does, 0 for null text.
+     *
+     * @throws NumericException the flyweight, for text that spells no SHORT
+     */
+    public static short parseStrAsShort(@Nullable CharSequence value) throws NumericException {
+        return value != null ? Numbers.parseShort(value) : 0;
+    }
+
+    /**
+     * {@link #parseStrAsByte} for VARCHAR text, as {@link #implicitCastVarcharAsByte} reads it.
+     */
+    public static byte parseVarcharAsByte(@Nullable Utf8Sequence value) throws NumericException {
+        return value != null ? checkByte(Numbers.parseInt(value)) : 0;
+    }
+
+    /**
+     * {@link #parseStrAsChar} for VARCHAR text, as {@link #implicitCastVarcharAsChar} reads it: text of one
+     * character, decoded from UTF-8.
+     */
+    public static char parseVarcharAsChar(@Nullable Utf8Sequence value) throws NumericException {
+        if (value == null || value.size() == 0) {
+            return 0;
+        }
+        final int encodedResult = Utf8s.utf8CharDecode(value);
+        if (Numbers.decodeLowShort(encodedResult) == value.size()) {
+            return (char) Numbers.decodeHighShort(encodedResult);
+        }
+        throw NumericException.instance();
+    }
+
+    /**
+     * {@link #parseStrAsDouble} for VARCHAR text, as {@link #implicitCastVarcharAsDouble} reads it.
+     */
+    public static double parseVarcharAsDouble(@Nullable Utf8Sequence value) throws NumericException {
+        return value != null ? Numbers.parseDouble(value.asAsciiCharSequence()) : Double.NaN;
+    }
+
+    /**
+     * {@link #parseStrAsFloat} for VARCHAR text, as {@link #implicitCastVarcharAsFloat} reads it.
+     */
+    public static float parseVarcharAsFloat(@Nullable Utf8Sequence value) throws NumericException {
+        if (value == null) {
+            return Float.NaN;
+        }
+        final CharSequence ascii = value.asAsciiCharSequence();
+        return FastFloatParser.parseFloat(ascii, 0, ascii.length(), true);
+    }
+
+    /**
+     * {@link #parseStrAsInt} for VARCHAR text, as {@link #implicitCastVarcharAsInt} reads it.
+     */
+    public static int parseVarcharAsInt(@Nullable Utf8Sequence value) throws NumericException {
+        return value != null ? Numbers.parseInt(value) : Numbers.INT_NULL;
+    }
+
+    /**
+     * {@link #parseStrAsLong} for VARCHAR text, as {@link #implicitCastVarcharAsLong} reads it.
+     */
+    public static long parseVarcharAsLong(@Nullable Utf8Sequence value) throws NumericException {
+        return value != null ? Numbers.parseLong(value) : Numbers.LONG_NULL;
+    }
+
+    /**
+     * {@link #parseStrAsShort} for VARCHAR text, as {@link #implicitCastVarcharAsShort} reads it.
+     */
+    public static short parseVarcharAsShort(@Nullable Utf8Sequence value) throws NumericException {
+        return value != null ? Numbers.parseShort(value) : 0;
+    }
+
+    public static boolean printPivotValue(Record record, RecordMetadata metadata, StringSink sink, int position) throws SqlException {
+        final int columnType = metadata.getColumnType(0);
+        sink.clear();
+        switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.STRING:
+            case ColumnType.ARRAY_STRING: {
+                final CharSequence val = record.getStrA(0);
+                if (val == null) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.SYMBOL: {
+                final CharSequence val = record.getSymA(0);
+                if (val == null) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.VARCHAR: {
+                final var val = record.getVarcharA(0);
+                if (val == null) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.INT: {
+                final int val = record.getInt(0);
+                if (val == Numbers.INT_NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.LONG: {
+                final long val = record.getLong(0);
+                if (val == Numbers.LONG_NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.SHORT: {
+                // short and byte doesn't have null
+                final short val = record.getShort(0);
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.BYTE: {
+                final byte val = record.getByte(0);
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.DOUBLE: {
+                final double val = record.getDouble(0);
+                if (!Numbers.isFinite(val)) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.FLOAT: {
+                final float val = record.getFloat(0);
+                if (!Numbers.isFinite(val)) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.DATE: {
+                final long val = record.getDate(0);
+                if (val == Numbers.LONG_NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.putISODateMillis(val);
+                return false;
+            }
+            case ColumnType.TIMESTAMP: {
+                final long val = record.getTimestamp(0);
+                if (val == Numbers.LONG_NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.putISODate(ColumnType.getTimestampDriver(columnType), val);
+                return false;
+            }
+            case ColumnType.CHAR: {
+                final char val = record.getChar(0);
+                if (val == 0) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.BOOLEAN: {
+                sink.put(record.getBool(0));
+                return false;
+            }
+            case ColumnType.NULL: {
+                sink.put("NULL");
+                return true;
+            }
+            case ColumnType.GEOBYTE: {
+                final byte val = record.getGeoByte(0);
+                if (val == GeoHashes.BYTE_NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.GEOSHORT: {
+                final short val = record.getGeoShort(0);
+                if (val == GeoHashes.SHORT_NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.GEOINT: {
+                final int val = record.getGeoInt(0);
+                if (val == GeoHashes.INT_NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.GEOLONG: {
+                final long val = record.getGeoLong(0);
+                if (val == GeoHashes.NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                sink.put(val);
+                return false;
+            }
+            case ColumnType.LONG128:
+                // fall through
+            case ColumnType.UUID: {
+                final long hi = record.getLong128Hi(0);
+                final long lo = record.getLong128Lo(0);
+                if (Uuid.isNull(lo, hi)) {
+                    sink.put("NULL");
+                    return true;
+                }
+                Uuid uuid = new Uuid(lo, hi);
+                uuid.toSink(sink);
+                return false;
+            }
+            case ColumnType.IPv4: {
+                final int val = record.getIPv4(0);
+                if (val == Numbers.IPv4_NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                Numbers.intToIPv4Sink(sink, val);
+                return false;
+            }
+            case ColumnType.DECIMAL8: {
+                final byte val = record.getDecimal8(0);
+                if (val == Decimals.DECIMAL8_NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                Decimals.append(val, ColumnType.getDecimalPrecision(columnType), ColumnType.getDecimalScale(columnType), sink);
+                return false;
+            }
+            case ColumnType.DECIMAL16: {
+                final short val = record.getDecimal16(0);
+                if (val == Decimals.DECIMAL16_NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                Decimals.append(val, ColumnType.getDecimalPrecision(columnType), ColumnType.getDecimalScale(columnType), sink);
+                return false;
+            }
+            case ColumnType.DECIMAL32: {
+                final int val = record.getDecimal32(0);
+                if (val == Decimals.DECIMAL32_NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                Decimals.append(val, ColumnType.getDecimalPrecision(columnType), ColumnType.getDecimalScale(columnType), sink);
+                return false;
+            }
+            case ColumnType.DECIMAL64: {
+                final long val = record.getDecimal64(0);
+                if (val == Decimals.DECIMAL64_NULL) {
+                    sink.put("NULL");
+                    return true;
+                }
+                Decimals.append(val, ColumnType.getDecimalPrecision(columnType), ColumnType.getDecimalScale(columnType), sink);
+                return false;
+            }
+            case ColumnType.DECIMAL128: {
+                final var decimal = Misc.getThreadLocalDecimal128();
+                record.getDecimal128(0, decimal);
+                if (decimal.isNull()) {
+                    sink.put("NULL");
+                    return true;
+                }
+                Decimals.append(decimal, ColumnType.getDecimalPrecision(columnType), ColumnType.getDecimalScale(columnType), sink);
+                return false;
+            }
+            case ColumnType.DECIMAL256: {
+                final var decimal = Misc.getThreadLocalDecimal256();
+                record.getDecimal256(0, decimal);
+                if (decimal.isNull()) {
+                    sink.put("NULL");
+                    return true;
+                }
+                Decimals.append(decimal, ColumnType.getDecimalPrecision(columnType), ColumnType.getDecimalScale(columnType), sink);
+                return false;
+            }
+            default:
+                throw SqlException.$(position, "unsupported PIVOT FOR column type: ").put(ColumnType.nameOf(columnType));
+        }
+    }
+
+    /**
      * Inverse of {@link #toColumnName(CharSequence)}: takes a clean, unquoted display name and
      * returns the compiler-internal alias, wrapping it in protective double quotes only when the
      * bare name could not be processed verbatim - it carries an unquoted dot (which downstream
@@ -2183,6 +2379,36 @@ public class SqlUtil {
             return entry.toImmutable();
         }
         return name;
+    }
+
+    /**
+     * Writes a column name as an identifier that SQL reads back as the same name: as it is when it is a plain
+     * identifier and not a keyword, and double-quoted otherwise. The parser's side of the rule is
+     * {@link SqlKeywords#isKeyword(CharSequence)}, which decides where a name has to be quoted. No column name has a
+     * double quote.
+     */
+    public static void putIdentifier(CharSink<?> sink, CharSequence name) {
+        if (isPlainIdentifier(name) && !SqlKeywords.isKeyword(name)) {
+            sink.put(name);
+        } else {
+            sink.putAscii('"').put(name).putAscii('"');
+        }
+    }
+
+    /**
+     * Puts the name {@code name[lo, hi)} in double quotes, doubling each double quote it contains, so it parses back
+     * as the same name whatever its characters.
+     */
+    public static void putQuotedName(CharSink<?> sink, CharSequence name, int lo, int hi) {
+        sink.putAscii('"');
+        for (int i = lo; i < hi; i++) {
+            final char c = name.charAt(i);
+            if (c == '"') {
+                sink.putAscii('"');
+            }
+            sink.put(c);
+        }
+        sink.putAscii('"');
     }
 
     /**
@@ -2256,15 +2482,11 @@ public class SqlUtil {
         return percentile;
     }
 
-    // tableName and columnName have to be string objects,
-    // they will be used in the view definition
-    private static void addDependency(@NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap, String tableName, String columnName) {
-        LowerCaseCharSequenceHashSet columns = depMap.get(tableName);
-        if (columns == null) {
-            columns = new LowerCaseCharSequenceHashSet();
-            depMap.put(tableName, columns);
+    private static byte checkByte(int value) throws NumericException {
+        if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) {
+            return (byte) value;
         }
-        columns.add(columnName);
+        throw NumericException.instance();
     }
 
     /**
@@ -2276,7 +2498,7 @@ public class SqlUtil {
      */
     private static void collectSubQueryModels(
             @Nullable ExpressionNode node,
-            @NotNull ObjList<IQueryModel> pending
+            @NotNull ObjList<QueryModel> pending
     ) {
         if (node == null) {
             return;
@@ -2293,7 +2515,7 @@ public class SqlUtil {
 
     private static void collectSubQueryModels(
             @Nullable ObjList<ExpressionNode> nodes,
-            @NotNull ObjList<IQueryModel> pending
+            @NotNull ObjList<QueryModel> pending
     ) {
         if (nodes == null) {
             return;
@@ -2305,7 +2527,7 @@ public class SqlUtil {
 
     private static void collectSubQueryModelsFromColumns(
             @Nullable ObjList<QueryColumn> columns,
-            @NotNull ObjList<IQueryModel> pending
+            @NotNull ObjList<QueryModel> pending
     ) {
         if (columns == null) {
             return;
@@ -2316,107 +2538,6 @@ public class SqlUtil {
                 collectSubQueryModels(column.getAst(), pending);
             }
         }
-    }
-
-    private static void collectColumnReferencesFromExpression(
-            @NotNull CairoEngine engine,
-            @NotNull ExpressionNode expr,
-            @NotNull IQueryModel model,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap
-    ) {
-        // A sub-query embedded in an expression (e.g. WHERE col IN (SELECT ... FROM t),
-        // EXISTS (SELECT ... FROM t), or a scalar sub-select) carries its own table and
-        // column references, so descend into them here.
-        if (expr.queryModel != null) {
-            collectTableAndColumnReferences(engine, expr.queryModel, depMap);
-        }
-
-        // a table-name function in an expression, e.g. SELECT table_partitions('t')
-        collectTableNameFunctionReference(engine, expr, depMap);
-
-        // Handle column literals (e.g., table.column or column)
-        if (expr.type == ExpressionNode.LITERAL) {
-            CharSequence token = expr.token;
-            if (token != null) {
-                int dot = Chars.indexOfLastUnquoted(token, '.');
-                if (dot > -1) {
-                    // This is a qualified column reference: table.column
-                    String tableName = unquote(token.subSequence(0, dot)).toString();
-                    String columnName = unquote(token.subSequence(dot + 1, token.length())).toString();
-                    if (engine.getTableTokenIfExists(tableName) != null) {
-                        addDependency(depMap, tableName, columnName);
-                    }
-                } else {
-                    final IQueryModel nestedModel = model.getNestedModel();
-                    final CharSequence tableName = nestedModel != null ? nestedModel.getTableName() : model.getTableName();
-                    if (tableName != null && engine.getTableTokenIfExists(tableName) != null) {
-                        addDependency(depMap, tableName.toString(), expr.token.toString());
-                    }
-                }
-            }
-        }
-
-        // Recursively process function arguments and operators
-        for (int i = 0, n = expr.args.size(); i < n; i++) {
-            collectColumnReferencesFromExpression(engine, expr.args.getQuick(i), model, depMap);
-        }
-
-        // Process left and right hand sides for operators
-        if (expr.lhs != null) {
-            collectColumnReferencesFromExpression(engine, expr.lhs, model, depMap);
-        }
-        if (expr.rhs != null) {
-            collectColumnReferencesFromExpression(engine, expr.rhs, model, depMap);
-        }
-    }
-
-    private static void collectColumnReferencesFromJoinColumns(
-            @NotNull CairoEngine engine,
-            @NotNull ObjList<ExpressionNode> joinColumns,
-            @NotNull IQueryModel model,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap
-    ) {
-        for (int i = 0, n = joinColumns.size(); i < n; i++) {
-            final ExpressionNode joinColumn = joinColumns.getQuick(i);
-            if (joinColumn != null) {
-                collectColumnReferencesFromExpression(engine, joinColumn, model, depMap);
-            }
-        }
-    }
-
-    // A table-name function, such as table_columns('t'), reads the metadata of the object its constant
-    // argument names. The object is recorded as a dependency of the view with no columns: a reader of the
-    // view may read its metadata through the view, see SqlExecutionContext.TableFunctionView.isDependency(),
-    // but none of its data. The argument is recorded as the view's definition writes it, so a caller that
-    // later overrides an OVERRIDABLE variable of the view does not change it.
-    private static void collectTableNameFunctionReference(
-            @NotNull CairoEngine engine,
-            @NotNull ExpressionNode node,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap
-    ) {
-        if (node.type == ExpressionNode.FUNCTION
-                && node.paramCount == 1
-                && node.rhs != null
-                && node.rhs.type == ExpressionNode.CONSTANT
-                && engine.getFunctionFactoryCache().isTableNameFunction(node.token)) {
-            final String tableName = unquote(node.rhs.token).toString();
-            if (!depMap.contains(tableName)) {
-                depMap.put(tableName, new LowerCaseCharSequenceHashSet());
-            }
-        }
-    }
-
-    private static ExpressionNode getEqualsKey(ExpressionNode node) {
-        if (node.paramCount != 2 || !Chars.equals(node.token, "=") || node.lhs == null || node.rhs == null) {
-            return null;
-        }
-        ExpressionNode key = node.lhs.type == ExpressionNode.LITERAL ? node.lhs : node.rhs;
-        ExpressionNode value = key == node.lhs ? node.rhs : node.lhs;
-        if (key.type != ExpressionNode.LITERAL || value.type != ExpressionNode.CONSTANT
-                || !(SqlKeywords.isNullKeyword(value.token) || Chars.isQuoted(value.token))) {
-            return null;
-        }
-        return key;
     }
 
     private static int findEndOfDigitsPos(CharSequence tok, int tokLen, int tokPosition) throws SqlException {
@@ -2434,6 +2555,46 @@ public class SqlUtil {
             throw SqlException.$(tokPosition + tokLen, "expected interval qualifier in ").put(tok);
         }
         return k;
+    }
+
+    // viewPosition is the position of the query's reference to the expanded view whose body the walk is in, or -1
+    private static int findTableNamePosition(QueryModel model, CharSequence tableName, int viewPosition) {
+        QueryModel m = model;
+        do {
+            final ExpressionNode viewNameExpr = m.getOriginatingViewNameExpr();
+            if (viewNameExpr != null && viewPosition == -1) {
+                // every model the walk reaches from here lies in the view's body
+                viewPosition = viewNameExpr.position;
+            }
+
+            final ExpressionNode tableNameExpr = m.getTableNameExpr();
+            if (tableNameExpr != null && tableNameExpr.type == ExpressionNode.LITERAL
+                    && Chars.equalsIgnoreCase(unquote(tableNameExpr.token), tableName)) {
+                return viewPosition > -1 ? viewPosition : tableNameExpr.position;
+            }
+
+            final ObjList<QueryModel> joinModels = m.getJoinModels();
+            for (int i = 0, n = joinModels.size(); i < n; i++) {
+                final QueryModel joinModel = joinModels.getQuick(i);
+                if (joinModel != m) {
+                    final int position = findTableNamePosition(joinModel, tableName, viewPosition);
+                    if (position > -1) {
+                        return position;
+                    }
+                }
+            }
+
+            final QueryModel unionModel = m.getUnionModel();
+            if (unionModel != null) {
+                final int position = findTableNamePosition(unionModel, tableName, viewPosition);
+                if (position > -1) {
+                    return position;
+                }
+            }
+
+            m = m.getNestedModel();
+        } while (m != null);
+        return -1;
     }
 
     /**
@@ -2466,6 +2627,75 @@ public class SqlUtil {
         return bareQuotedSibling == null || takenAliases.excludes(bareQuotedSibling);
     }
 
+    private static boolean isPlainIdentifier(CharSequence name) {
+        for (int i = 0, n = name.length(); i < n; i++) {
+            final char c = name.charAt(i);
+            final boolean isLetter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+            if (!isLetter && (i == 0 || c < '0' || c > '9')) {
+                return false;
+            }
+        }
+        // a column name is never empty
+        return true;
+    }
+
+    private static ExpressionNode optimiseBooleanNot(ExpressionNode node, boolean reverse, ObjectPool<ExpressionNode> pool) {
+        if (node.token != null && node.type != ExpressionNode.LITERAL) {
+            switch (notOps.get(node.token)) {
+                case NOT_OP_NOT:
+                    if (reverse) {
+                        return optimiseBooleanNot(node.rhs, false, pool);
+                    } else {
+                        switch (node.rhs.type) {
+                            case ExpressionNode.LITERAL:
+                            case ExpressionNode.CONSTANT:
+                                break;
+                            default:
+                                return optimiseBooleanNot(node.rhs, true, pool);
+                        }
+                    }
+                    break;
+                case NOT_OP_AND:
+                    if (reverse) {
+                        node.token = "or";
+                    }
+                    node.lhs = optimiseBooleanNot(node.lhs, reverse, pool);
+                    node.rhs = optimiseBooleanNot(node.rhs, reverse, pool);
+                    break;
+                case NOT_OP_OR:
+                    if (reverse) {
+                        node.token = "and";
+                    }
+                    node.lhs = optimiseBooleanNot(node.lhs, reverse, pool);
+                    node.rhs = optimiseBooleanNot(node.rhs, reverse, pool);
+                    break;
+                case NOT_OP_EQUAL:
+                    if (reverse) {
+                        node.token = "!=";
+                    }
+                    break;
+                case NOT_OP_NOT_EQ:
+                    if (reverse) {
+                        node.token = "=";
+                    } else {
+                        node.token = "!=";
+                    }
+                    break;
+                default:
+                    if (reverse) {
+                        return negate(node, pool);
+                    }
+                    break;
+            }
+        } else if (reverse) {
+            // tokenless node (e.g. a sub-query used directly as a boolean predicate) or a column:
+            // like any other non-negatable expression it must be wrapped in NOT,
+            // otherwise the negation would be silently discarded
+            return negate(node, pool);
+        }
+        return node;
+    }
+
     /**
      * Parses the value against every implicit-cast format, in order. Signals a failed
      * parse with the flyweight {@link NumericException} rather than an
@@ -2482,6 +2712,28 @@ public class SqlUtil {
             }
         }
         throw NumericException.instance();
+    }
+
+    /**
+     * Parses the value as {@link #parsePGDate(CharSequence)} does, reading its bytes as ASCII first. A failed parse
+     * of non-ASCII text retries against its UTF-16 decoding, which may spell a localized time-zone name.
+     */
+    private static long parsePGDate(Utf8Sequence value) throws NumericException {
+        try {
+            // The common case needs neither an ASCII scan nor UTF-16 decoding.
+            return parsePGDate(value.asAsciiCharSequence());
+        } catch (NumericException e) {
+            // Avoid decoding when the false ASCII hint was merely conservative.
+            if (Utf8s.isAscii(value)) {
+                throw e;
+            }
+            final StringSink utf16Sink = IMPLICIT_CAST_VARCHAR_SINK.get();
+            utf16Sink.clear();
+            if (!Utf8s.utf8ToUtf16(value, utf16Sink)) {
+                throw e;
+            }
+            return parsePGDate(utf16Sink);
+        }
     }
 
     static QueryColumn nextColumn(
@@ -2503,6 +2755,105 @@ public class SqlUtil {
         return nextExpr(pool, ExpressionNode.LITERAL, token, position);
     }
 
+    /**
+     * Renders an expression as the base of a non-literal generated column alias without storing the whole rendering.
+     * For a base longer than {@code maxLength}, {@link #createExprColumnAlias} reads only its first
+     * {@code maxLength + 2} characters, its last two characters, and whether it has a dot outside double quotes, or
+     * inside them. The sink stores the first {@code maxLength + 2} characters, replaces the middle with at most five
+     * characters that keep those facts, and stores the last two characters, so the alias matches the one the whole
+     * rendering yields.
+     */
+    private static class AliasBaseSink implements Utf16Sink {
+        private CharacterStoreEntry entry;
+        private boolean hasDotInQuotes;
+        private boolean hasDotOutsideQuotes;
+        private int headLimit;
+        private boolean isInQuotesAfterHead;
+        private boolean isInQuotesBeforeTail;
+        private int length;
+        private char tail0;
+        private char tail1;
+
+        @Override
+        public Utf16Sink put(char c) {
+            if (length < headLimit) {
+                entry.put(c);
+                if (c == '"') {
+                    isInQuotesAfterHead = !isInQuotesAfterHead;
+                    isInQuotesBeforeTail = isInQuotesAfterHead;
+                }
+            } else {
+                if (length >= headLimit + 2) {
+                    skip(tail0);
+                }
+                tail0 = tail1;
+                tail1 = c;
+            }
+            length++;
+            return this;
+        }
+
+        /**
+         * Writes the bounded base of {@code ast} to a new entry of {@code store} and returns it.
+         */
+        CharSequence render(CharacterStore store, ExpressionNode ast, int maxLength) {
+            entry = store.newEntry();
+            headLimit = maxLength + 2;
+            length = 0;
+            hasDotInQuotes = false;
+            hasDotOutsideQuotes = false;
+            isInQuotesAfterHead = false;
+            isInQuotesBeforeTail = false;
+            ast.toSink(this);
+
+            boolean isInQuotes = isInQuotesAfterHead;
+            if (hasDotOutsideQuotes) {
+                if (isInQuotes) {
+                    entry.put('"');
+                    isInQuotes = false;
+                }
+                entry.put('.');
+            }
+            if (hasDotInQuotes) {
+                if (!isInQuotes) {
+                    entry.put('"');
+                    isInQuotes = true;
+                }
+                entry.put('.');
+            }
+            if (isInQuotes != isInQuotesBeforeTail) {
+                entry.put('"');
+            }
+            final int tailLength = length - headLimit;
+            if (tailLength > 1) {
+                entry.put(tail0);
+            }
+            if (tailLength > 0) {
+                entry.put(tail1);
+            }
+            final CharSequence base = entry.toImmutable();
+            entry = null;
+            return base;
+        }
+
+        @Override
+        public int[] ryuScratch() {
+            return entry.ryuScratch();
+        }
+
+        private void skip(char c) {
+            if (c == '"') {
+                isInQuotesBeforeTail = !isInQuotesBeforeTail;
+            } else if (c == '.') {
+                if (isInQuotesBeforeTail) {
+                    hasDotInQuotes = true;
+                } else {
+                    hasDotOutsideQuotes = true;
+                }
+            }
+        }
+    }
+
     private static class Long256ConstantFactory implements Long256Acceptor {
         private Long256Constant long256;
 
@@ -2520,6 +2871,13 @@ public class SqlUtil {
     }
 
     static {
+        notOps.put("not", NOT_OP_NOT);
+        notOps.put("and", NOT_OP_AND);
+        notOps.put("or", NOT_OP_OR);
+        notOps.put("=", NOT_OP_EQUAL);
+        notOps.put("!=", NOT_OP_NOT_EQ);
+        notOps.put("<>", NOT_OP_NOT_EQ);
+
         // note: it's safe to take any registry (new or old) because we don't use precedence here
         OperatorRegistry registry = OperatorExpression.getRegistry();
         for (int i = 0, n = registry.operators.size(); i < n; i++) {

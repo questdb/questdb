@@ -53,7 +53,8 @@ public class SortedRecordCursorFactory extends AbstractRecordCursorFactory {
             @NotNull RecordCursorFactory base,
             @NotNull RecordSink recordSink,
             @NotNull RecordComparator comparator,
-            @NotNull ListColumnFilter sortColumnFilter
+            @NotNull ListColumnFilter sortColumnFilter,
+            long valueMaxBytes
     ) {
         super(metadata);
         this.base = base;
@@ -72,8 +73,8 @@ public class SortedRecordCursorFactory extends AbstractRecordCursorFactory {
                     comparator,
                     configuration.getSqlSortKeyPageSize(),
                     configuration.getSqlSortKeyMaxBytes(),
-                    configuration.getSqlSortValuePageSize(),
-                    configuration.getSqlSortValueMaxBytes(),
+                    Math.min(configuration.getSqlSmallMapPageSize(), configuration.getSqlSortValuePageSize()),
+                    valueMaxBytes,
                     PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES.getPropertyPath(),
                     PropertyKey.CAIRO_SQL_SORT_VALUE_MAX_BYTES.getPropertyPath(),
                     false
@@ -84,16 +85,39 @@ public class SortedRecordCursorFactory extends AbstractRecordCursorFactory {
             rankMaps = SortKeyEncoder.createRankMaps(metadata, sortColumnFilter);
             this.cursor = new SortedRecordCursor(chain, comparator, rankMaps);
         } catch (Throwable th) {
-            Misc.free(chain);
-            Misc.freeObjList(rankMaps);
-            close();
+            Misc.free(chain, th);
+            Misc.freeObjList(rankMaps, th);
+            Misc.free(this, th);
             throw th;
         }
     }
 
+    /**
+     * Returns the direction of a sort's first key. A first key with a NULL placement reports
+     * {@link RecordCursorFactory#SCAN_DIRECTION_OTHER}: its NULLs are not where a scan in either direction has them.
+     */
     public static int getScanDirection(ListColumnFilter sortColumnFilter) {
         assert sortColumnFilter.size() > 0;
-        return SortedRecordCursorFactory.toOrder(sortColumnFilter.get(0));
+        final int first = sortColumnFilter.get(0);
+        return SortColumn.hasNullOrder(first) ? SCAN_DIRECTION_OTHER : SortedRecordCursorFactory.toOrder(first);
+    }
+
+    /**
+     * Answers {@link RecordCursorFactory#hasTableScanTimestamp()} for a sort: the sort orders its rows by its first key
+     * itself, in the direction it reports, so its timestamp holds a table's designated timestamp when the first key is
+     * that timestamp, the base's timestamp, and the base answers true.
+     *
+     * @param metadata         the sort's metadata
+     * @param sortColumnFilter the sort keys, the first one first
+     * @param base             the factory whose rows the sort orders
+     * @return true when the sort's timestamp is a table's designated timestamp, in the order the sort reports
+     */
+    public static boolean hasTableScanTimestamp(RecordMetadata metadata, ListColumnFilter sortColumnFilter, RecordCursorFactory base) {
+        final int timestampIndex = metadata.getTimestampIndex();
+        return timestampIndex > -1
+                && sortColumnFilter.getColumnIndexFactored(0) == timestampIndex
+                && timestampIndex == base.getMetadata().getTimestampIndex()
+                && base.hasTableScanTimestamp();
     }
 
     @Override
@@ -108,8 +132,13 @@ public class SortedRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
-    public boolean isStableWithinExecution() {
-        return base.isStableWithinExecution();
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
+    public boolean isLegacyStableWithinExecution() {
+        return base.isLegacyStableWithinExecution();
     }
 
     @Override
@@ -127,6 +156,11 @@ public class SortedRecordCursorFactory extends AbstractRecordCursorFactory {
     @Override
     public int getScanDirection() {
         return getScanDirection(sortColumnFilter);
+    }
+
+    @Override
+    public boolean hasTableScanTimestamp() {
+        return hasTableScanTimestamp(getMetadata(), sortColumnFilter, base);
     }
 
     @Override

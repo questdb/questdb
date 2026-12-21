@@ -492,7 +492,7 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
                     }
                     page_row_start = page_end;
                 } else {
-                    if page_row_start >= row_hi {
+                    if page_row_start >= row_hi || (!FILL_NULLS && filter_idx >= filter_count) {
                         break;
                     }
 
@@ -575,6 +575,9 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
                         })?;
                     }
                     page_row_start = page_end;
+                    if !FILL_NULLS && filter_idx >= filter_count {
+                        break;
+                    }
                 }
             }
         };
@@ -766,8 +769,10 @@ mod tests {
     /// Interpret a byte slice as a sequence of little-endian i64 values.
     fn read_i64s(data: &[u8]) -> Vec<i64> {
         assert_eq!(data.len() % 8, 0, "data length must be a multiple of 8");
-        data.chunks_exact(8)
-            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+        data.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
             .collect()
     }
 

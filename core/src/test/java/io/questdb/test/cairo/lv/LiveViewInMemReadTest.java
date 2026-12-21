@@ -100,6 +100,37 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testReversePageFrameNegativeLimitWithIntervalFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createSeamSplitLv();
+            // Add an un-flushed lead batch so the in-memory tier leads disk.
+            final long dataStart = 1_700_000_000_000_000L;
+            final long leadStart = dataStart + 5_000_000L;
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("INSERT INTO base (ts, x) VALUES " +
+                        "(" + (leadStart + 3) + ", 6), (" + (leadStart + 4) + ", 7)");
+                drainWalQueue();
+                // Within FLUSH EVERY 100ms so the refresh publishes to the in-mem lead without flushing to disk.
+                setCurrentMicros(550_000L);
+                drainJob(job);
+            }
+
+            final String ascSql = "SELECT x FROM lv WHERE ts >= " + (dataStart + 2) + " AND ts <= " + (leadStart + 4) + " LIMIT -3";
+            final String descSql = "SELECT x FROM lv WHERE ts >= " + (dataStart + 2) + " AND ts <= " + (leadStart + 4) + " ORDER BY ts DESC LIMIT -3";
+
+            try (RecordCursorFactory ascFactory = select(ascSql)) {
+                Assert.assertTrue(unwrapLvFactory(ascFactory).supportsReversePageFrameScan());
+            }
+            try (RecordCursorFactory descFactory = select(descSql)) {
+                Assert.assertTrue(unwrapLvFactory(descFactory).supportsReversePageFrameScan());
+            }
+
+            assertLvQuery(ascSql, "x\n5\n6\n7\n");
+            assertLvQuery(descSql, "x\n4\n3\n2\n");
+        });
+    }
+
+    @Test
     public void testFenceEligibleAndStampMatchesReaderSeqTxn() throws Exception {
         assertMemoryLeak(() -> {
             createIngestRefresh();
@@ -499,12 +530,10 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             buildSymbolFlushedPlusLead();
             sqlExecutionContext.changePageFrameSizes(2, 2);
             try {
-                // The seam skips every disk frame here (leadStart == the disk scan's size),
-                // so the whole 5-row slot is served from RAM; calculatePageFrameRowLimit
-                // then rounds its 1-row trailing frame away, making the split [0, 3) +
-                // [3, 5) whatever the shared worker count is. Assert it: the filters below
-                // pass unchanged over an un-split slot, so without this the arm silently
-                // stops testing anything the moment the split stops happening.
+                // The seam skips every disk frame, so RAM serves all five slot rows.
+                // The two-row maximum requires [0, 2), [2, 4), [4, 5), even after
+                // trailing-frame rounding. Assert the split because the filters below
+                // also pass when the cursor emits a single frame.
                 try (
                         RecordCursorFactory factory = select("SELECT * FROM lv");
                         PageFrameCursor cursor = unwrapLvFactory(factory).getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
@@ -516,10 +545,10 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
                         ranges.add(frame.getPartitionLo());
                         ranges.add(frame.getPartitionHi());
                     }
-                    Assert.assertEquals("slot frame ranges", "[0,3,3,5]", ranges.toString());
+                    Assert.assertEquals("slot frame ranges", "[0,2,2,4,4,5]", ranges.toString());
                 }
 
-                // rn=2 sits in the first slot frame and rn=5 in the second, so a filter
+                // rn=2 sits in the first slot frame and rn=5 in the third, so a filter
                 // matching both proves a worker read past the one frame the whole-slot case
                 // handed it. rn=5 exists only in the tier.
                 assertLvQuery("SELECT * FROM lv WHERE g = 'bb'",
@@ -3153,8 +3182,8 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
                 execute("INSERT INTO base (ts, x) VALUES ('2026-05-11T23:59:59.000000Z', 5)");
                 drainWalQueue();
                 engine.releaseAllReaders();
-                engine.setReaderListener((tableToken, partitionIndex) -> {
-                    if (instance.getLiveViewToken().equals(tableToken)) {
+                engine.setReaderListener((reader, partitionIndex) -> {
+                    if (instance.getLiveViewToken().equals(reader.getTableToken())) {
                         openedLvPartitions.add(partitionIndex);
                     }
                 });
@@ -3473,8 +3502,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
         //
         // It does not, and cannot, with the current pushdown rules. A predicate that
         // an LV read cannot turn into an intrinsic index scan (LV tables never carry
-        // an index) is re-attached to the model by generateTableQuery0
-        // (model.setWhereClause(intrinsicModel.filter)) and applied by a Filter node
+        // an index) stays in the residual ScanFactoryGenerator leaves and is applied by a Filter node
         // wrapping the LiveView; the base cursor the LiveView routes through is an
         // unfiltered full forward scan. So every row the tier yields - overlap AND
         // lead - passes through the outer filter. (A timestamp-interval predicate is
