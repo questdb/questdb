@@ -310,6 +310,7 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
                 }
 
                 final long crashAt = ops / 2 + rnd.nextLong(Math.max(1, ops / 2));
+                long ackHits = 0;
                 for (long op = 0; op < ops; op++) {
                     final int roll = rnd.nextInt(100);
                     if (roll < 65) {
@@ -357,6 +358,7 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
                     final CharSequenceLongHashMap ackSnapshot = ackState.collectDurableProgress(ackRegistry);
                     final int ackKey = ackSnapshot.keyIndex(table);
                     if (ackKey < 0) {
+                        ackHits++;
                         final long ackSeqTxn = ackSnapshot.valueAt(ackKey);
                         Assert.assertTrue(
                                 seedMsg("ack-snapshot OVER-CLAIM at op " + op + ": STATUS_LOCAL_DURABLE_ACK value ("
@@ -374,6 +376,14 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
 
                 // Power loss: the durable-ack frontier recorded here must survive the crash.
                 preCrashDurable = tracker.getLocalDurableSeqTxn();
+                if (maxSeqTxn > baseDurableSeqTxn) {
+                    Assert.assertTrue(
+                            seedMsg("ack snapshot never reported durable progress (ackHits=" + ackHits
+                                    + ", maxSeqTxn=" + maxSeqTxn + ", baseDurableSeqTxn=" + baseDurableSeqTxn
+                                    + ", preCrashDurable=" + preCrashDurable + ")"),
+                            ackHits > 0
+                    );
+                }
                 powerLossDroppingPending(writers); // mark, then distress + drop pending WITHOUT a device flush
                 reachedCrash = true;
             } finally {
