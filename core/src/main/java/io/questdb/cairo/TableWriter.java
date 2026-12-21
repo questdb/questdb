@@ -3904,7 +3904,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 releaseIndexerWriters(true);
                 txWriter.truncate(columnVersionWriter.getVersion(), denseSymbolMapWriters);
                 resetCompositePartitionTracking();
+                partitionTimestampHi = Long.MIN_VALUE;
+                lastPartitionTimestamp = Long.MIN_VALUE;
             }
+
+            final boolean hasParquet = txWriter.hasParquetPartitions();
+            try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
+                metadataRW.setHasParquetPartitions(tableToken, hasParquet);
+            }
+            hasNotifiedParquetPartitions = hasParquet;
 
             // Call O3 methods to remove check TxnScoreboard and remove partition directly
             processPartitionRemoveCandidates(true);
@@ -5517,6 +5525,123 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         // Record column structure version bump in txn file for WAL sequencer structure version to match the writer structure version.
         bumpColumnStructureVersion();
+    }
+
+    /**
+     * Atomically replaces an existing partition's {@code _txn} slot with a freshly staged
+     * partition directory at {@code newNameTxn}, normalizing Parquet column tops, keeping
+     * composite/metadata-cache invariants intact, and preserving {@code seqTxn}.
+     */
+    public void replacePartitionSlot(
+            int partitionIndex,
+            long partitionTimestamp,
+            long newNameTxn,
+            long rowCount,
+            boolean isParquet,
+            boolean isRemote,
+            boolean isReadOnly,
+            boolean isSealStamped,
+            boolean isDelta,
+            long parquetSizeOrSeqTxn,
+            long minTimestamp,
+            long maxTimestamp
+    ) {
+        assert !distressed;
+        assert !inTransaction();
+        assert isParquet || !isRemote;
+        assert !isDelta || (!isReadOnly && !isSealStamped);
+        if (rowCount <= 0) {
+            throw CairoException.nonCritical()
+                    .put("repaired partition must be non-empty [table=").put(tableToken)
+                    .put(", rowCount=").put(rowCount).put(']');
+        }
+        if (minTimestamp != Long.MAX_VALUE && maxTimestamp != Long.MIN_VALUE && minTimestamp > maxTimestamp) {
+            throw CairoException.nonCritical()
+                    .put("invalid repaired partition timestamp bounds [table=").put(tableToken)
+                    .put(", minTimestamp=").put(minTimestamp).put(", maxTimestamp=").put(maxTimestamp).put(']');
+        }
+        assert partitionIndex >= 0 && txWriter.getPartitionTimestampByIndex(partitionIndex) == partitionTimestamp;
+        final boolean isLastPartition = partitionIndex == txWriter.getPartitionCount() - 1;
+        boolean topsChanged = false;
+        if (isParquet) {
+            setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, newNameTxn);
+            try {
+                topsChanged = normalizeParquetColumnTops(partitionTimestamp, rowCount, path.size(), parquetSizeOrSeqTxn, false);
+            } catch (Throwable th) {
+                columnVersionWriter.readUnsafe();
+                throw th;
+            } finally {
+                path.trimTo(pathSize);
+            }
+        }
+        try {
+            try {
+                if (defersPartitionMoves()) {
+                    engine.getTableSequencerAPI().getTxnTracker(tableToken).setDurableEpochCompletionRequired(true);
+                }
+                if (isDelta && tableToken.isWal()) {
+                    engine.getTableSequencerAPI().getTxnTracker(tableToken).setDeltaCatalogInitTxn(txWriter.getTxn() + 1);
+                }
+                if (compositeFrameCache != null) {
+                    compositeFrameCache.evictAll(true);
+                }
+                if (isLastPartition) {
+                    closeActivePartition(false);
+                }
+                txWriter.beginPartitionSizeUpdate();
+                removeAttachedPartitionsTracked(partitionTimestamp);
+                txWriter.insertPartition(partitionIndex, partitionTimestamp, rowCount, newNameTxn);
+                if (isDelta) {
+                    txWriter.setPartitionDeltaActiveByTimestamp(partitionTimestamp);
+                    txWriter.setPartitionHasDelta(partitionIndex, true);
+                }
+                txWriter.setPartitionReadOnly(partitionIndex, isReadOnly);
+                txWriter.setPartitionParquetGenerated(partitionIndex, isParquet && !isRemote);
+                if (isParquet) {
+                    txWriter.setPartitionParquet(partitionTimestamp, parquetSizeOrSeqTxn);
+                    txWriter.setPartitionRemote(partitionIndex, isRemote);
+                } else {
+                    txWriter.setPartitionNative(partitionTimestamp, parquetSizeOrSeqTxn);
+                    txWriter.setPartitionRemote(partitionIndex, false);
+                }
+                txWriter.setPartitionSealStamped(partitionIndex, isSealStamped);
+                final long newMinTimestamp = partitionIndex == 0 && minTimestamp != Long.MAX_VALUE
+                        ? minTimestamp
+                        : txWriter.getMinTimestamp();
+                final long newMaxTimestamp = isLastPartition && maxTimestamp != Long.MIN_VALUE
+                        ? maxTimestamp
+                        : txWriter.getMaxTimestamp();
+                txWriter.finishPartitionSizeUpdate(newMinTimestamp, newMaxTimestamp);
+                if (topsChanged) {
+                    columnVersionWriter.commit();
+                    txWriter.setColumnVersion(columnVersionWriter.getVersion());
+                }
+                txWriter.bumpPartitionTableVersion();
+                commitSeqTxn(getSeqTxn());
+            } catch (Throwable th) {
+                if (topsChanged) {
+                    columnVersionWriter.readUnsafe();
+                }
+                distressed = true;
+                engine.handleDataSyncFailure(th);
+                throw th;
+            }
+            final boolean hasParquet = txWriter.hasParquetPartitions();
+            try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
+                metadataRW.setHasParquetPartitions(tableToken, hasParquet);
+            }
+            hasNotifiedParquetPartitions = hasParquet;
+        } finally {
+            if (isLastPartition && !distressed && txWriter.getPartitionCount() > 0) {
+                try {
+                    openLastPartition();
+                } catch (Throwable th) {
+                    distressed = true;
+                    engine.handleDataSyncFailure(th);
+                    throw th;
+                }
+            }
+        }
     }
 
     public void resetWalApplyCounters() {
@@ -15915,6 +16040,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // columns[] stays closed, but every indexed column's ColumnIndexer still needs a configured
             // BitmapIndexWriter. finishO3Commit covers a partition that turns composite mid-run; a cold
             // open reaches here with it ALREADY composite, so the fixup has to run here too.
+            partitionTimestampHi = txWriter.getCurrentPartitionMaxTimestamp(ts);
             configureIndexersForClosedActivePartition();
             return;
         }
