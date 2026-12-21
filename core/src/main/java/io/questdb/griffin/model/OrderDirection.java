@@ -26,7 +26,7 @@ package io.questdb.griffin.model;
 
 /**
  * Helpers for the direction integer of the query model. Bit 0 is DESC, as in
- * {@link IQueryModel#ORDER_DIRECTION_DESCENDING}. Bit 1 is a written NULLS FIRST and bit 2 is a
+ * {@link QueryModel#ORDER_DIRECTION_DESCENDING}. Bit 1 is a written NULLS FIRST and bit 2 is a
  * written NULLS LAST. The values are therefore 0 (ASC), 1 (DESC), 2 (ASC NULLS FIRST),
  * 3 (DESC NULLS FIRST), 4 (ASC NULLS LAST) and 5 (DESC NULLS LAST).
  */

@@ -207,7 +207,26 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
             return false;
         }
 
+        if (!lockTableCreate(tableToken)) {
+            // A concurrent create, drop, rename, rebase, or another purge worker holds the lock.
+            // Recheck the token on retry and drop out if the table was dropped.
+            scanLog().$("table create lock is busy, deferring partition purge [table=").$(tableToken).I$();
+            return true;
+        }
+
         try {
+            // Re-check under createTableLock so a DROP or RENAME that completed before we
+            // acquired the lock cannot be followed by opening the table directory or _txn.
+            TableToken updatedToken = engine.getUpdatedTableToken(tableToken);
+            if (updatedToken != tableToken || engine.isTableDropped(tableToken)) {
+                if (updatedToken != null && updatedToken.getTableId() == task.getTableToken().getTableId() && !engine.isTableDropped(updatedToken)) {
+                    // WAL table was renamed concurrently under a different name; recheck on retry.
+                    LOG.info().$("table reference out of date, aborting [table=").$(tableToken).I$();
+                    return true;
+                }
+                return false;
+            }
+
             discoverPartitions(
                     configuration.getFilesFacade(),
                     fileNameSink,
@@ -229,6 +248,8 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
                     .$(", msg=").$safe(ex.getFlyweightMessage())
                     .$(", errno=").$(ex.getErrno())
                     .I$();
+        } finally {
+            engine.unlockTableCreate(tableToken);
         }
         return hasPendingPartitions;
     }
@@ -555,28 +576,20 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
     }
 
     private void purgePartition(TableToken tableToken, FilesFacade ff, Path path, int pathFrom, String message) {
-        if (engine.lockTableCreate(tableToken)) {
-            try {
-                TableToken lastToken = engine.getUpdatedTableToken(tableToken);
-                if (lastToken == tableToken) {
-                    LOG.info().$(message).$substr(pathFrom, path).I$();
-                    // Delta files that remain keep the directory for the next purge pass.
-                    if (deltaWriter == null || deltaWriter.purge(engine, tableToken, path)) {
-                        hasPendingPartitions |= !ff.unlinkOrRemove(path, LOG);
-                    } else {
-                        hasPendingPartitions = true;
-                    }
-                } else {
-                    // the table is dropped and recreated since we started processing it.
-                    // abort the table processing
-                    throw new TableReferenceOutOfDateException();
-                }
-            } finally {
-                engine.unlockTableCreate(tableToken);
+        // Caller holds engine.lockTableCreate(tableToken) for the entire discovery and purge pass,
+        // fencing non-WAL DROP/RENAME/CREATE. Re-check for concurrent WAL table rename or drop.
+        TableToken lastToken = engine.getUpdatedTableToken(tableToken);
+        if (lastToken == tableToken && !engine.isTableDropped(tableToken)) {
+            LOG.info().$(message).$substr(pathFrom, path).I$();
+            // Delta files that remain keep the directory for the next purge pass.
+            if (deltaWriter == null || deltaWriter.purge(engine, tableToken, path)) {
+                hasPendingPartitions |= !ff.unlinkOrRemove(path, LOG);
+            } else {
+                hasPendingPartitions = true;
             }
         } else {
-            // the table is dropped and recreated since we started processing it.
-            // abort the table processing
+            // The table was renamed or dropped since we started processing it;
+            // abort the table processing.
             throw new TableReferenceOutOfDateException();
         }
     }
@@ -607,6 +620,11 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
             subSeq.done(cursor);
         }
         return true;
+    }
+
+    // Overridable test hook to interleave concurrent DDL right before createTableLock is acquired.
+    protected boolean lockTableCreate(TableToken tableToken) {
+        return engine.lockTableCreate(tableToken);
     }
 
     private static class RetryTask extends O3PartitionPurgeTask {

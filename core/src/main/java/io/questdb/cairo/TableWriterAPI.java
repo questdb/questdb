@@ -80,6 +80,11 @@ public interface TableWriterAPI extends Closeable {
 
     long apply(AlterOperation alterOp, boolean contextAllowsAnyStructureChanges) throws AlterTableContextException;
 
+    /**
+     * Applies the UPDATE, or, for a WAL table, records it for every node to apply. The caller runs
+     * {@link UpdateOperation#validate()} before this call: the WAL writer records the statement without evaluating
+     * it, so an error the statement's bind values raise would otherwise surface only when the WAL applies it.
+     */
     long apply(UpdateOperation operation);
 
     @Override
@@ -129,6 +134,14 @@ public interface TableWriterAPI extends Closeable {
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * Brings a cached writer's metadata in line with committed table structure changes
+     * when no uncommitted rows are open. Returns true when metadata is up to date.
+     */
+    default boolean refreshMetadata() {
+        return true;
     }
 
     /**

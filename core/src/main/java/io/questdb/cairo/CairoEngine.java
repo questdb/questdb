@@ -132,7 +132,8 @@ import io.questdb.griffin.ExpiryReadPolicy;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryCacheBuilder;
-import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.LegacyPlanner;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerFactory;
@@ -141,11 +142,6 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionLease;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.engine.functions.BinaryFunction;
-import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.functions.MultiArgFunction;
-import io.questdb.griffin.engine.functions.TernaryFunction;
-import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.ops.CreateLiveViewOperation;
 import io.questdb.griffin.engine.ops.CreateMatViewOperation;
@@ -153,8 +149,8 @@ import io.questdb.griffin.engine.ops.CreateViewOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
+import io.questdb.griffin.engine.window.LiveViewLegacyAnchor;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -266,7 +262,10 @@ public class CairoEngine implements Closeable, WriterSource {
     public static final String REASON_CHECKPOINT_IN_PROGRESS = "checkpointInProgress";
     public static final String REASON_TABLE_EXISTS = "table exists";
     private static final long LOCK_ALL_RETRY_MAX_SLEEP_MILLIS = 32;
-    private static final Log LOG = LogFactory.getLog(CairoEngine.class);
+    // Not final: LogFactory.enableGuaranteedLogging() swaps in a logger that never drops a line, so a
+    // test can assert a line the async log would drop when its ring is full.
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(CairoEngine.class);
     // Every engine between construction and close: a failed flush is told to the engines whose files facade ran it.
     private static final CopyOnWriteArrayList<CairoEngine> LIVE_ENGINES = new CopyOnWriteArrayList<>();
     // Hard cap on TableReferenceOutOfDateException recompile retries in execute(). A
@@ -313,7 +312,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final DatabaseCheckpointAgent checkpointAgent;
     private final CopyExportContext copyExportContext;
     private final CopyImportContext copyImportContext;
-    private final ConcurrentHashMap<TableToken> createTableLock = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<TableToken> createTableLock = new ConcurrentHashMap<>(false);
     private final DataID dataID;
     private final DeltaTableCoordinator deltaTableCoordinator = new DeltaTableCoordinator(this);
     private final DependentViewGraph dependentViewGraph;
@@ -395,6 +394,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private volatile @NotNull DurableAckRegistry durableAckRegistry;
     private FrameFactory frameFactory;
     private volatile boolean isCompleteInitDone;
+    private volatile LegacyPlanner legacyPlanner;
     private boolean isSqlExecutionCooperativePollingEnabled;
     private @NotNull LiveViewStateStore liveViewStateStore = NoOpLiveViewStateStore.INSTANCE;
     // volatile: a test thread arms these while createLiveView reads them on a worker thread.
@@ -555,7 +555,16 @@ public class CairoEngine implements Closeable, WriterSource {
                 insert(cq, sqlExecutionContext);
                 break;
             case SELECT:
+            case EXPLAIN:
+                freeCompiledQuery(cq);
                 throw SqlException.$(0, "use select()");
+            case PSEUDO_SELECT:
+                try (OperationFuture future = cq.execute(eventSubSeq)) {
+                    future.await();
+                } finally {
+                    freeCompiledQuery(cq);
+                }
+                break;
             default:
                 try (OperationFuture future = cq.execute(eventSubSeq)) {
                     future.await();
@@ -602,8 +611,8 @@ public class CairoEngine implements Closeable, WriterSource {
      * through MapValue setters that cover only narrow fixed-width types, so
      * {@code supportsCheckpointState()} stays false even though it does carry a partition Map. The
      * pass-count reject, by contrast, is
-     * defensive - multi-pass / lead / percent_rank shapes compile to a cached factory and
-     * are caught upstream by {@link #validateLiveViewFactory}, so no GA function reaches
+     * defensive - multi-pass / lead / percent_rank shapes compile to a cached window, which
+     * the shape check refuses first, see {@link #validateLiveViewFactory}, so no GA function reaches
      * it; a ZERO_PASS stub lacking snapshot support is the only way to exercise its wording.
      * <p>
      * A non-{@link WindowFunction#ZERO_PASS} function needs caching or a lookahead pass
@@ -615,7 +624,7 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public static void validateLiveViewWindowFunction(WindowFunction f, int position) throws SqlException {
         // unreachable in practice: a multi-pass / lead / percent_rank shape compiles to
-        // a cached factory and is caught upstream by validateLiveViewFactory; only a
+        // a cached window, which the shape check refuses first; only a
         // ZERO_PASS stub reaches here (see the javadoc). Kept as a defensive backstop.
         if (f.getPassCount() != WindowFunction.ZERO_PASS) {
             throw SqlException.$(position, "live view select may only use window functions that support incremental refresh");
@@ -1527,6 +1536,8 @@ public class CairoEngine implements Closeable, WriterSource {
             }
             failure = Misc.freeBestEffort(failure, liveViewStateStore);
             failure = Misc.freeBestEffort(failure, sqlCompilerPool);
+            // after the compilers, which return the legacy compilers they lease
+            failure = Misc.freeBestEffort(failure, legacyPlanner);
             failure = Misc.freeBestEffort(failure, writerPool);
             failure = Misc.freeBestEffort(failure, symbolMapCachePool);
             failure = Misc.freeBestEffort(failure, readerPool);
@@ -1682,8 +1693,8 @@ public class CairoEngine implements Closeable, WriterSource {
                 throw SqlException.$(op.getViewNamePosition(), "live view START FROM is unset");
         }
 
-        // compile the SELECT to validate and get metadata. The live-view-compile flag
-        // suppresses indexed-symbol key extraction in WhereClauseParser so the planner
+        // compile the SELECT to validate and get metadata. The live view compile mode
+        // suppresses indexed-symbol key extraction so the planner
         // emits a plain FilteredRecordCursorFactory shape that the incremental refresh
         // path can handle.
         GenericRecordMetadata metadata;
@@ -1712,16 +1723,16 @@ public class CairoEngine implements Closeable, WriterSource {
             outputSymbolCacheFlags.clear();
             try (SqlCompiler compiler = getSqlCompiler()) {
                 // Arm the shared non-determinism guard for the LV body, mirroring the
-                // mat-view compile (SqlCompilerImpl.compileCreateMatView). With it armed,
-                // FunctionParser rejects now()/sysdate()/systimestamp()/rnd_*/etc. anywhere
-                // in the SELECT - projection, WHERE filter, and window-function arguments -
+                // mat-view compile (SqlCompilerImpl.compileCreateSelect). With it armed,
+                // NonDeterministicCalls rejects now()/sysdate()/systimestamp()/rnd_*/etc. that
+                // the optimised SELECT keeps - projection, WHERE filter, and window-function arguments -
                 // so the view can never produce non-reproducible results that diverge on a
-                // re-refresh, O3 replay, or checkpoint restore. The ANCHOR EXPRESSION is
-                // covered separately by validateAnchorPurity below.
+                // re-refresh, O3 replay, or checkpoint restore. The binder holds the ANCHOR
+                // clause to its own, stricter checks.
                 final boolean ogAllowNonDeterministic = executionContext.allowNonDeterministicFunctions();
                 final ExpiryReadPolicy previousExpiryReadPolicy = executionContext.getExpiryReadPolicy();
                 final CharSequence previousMaterializingViewName = executionContext.getExpiryMaterializingViewName();
-                executionContext.setLiveViewCompile(true);
+                executionContext.setLiveViewCompileMode(LiveViewCompileMode.CREATE);
                 executionContext.setAllowNonDeterministicFunction(false);
                 executionContext.setExpiryReadPolicy(ExpiryReadPolicy.REJECT, op.getViewName());
                 CompiledQuery cq;
@@ -1743,14 +1754,19 @@ public class CairoEngine implements Closeable, WriterSource {
                     }
                     throw e;
                 } finally {
-                    executionContext.setLiveViewCompile(false);
+                    executionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
                     executionContext.setAllowNonDeterministicFunction(ogAllowNonDeterministic);
                     executionContext.setExpiryReadPolicy(previousExpiryReadPolicy, previousMaterializingViewName);
                 }
                 try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
-                    final LiveViewCompiledPlan plan = validateLiveViewFactory(factory, baseTableToken, op.getViewNamePosition());
+                    final boolean isCompiledByLegacyPlanner = !cq.isCompiledByLogicalPlanner();
+                    final LiveViewCompiledPlan plan = validateLiveViewFactory(factory, baseTableToken, op.getViewNamePosition(),
+                            isCompiledByLegacyPlanner);
                     metadata = GenericRecordMetadata.copyOfNew(factory.getMetadata());
-                    validateLiveViewTimestamp(metadata, baseTimestampName, op.getViewNamePosition());
+                    if (isCompiledByLegacyPlanner) {
+                        validateLiveViewTimestamp(metadata, baseTimestampName, op.getViewNamePosition());
+                    }
+                    validateLiveViewColumnNames(metadata, op.getSelectColumnPositions(), configuration.getMaxFileNameLength());
                     validateLiveViewColumnTypes(metadata, op.getSelectColumnPositions());
 
                     // Resolved by the same helper the repair's uniqueness check reads, so the pair the
@@ -1813,36 +1829,31 @@ public class CairoEngine implements Closeable, WriterSource {
                         }
                     }
 
-                    // Authorize reading the base columns the view projects. CREATE LIVE VIEW
-                    // never opens a cursor over the compiled factory - unlike CREATE
-                    // MATERIALIZED VIEW, which does and thereby triggers the cursor-open
-                    // authorizeSelect in AbstractPartitionFrameCursorFactory - so the write-side
-                    // authorizeLiveViewCreate would otherwise be the only check. A principal
-                    // holding live-view-create but no SELECT on the base could then read the
-                    // base's columns through the view it creates. dependencyColumnNames is the
-                    // base-scan read set (projection + filter columns), so this grants exactly
-                    // the per-column precision the cursor-open path applies to a plain SELECT.
-                    // Runs before the table is created, so a denial leaves nothing behind.
-                    final SecurityContext securityContext = executionContext.getSecurityContext();
-                    if (dependencyColumnNames.size() > 0) {
-                        // Widen to the authorizeSelect signature; CREATE is not a hot path.
-                        final ObjList<CharSequence> authorizeColumnNames = new ObjList<>(dependencyColumnNames.size());
-                        for (int i = 0, n = dependencyColumnNames.size(); i < n; i++) {
-                            authorizeColumnNames.add(dependencyColumnNames.getQuick(i));
+                    // The new planner checked that the principal may read what its plan reads during the compile
+                    // of the SELECT, as a SELECT does when its cursor opens, see QueryPlanner.optimise(). The
+                    // legacy planner runs no such check, and CREATE LIVE VIEW opens no cursor over the compiled
+                    // factory, so authorize reading the base columns here for a legacy-compiled SELECT. Runs
+                    // before the table is created, so a denial leaves nothing behind.
+                    if (isCompiledByLegacyPlanner) {
+                        final SecurityContext securityContext = executionContext.getSecurityContext();
+                        if (dependencyColumnNames.size() > 0) {
+                            // Widen to the authorizeSelect signature; CREATE is not a hot path.
+                            final ObjList<CharSequence> authorizeColumnNames = new ObjList<>(dependencyColumnNames.size());
+                            for (int i = 0, n = dependencyColumnNames.size(); i < n; i++) {
+                                authorizeColumnNames.add(dependencyColumnNames.getQuick(i));
+                            }
+                            securityContext.authorizeSelect(baseTableToken, authorizeColumnNames);
+                        } else {
+                            securityContext.authorizeSelectOnAnyColumn(baseTableToken);
                         }
-                        securityContext.authorizeSelect(baseTableToken, authorizeColumnNames);
-                    } else {
-                        securityContext.authorizeSelectOnAnyColumn(baseTableToken);
                     }
 
-                    // Pass 2 of the ANCHOR EXPRESSION validator. Pass 1 (AST-level rejects of subqueries,
-                    // bind variables, rnd_*/now()/etc.) ran in the parser; this is the
-                    // function-property half that needs the compiled tree so it can see
-                    // post-constant-fold flags and runtime-state predicates per-fn.
-                    // Runs at CREATE only, never at restart.
+                    // The new planner binds the anchor into the plan and checks it there; the legacy planner
+                    // compiles no anchor, so its CREATE checks the stored anchor text.
                     final LiveViewDefinition.LvAnchorSpec anchor = op.getAnchorSpec();
-                    if (anchor != null && anchor.anchorExpressionSql != null) {
-                        validateAnchorExpression(compiler, anchor, baseProjMeta, executionContext);
+                    assert anchor == null || anchor.anchorExpressionSql != null : "SqlParser stores the text of every anchor it captures";
+                    if (anchor != null && isCompiledByLegacyPlanner) {
+                        LiveViewLegacyAnchor.validate(configuration, getFunctionFactoryCache(), compiler, anchor, baseProjMeta, executionContext);
                     }
                 }
             } catch (TableReferenceOutOfDateException e) {
@@ -2360,23 +2371,36 @@ public class CairoEngine implements Closeable, WriterSource {
             CharSequence lockedReason = lockAllAfterViewCompiles(tableToken, "removeTable");
             if (lockedReason == null) {
                 try {
-                    path.of(configuration.getDbRoot()).concat(tableToken).$();
-                    if (!configuration.getFilesFacade().unlinkOrRemove(path, LOG)) {
-                        throw CairoException.critical(configuration.getFilesFacade().errno())
-                                .put("could not remove table [table=").put(tableToken).put(", thread=").put(Thread.currentThread().threadId()).put(']');
+                    verifyTableToken(tableToken);
+                    while (!lockTableCreate(tableToken)) {
+                        Os.pause();
                     }
-
-                    tableNameRegistry.dropTable(tableToken);
-                    // Remove the scoreboard after dropping the table from the registry
-                    // Otherwise someone (like Column Purge Job) can create pooled instances of the scoreboard
-                    // it from the registry without knowing that the table is being dropped.
-                    // Then it can push the scoreboard max txn value into incorrect state.
-                    scoreboardPool.remove(tableToken);
-                    notifyViewStoresAboutDrop(tableToken);
-                    invalidateLiveViewsForBaseTable(tableToken, "base table drop");
-                    recentWriteTracker.removeTable(tableToken);
-                } finally {
+                } catch (Throwable th) {
                     unlockTableUnsafe(tableToken, null, false);
+                    throw th;
+                }
+                try {
+                    try {
+                        path.of(configuration.getDbRoot()).concat(tableToken).$();
+                        if (!configuration.getFilesFacade().unlinkOrRemove(path, LOG)) {
+                            throw CairoException.critical(configuration.getFilesFacade().errno())
+                                    .put("could not remove table [table=").put(tableToken).put(", thread=").put(Thread.currentThread().threadId()).put(']');
+                        }
+
+                        tableNameRegistry.dropTable(tableToken);
+                        // Remove the scoreboard after dropping the table from the registry
+                        // Otherwise someone (like Column Purge Job) can create pooled instances of the scoreboard
+                        // it from the registry without knowing that the table is being dropped.
+                        // Then it can push the scoreboard max txn value into incorrect state.
+                        scoreboardPool.remove(tableToken);
+                        notifyViewStoresAboutDrop(tableToken);
+                        invalidateLiveViewsForBaseTable(tableToken, "base table drop");
+                        recentWriteTracker.removeTable(tableToken);
+                    } finally {
+                        unlockTableUnsafe(tableToken, null, false);
+                    }
+                } finally {
+                    unlockTableCreate(tableToken);
                 }
                 return;
             }
@@ -2530,6 +2554,13 @@ public class CairoEngine implements Closeable, WriterSource {
         return frameFactory;
     }
 
+    /**
+     * Creates the function factories the engine's {@link FunctionFactoryCache} holds, for a cache of their own.
+     */
+    public Iterable<FunctionFactory> getFunctionFactories() {
+        return new FunctionFactoryCacheBuilder().scan(LOG).build();
+    }
+
     public FunctionFactoryCache getFunctionFactoryCache() {
         return ffCache;
     }
@@ -2551,6 +2582,24 @@ public class CairoEngine implements Closeable, WriterSource {
             return getTableMetadata(tableToken, desiredVersion);
         }
         return getSequencerMetadata(tableToken, desiredVersion);
+    }
+
+    /**
+     * The planner {@link io.questdb.griffin.SqlCompilerImpl} falls back to while
+     * {@link CairoConfiguration#isSqlLegacyPlannerEnabled()} holds, created on first use.
+     */
+    public LegacyPlanner getLegacyPlanner() {
+        LegacyPlanner planner = legacyPlanner;
+        if (planner == null) {
+            synchronized (this) {
+                planner = legacyPlanner;
+                if (planner == null) {
+                    planner = SqlCompilerFactory.createLegacyPlanner(getSqlCompilerFactory(), this);
+                    legacyPlanner = planner;
+                }
+            }
+        }
+        return planner;
     }
 
     public LiveViewCheckpointPurgeState getLiveViewCheckpointPurgeState() {
@@ -2929,12 +2978,6 @@ public class CairoEngine implements Closeable, WriterSource {
             return null;
         }
         return token;
-    }
-
-    public TableToken getTableTokenIfExists(CharSequence tableName, int lo, int hi) {
-        final StringSink sink = Misc.getThreadLocalSink();
-        sink.put(tableName, lo, hi);
-        return getTableTokenIfExists(sink);
     }
 
     public void getTableTokens(ObjHashSet<TableToken> bucket, boolean includeDropped) {
@@ -4121,6 +4164,12 @@ public class CairoEngine implements Closeable, WriterSource {
         return useful;
     }
 
+    public boolean releaseInactiveCompilers() {
+        // completeInit() builds the compiler pool, and maintenance can start before it runs
+        final SqlCompilerPool compilerPool = sqlCompilerPool;
+        return compilerPool != null && compilerPool.releaseInactive();
+    }
+
     @TestOnly
     public void releaseInactiveTableSequencers() {
         walWriterPool.releaseInactive();
@@ -4246,20 +4295,33 @@ public class CairoEngine implements Closeable, WriterSource {
                 String lockedReason = lockAllAfterViewCompiles(fromTableToken, "renameTable");
                 if (lockedReason == null) {
                     try {
-                        // No readers exist for the table, no checkpoint
-                        // it is ok to remove the scoreboard in case it's in memory implementation
-                        scoreboardPool.remove(fromTableToken);
-                        toTableToken = rename0(fromPath, fromTableToken, toPath, toTableName);
-                        TableUtils.overwriteTableNameFile(
-                                fromPath.of(configuration.getDbRoot()).concat(toTableToken),
-                                memory,
-                                configuration.getFilesFacade(),
-                                toTableToken.getTableName()
-                        );
-                    } finally {
-                        unlock(securityContext, fromTableToken, null, false);
+                        verifyTableToken(fromTableToken);
+                        while (!lockTableCreate(fromTableToken)) {
+                            Os.pause();
+                        }
+                    } catch (Throwable th) {
+                        unlockTableUnsafe(fromTableToken, null, false);
+                        throw th;
                     }
-                    tableNameRegistry.dropTable(fromTableToken);
+                    try {
+                        try {
+                            // No readers exist for the table, no checkpoint
+                            // it is ok to remove the scoreboard in case it's in memory implementation
+                            scoreboardPool.remove(fromTableToken);
+                            toTableToken = rename0(fromPath, fromTableToken, toPath, toTableName);
+                            TableUtils.overwriteTableNameFile(
+                                    fromPath.of(configuration.getDbRoot()).concat(toTableToken),
+                                    memory,
+                                    configuration.getFilesFacade(),
+                                    toTableToken.getTableName()
+                            );
+                            tableNameRegistry.dropTable(fromTableToken);
+                        } finally {
+                            unlockTableUnsafe(fromTableToken, null, false);
+                        }
+                    } finally {
+                        unlockTableCreate(fromTableToken);
+                    }
                 } else {
                     LOG.error()
                             .$("could not lock and rename [from=").$safe(fromTableName)
@@ -4626,11 +4688,20 @@ public class CairoEngine implements Closeable, WriterSource {
                                 return future.getAffectedRowsCount();
                             }
                         case INSERT:
+                        case INSERT_AS_SELECT:
+                            freeCompiledQuery(cc);
                             throw SqlException.$(0, "use insert()");
                         case DROP:
+                            freeCompiledQuery(cc);
                             throw SqlException.$(0, "use drop()");
                         case SELECT:
+                        case EXPLAIN:
+                        case PSEUDO_SELECT:
+                            freeCompiledQuery(cc);
                             throw SqlException.$(0, "use select()");
+                        default:
+                            freeCompiledQuery(cc);
+                            throw SqlException.$(0, "use execute()");
                     }
                 } catch (TableReferenceOutOfDateException ex) {
                     // retry, e.g. continue
@@ -4756,6 +4827,12 @@ public class CairoEngine implements Closeable, WriterSource {
         return reader;
     }
 
+    private static void freeCompiledQuery(CompiledQuery cq) {
+        cq.closeAllButSelect();
+        Misc.free(cq.getOperation());
+        Misc.free(cq.getRecordCursorFactory());
+    }
+
     private static void insert(
             CompiledQuery cq,
             SqlExecutionContext sqlExecutionContext
@@ -4772,10 +4849,13 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
                 break;
             case SELECT:
+                freeCompiledQuery(cq);
                 throw SqlException.$(0, "use select()");
             case DROP:
+                freeCompiledQuery(cq);
                 throw SqlException.$(0, "use drop()");
             default:
+                freeCompiledQuery(cq);
                 throw SqlException.$(0, "use ddl()");
         }
     }
@@ -4827,75 +4907,25 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
-     * Pass 2 of the ANCHOR EXPRESSION validator — the function-property half applied to
-     * the post-constant-fold
-     * Function tree. Rejects fold-to-constant top-level expressions, runtime-state
-     * functions ({@code now()}, {@code current_timestamp}, ...), random functions,
-     * non-deterministic functions, and aggregations. Pass 1 (AST-level rejects of
-     * subqueries, bind variables, and well-known runtime/random function names by
-     * token) lives in {@code SqlParser.walkAnchorExpressionForPurity}.
-     * <p>
-     * Walks the Function tree in pre-order: checks fire on the parent before
-     * recursing into args. {@code BinaryFunction} / {@code UnaryFunction} et al.
-     * propagate {@code isRandom} / {@code isNonDeterministic} from children, so the
-     * recursion descends to surface the offending leaf's name in the error message.
-     * <p>
-     * The {@code isConstant()} check is gated by {@code isTopLevel} since constant
-     * subexpressions are routine (e.g. the {@code '1d'} stride in
-     * {@code timestamp_floor('1d', ts)}). The semantic guarantee is "the top-level
-     * value depends on row data," which equals "the top-level expression is not
-     * constant" post-fold.
+     * Rejects an output column whose name a physical table cannot store, enforcing
+     * {@link CairoConfiguration#getMaxFileNameLength()} for both planners.
      */
-    private static void validateAnchorPurity(Function fn, int rootPosition, boolean isTopLevel) throws SqlException {
-        if (fn == null) {
-            return;
-        }
-        if (isTopLevel) {
-            if (fn.isConstant()) {
-                throw SqlException.$(rootPosition, "ANCHOR EXPRESSION must not be a constant");
+    private static void validateLiveViewColumnNames(
+            RecordMetadata metadata,
+            IntList columnPositions,
+            int maxColumnNameLength
+    ) throws SqlException {
+        assert columnPositions.size() == metadata.getColumnCount();
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            final CharSequence columnName = metadata.getColumnName(i);
+            if (!TableUtils.isValidColumnName(columnName, maxColumnNameLength)) {
+                throw SqlException.position(columnPositions.getQuick(i))
+                        .put("invalid column name [name=")
+                        .put(columnName)
+                        .put(", position=")
+                        .put(i)
+                        .put(']');
             }
-            validateAnchorReturnType(fn, rootPosition);
-        }
-        if (fn.isRandom() || fn.isRuntimeConstant() || fn.isNonDeterministic()) {
-            throw SqlException.$(rootPosition, "ANCHOR EXPRESSION must be deterministic; ")
-                    .put(fn.getName()).put("() is not allowed");
-        }
-        if (fn instanceof GroupByFunction) {
-            throw SqlException.$(rootPosition, "ANCHOR EXPRESSION must not contain aggregation; ")
-                    .put(fn.getName()).put("() is not allowed");
-        }
-        if (fn instanceof UnaryFunction u) {
-            validateAnchorPurity(u.getArg(), rootPosition, false);
-        } else if (fn instanceof BinaryFunction b) {
-            validateAnchorPurity(b.getLeft(), rootPosition, false);
-            validateAnchorPurity(b.getRight(), rootPosition, false);
-        } else if (fn instanceof TernaryFunction t) {
-            validateAnchorPurity(t.getLeft(), rootPosition, false);
-            validateAnchorPurity(t.getCenter(), rootPosition, false);
-            validateAnchorPurity(t.getRight(), rootPosition, false);
-        } else if (fn instanceof MultiArgFunction m) {
-            ObjList<Function> args = m.args();
-            if (args != null) {
-                for (int i = 0, n = args.size(); i < n; i++) {
-                    validateAnchorPurity(args.getQuick(i), rootPosition, false);
-                }
-            }
-        }
-    }
-
-    /**
-     * Rejects anchor expressions whose top-level return type is not TIMESTAMP,
-     * LONG, or INT. Other scalar primitives (BOOLEAN, DOUBLE, STRING, SYMBOL)
-     * and composite types (ARRAY, GEOHASH, BINARY, INTERVAL, ...) cannot flow
-     * through the anchor map's LONG slot. Catching the type mismatch at
-     * CREATE keeps the failure visible to the operator instead of waiting for
-     * the first refresh cycle to surface it.
-     */
-    private static void validateAnchorReturnType(Function fn, int position) throws SqlException {
-        final int tag = ColumnType.tagOf(fn.getType());
-        if (tag != ColumnType.TIMESTAMP && tag != ColumnType.LONG && tag != ColumnType.INT) {
-            throw SqlException.$(position, "ANCHOR EXPRESSION must return TIMESTAMP, LONG, or INT; got ")
-                    .put(ColumnType.nameOf(fn.getType()));
         }
     }
 
@@ -4932,19 +4962,20 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
-     * Validates the compiled SELECT shape against the live-view contract and returns the
-     * decomposed plan, so the caller can resolve the base scan's column dependencies and
-     * the refresh path can rebuild the same chain over WAL segment rows.
+     * Decomposes the compiled SELECT into the nodes the refresh path rebuilds over WAL segment rows, so the caller
+     * can resolve the base scan's column dependencies, and checks the window functions against the per-function
+     * contract.
      * <p>
-     * The shape grammar itself lives in {@link LiveViewCompiledPlan}, which both this
-     * validator and {@code LiveViewRefreshJob} walk; what stays here is everything that
-     * needs more than the tree's shape - the per-window-function contract, and the leaf
-     * scan's own properties.
+     * The new planner checks the plan's shape, its scan and its designated timestamp before it generates the
+     * factories, see {@code LiveViewPlanShape}. The legacy planner builds no plan, so for a SELECT it compiled the
+     * factories answer instead: {@link LiveViewCompiledPlan} rejects a shape it cannot decompose, and this rejects a
+     * scan the refresh cannot drive.
      */
     private static LiveViewCompiledPlan validateLiveViewFactory(
             RecordCursorFactory factory,
             TableToken baseTableToken,
-            int position
+            int position,
+            boolean isCompiledByLegacyPlanner
     ) throws SqlException {
         final LiveViewCompiledPlan plan = LiveViewCompiledPlan.of(factory, position);
 
@@ -4956,8 +4987,17 @@ public class CairoEngine implements Closeable, WriterSource {
         }
 
         final PageFrameRecordCursorFactory pfrcf = plan.getPageFrameFactory();
+        TableToken scannedToken = pfrcf.getTableToken();
+        // The SELECT resolves the base table by name, after the caller resolved it: a
+        // concurrent RENAME can put another table under that name in between.
+        if (scannedToken == null || !scannedToken.equals(baseTableToken)) {
+            throw SqlException.$(position, "live view select must read from the declared base table");
+        }
+        if (!isCompiledByLegacyPlanner) {
+            return plan;
+        }
         if (pfrcf.hasFilter() || pfrcf.usesIndex()) {
-            // Defensive: WhereClauseParser is supposed to have suppressed indexed-symbol key
+            // Defensive: the planner is supposed to have suppressed indexed-symbol key
             // extraction for live view compiles, so the planner shouldn't produce an indexed
             // row cursor factory here. If it ever does, the intrinsic predicate lives in the
             // row cursor, invisible to the incremental refresh path (which applies only the
@@ -4977,12 +5017,6 @@ public class CairoEngine implements Closeable, WriterSource {
             // refresh drives rows in ascending WAL arrival order, so an order-sensitive window
             // would compute in the opposite order and silently persist.
             throw SqlException.$(position, "live view select cannot ORDER BY the designated timestamp in descending order");
-        }
-        TableToken scannedToken = pfrcf.getTableToken();
-        // unreachable in practice: the SELECT is compiled against the declared base
-        // table, so the scanned token always matches it. Kept as a defensive backstop.
-        if (scannedToken == null || !scannedToken.equals(baseTableToken)) {
-            throw SqlException.$(position, "live view select must read from the declared base table");
         }
         return plan;
     }
@@ -5009,10 +5043,8 @@ public class CairoEngine implements Closeable, WriterSource {
      * disk row below it from both tiers. Reject at CREATE: the alternative is a view that
      * silently corrupts its own reads.
      * <p>
-     * Comparing names is exact here. An alias or an expression in the projection fronts the
-     * scan with a {@code SelectedRecordCursorFactory} / {@code VirtualRecordCursorFactory},
-     * which {@link #validateLiveViewFactory} already rejects, so every projected column is a
-     * plain base column carrying its base name.
+     * Checks a SELECT the legacy planner compiled, by the names the factories carry. The new
+     * planner checks its plan by column id instead, see {@code LiveViewPlanShape}.
      */
     private static void validateLiveViewTimestamp(
             RecordMetadata metadata,
@@ -6749,56 +6781,6 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
-    // Compiles the anchor of a live view being created against the base columns its SELECT reads, and checks the
-    // compiled function. The anchor's stored text is the parser's rendering of the typed ANCHOR EXPRESSION, or the
-    // call it synthesizes from ANCHOR DAILY, so the compile positions its errors in a text the CREATE statement does
-    // not contain: each error it positions is reported at the anchor's token in the statement instead.
-    private void validateAnchorExpression(
-            SqlCompiler compiler,
-            LiveViewDefinition.LvAnchorSpec anchor,
-            RecordMetadata baseProjMeta,
-            SqlExecutionContext executionContext
-    ) throws SqlException {
-        final Function anchorFn;
-        try {
-            final ExpressionNode anchorNode = compiler.parseExpression(anchor.anchorExpressionSql);
-            if (anchorNode == null) {
-                // The text holds no token: the rendering drops a quoted name's quotes, and a name of blanks, or one
-                // that opens a comment, lexes to nothing. There is nothing to compile; the refresh refuses such an
-                // anchor (LiveViewRefreshJob.buildAnchorWindow).
-                return;
-            }
-            final FunctionParser fp = new FunctionParser(configuration, getFunctionFactoryCache());
-            executionContext.setLiveViewCompile(true);
-            try {
-                anchorFn = fp.parseFunction(anchorNode, baseProjMeta, executionContext);
-            } finally {
-                executionContext.setLiveViewCompile(false);
-            }
-        } catch (SqlException e) {
-            e.setPosition(anchor.anchorExpressionPosition);
-            throw e;
-        } catch (ImplicitCastException e) {
-            throw e.position(anchor.anchorExpressionPosition);
-        } catch (CairoException e) {
-            // As for the SELECT compile in createLiveView: only CairoException itself is created per throw and
-            // positioned in the compiled text. A subclass carries no such position, and PoolClosedException.INSTANCE
-            // and the fiber-local EntryLockedException / LimitOverflowException flyweights never reset theirs, so
-            // writing one would leak into later throws.
-            if (e.getClass() == CairoException.class) {
-                e.position(anchor.anchorExpressionPosition);
-            }
-            throw e;
-        }
-        try {
-            // A purity reject points at the ANCHOR keyword (anchorPosition), a compile error above at the anchor's
-            // own token (anchorExpressionPosition).
-            validateAnchorPurity(anchorFn, anchor.anchorPosition, true);
-        } finally {
-            Misc.free(anchorFn);
-        }
-    }
-
     private void validateDesiredMetadataVersion(TableToken tableToken, TableRecordMetadata metadata, long desiredVersion) {
         if ((desiredVersion != TableUtils.ANY_TABLE_VERSION && metadata.getMetadataVersion() != desiredVersion) || tableToken.getTableId() != metadata.getTableId()) {
             final TableReferenceOutOfDateException ex = TableReferenceOutOfDateException.of(
@@ -6900,10 +6882,6 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     protected @Nullable CharSequence getEnterpriseVersion() {
         return null;
-    }
-
-    protected Iterable<FunctionFactory> getFunctionFactories() {
-        return new FunctionFactoryCacheBuilder().scan(LOG).build();
     }
 
     /**

@@ -97,6 +97,28 @@ public class ReplaceStrFunctionFactoryTest extends AbstractFunctionFactoryTest {
     }
 
     @Test
+    public void testReplaceWithNullChar() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab AS (SELECT 'abc' s FROM long_sequence(2))");
+
+            assertQuery("""
+                    SELECT
+                        replace(s, 'a', NULL::CHAR) r,
+                        replace(s, 'a', NULL::CHAR) IS NULL r_null,
+                        typeof(replace(s, 'a', NULL::CHAR)) r_type
+                    FROM tab
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            r\tr_null\tr_type
+                            \ttrue\tSTRING
+                            \ttrue\tSTRING
+                            """);
+        });
+    }
+
+    @Test
     public void testReplaceWithSymbols() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table tab as (select 'sym'::symbol sym from long_sequence(1))");

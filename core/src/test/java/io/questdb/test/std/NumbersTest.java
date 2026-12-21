@@ -1504,6 +1504,19 @@ public class NumbersTest {
         assertEquals(0, Numbers.parseIPv4(new Utf8String("null")));
     }
 
+    @Test
+    public void testParseIPv4DotsOnly() throws NumericException {
+        for (String dots : new String[]{".", "..", "....", "......."}) {
+            try {
+                Numbers.parseIPv4(dots);
+                Assert.fail(dots);
+            } catch (NumericException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "IPv4 address must have 4 octets, found: 1");
+            }
+            assertEquals(Numbers.IPv4_NULL, Numbers.parseIPv4Quiet(dots));
+        }
+    }
+
     @Test(expected = NumericException.class)
     public void testParseIPv4Empty() {
         Numbers.parseIPv4("");
@@ -2479,6 +2492,11 @@ public class NumbersTest {
         assertEquals(Long.MAX_VALUE, Numbers.saturatedAddNonNegative(Long.MAX_VALUE - 5, 6));
         assertEquals(Long.MAX_VALUE, Numbers.saturatedAddNonNegative(1, Long.MAX_VALUE));
         assertEquals(Long.MAX_VALUE, Numbers.saturatedAddNonNegative(Long.MAX_VALUE, Long.MAX_VALUE));
+
+        assertEquals(-5, Numbers.saturatedAddNonNegative(0, -5));
+        assertEquals(Long.MAX_VALUE - 1, Numbers.saturatedAddNonNegative(Long.MAX_VALUE, -1));
+        assertEquals(Long.MIN_VALUE, Numbers.saturatedAddNonNegative(0, Long.MIN_VALUE));
+        assertEquals(-1, Numbers.saturatedAddNonNegative(Long.MAX_VALUE, Long.MIN_VALUE));
 
         Rnd rnd = new Rnd();
         for (int i = 0; i < 10_000; i++) {

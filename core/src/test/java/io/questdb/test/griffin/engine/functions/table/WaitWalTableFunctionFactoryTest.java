@@ -35,8 +35,10 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
+import io.questdb.jit.JitUtil;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -73,13 +75,15 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
     public void testWaitFunctionDoesNotDisableParallelFilter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE notwal (v LONG)");
+            // the JIT compiles v > 0 and the Java filter re-checks wait_wal_table() on the rows it keeps
+            final Class<?> parallelFilter = JitUtil.isJitSupported() ? AsyncJitFilteredRecordCursorFactory.class : AsyncFilteredRecordCursorFactory.class;
             try (RecordCursorFactory factory = select("SELECT * FROM notwal WHERE wait_wal_table('notwal')")) {
                 Assert.assertTrue(containsFactory(factory, RuntimeConstGateRecordCursorFactory.class));
                 Assert.assertFalse(containsFactory(factory, FilteredRecordCursorFactory.class));
                 Assert.assertTrue(factory.supportsPageFrameCursor());
             }
             try (RecordCursorFactory factory = select("SELECT * FROM notwal WHERE wait_wal_table('notwal') AND v > 0")) {
-                Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                Assert.assertTrue(containsFactory(factory, parallelFilter));
                 Assert.assertFalse(containsFactory(factory, FilteredRecordCursorFactory.class));
             }
             // Two-arg overload keeps the same RuntimeConstGateRecordCursorFactory and parallel filter plans.
@@ -89,7 +93,7 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                 Assert.assertTrue(factory.supportsPageFrameCursor());
             }
             try (RecordCursorFactory factory = select("SELECT * FROM notwal WHERE wait_wal_table('notwal', 1L) AND v > 0")) {
-                Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                Assert.assertTrue(containsFactory(factory, parallelFilter));
                 Assert.assertFalse(containsFactory(factory, FilteredRecordCursorFactory.class));
             }
         });
@@ -350,13 +354,18 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullCharTableName() throws Exception {
+        assertMemoryLeak(() -> assertException("select wait_wal_table(null::char)", 26, "table name cannot be NULL"));
+    }
+
+    @Test
     public void testNullTableNameOneArg() throws Exception {
         assertMemoryLeak(() -> {
             try {
                 select("select wait_wal_table(null::string)").close();
                 Assert.fail("expected SqlException");
             } catch (SqlException e) {
-                Assert.assertTrue(e.getMessage(), e.getMessage().contains("tableName cannot be NULL"));
+                Assert.assertTrue(e.getMessage(), e.getMessage().contains("table name cannot be NULL"));
             }
         });
     }
@@ -368,7 +377,7 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                 select("select wait_wal_table(null::string, 1)").close();
                 Assert.fail("expected SqlException");
             } catch (SqlException e) {
-                Assert.assertTrue(e.getMessage(), e.getMessage().contains("tableName cannot be NULL"));
+                Assert.assertTrue(e.getMessage(), e.getMessage().contains("table name cannot be NULL"));
             }
         });
     }
@@ -402,6 +411,32 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                     .returns("""
                             waited
                             true
+                            """);
+        });
+    }
+
+    @Test
+    public void testSeqTxnFromSubquery() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE notwal AS (SELECT x v FROM long_sequence(1_000))");
+            execute("CREATE TABLE t2 (k INT, y INT)");
+            execute("INSERT INTO t2 VALUES (1, 300), (2, 100)");
+            assertQuery("SELECT count() FROM notwal WHERE wait_wal_table('notwal', CASE WHEN (SELECT max(y) > 200 FROM t2 WHERE k = 1) THEN 1 ELSE 2 END) AND v > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Async JIT Filter", "[state-shared]")
+                    .returns("""
+                            count
+                            1000
+                            """);
+            assertQuery("SELECT wait_wal_table('notwal', CASE WHEN (SELECT max(y) > 200 FROM t2 WHERE k = 1) THEN 1 ELSE 2 END) w, count() FROM notwal GROUP BY w")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async Group By", "[state-shared]")
+                    .returns("""
+                            w\tcount
+                            true\t1000
                             """);
         });
     }

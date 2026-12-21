@@ -27,6 +27,7 @@ package io.questdb.test.griffin.engine.table;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameCursor;
@@ -62,6 +63,11 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
     private static final long WINDOW_LOGICAL_ROWS = 5L << 30;
 
     @Test
+    public void testBwdNativeSkipToCachedFramePastUintMax() throws Exception {
+        assertSkipToCachedFrame(false, false, PAST_UINT_MAX, PAST_UINT_MAX + SUBFRAME_SIZE * 4);
+    }
+
+    @Test
     public void testBwdNativeWindowAtIntMax() throws Exception {
         assertWindowFrame(false, false, Integer.MAX_VALUE - 3, Integer.MAX_VALUE);
     }
@@ -74,6 +80,11 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
     @Test
     public void testBwdNativeWindowPastUintMax() throws Exception {
         assertWindowFrame(false, false, PAST_UINT_MAX, PAST_UINT_MAX + 3);
+    }
+
+    @Test
+    public void testBwdParquetSkipToCachedFramePastUintMax() throws Exception {
+        assertSkipToCachedFrame(true, false, PAST_UINT_MAX, PAST_UINT_MAX + SUBFRAME_SIZE * 4);
     }
 
     @Test
@@ -92,6 +103,11 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFwdNativeSkipToCachedFramePastUintMax() throws Exception {
+        assertSkipToCachedFrame(false, true, PAST_UINT_MAX, PAST_UINT_MAX + SUBFRAME_SIZE * 4);
+    }
+
+    @Test
     public void testFwdNativeWindowAtIntMax() throws Exception {
         assertWindowFrame(false, true, Integer.MAX_VALUE - 3, Integer.MAX_VALUE);
     }
@@ -107,6 +123,11 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFwdParquetSkipToCachedFramePastUintMax() throws Exception {
+        assertSkipToCachedFrame(true, true, PAST_UINT_MAX, PAST_UINT_MAX + SUBFRAME_SIZE * 4);
+    }
+
+    @Test
     public void testFwdParquetWindowAtIntMax() throws Exception {
         assertWindowFrame(true, true, Integer.MAX_VALUE - 3, Integer.MAX_VALUE);
     }
@@ -119,6 +140,37 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
     @Test
     public void testFwdParquetWindowPastUintMax() throws Exception {
         assertWindowFrame(true, true, PAST_UINT_MAX, PAST_UINT_MAX + 3);
+    }
+
+    private void assertSkipToCachedFrame(boolean parquet, boolean forward, long rowLo, long rowHi) throws Exception {
+        withWindowCursor(parquet, forward, rowLo, rowHi, cursor -> {
+            try (PageFrameAddressCache cache = new PageFrameAddressCache()) {
+                cache.of(cursor.getTableReader().getMetadata(), cursor);
+                int frameCount = 0;
+                PageFrame frame;
+                while ((frame = cursor.next()) != null) {
+                    cache.add(frameCount++, frame);
+                }
+                Assert.assertTrue("expected multiple subframes", frameCount >= 4);
+
+                cursor.toTop();
+                // Position into the partition by reading frame 0, then skip directly to frame 2.
+                PageFrame first = cursor.next();
+                Assert.assertNotNull(first);
+                Assert.assertTrue(cache.describesCachedFrame(0, first));
+
+                final int targetFrame = 2;
+                Assert.assertTrue(cursor.skipToCachedFrame(cache, targetFrame));
+                for (int i = targetFrame; i < frameCount; i++) {
+                    final PageFrame resumed = cursor.next();
+                    Assert.assertNotNull(resumed);
+                    Assert.assertTrue("frame " + i + " must match cached bounds", cache.describesCachedFrame(i, resumed));
+                    Assert.assertEquals(cache.getPartitionFrameRowLo(i), resumed.getPartitionFrameRowLo());
+                    Assert.assertEquals(cache.getPartitionFrameRowHi(i), resumed.getPartitionFrameRowHi());
+                }
+                Assert.assertNull(cursor.next());
+            }
+        });
     }
 
     private void assertWindowFrame(boolean parquet, boolean forward, long rowLo, long rowHi) throws Exception {
@@ -172,8 +224,18 @@ public class TableReaderPageFrameWindowLimitTest extends AbstractCairoTest {
             columnSizeShifts.add(ColumnType.pow2SizeOf(reader.getMetadata().getColumnType(i)));
         }
         return forward
-                ? new FwdTableReaderPageFrameCursor(columnIndexes, columnSizeShifts, null, 1)
-                : new BwdTableReaderPageFrameCursor(columnIndexes, columnSizeShifts, null, 1);
+                ? new FwdTableReaderPageFrameCursor(columnIndexes, columnSizeShifts, null, 1) {
+                    @Override
+                    public boolean hasCustomFrames() {
+                        return true;
+                    }
+                }
+                : new BwdTableReaderPageFrameCursor(columnIndexes, columnSizeShifts, null, 1) {
+                    @Override
+                    public boolean hasCustomFrames() {
+                        return true;
+                    }
+                };
     }
 
     // Header and window-summary layout read by PartitionFrameState.

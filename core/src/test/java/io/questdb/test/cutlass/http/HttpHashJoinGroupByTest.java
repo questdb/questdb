@@ -72,10 +72,9 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
     }
 
     @Test
-    public void testImpliedKeyFullJoinExecAndExportLimitCapsPhase3Batch() throws Exception {
-        // Online Phase 3 batch doubling starts at 1 row so HTTP /exec?limit=0,1 and /exp?limit=0,1
-        // resolve 1 slave row (~500 evals) instead of 4_096, while /exec?limit=0,1&count=true drains
-        // all 1_000 rows without altering AsyncFiltered parallel dispatch.
+    public void testImpliedKeyFullJoinExecAndExportLimitEvaluatesReturnedRows() throws Exception {
+        // The join hashes the smaller m_ik, so it tests each row of b_ik as it returns it: a limit of one row costs the
+        // 500 rows of m_ik, and count=true reads all 1_000 rows of b_ik.
         getSimpleTester().run((engine, _) -> {
             engine.execute("CREATE TABLE m_ik (k INT, v INT)");
             engine.execute("INSERT INTO m_ik SELECT (1 + (x % 50))::INT, 10::INT FROM long_sequence(500)");
@@ -88,14 +87,14 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
                 client.toSink("/exec", "EXPLAIN " + sql, sink);
                 TestUtils.assertContains(sink.toString(), "impliedKey: true");
 
-                // 1) /exec?limit=0,1 (count=false): caps Phase 3 to 1 row (~500 evals, vs 500_000 uncapped).
+                // 1) /exec?limit=0,1 (count=false)
                 final CharSequenceObjHashMap<String> limitParams = new CharSequenceObjHashMap<>();
                 limitParams.put("limit", "0,1");
                 TestLatchedCounterFunctionFactory.reset(null);
                 client.assertGet(
                         "/exec",
                         "{\"query\":\"" + sql + "\",\"columns\":[{\"name\":\"v\",\"type\":\"INT\"},{\"name\":\"id\",\"type\":\"INT\"}],"
-                                + "\"timestamp\":-1,\"dataset\":[[null,1000]],\"count\":1}",
+                                + "\"timestamp\":-1,\"dataset\":[[null,1]],\"count\":1}",
                         sql,
                         limitParams
                 );
@@ -103,7 +102,7 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
                 Assert.assertTrue("expected <= 2_000 evals on /exec?limit=0,1, got " + execLimitEvals,
                         execLimitEvals > 0 && execLimitEvals <= 2_000);
 
-                // 2) /exec?limit=0,1&count=true: drains entire cursor via calculateSize() -> exact count 1_000.
+                // 2) /exec?limit=0,1&count=true
                 final CharSequenceObjHashMap<String> countParams = new CharSequenceObjHashMap<>();
                 countParams.put("limit", "0,1");
                 countParams.put("count", "true");
@@ -111,17 +110,17 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
                 client.assertGet(
                         "/exec",
                         "{\"query\":\"" + sql + "\",\"columns\":[{\"name\":\"v\",\"type\":\"INT\"},{\"name\":\"id\",\"type\":\"INT\"}],"
-                                + "\"timestamp\":-1,\"dataset\":[[null,1000]],\"count\":1000}",
+                                + "\"timestamp\":-1,\"dataset\":[[null,1]],\"count\":1000}",
                         sql,
                         countParams
                 );
                 Assert.assertEquals(500_000, TestLatchedCounterFunctionFactory.getCount());
 
-                // 3) /exp?limit=0,1: caps Phase 3 to 1 row (~500 evals, vs 500_000 uncapped).
+                // 3) /exp?limit=0,1
                 TestLatchedCounterFunctionFactory.reset(null);
                 client.assertGet(
                         "/exp",
-                        "\"v\",\"id\"\r\n,1000\r\n",
+                        "\"v\",\"id\"\r\n,1\r\n",
                         sql,
                         limitParams
                 );

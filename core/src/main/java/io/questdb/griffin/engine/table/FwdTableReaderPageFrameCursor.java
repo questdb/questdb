@@ -36,6 +36,7 @@ import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameCursor;
@@ -57,6 +58,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Rows;
 import org.jetbrains.annotations.Nullable;
 
 public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
@@ -74,7 +76,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     private final MemoryCARWImpl filterValues;
     private final TableReaderPageFrame frame = new TableReaderPageFrame();
     private final LongList pageSizes = new LongList();
-    private final @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions;
+    private final @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
     private final int sharedQueryWorkerCount;
     private long cachedBaseRowStart;
     private int cachedRowGroupIndex;
@@ -112,7 +114,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     public FwdTableReaderPageFrameCursor(
             IntList columnIndexes,
             IntList columnSizeShifts,
-            @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions,
+            @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions,
             int sharedQueryWorkerCount
     ) {
         this.columnIndexes = columnIndexes;
@@ -307,6 +309,71 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     }
 
     @Override
+    public void setPageFrameMaxRows(int maxRows) {
+        pageFrameMaxRows = maxRows;
+    }
+
+    @Override
+    public boolean skipToCachedFrame(PageFrameAddressCache cache, int frameIndex) {
+        if (!reenterPartitionFrame || hasActivePushdownFilter() || rampFirstFrameRowCount > 0) {
+            return false;
+        }
+        final byte format = cache.getFrameFormat(frameIndex);
+        if (format != reenterPartitionFormat) {
+            return false;
+        }
+        if (format == PartitionFormat.PARQUET) {
+            if (reenterParquetDecoder == null || cache.getParquetDecoder(frameIndex) != reenterParquetDecoder) {
+                return false;
+            }
+        } else if (format != PartitionFormat.NATIVE || reenterPartitionFrameState == 0) {
+            return false;
+        }
+        final long rowId = cache.getRowIdOffset(frameIndex);
+        final long lo = Rows.toLocalRowID(rowId);
+        final long frameSize = cache.getFrameSize(frameIndex);
+        final long hi = lo + frameSize;
+        if (Rows.toPartitionIndex(rowId) != reenterPartitionIndex || frameSize <= 0 || lo < reenterPartitionLo || hi > reenterPartitionHi) {
+            return false;
+        }
+        final int rowGroupIndex = cache.getParquetRowGroup(frameIndex);
+        final long frameRowLo = cache.getPartitionFrameRowLo(frameIndex);
+        final long frameRowHi = cache.getPartitionFrameRowHi(frameIndex);
+        if (rowGroupIndex < cachedRowGroupIndex || frameRowLo < 0 || frameRowHi - frameRowLo != frameSize || lo < frameRowLo) {
+            return false;
+        }
+        long baseRowStart = cachedBaseRowStart;
+        if (reenterPartitionFrameState != 0) {
+            if (rowGroupIndex >= PartitionFrameState.getWindowCount(reenterPartitionFrameState)) {
+                return false;
+            }
+            if (PartitionFrameState.requiresMaterialization(reenterPartitionFrameState, rowGroupIndex)
+                    && cache.getPartitionFrameState(frameIndex) != reenterPartitionFrameState) {
+                return false;
+            }
+            if (frameRowHi > PartitionFrameState.getLogicalRowCount(reenterPartitionFrameState, rowGroupIndex)) {
+                return false;
+            }
+            if (format == PartitionFormat.NATIVE) {
+                for (int w = cachedRowGroupIndex; w < rowGroupIndex; w++) {
+                    baseRowStart = Math.addExact(baseRowStart, PartitionFrameState.getBaseRowCount(reenterPartitionFrameState, w));
+                }
+            }
+        } else {
+            final ParquetMetaFileReader metadata = reenterParquetDecoder.metadata();
+            if (rowGroupIndex >= metadata.getRowGroupCount() || frameRowHi > metadata.getRowGroupSize(rowGroupIndex)) {
+                return false;
+            }
+        }
+        reenterPartitionLo = lo;
+        cachedBaseRowStart = baseRowStart;
+        cachedRowGroupIndex = rowGroupIndex;
+        cachedRowGroupStartRow = lo - frameRowLo;
+        remainingRowsInInterval = reenterPartitionHi - lo;
+        return true;
+    }
+
+    @Override
     public long size() {
         return partitionFrameCursor.size();
     }
@@ -348,6 +415,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         cachedBaseRowStart = 0;
         cachedRowGroupStartRow = 0;
         filterBufEnd = -1;
+        remainingRowsInInterval = 0;
         clearAddresses();
     }
 
@@ -1068,6 +1136,9 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
 
         @Override
         public IndexReader getIndexReader(int columnIndex, int direction) {
+            // A lightweight frame of next(skipTarget) may leave its partition closed, and an index reader takes the
+            // column top of the open partition.
+            reader.openPartition(partitionIndex);
             return reader.getIndexReader(partitionIndex, columnIndexes.getQuick(columnIndex), direction);
         }
 

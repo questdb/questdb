@@ -28,16 +28,19 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnFilter;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 
 public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessRecordCursor {
     protected final int masterSlaveSplit;
     protected final long masterTimestampScale;
     protected final long slaveTimestampScale;
     private final ColumnFilter masterTableKeyColumns;
+    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
     private final IntList slaveColumnIndex;
     private final int slaveWrappedOverMaster;
     protected RecordCursor masterCursor;
@@ -68,9 +71,8 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
         masterCursor = null;
         final RecordCursor slave = slaveCursor;
         slaveCursor = null;
-        Throwable failure = Misc.freeBestEffort(null, master);
-        failure = Misc.freeBestEffort(failure, slave);
-        CairoException.rethrowCleanupFailure(failure);
+        nullSymbolTables.clear();
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, master), slave));
     }
 
     @Override
@@ -78,14 +80,15 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
         if (columnIndex < masterSlaveSplit) {
             return masterCursor.getSymbolTable(columnIndex);
         }
-        int slaveCol = columnIndex - masterSlaveSplit;
+        final int slaveCol = columnIndex - masterSlaveSplit;
+        final SymbolTable st;
         if (slaveCol >= slaveWrappedOverMaster) {
-            slaveCol -= slaveWrappedOverMaster;
-            int masterCol = masterTableKeyColumns.getColumnIndexFactored(slaveCol);
-            return masterCursor.getSymbolTable(masterCol);
+            int masterCol = masterTableKeyColumns.getColumnIndexFactored(slaveCol - slaveWrappedOverMaster);
+            st = masterCursor.getSymbolTable(masterCol);
+        } else {
+            st = slaveCursor.getSymbolTable(slaveColumnIndex.getQuick(slaveCol));
         }
-        slaveCol = slaveColumnIndex.getQuick(slaveCol);
-        return slaveCursor.getSymbolTable(slaveCol);
+        return NullIncludingSymbolTable.wrapBorrowed(st, slaveCol, nullSymbolTables);
     }
 
     @Override
@@ -96,7 +99,8 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
         }
 
         // everything after is from slave
-        int slaveCol = columnIndex - masterSlaveSplit;
+        final int slaveCol = columnIndex - masterSlaveSplit;
+        final SymbolTable st;
         if (slaveCol >= slaveWrappedOverMaster) {
             // ok, this is technically a slave column, but we get the symbol table from a master cursor.
             // why? key symbols from the slave cursor are converted to strings before
@@ -104,11 +108,11 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
             // so let's use the fact it's a join key column and keys are present in both master and slave cursors
             // this is a bit of a hack, but it works.
             // SymbolWrapOverJoinRecord getInt() is aware of this logic.
-            slaveCol -= slaveWrappedOverMaster;
-            int masterCol = masterTableKeyColumns.getColumnIndexFactored(slaveCol);
-            return masterCursor.newSymbolTable(masterCol);
+            int masterCol = masterTableKeyColumns.getColumnIndexFactored(slaveCol - slaveWrappedOverMaster);
+            st = masterCursor.newSymbolTable(masterCol);
+        } else {
+            st = slaveCursor.newSymbolTable(slaveColumnIndex.getQuick(slaveCol));
         }
-        slaveCol = slaveColumnIndex.getQuick(slaveCol);
-        return slaveCursor.newSymbolTable(slaveCol);
+        return NullIncludingSymbolTable.wrapOwned(st);
     }
 }

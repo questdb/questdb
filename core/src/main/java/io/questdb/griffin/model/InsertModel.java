@@ -45,7 +45,7 @@ public class InsertModel implements ExecutionModel, Mutable, Sinkable {
     private long batchSize = -1;
     private boolean isBatchExplicit;
     private long o3MaxLag = 0;
-    private IQueryModel queryModel;
+    private QueryModel queryModel;
     private int selectKeywordPosition;
     private ExpressionNode tableNameExpr;
 
@@ -115,7 +115,7 @@ public class InsertModel implements ExecutionModel, Mutable, Sinkable {
         return o3MaxLag;
     }
 
-    public IQueryModel getQueryModel() {
+    public QueryModel getQueryModel() {
         return queryModel;
     }
 
@@ -157,7 +157,7 @@ public class InsertModel implements ExecutionModel, Mutable, Sinkable {
         this.o3MaxLag = o3MaxLag;
     }
 
-    public void setQueryModel(IQueryModel queryModel) {
+    public void setQueryModel(QueryModel queryModel) {
         this.queryModel = queryModel;
     }
 

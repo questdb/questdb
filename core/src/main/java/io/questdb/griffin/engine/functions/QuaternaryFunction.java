@@ -24,11 +24,13 @@
 
 package io.questdb.griffin.engine.functions;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.Misc;
 
 public interface QuaternaryFunction extends Function {
 
@@ -41,18 +43,16 @@ public interface QuaternaryFunction extends Function {
 
     @Override
     default void close() {
-        getFunc0().close();
-        getFunc1().close();
-        getFunc2().close();
-        getFunc3().close();
+        Throwable failure = Misc.freeBestEffort(Misc.freeBestEffort(null, getFunc0()), getFunc1());
+        failure = Misc.freeBestEffort(failure, getFunc2());
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, getFunc3()));
     }
 
     @Override
     default void cursorClosed() {
-        getFunc0().cursorClosed();
-        getFunc1().cursorClosed();
-        getFunc2().cursorClosed();
-        getFunc3().cursorClosed();
+        Throwable failure = Function.cursorClosed(Function.cursorClosed(null, getFunc0()), getFunc1());
+        failure = Function.cursorClosed(failure, getFunc2());
+        CairoException.rethrowCleanupFailure(Function.cursorClosed(failure, getFunc3()));
     }
 
     @Override

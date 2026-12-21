@@ -30,6 +30,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.wal.DurabilityTier;
 import io.questdb.cairo.wal.DurableAckRegistry;
+import io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.HttpConnectionContext;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
@@ -4234,6 +4235,113 @@ public class QwpIngressDeferredCloseDurableAckTest extends AbstractCairoTest {
                     );
 
                     assertFinalDurableAckPrecedesClose(rawSocket.sentFrames, WebSocketCloseCode.NORMAL_CLOSURE /* 1000 */);
+                    assertCloseIsFinalFrame(rawSocket.sentFrames);
+                } finally {
+                    buffers.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDescribeCompletesDeferredRoleChangeCloseWithDurableAck() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean readOnly = new AtomicBoolean(false);
+            final AtomicLong durableWatermark = new AtomicLong(-1L);
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
+
+            execute("create table tab_desc_defer (v long, ts timestamp) timestamp(ts) partition by day wal");
+
+            try (CairoEngine demotableEngine = newEngineWithRegistry(readOnly, durableWatermark)) {
+                QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(demotableEngine, httpConfig);
+
+                byte[] frame0 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_desc_defer", 100L, 1_000_000L));
+                byte[] frame1 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_desc_defer", 200L, 2_000_000L));
+                byte[] describe = createMaskedFrame(WebSocketOpcode.BINARY, QwpSchemaProtocol.encodeDescribe(7, "tab_desc_defer"));
+                byte[] echo = closeEchoFrame();
+                byte[] wire = concat(frame0, frame1, describe, echo);
+
+                PhasedNetworkFacade nf = new PhasedNetworkFacade(wire);
+                NativeSocketBuffers buffers = new NativeSocketBuffers();
+                long recvBuf = buffers.recvBuffer;
+                BlockingRecordingRawSocket rawSocket = buffers.socket;
+                try (TestableContext context = new TestableContext(httpConfig, nf, rawSocket, recvBuf, RECV_BUFFER_SIZE)) {
+                    QwpIngressProcessorState state = setupState(httpConfig, context, demotableEngine);
+                    state.setSchemaEnabled(true);
+
+                    drive(processor, context, nf, frame0.length);
+                    Assert.assertTrue(state.isSendReady());
+
+                    readOnly.set(true);
+                    drive(processor, context, nf, frame1.length);
+                    Assert.assertTrue(state.isRoleChangeCloseDeferred());
+
+                    durableWatermark.set(Long.MAX_VALUE);
+                    drive(processor, context, nf, describe.length);
+                    Assert.assertTrue(
+                            "DESCRIBE must complete deferred role-change close instead of leaving the socket open",
+                            state.isAwaitingCloseEcho()
+                    );
+
+                    completeCloseEcho(processor, context, nf, echo.length);
+                    assertFinalDurableAckPrecedesClose(rawSocket.sentFrames, WebSocketCloseCode.NORMAL_CLOSURE);
+                    assertCloseIsFinalFrame(rawSocket.sentFrames);
+                } finally {
+                    buffers.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testResumedSchemaReplyTriggersRoleChangeCloseAfterInPlaceDemote() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean readOnly = new AtomicBoolean(false);
+            final AtomicLong durableWatermark = new AtomicLong(-1L);
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
+
+            execute("create table tab_resume_schema (v long, ts timestamp) timestamp(ts) partition by day wal");
+
+            try (CairoEngine demotableEngine = newEngineWithRegistry(readOnly, durableWatermark)) {
+                QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(demotableEngine, httpConfig);
+
+                byte[] frame0 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_resume_schema", 100L, 1_000_000L));
+                byte[] describe = createMaskedFrame(WebSocketOpcode.BINARY, QwpSchemaProtocol.encodeDescribe(9, "tab_resume_schema"));
+                byte[] echo = closeEchoFrame();
+                byte[] wire = concat(frame0, describe, echo);
+
+                PhasedNetworkFacade nf = new PhasedNetworkFacade(wire);
+                NativeSocketBuffers buffers = new NativeSocketBuffers();
+                long recvBuf = buffers.recvBuffer;
+                BlockingRecordingRawSocket rawSocket = buffers.socket;
+                try (TestableContext context = new TestableContext(httpConfig, nf, rawSocket, recvBuf, RECV_BUFFER_SIZE)) {
+                    QwpIngressProcessorState state = setupState(httpConfig, context, demotableEngine);
+                    state.setSchemaEnabled(true);
+
+                    drive(processor, context, nf, frame0.length);
+                    Assert.assertTrue(state.isSendReady());
+
+                    // Call 1 sent the cumulative ACK; block call 2 (the SCHEMA reply) to enter SEND_STATE_RESUME_SCHEMA.
+                    rawSocket.throwSlowToReadOnCall = 2;
+                    nf.release(describe.length);
+                    try {
+                        processor.resumeRecv(context);
+                        Assert.fail("Expected PeerIsSlowToReadException on blocked SCHEMA reply");
+                    } catch (PeerIsSlowToReadException expected) {
+                    }
+                    Assert.assertFalse(state.isSendReady());
+
+                    readOnly.set(true);
+                    durableWatermark.set(Long.MAX_VALUE);
+
+                    processor.resumeSend(context);
+                    Assert.assertTrue(
+                            "SEND_STATE_RESUME_SCHEMA must trigger role-change close after in-place demote",
+                            state.isAwaitingCloseEcho()
+                    );
+
+                    completeCloseEcho(processor, context, nf, echo.length);
+                    assertFinalDurableAckPrecedesClose(rawSocket.sentFrames, WebSocketCloseCode.NORMAL_CLOSURE);
                     assertCloseIsFinalFrame(rawSocket.sentFrames);
                 } finally {
                     buffers.close();

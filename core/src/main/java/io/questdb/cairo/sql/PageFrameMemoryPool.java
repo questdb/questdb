@@ -68,7 +68,8 @@ import org.jetbrains.annotations.TestOnly;
  * <p>
  * Decoded Parquet frames live in a per-cursor LRU capped by total retained
  * bytes ({@code cairo.sql.parquet.cache.memory.size}). When a miss arrives
- * and {@code cachedBytes} is already at or above the budget,
+ * and {@code cachedBytes} is already at or above the budget, or would pass it
+ * with a decode the size of the one the victim holds,
  * {@link #acquireBuffer} reuses the LRU oldest unpinned
  * {@link DecodedFrameBuffers} in place: it retains the tracker-aware data/aux
  * vectors so the upcoming decode overwrites them via the Rust
@@ -79,16 +80,24 @@ import org.jetbrains.annotations.TestOnly;
  * buffers across columns. Because the cache retains its data/aux peak, each entry is
  * accounted at {@code retainedBytes} - the largest decode it has held - and
  * after every decode {@link #trimToBudget} closes LRU-oldest unpinned
- * entries until the total drops back under the budget. Entries currently
+ * entries until the total drops back under the budget, and the entries under
+ * the buffer cap of the hint. Entries currently
  * bound to a record or to the frame-memory flyweight are skipped during
  * victim selection and trimming, so when every cached entry is pinned the
- * pool creates a new buffer and the budget is temporarily exceeded.
+ * pool creates a new buffer and the budget is temporarily exceeded. Under
+ * {@link ParquetDecodeHint#SCATTERED}, whose walk revisits its frames, a miss that would only pass the
+ * budget closes the victim instead of reusing it, as a peak it held would keep narrower frames out of the cache.
  * <p>
  * The access-pattern hint declared by the enclosing factory scales the
  * effective ceiling: {@link ParquetDecodeHint#MONOTONIC} cursors get a quarter
- * of the configured budget, {@link ParquetDecodeHint#SCATTERED} cursors get all
- * of it. Hints come in via {@link #of(PageFrameAddressCache, ParquetDecodeHint)}
+ * of the configured budget, {@link ParquetDecodeHint#SCATTERED} and
+ * {@link ParquetDecodeHint#CYCLIC} cursors get all of it. A CYCLIC cursor
+ * reuses and trims the most recently decoded unpinned entries instead of the
+ * LRU oldest ones. Hints come in via {@link #of(PageFrameAddressCache, ParquetDecodeHint)}
  * or {@link #setParquetDecodeHint(ParquetDecodeHint)} and default to MONOTONIC.
+ * {@link #setParquetDecodeHint(ParquetDecodeHint, long)} also caps the native bytes that the cached entries
+ * retain, see {@link #getCachedNativeBytes()}, until the owner sets another cap or binds the pool to a query
+ * anew: a hint alone keeps the cap.
  * <p>
  * An owner that reads only some columns of every Parquet frame binds them as the pool's
  * projection, see {@link #of(PageFrameAddressCache, ParquetDecodeHint, IntHashSet)}, and the pool
@@ -167,6 +176,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     private DecodedFrameBuffers boundForRecordA;
     private DecodedFrameBuffers boundForRecordB;
     private long cachedBytes;
+    // The column chunk descriptors that the cached Parquet buffers retain, see getCachedNativeBytes().
+    private long cachedSlotCount;
     private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
     // Lazily allocated shell for keys-only inexact frame counting; never cached in byFrameIndex.
     private RowGroupBuffers countRowGroupBuffers;
@@ -189,6 +200,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     // teardown, keeping the pooled block clean while the buffers stay accounted globally until
     // their lazy free.
     private long coveredCachedBytes;
+    private long decodeCount;
     private ParquetDecodeHint decodeHint = ParquetDecodeHint.MONOTONIC;
     private long effectiveBudgetBytes;
     // True while decodeColumns/queryToSlot hold the full projection for the
@@ -203,6 +215,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     private IntLongHashMap lastDecodedFrameBytes;
     private DecodedFrameBuffers lruHead;
     private DecodedFrameBuffers lruTail;
+    // The cap an owner puts on getCachedNativeBytes(), see setParquetDecodeHint(hint, maxNativeBytes).
+    private long maxNativeBytes = Long.MAX_VALUE;
     // Per-query tracker propagated to each DecodedFrameBuffers' RowGroupBuffers when
     // it is reopened, so decoded parquet column data charges the owning
     // workload's limit. Null leaves decode buffers on global-only accounting
@@ -428,6 +442,11 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         return countRowsTrailingUncached(scratch, 0, maxRows);
     }
 
+    @TestOnly
+    public boolean isPartitionFrameWindowPrepared() {
+        return partitionFrameWindowContext != null && partitionFrameWindowContext.isWindowPrepared();
+    }
+
     /**
      * Opts this pool into recording full-window decoded byte counts per frame while in
      * {@link ParquetDecodeHint#SCATTERED} mode with a positive cache budget. Reset on
@@ -483,6 +502,16 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         return byFrameIndex.size();
     }
 
+    /**
+     * The native bytes that the cached Parquet buffers retain: the peak of the bytes of their decoded columns, see
+     * {@link #getCachedBytes()}, and a descriptor for each column they decoded, see
+     * {@link RowGroupBuffers#CHUNK_STRUCT_SIZE}. The figure leaves out the spare capacity that the native vectors of the
+     * buffers grow by.
+     */
+    public long getCachedNativeBytes() {
+        return cachedBytes + cachedSlotCount * RowGroupBuffers.CHUNK_STRUCT_SIZE;
+    }
+
     @TestOnly
     public long getCoveredCachedBytes() {
         return coveredCachedBytes;
@@ -493,14 +522,41 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         return coveringByFrame.size();
     }
 
-    @TestOnly
-    public boolean isPartitionFrameWindowPrepared() {
-        return partitionFrameWindowContext != null && partitionFrameWindowContext.isWindowPrepared();
+    /**
+     * The number of Parquet frame decodes since the pool was last bound to an address cache.
+     */
+    public long getDecodeCount() {
+        return decodeCount;
     }
 
-    @TestOnly
+    /**
+     * The bytes the cache keeps at most of this many Parquet frames, which decode to this many bytes in all, under the
+     * hint: as many of the frames as the hint lets it keep, within the budget the hint gives it.
+     */
+    public long getCacheableBytes(ParquetDecodeHint hint, int frameCount, long decodedBytes) {
+        if (frameCount <= 0) {
+            return 0;
+        }
+        return Math.min(hint.applyTo(maxCacheBytes), decodedBytes / frameCount * Math.min(frameCount, hint.maxCachedBuffers));
+    }
+
     public ParquetDecodeHint getDecodeHint() {
         return decodeHint;
+    }
+
+    /**
+     * True when this many Parquet frames, which decode to this many bytes in all, stay cached together under the
+     * current hint, so that a walk over them decodes each of them once however often it revisits them.
+     */
+    public boolean isCachingFrames(int frameCount, long decodedBytes) {
+        return isCachingFrames(decodeHint, frameCount, decodedBytes);
+    }
+
+    /**
+     * True when this many Parquet frames, which decode to this many bytes in all, stay cached together under the hint.
+     */
+    public boolean isCachingFrames(ParquetDecodeHint hint, int frameCount, long decodedBytes) {
+        return frameCount <= maxCachedBuffers(hint) && decodedBytes <= hint.applyTo(maxCacheBytes);
     }
 
     public long getEffectiveBudgetBytes() {
@@ -523,7 +579,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     public int getMaxCachedBuffers() {
-        return maxCachedBuffers();
+        return maxCachedBuffers(decodeHint);
     }
 
     @TestOnly
@@ -1145,8 +1201,10 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         releaseCoveringBuffers();
         this.addressCache = addressCache;
         this.decodeHint = hint;
+        decodeCount = 0;
         this.projection = projection;
         this.effectiveBudgetBytes = hint.applyTo(maxCacheBytes);
+        maxNativeBytes = Long.MAX_VALUE;
         Misc.free(parquetMetaDecoder);
         // A later query can reuse the same addresses for different partition mappings.
         partitionFrameWindowContext = Misc.free(partitionFrameWindowContext);
@@ -1214,6 +1272,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         boundForFrameMemory = null;
         bindGeneration++;
         cachedBytes = 0;
+        cachedSlotCount = 0;
         if (frameMemory != null) {
             frameMemory.clear();
         }
@@ -1303,6 +1362,10 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         }
     }
 
+    /**
+     * Sets the hint, which scales the budget of the cache, and keeps the cap on the native bytes of the cached buffers,
+     * see {@link #setParquetDecodeHint(ParquetDecodeHint, long)}.
+     */
     public void setParquetDecodeHint(ParquetDecodeHint hint) {
         this.decodeHint = hint;
         this.effectiveBudgetBytes = hint.applyTo(maxCacheBytes);
@@ -1312,6 +1375,17 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         }
         // A shrink (SCATTERED -> MONOTONIC) can leave cachedBytes above the new ceiling.
         trimToBudget();
+    }
+
+    /**
+     * Sets the hint as {@link #setParquetDecodeHint(ParquetDecodeHint)} does, and caps the native bytes that the cached
+     * buffers retain, see {@link #getCachedNativeBytes()}, at {@code maxNativeBytes}: the memory that a query memory
+     * limit leaves the walk of an owner, or Long.MAX_VALUE for no cap. The cap lasts until the owner sets another or
+     * binds the pool to a query anew.
+     */
+    public void setParquetDecodeHint(ParquetDecodeHint hint, long maxNativeBytes) {
+        this.maxNativeBytes = maxNativeBytes;
+        setParquetDecodeHint(hint);
     }
 
     public void setRecordAtRows(@Nullable RecordCursor.RowIdSource source) {
@@ -1424,9 +1498,14 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     private void accountDecode(DecodedFrameBuffers parquetBuffers) {
+        decodeCount++;
         if (parquetBuffers.decodedBytes > parquetBuffers.retainedBytes) {
             cachedBytes += parquetBuffers.decodedBytes - parquetBuffers.retainedBytes;
             parquetBuffers.retainedBytes = parquetBuffers.decodedBytes;
+        }
+        if (parquetBuffers.slotCount > parquetBuffers.retainedSlotCount) {
+            cachedSlotCount += parquetBuffers.slotCount - parquetBuffers.retainedSlotCount;
+            parquetBuffers.retainedSlotCount = parquetBuffers.slotCount;
         }
         if (parquetBuffers.isFullProjection && isRecordingKnownDecodedBytes() && isFullWindowDecoded(parquetBuffers.frameIndex, parquetBuffers)) {
             recordKnownFrameDecodedBytes(parquetBuffers.frameIndex, parquetBuffers.decodedBytes);
@@ -1436,11 +1515,22 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
     private DecodedFrameBuffers acquireBuffer(int frameIndex, byte usageBit) {
         assert getBound(usageBit) == null : "acquireBuffer requires the prior pin to have been cleared by tryHit";
-        if (cachedBytes >= effectiveBudgetBytes || byFrameIndex.size() >= maxCachedBuffers()) {
-            for (DecodedFrameBuffers victim = lruHead; victim != null; victim = victim.next) {
-                if (victim.usageFlags != 0) {
-                    continue;
-                }
+        final boolean isFull = cachedBytes >= effectiveBudgetBytes || getCachedNativeBytes() >= maxNativeBytes || byFrameIndex.size() >= maxCachedBuffers(decodeHint);
+        for (DecodedFrameBuffers victim = firstVictim(); victim != null; victim = nextVictim(victim)) {
+            if (victim.usageFlags != 0) {
+                continue;
+            }
+            // A decode the size of the victim's takes the cache past its budget, and the trim after it evicts this
+            // victim first, so the decode reuses the victim's memory rather than a buffer that the trim frees. A walk that
+            // revisits its frames frees the victim instead: its memory stays at the peak of what it decoded, which would
+            // keep narrower frames out of the cache for the rest of the walk.
+            final boolean isOverBudget = cachedBytes + victim.retainedBytes > effectiveBudgetBytes
+                    || getCachedNativeBytes() + victim.getNativeBytes() > maxNativeBytes;
+            if (isOverBudget && !isFull && decodeHint == ParquetDecodeHint.SCATTERED) {
+                evictAndClose(victim);
+                break;
+            }
+            if (isFull || isOverBudget) {
                 // In-place reuse keeps the victim's native memory (and thus its
                 // retainedBytes accounting); only the logical state resets.
                 // init(PageFrameMemory) can bind a record to the victim without pinning it.
@@ -1464,6 +1554,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 setBound(usageBit, victim);
                 return victim;
             }
+            break;
         }
         final DecodedFrameBuffers buffers;
         final int shellCount = freeDecodedFrameBufferShells.size();
@@ -1932,6 +2023,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         // A record may alias the buffer without pinning it, see acquireBuffer().
         bindGeneration++;
         cachedBytes -= buffers.retainedBytes;
+        cachedSlotCount -= buffers.retainedSlotCount;
         if (buffers.frameIndex >= 0) {
             byFrameIndex.remove(buffers.frameIndex);
         }
@@ -1985,6 +2077,14 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             b = next;
         }
         return isEvicted;
+    }
+
+    /**
+     * The cached buffer a full cache gives up first: the least recently used one, or the most recently decoded one
+     * for a cyclic walk.
+     */
+    private DecodedFrameBuffers firstVictim() {
+        return decodeHint == ParquetDecodeHint.CYCLIC ? lruTail : lruHead;
     }
 
     private DecodedFrameBuffers getBound(byte usageBit) {
@@ -2149,8 +2249,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     // Row-filtered buffers retain only the declared rows, so a declaration may need
     // more entries than the hint's cap before the byte budget binds; it never needs
     // more than the declared frame count.
-    private int maxCachedBuffers() {
-        return Math.max(decodeHint.maxCachedBuffers, recordAtSlices.size());
+    private int maxCachedBuffers(ParquetDecodeHint hint) {
+        return Math.max(hint.maxCachedBuffers, recordAtSlices.size());
     }
 
     /**
@@ -2207,6 +2307,10 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         );
         record.setBoundPool(this, bindGeneration);
         return true;
+    }
+
+    private DecodedFrameBuffers nextVictim(DecodedFrameBuffers victim) {
+        return decodeHint == ParquetDecodeHint.CYCLIC ? victim.prev : victim.next;
     }
 
     /**
@@ -2535,9 +2639,9 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     private void trimToBudget() {
-        DecodedFrameBuffers b = lruHead;
-        while (b != null && cachedBytes > effectiveBudgetBytes) {
-            final DecodedFrameBuffers next = b.next;
+        DecodedFrameBuffers b = firstVictim();
+        while (b != null && (cachedBytes > effectiveBudgetBytes || getCachedNativeBytes() > maxNativeBytes || byFrameIndex.size() > maxCachedBuffers(decodeHint))) {
+            final DecodedFrameBuffers next = nextVictim(b);
             if (b.usageFlags == 0) {
                 evictAndClose(b);
             }
@@ -3084,6 +3188,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         // reuse keeps the Rust Vec capacities at this watermark, so the budget
         // accounts it rather than the current chunk's logical size.
         private long retainedBytes;
+        // Peak number of column chunk descriptors kept until the buffers are freed.
+        private int retainedSlotCount;
         // Exact row count of the decoded frame (PageFrameMemory#getRowCount): the declared
         // span for an exact frame, otherwise what the decoder reported. -1 until decoded.
         private long rowCount = -1;
@@ -3167,6 +3273,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             decodedRowHi = -1;
             decodedRowLo = -1;
             retainedBytes = 0;
+            retainedSlotCount = 0;
             rowCount = -1;
             rowIdOffset = -1L;
             isFullProjection = false;
@@ -3768,6 +3875,10 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 }
             }
             return -1;
+        }
+
+        private long getNativeBytes() {
+            return retainedBytes + retainedSlotCount * RowGroupBuffers.CHUNK_STRUCT_SIZE;
         }
 
         private boolean hasSourceRows() {
