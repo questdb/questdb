@@ -461,6 +461,9 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
 
     @Test
     public void testHashJoinGroupByDeclinedPastLimit() throws Exception {
+        // The test targets the planner: the plans name the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE p (k INT, g INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE q (k INT, w LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");

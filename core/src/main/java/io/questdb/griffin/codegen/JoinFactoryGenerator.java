@@ -715,9 +715,6 @@ final class JoinFactoryGenerator implements Mutable {
         }
     }
 
-    // Consumes metadata, both inputs, the optional filter, the slave filter of an INNER step or the match filter of an
-    // outer one, and the optional NULL key checks on entry. An outer step reads the key table of a later INNER step
-    // through keyTableRead, and an INNER step publishes its table to earlier outer steps through keyTable.
     /**
      * The keys of the join step as the plan of its hash join prints them.
      */
@@ -733,6 +730,9 @@ final class JoinFactoryGenerator implements Mutable {
         return conditionSink.toString();
     }
 
+    // Consumes metadata, both inputs, the optional filter, the slave filter of an INNER step or the match filter of an
+    // outer one, and the optional NULL key checks on entry. An outer step reads the key table of a later INNER step
+    // through keyTableRead, and an INNER step publishes its table to earlier outer steps through keyTable.
     RecordCursorFactory createHashJoin(
             GenerationFrame frame,
             JoinRecordMetadata metadata,

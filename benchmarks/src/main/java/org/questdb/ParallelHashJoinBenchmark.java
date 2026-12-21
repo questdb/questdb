@@ -1293,8 +1293,10 @@ public class ParallelHashJoinBenchmark {
             // kco, the smaller input: d - x is id % 1,000.
             case "KEY_CONDITION_SELECTIVE", "COUNT_KEY_CONDITION_SELECTIVE" ->
                     "SELECT o.id, a.id FROM kco o JOIN kca a ON o.x = a.x WHERE a.d - o.x > 998";
-            case "COUNT_KEY_CONDITION_ALL" -> "SELECT o.id, a.id FROM kco o JOIN kca a ON o.x = a.x WHERE a.d - o.x > 0";
-            case "KEY_CONDITION_ALL_FANOUT_10" -> "SELECT o.id, a.id FROM kco10 o JOIN kca a ON o.x = a.x WHERE a.d - o.x > 0";
+            case "COUNT_KEY_CONDITION_ALL" ->
+                    "SELECT o.id, a.id FROM kco o JOIN kca a ON o.x = a.x WHERE a.d - o.x > 0";
+            case "KEY_CONDITION_ALL_FANOUT_10" ->
+                    "SELECT o.id, a.id FROM kco10 o JOIN kca a ON o.x = a.x WHERE a.d - o.x > 0";
             case "FANOUT_50_POST_FILTER_ALL" ->
                     "SELECT f.id, f.v, x.w FROM fact f JOIN dup50 x ON f.k1 = x.k WHERE x.w + f.v >= 0 AND f.ts < "
                             + probeBound(FAN_OUT_PROBE_ROWS);

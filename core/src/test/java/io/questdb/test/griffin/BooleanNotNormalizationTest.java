@@ -192,6 +192,9 @@ public class BooleanNotNormalizationTest extends AbstractCairoTest {
 
     @Test
     public void testNormalizedKeysReachJoinAnalysisButOuterOnKeepsItsScope() throws Exception {
+        // The test targets the planner: the plans name the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             createRows();
             assertNot("SELECT a.id FROM lp_not a CROSS JOIN lp_not b WHERE NOT(a.id<>b.id) ORDER BY a.id",

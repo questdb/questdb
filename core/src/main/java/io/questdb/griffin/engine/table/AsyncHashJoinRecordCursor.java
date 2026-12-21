@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -152,11 +153,15 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
     // The rows that the first frame's task of an execution without a LIMIT joins, if the frame has
     // more, AsyncHashJoinRecordCursorFactory.FIRST_TASK_ROWS but for tests; see firstWindow().
     private final long firstTaskRows;
+    // The wrappers of the borrowed symbol tables of the columns that a LEFT join NULL-extends, by
+    // column, which report that the column holds NULL, as the serial outer joins' do.
+    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
     // Each stage's output probe, which walks its chains, and the payload reader it positions.
     private final ObjList<FrozenHashJoinBuild.Probe> outputProbes = new ObjList<>();
     private final ObjList<HashJoinPayloadSource.Reader> outputReaders = new ObjList<>();
     private final PageFrameMemoryRecord probeRecord = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
     private final MultiHashJoinRecord record;
+    private final AsyncHashJoinSpec spec;
     private final int stageCount;
     private AsyncHashJoinAtom atom;
     private UnorderedPageFrameSequence<HashJoinBuildRoundAtom> buildRounds;
@@ -220,6 +225,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
 
     AsyncHashJoinRecordCursor(AsyncHashJoinSpec spec, long firstTaskRows) {
         this.firstTaskRows = firstTaskRows;
+        this.spec = spec;
         this.stageCount = spec.getStageCount();
         this.chainHeads = new long[stageCount];
         this.chainStages = new int[stageCount];
@@ -328,6 +334,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
                 } finally {
                     buildRounds.reset();
                     probeRecord.of(null);
+                    nullSymbolTables.clear();
                     heldEntryFrame = -1;
                     chainStageCount = 0;
                     outputProbes.setAll(stageCount, null);
@@ -346,11 +353,15 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
 
     /**
      * Resolves through the open scan whose frames hold the column in the execution's orientation:
-     * the probe scan, or the build scan of the stage that reads it.
+     * the probe scan, or the build scan of the stage that reads it. The table of a column that a
+     * LEFT join NULL-extends reports that it holds NULL.
      */
     @Override
     public SymbolTable getSymbolTable(int columnIndex) {
-        return atom.getJoinedSymbols().getSymbolTable(columnIndex);
+        final SymbolTable symbolTable = atom.getJoinedSymbols().getSymbolTable(columnIndex);
+        return spec.isNullExtended(columnIndex)
+                ? NullIncludingSymbolTable.wrapBorrowed(symbolTable, columnIndex, nullSymbolTables)
+                : symbolTable;
     }
 
     @Override
@@ -396,7 +407,8 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
 
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
-        return atom.getJoinedSymbols().newSymbolTable(columnIndex);
+        final SymbolTable symbolTable = atom.getJoinedSymbols().newSymbolTable(columnIndex);
+        return spec.isNullExtended(columnIndex) ? NullIncludingSymbolTable.wrapOwned(symbolTable) : symbolTable;
     }
 
     @Override

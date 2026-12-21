@@ -568,10 +568,6 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
         return rows;
     }
 
-    /**
-     * The serial hash join's rule: it hashes its left input and streams its right one when both
-     * report a size and the left one is the smaller.
-     */
     // The serial light hash join's pick of the input it hashes, see HashJoinLightRecordCursorFactory: the input the
     // rule picks from the tables' row counts, or the one its planner recorded, or, for the smaller input, the left one
     // when both inputs report their sizes and the left one is the smaller. A serial join whose left input alone reports
@@ -582,8 +578,9 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
         return switch (rule != null ? rule.chooseAtExecution() : spec.getBuildSide()) {
             case MASTER -> true;
             case FIXED_MASTER, SLAVE -> false;
-            case SMALLER -> BuildSide.smaller(leftInput.getSerialSize(leftCursor), rightInput.getSerialSize(rightCursor), BuildSide.SLAVE)
-                    == BuildSide.MASTER;
+            case SMALLER ->
+                    BuildSide.smaller(leftInput.getSerialSize(leftCursor), rightInput.getSerialSize(rightCursor), BuildSide.SLAVE)
+                            == BuildSide.MASTER;
         };
     }
 

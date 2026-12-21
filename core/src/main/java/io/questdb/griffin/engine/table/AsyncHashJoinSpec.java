@@ -287,6 +287,15 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
     }
 
     /**
+     * True when the column of the joined rows may read NULL for a row that no build row matched: a
+     * column of a LEFT join's build input, which the stage NULL-extends on a miss.
+     */
+    public boolean isNullExtended(int column) {
+        final int source = columnSources.getQuick(column);
+        return source > 0 && stages.getQuick(source - 1).isOuter();
+    }
+
+    /**
      * True when the first join may swap its inputs, as the serial hash join swaps them: an INNER join
      * whose left input offers random access, and that operator planning let pick the input it hashes
      * at execution, see {@link #setBuildSide(BuildSide, BuildSideRule)}, whose keys the planner
