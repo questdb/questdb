@@ -469,8 +469,11 @@ public class JavaTlsClientSocketTest {
                 final int port = plainStall.getLocalPort();
                 final Thread stallThread = new Thread(() -> {
                     try {
-                        try (java.net.Socket s1 = plainStall.accept()) {
-                            while (s1.getInputStream().read() != -1) {
+                        // silent peers for send() and sendPartialContent()
+                        for (int i = 0; i < 2; i++) {
+                            try (java.net.Socket s1 = plainStall.accept()) {
+                                while (s1.getInputStream().read() != -1) {
+                                }
                             }
                         }
                         try (java.net.Socket s2 = plainStall.accept()) {
@@ -504,9 +507,18 @@ public class JavaTlsClientSocketTest {
                 final long addrInfo = Net.getAddrInfo("127.0.0.1", port);
                 Assert.assertNotEquals(-1L, addrInfo);
                 try (HttpClient client = HttpClientFactory.newTlsInstance(tlsHttpCfg, trustConfig)) {
+                    // the request paths (OIDC uses send()) must pass their timeout to the TLS handshake
                     try {
-                        client.connect("localhost", port, addrInfo, 2_000, 80);
-                        Assert.fail("expected TLS handshake timeout");
+                        client.newRequest("127.0.0.1", port).GET().url("/").send(80);
+                        Assert.fail("expected TLS handshake timeout on send()");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
+                    try {
+                        HttpClient.Request req = client.newRequest("127.0.0.1", port).POST().url("/").withContent();
+                        req.put("x");
+                        req.sendPartialContent(1, 80);
+                        Assert.fail("expected TLS handshake timeout on sendPartialContent()");
                     } catch (HttpClientException expected) {
                         Assert.assertTrue(expected.isTimeout());
                     }
