@@ -33,14 +33,6 @@ import org.jetbrains.annotations.Nullable;
  */
 public interface StagedTableWriter {
     /**
-     * Returns whether this writer should publish via the two-phase staged protocol rather than
-     * an opt-in write-buffer handoff.
-     */
-    default boolean prefersStagedCommit() {
-        return true;
-    }
-
-    /**
      * Prepares the writer's open transaction outside any exclusive table writer or role-switch
      * lock and returns the current table token, or {@code null} when the writer has no pending
      * uncommitted rows and is not in a failed state.

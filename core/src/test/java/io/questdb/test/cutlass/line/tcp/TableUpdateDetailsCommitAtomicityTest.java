@@ -307,7 +307,7 @@ public class TableUpdateDetailsCommitAtomicityTest extends AbstractCairoTest {
                         commitCalled.incrementAndGet();
                         yield null;
                     }
-                    case "close", "rollback", "setWriteBuffered" -> null;
+                    case "close", "rollback" -> null;
                     default -> throw new UnsupportedOperationException(method.getName() + " not stubbed");
                 }
         );

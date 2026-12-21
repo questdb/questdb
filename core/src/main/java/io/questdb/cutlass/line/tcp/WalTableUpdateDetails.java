@@ -115,7 +115,6 @@ public class WalTableUpdateDetails extends TableUpdateDetails {
             long maxUncommittedRows
     ) {
         super(engine, securityContext, writer, -1, defaultColumnTypes, tableNameUtf8, symbolCachePool, commitInterval, commitOnClose, maxUncommittedRows);
-        writer.setWriteBuffered(true);
         // Seed the watermark from the writer rather than from a fixed sentinel:
         // engine.getWalWriter() can hand back a pooled WalWriter whose lastSeqTxn still
         // carries the PREVIOUS owner's commit -- WalWriterPool.WalWriterTenant.refresh()
@@ -208,12 +207,6 @@ public class WalTableUpdateDetails extends TableUpdateDetails {
 
     public boolean isRenamedAtLookup() {
         return isRenamedAtLookup;
-    }
-
-    public void setAwaitBufferedCommit(boolean await) {
-        if (writerAPI != null) {
-            writerAPI.setAwaitBufferedCommit(await);
-        }
     }
 
     public void setLastReportedSeqTxn(long seqTxn) {

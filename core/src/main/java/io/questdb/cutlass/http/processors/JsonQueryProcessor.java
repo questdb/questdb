@@ -695,10 +695,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                         }
                         return op.execute(sqlExecutionContext, eventSubSequence);
                     },
-                    () -> {
-                        engine.flushDeltaWriteBuffersForDdl();
-                        WalTxnFiberWait.sleepOrPark(engine, 10);
-                    }
+                    () -> WalTxnFiberWait.sleepOrPark(engine, 10)
             );
         } else {
             if (engine.isReadOnlyMode()

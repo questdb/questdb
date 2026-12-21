@@ -1744,10 +1744,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                             }
                             return operation.execute(sqlExecutionContext, tempSequence);
                         },
-                        () -> {
-                            engine.flushDeltaWriteBuffersForDdl();
-                            WalTxnFiberWait.sleepOrPark(engine, 10);
-                        }
+                        () -> WalTxnFiberWait.sleepOrPark(engine, 10)
                 );
             } else {
                 if (engine.isReadOnlyMode()
@@ -1795,10 +1792,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         engine.execute(sqlText, sqlExecutionContext);
                         return null;
                     },
-                    () -> {
-                        engine.flushDeltaWriteBuffersForDdl();
-                        WalTxnFiberWait.sleepOrPark(engine, 10);
-                    }
+                    () -> WalTxnFiberWait.sleepOrPark(engine, 10)
             );
         } finally {
             engine.getMetrics().pgWireMetrics().markComplete();

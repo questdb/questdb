@@ -3564,12 +3564,6 @@ public class CairoEngine implements Closeable, WriterSource {
         return isCompleteInitDone;
     }
 
-    /**
-     * Flushes any pending Delta write buffers before a DDL barrier. Overridden by Enterprise.
-     */
-    public void flushDeltaWriteBuffersForDdl() {
-    }
-
     public boolean isDeltaTable(TableToken tableToken) {
         return verifyTableToken(tableToken).isDelta();
     }

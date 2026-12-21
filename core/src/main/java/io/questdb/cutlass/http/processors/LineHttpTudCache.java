@@ -136,9 +136,7 @@ public class LineHttpTudCache implements QuietCloseable {
             commitAllWithStagedWriters();
             return;
         }
-        // Commit buffered Delta tables before WAL tables so fallback busy refusals happen first.
-        commitLoop(true);
-        commitLoop(false);
+        commitLoop();
     }
 
     public WalTableUpdateDetails getTableUpdateDetails(
@@ -226,14 +224,14 @@ public class LineHttpTudCache implements QuietCloseable {
         try {
             final boolean hasWalWriter = prepareStagedWriters();
             if (stagedBatch.size() == 0) {
-                commitLoop(false);
+                commitLoop();
             } else {
                 stagedBatch.sortAndCheckDuplicates();
                 stagedBatch.acquireAndStage(engine, true, droppedTuds);
                 if (stagedBatch.size() == 0) {
                     removeDroppedTuds();
                     validatePreCommit();
-                    commitLoop(false);
+                    commitLoop();
                 } else {
                     commitUnderRoleFence(hasWalWriter);
                 }
@@ -248,7 +246,7 @@ public class LineHttpTudCache implements QuietCloseable {
         }
     }
 
-    private void commitLoop(boolean deltaOnly) throws Throwable {
+    private void commitLoop() throws Throwable {
         boolean droppedTableFound;
         do {
             droppedTableFound = false;
@@ -256,9 +254,6 @@ public class LineHttpTudCache implements QuietCloseable {
             for (int i = 0, n = keys.size(); i < n; i++) {
                 Utf8Sequence tableName = keys.getQuick(i);
                 WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
-                if (!tud.isDropped() && (tud.getWriter() instanceof StagedTableWriter) != deltaOnly) {
-                    continue;
-                }
                 try {
                     if (!tud.isDropped()) {
                         final boolean hadRows = tud.getWriter() != null && tud.getWriter().getUncommittedRowCount() > 0;
@@ -405,9 +400,8 @@ public class LineHttpTudCache implements QuietCloseable {
         for (int i = 0, n = keys.size(); i < n; i++) {
             final WalTableUpdateDetails tud = tableUpdateDetails.get(keys.getQuick(i));
             if (!tud.isDropped()
-                    && tud.getWriter() instanceof StagedTableWriter sw
-                    && tud.getWriter().getUncommittedRowCount() > 0
-                    && sw.prefersStagedCommit()) {
+                    && tud.getWriter() instanceof StagedTableWriter
+                    && tud.getWriter().getUncommittedRowCount() > 0) {
                 return true;
             }
         }
