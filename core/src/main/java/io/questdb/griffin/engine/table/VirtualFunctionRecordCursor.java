@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -52,6 +53,7 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
     private final VirtualFunctionRecord recordB;
     private final boolean supportsRandomAccess;
     protected RecordCursor baseCursor;
+    private VirtualFunctionRecord memoizedRecord;
 
     public VirtualFunctionRecordCursor(
             @NotNull PriorityMetadata priorityMetadata,
@@ -64,14 +66,14 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
         this.functions = functions;
         this.memoizers = memoizers;
         this.memoizerCount = memoizers.size();
-        if (supportsRandomAccess) {
-            this.recordA = new VirtualFunctionRecord(functions, virtualColumnReservedSlots);
-            this.recordB = new VirtualFunctionRecord(functions, virtualColumnReservedSlots);
+        this.supportsRandomAccess = supportsRandomAccess;
+        if (supportsRandomAccess && memoizerCount > 0) {
+            this.recordA = new MemoizedVirtualFunctionRecord(functions, virtualColumnReservedSlots);
+            this.recordB = new MemoizedVirtualFunctionRecord(functions, virtualColumnReservedSlots);
         } else {
             this.recordA = new VirtualFunctionRecord(functions, virtualColumnReservedSlots);
-            this.recordB = null;
+            this.recordB = supportsRandomAccess ? new VirtualFunctionRecord(functions, virtualColumnReservedSlots) : null;
         }
-        this.supportsRandomAccess = supportsRandomAccess;
     }
 
     @Override
@@ -86,6 +88,18 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
         for (int i = 0, n = functions.size(); i < n; i++) {
             functions.getQuick(i).cursorClosed();
         }
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        if (baseCursor != null) {
+            baseCursor.collectFrameMemoryPools(out);
+        }
+    }
+
+    @Override
+    public void expectLastRows(long rowCount) {
+        baseCursor.expectLastRows(rowCount);
     }
 
     @Override
@@ -137,6 +151,11 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
     }
 
     @Override
+    public boolean isKnownEmpty() {
+        return baseCursor.isKnownEmpty();
+    }
+
+    @Override
     public void longTopK(DirectLongLongSortedList list, int columnIndex) {
         final int baseColumnIndex = getLongTopKColumnIndex(columnIndex);
         assert baseColumnIndex != -1;
@@ -174,6 +193,17 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
     }
 
     @Override
+    public long remainingMasterRowCount() {
+        assert baseCursor != null;
+        return baseCursor.remainingMasterRowCount();
+    }
+
+    @Override
+    public long resolveBaseRowId(long rowId) {
+        return baseCursor != null ? baseCursor.resolveBaseRowId(rowId) : rowId;
+    }
+
+    @Override
     public void setParquetDecodeHint(ParquetDecodeHint hint) {
         if (baseCursor != null) {
             baseCursor.setParquetDecodeHint(hint);
@@ -185,6 +215,18 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
         if (baseCursor != null) {
             baseCursor.setRecordAtRows(source);
         }
+    }
+
+    @Override
+    public void cancelTailWindow() {
+        if (baseCursor != null) {
+            baseCursor.cancelTailWindow();
+        }
+    }
+
+    @Override
+    public long getTailWindowOriginalSize() {
+        return baseCursor != null ? baseCursor.getTailWindowOriginalSize() : -1;
     }
 
     @Override
@@ -221,9 +263,26 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
         GroupByUtils.toTop(functions);
     }
 
-    private void clearMemos() {
+    void clearMemos() {
         for (int i = 0; i < memoizerCount; i++) {
             memoizers.getQuick(i).clearMemo();
         }
     }
+
+    private final class MemoizedVirtualFunctionRecord extends VirtualFunctionRecord {
+        private MemoizedVirtualFunctionRecord(ObjList<Function> functions, int virtualColumnReservedSlots) {
+            super(functions, virtualColumnReservedSlots);
+        }
+
+        @Override
+        protected Function getFunction(int columnIndex) {
+            // A filter can populate record A's cache after recordAt(B), before B is read.
+            if (memoizedRecord != this) {
+                clearMemos();
+                memoizedRecord = this;
+            }
+            return super.getFunction(columnIndex);
+        }
+    }
+
 }

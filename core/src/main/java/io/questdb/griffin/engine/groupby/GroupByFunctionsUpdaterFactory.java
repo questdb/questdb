@@ -70,6 +70,7 @@ public class GroupByFunctionsUpdaterFactory {
 
         final int computeFirstIndex = asm.poolInterfaceMethod(GroupByFunction.class, "computeFirst", "(Lio/questdb/cairo/map/MapValue;Lio/questdb/cairo/sql/Record;J)V");
         final int computeNextIndex = asm.poolInterfaceMethod(GroupByFunction.class, "computeNext", "(Lio/questdb/cairo/map/MapValue;Lio/questdb/cairo/sql/Record;J)V");
+        final int recomputeFirstIndex = asm.poolInterfaceMethod(GroupByFunction.class, "recomputeFirst", "(Lio/questdb/cairo/map/MapValue;Lio/questdb/cairo/sql/Record;J)V");
         final int setEmptyIndex = asm.poolInterfaceMethod(GroupByFunction.class, "setEmpty", "(Lio/questdb/cairo/map/MapValue;)V");
         final int mergeFunctionIndex = asm.poolInterfaceMethod(GroupByFunction.class, "merge", "(Lio/questdb/cairo/map/MapValue;Lio/questdb/cairo/map/MapValue;)V");
 
@@ -77,6 +78,8 @@ public class GroupByFunctionsUpdaterFactory {
         final int updateNewSigIndex = asm.poolUtf8("(Lio/questdb/cairo/map/MapValue;Lio/questdb/cairo/sql/Record;J)V");
         final int updateExistingIndex = asm.poolUtf8("updateExisting");
         final int updateExistingSigIndex = asm.poolUtf8("(Lio/questdb/cairo/map/MapValue;Lio/questdb/cairo/sql/Record;J)V");
+        final int updateRetainedIndex = asm.poolUtf8("updateRetained");
+        final int updateRetainedSigIndex = asm.poolUtf8("(Lio/questdb/cairo/map/MapValue;Lio/questdb/cairo/sql/Record;J)V");
         final int updateEmptyIndex = asm.poolUtf8("updateEmpty");
         final int updateEmptySigIndex = asm.poolUtf8("(Lio/questdb/cairo/map/MapValue;)V");
         final int setFunctionsIndex = asm.poolUtf8("setFunctions");
@@ -85,6 +88,9 @@ public class GroupByFunctionsUpdaterFactory {
         final int mergeSigIndex = asm.poolUtf8("(Lio/questdb/cairo/map/MapValue;Lio/questdb/cairo/map/MapValue;)V");
 
         final int getIndex = asm.poolMethod(ObjList.class, "get", "(I)Ljava/lang/Object;");
+        final int stackMapTableIndex = asm.poolUtf8("StackMapTable");
+        final int throwableClassIndex = asm.poolClass(Throwable.class);
+        final int updateEmptyMethodIndex = asm.poolMethod(thisClassIndex, asm.poolNameAndType(updateEmptyIndex, updateEmptySigIndex));
 
         asm.finishPool();
 
@@ -95,11 +101,22 @@ public class GroupByFunctionsUpdaterFactory {
         for (int i = 0; i < functionCount; i++) {
             asm.defineField(firstFieldNameIndex + (i * FIELD_POOL_OFFSET), typeIndex);
         }
-        asm.methodCount(6);
+        asm.methodCount(7);
         asm.defineDefaultConstructor(superIndex);
 
-        generateUpdateNew(asm, functionCount, firstFieldIndex, computeFirstIndex, updateNewIndex, updateNewSigIndex);
-        generateUpdateExisting(asm, functionCount, firstFieldIndex, computeNextIndex, updateExistingIndex, updateExistingSigIndex);
+        generateUpdateNew(
+                asm,
+                functionCount,
+                firstFieldIndex,
+                computeFirstIndex,
+                updateEmptyMethodIndex,
+                stackMapTableIndex,
+                throwableClassIndex,
+                updateNewIndex,
+                updateNewSigIndex
+        );
+        generateUpdateEach(asm, functionCount, firstFieldIndex, computeNextIndex, updateExistingIndex, updateExistingSigIndex);
+        generateUpdateEach(asm, functionCount, firstFieldIndex, recomputeFirstIndex, updateRetainedIndex, updateRetainedSigIndex);
         generateUpdateEmpty(asm, functionCount, firstFieldIndex, setEmptyIndex, updateEmptyIndex, updateEmptySigIndex);
         generateSetFunctions(asm, functionCount, firstFieldIndex, setFunctionsIndex, setFunctionsSigIndex, getIndex);
         generateMerge(asm, functionCount, firstFieldIndex, mergeFunctionIndex, mergeIndex, mergeSigIndex);
@@ -137,6 +154,7 @@ public class GroupByFunctionsUpdaterFactory {
      * <ul>
      * <li>updateNew(MapValue value, Record record, long rowId) - calls f0, f1, f2 ... fn.computeFirst(value, record, rowId) for each group by function</li>
      * <li>updateExisting(MapValue value, Record record, long rowId) - calls f0, f1, f2 ... fn.computeNext(value, record, rowId) for each group by function</li>
+     * <li>updateRetained(MapValue value, Record record, long rowId) - calls f0, f1, f2 ... fn.recomputeFirst(value, record, rowId) for each group by function</li>
      * <li>updateEmpty(MapValue value) - calls f0, f1, f2 ... fn.setEmpty(value) for each group by function</li>
      * <li>merge(MapValue destValue, MapValue srcValue) - calls fn.merge(destValue, srcValue) for each group by function</li>
      * <li>setFunctions(ObjList&lt;GroupByFunction&gt; groupByFunctions) - sets the group by functions to the fields. This method is called by the factory and should not be called by the caller.</li>
@@ -218,6 +236,37 @@ public class GroupByFunctionsUpdaterFactory {
         asm.endMethod();
     }
 
+    /**
+     * Unrolls the function list and calls on each function the method {@code computeIndex} refers to: computeNext for
+     * updateExisting, recomputeFirst for updateRetained. Unlike {@link #generateUpdateNew}, it does not empty the map
+     * value when a call fails, since the value already holds a group's state, whose storage stays valid.
+     */
+    private static void generateUpdateEach(
+            BytecodeAssembler asm,
+            int fieldCount,
+            int firstFieldIndex,
+            int computeIndex,
+            int updateNameIndex,
+            int updateSigIndex
+    ) {
+        asm.startMethod(updateNameIndex, updateSigIndex, 5, 5);
+        for (int i = 0; i < fieldCount; i++) {
+            asm.aload(0);
+            asm.getfield(firstFieldIndex + (i * FIELD_POOL_OFFSET));
+            asm.aload(1); // map value
+            asm.aload(2); // record
+            asm.lload(3); // row id
+            asm.invokeInterface(computeIndex, 4);
+        }
+        asm.return_();
+        asm.endMethodCode();
+        // exceptions
+        asm.putShort(0);
+        // attributes
+        asm.putShort(0);
+        asm.endMethod();
+    }
+
     private static void generateUpdateEmpty(
             BytecodeAssembler asm,
             int fieldCount,
@@ -242,53 +291,47 @@ public class GroupByFunctionsUpdaterFactory {
         asm.endMethod();
     }
 
-    private static void generateUpdateExisting(
-            BytecodeAssembler asm,
-            int fieldCount,
-            int firstFieldIndex,
-            int computeNextIndex,
-            int updateNameIndex,
-            int updateSigIndex
-    ) {
-        asm.startMethod(updateNameIndex, updateSigIndex, 5, 5);
-        for (int i = 0; i < fieldCount; i++) {
-            asm.aload(0);
-            asm.getfield(firstFieldIndex + (i * FIELD_POOL_OFFSET));
-            asm.aload(1); // map value
-            asm.aload(2); // record
-            asm.lload(3); // row id
-            asm.invokeInterface(computeNextIndex, 4);
-        }
-        asm.return_();
-        asm.endMethodCode();
-        // exceptions
-        asm.putShort(0);
-        // attributes
-        asm.putShort(0);
-        asm.endMethod();
-    }
-
     /**
-     * Here we simply unroll the function list and call computeNext on each of them.
-     * The end bytecode equals to the following:
+     * Unrolls the function list and calls computeFirst on each of them.
+     * Wraps the calls in a catch-all handler that calls {@code updateEmpty(value)} before
+     * rethrowing so a failing {@code computeFirst} cannot leave uninitialized pointer slots
+     * in a newly allocated map entry.
+     * The generated bytecode equals:
      * <code>
-     * f0.computeFist(value, record);
-     * f1.computeFirst(value, record);
+     * try {
+     * f0.computeFirst(value, record, rowId);
+     * f1.computeFirst(value, record, rowId);
      * // ...
-     * fn.computeFirst(value, record);
+     * fn.computeFirst(value, record, rowId);
+     * } catch (Throwable th) {
+     * this.updateEmpty(value);
+     * throw th;
+     * }
      * </code>
-     * <p>
-     * Other generated methods look similar.
      */
     private static void generateUpdateNew(
             BytecodeAssembler asm,
             int fieldCount,
             int firstFieldIndex,
             int computeFirstIndex,
+            int updateEmptyMethodIndex,
+            int stackMapTableIndex,
+            int throwableClassIndex,
             int updateNameIndex,
             int updateSigIndex
     ) {
         asm.startMethod(updateNameIndex, updateSigIndex, 5, 5);
+        if (fieldCount == 0) {
+            asm.return_();
+            asm.endMethodCode();
+            // exceptions
+            asm.putShort(0);
+            // attributes
+            asm.putShort(0);
+            asm.endMethod();
+            return;
+        }
+        final int codeStart = asm.getCodeStart();
         for (int i = 0; i < fieldCount; i++) {
             asm.aload(0);
             asm.getfield(firstFieldIndex + (i * FIELD_POOL_OFFSET));
@@ -297,12 +340,35 @@ public class GroupByFunctionsUpdaterFactory {
             asm.lload(3); // row id
             asm.invokeInterface(computeFirstIndex, 4);
         }
+        final int tryEnd = asm.position() - codeStart;
         asm.return_();
+        final int handlerPc = asm.position() - codeStart;
+        asm.aload(0);
+        asm.aload(1);
+        asm.invokeVirtual(updateEmptyMethodIndex);
+        asm.athrow();
         asm.endMethodCode();
-        // exceptions
+
+        // exception table: 1 catch-all entry covering [0, tryEnd) -> handlerPc
+        asm.putShort(1);
         asm.putShort(0);
-        // attributes
+        asm.putShort(tryEnd);
+        asm.putShort(handlerPc);
         asm.putShort(0);
+
+        // attributes: StackMapTable with 1 frame at handlerPc
+        asm.putShort(1);
+        asm.startStackMapTables(stackMapTableIndex, 1);
+        if (handlerPc < 64) {
+            // same_locals_1_stack_item_frame
+            asm.putByte(64 + handlerPc);
+        } else {
+            // same_locals_1_stack_item_frame_extended
+            asm.putByte(247);
+            asm.putShort(handlerPc);
+        }
+        asm.putITEM_Object(throwableClassIndex);
+        asm.endStackMapTables();
         asm.endMethod();
     }
 
@@ -340,8 +406,20 @@ public class GroupByFunctionsUpdaterFactory {
 
         @Override
         public void updateNew(MapValue value, Record record, long rowId) {
+            try {
+                for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
+                    groupByFunctions.getQuick(i).computeFirst(value, record, rowId);
+                }
+            } catch (Throwable th) {
+                updateEmpty(value);
+                throw th;
+            }
+        }
+
+        @Override
+        public void updateRetained(MapValue value, Record record, long rowId) {
             for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
-                groupByFunctions.getQuick(i).computeFirst(value, record, rowId);
+                groupByFunctions.getQuick(i).recomputeFirst(value, record, rowId);
             }
         }
     }

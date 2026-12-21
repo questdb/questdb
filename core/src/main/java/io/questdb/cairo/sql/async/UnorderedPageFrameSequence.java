@@ -142,6 +142,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         }
     }
 
+    @Override
     public void await() {
         // Nothing to do if no frames were queued.
         if (queuedCount == 0) {
@@ -563,11 +564,14 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             errorState.clear();
 
             atom.init(frameCursor, executionContext);
+            registerExecutionResources(executionContext);
         } catch (TableReferenceOutOfDateException e) {
+            unregisterExecutionResources();
             frameCursor = Misc.freeIfCloseable(frameCursor);
             throw e;
         } catch (Throwable th) {
             LOG.error().$("could not initialize unordered page frame sequence [error=").$(th).I$();
+            unregisterExecutionResources();
             frameCursor = Misc.free(frameCursor);
             throw th;
         }
@@ -584,6 +588,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     public void reset() {
         // reset() must be called only if there are no tasks in progress for this page frame sequence
         assert queuedCount == 0 || doneLatch.done(queuedCount);
+        unregisterExecutionResources();
 
         frameCount = 0;
         helperPermitContext = null;
@@ -634,12 +639,22 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     }
 
     /**
-     * Stores the first error from a worker thread. Thread-safe (synchronized).
+     * Records a reducer failure and cancels the sequence if the failure is reportable.
+     * Reducers holding a per-worker slot call this before releasing the slot so that no
+     * subsequent frame can acquire the slot while the sequence still appears active.
+     */
+    public void onReducerError(Throwable th) {
+        if (isReducerFailureReportable(th)) {
+            setError(th);
+        }
+    }
+
+    /**
+     * Stores the first error from a worker thread and cancels the sequence. Thread-safe.
      */
     public void setError(Throwable th) {
-        if (errorState.setError(th)) {
-            cancelOnReducerError(th);
-        }
+        errorState.setError(th);
+        cancelOnReducerError(th);
     }
 
     boolean isDoneAfterTailSpin() {
@@ -747,14 +762,14 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             }
         } catch (Throwable th) {
             if (isReducerFailureReportable(th)) {
+                // Record the error and cancel before logging so other workers stop immediately.
+                setError(th);
                 LOG.error()
                         .$("local reduce error [error=").$(th)
                         .$(", id=").$(id)
                         .$(", frameIndex=").$(frameIndex)
                         .$(", frameCount=").$(frameCount)
                         .I$();
-                // Record the error so dispatchAndAwait applies the same normalization as queued reducers.
-                setError(th);
             }
         } finally {
             if (isFiberSuspendable) {

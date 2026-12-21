@@ -36,6 +36,7 @@ import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.OrderedMap;
 import io.questdb.cairo.map.Unordered4Map;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
@@ -45,6 +46,7 @@ import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.table.HorizonJoinMatcher;
 import io.questdb.griffin.engine.table.HorizonJoinSlaveState;
+import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.table.HorizonJoinTimeFrameHelper;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -80,8 +82,12 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
     private static final int COMMON_KEY = 2;
     private static final Log LOG = LogFactory.getLog(HorizonJoinTimeFrameHelperForwardScanTest.class);
     private static final RecordSink MASTER_KEY_SINK = new KeySink(MasterRecord.KEY_COLUMN);
+    // The master key (key, key2) of t.k = s.k AND t.k2 = s.k: both positions compare the slave key column.
+    private static final RecordSink MASTER_SHARED_KEY_SINK = new KeySink(MasterRecord.KEY_COLUMN, MasterRecord.KEY2_COLUMN);
     private static final int RARE_KEY = 1;
+    private static final ArrayColumnTypes SHARED_KEY_TYPES = new ArrayColumnTypes().add(ColumnType.INT).add(ColumnType.INT);
     private static final RecordSink SLAVE_KEY_SINK = new KeySink(SlaveRecord.KEY_COLUMN);
+    private static final RecordSink SLAVE_SHARED_KEY_SINK = new KeySink(SlaveRecord.KEY_COLUMN, SlaveRecord.KEY_COLUMN);
 
     @Test
     public void testAggregatingConstructorKeepsWindowSwitchOff() throws Exception {
@@ -103,6 +109,7 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
                         BWD_SCAN_ABSOLUTE_THRESHOLD,
                         BWD_SCAN_MIN_GAP,
                         BWD_SCAN_SWITCH_FACTOR,
+                        null,
                         null,
                         null
                 );
@@ -300,6 +307,7 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
                         BWD_SCAN_ABSOLUTE_THRESHOLD,
                         BWD_SCAN_MIN_GAP,
                         Long.MAX_VALUE,
+                        null,
                         null,
                         null,
                         true
@@ -542,6 +550,7 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
                             absoluteThreshold,
                             minGap,
                             switchFactor,
+                            null,
                             null,
                             null,
                             isWindowSwitchEnabled
@@ -790,7 +799,7 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
                     Map map = newMap();
                     HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(
                             configuration, 64, 1, BWD_SCAN_ABSOLUTE_THRESHOLD, BWD_SCAN_MIN_GAP,
-                            BWD_SCAN_SWITCH_FACTOR, null, new SingleColumnType(ColumnType.INT), true
+                            BWD_SCAN_SWITCH_FACTOR, null, new SingleColumnType(ColumnType.INT), null, true
                     )
             ) {
                 helper.of(cursor, tracker);
@@ -821,7 +830,7 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
                     Map map = newMap();
                     HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(
                             configuration, 64, 1, BWD_SCAN_ABSOLUTE_THRESHOLD, BWD_SCAN_MIN_GAP,
-                            BWD_SCAN_SWITCH_FACTOR, null, new SingleColumnType(ColumnType.INT), true
+                            BWD_SCAN_SWITCH_FACTOR, null, new SingleColumnType(ColumnType.INT), null, true
                     )
             ) {
                 helper.of(cursor, null);
@@ -853,7 +862,7 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
                     Map map = newMap();
                     HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(
                             configuration, 64, 1, BWD_SCAN_ABSOLUTE_THRESHOLD, BWD_SCAN_MIN_GAP,
-                            BWD_SCAN_SWITCH_FACTOR, null, new SingleColumnType(ColumnType.INT), true
+                            BWD_SCAN_SWITCH_FACTOR, null, new SingleColumnType(ColumnType.INT), null, true
                     )
             ) {
                 helper.of(cursor, null);
@@ -933,6 +942,77 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
                         lookup(newHelper(false), cursor, map, positions, keys),
                         lookup(newHelper(true), cursor, map, positions, keys)
                 );
+            }
+        });
+    }
+
+    @Test
+    public void testSharedKeyCheckKeepsKeysNoRowHoldsOutOfKeyMissCache() throws Exception {
+        // A helper with the window switch remembers the keys that no row at or below a position holds.
+        // A key whose values differ never reaches that cache: the check answers it first, so 1,000
+        // distinct such keys neither read a slave row nor grow the cache. A key whose values agree but
+        // that no row holds still scans and is remembered.
+        assertMemoryLeak(() -> {
+            final SlaveCursor cursor = new SlaveCursor(new long[]{100}, row -> COMMON_KEY);
+            try (
+                    LimitedMemoryTracker tracker = new LimitedMemoryTracker(Long.MAX_VALUE);
+                    Map map = newSharedKeyMap();
+                    HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(
+                            configuration, 64, 1, BWD_SCAN_ABSOLUTE_THRESHOLD, BWD_SCAN_MIN_GAP,
+                            BWD_SCAN_SWITCH_FACTOR, null, SHARED_KEY_TYPES, newSharedKeyCheck(), true
+                    )
+            ) {
+                final MasterRecord master = new MasterRecord();
+                helper.of(cursor, tracker);
+                final long checkBytes = tracker.getUsed();
+                for (int i = 0; i < 1_000; i++) {
+                    Assert.assertEquals("lookup " + i, 0, lookupSharedKey(helper, cursor, map, master, 99, i, -i - 1));
+                }
+                Assert.assertEquals(checkBytes, tracker.getUsed());
+                Assert.assertEquals(200, lookupSharedKey(helper, cursor, map, master, 99, RARE_KEY, RARE_KEY));
+                Assert.assertTrue(tracker.getUsed() > checkBytes);
+            }
+        });
+    }
+
+    @Test
+    public void testSharedKeyCheckSkipsKeysNoSlaveRowHolds() throws Exception {
+        // The slave cycles through 10 keys, and the lookups walk 200 positions 2 rows apart from row
+        // 100,000 on, alternating a key whose values agree with one whose values differ, which no row
+        // holds. Backward-only mode clears the key cache at every position, and no backward scan
+        // reaches the absolute threshold, so without the check each lookup of a key whose values
+        // differ reads every row down to row 0. The check answers it without reading a row, and the
+        // other lookups read the rows that they read without the check.
+        assertMemoryLeak(() -> {
+            final SlaveCursor cursor = new SlaveCursor(new long[]{200_000}, row -> (int) (row % 10));
+            final int lookupCount = 200;
+            final long[][] slaveReads = new long[2][lookupCount];
+            for (int pass = 0; pass < 2; pass++) {
+                try (
+                        Map map = newSharedKeyMap();
+                        HorizonJoinTimeFrameHelper helper = newSharedKeyHelper(pass == 0)
+                ) {
+                    helper.of(cursor, null);
+                    final MasterRecord master = new MasterRecord();
+                    for (int i = 0; i < lookupCount; i++) {
+                        final long position = 100_000 + 2L * i;
+                        // the key of the row 3 rows below the position, or two keys that differ
+                        final int key = (int) ((position - 3) % 10);
+                        slaveReads[pass][i] = i % 2 == 0
+                                ? lookupSharedKey(helper, cursor, map, master, position, key, key)
+                                : lookupSharedKey(helper, cursor, map, master, position, key, key + 1);
+                    }
+                    Assert.assertFalse(helper.isForwardScanMode());
+                }
+            }
+            for (int i = 0; i < lookupCount; i++) {
+                if (i % 2 == 0) {
+                    Assert.assertEquals("rows of lookup " + i, 8, slaveReads[0][i]);
+                    Assert.assertEquals("rows of lookup " + i, 8, slaveReads[1][i]);
+                } else {
+                    Assert.assertEquals("rows of lookup " + i, 0, slaveReads[0][i]);
+                    Assert.assertEquals("rows of lookup " + i, 2 * (100_000 + 2L * i + 1), slaveReads[1][i]);
+                }
             }
         });
     }
@@ -1124,6 +1204,33 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
         return scannedRows;
     }
 
+    /**
+     * Runs one lookup of the master key (key, key2) at the position, checks the match against a
+     * brute-force scan and returns the number of slave key values that the lookup read, two per row.
+     * A slave row writes its key at both key positions, so only a key whose values agree can match.
+     */
+    private static long lookupSharedKey(
+            HorizonJoinTimeFrameHelper helper,
+            SlaveCursor cursor,
+            Map map,
+            MasterRecord master,
+            long position,
+            int key,
+            int key2
+    ) {
+        final long asOfRowId = helper.findAsOfRow(position, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+        master.key = key;
+        master.key2 = key2;
+        final long keyReadCount = cursor.keyReadCount;
+        final long matchRowId = helper.findKeyedAsOfMatch(asOfRowId, master, MASTER_SHARED_KEY_SINK, SLAVE_SHARED_KEY_SINK, map, null, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+        Assert.assertEquals(
+                "match [position=" + position + ", key=" + key + ", key2=" + key2 + ']',
+                key == key2 ? cursor.findMatch(position, key) : Long.MIN_VALUE,
+                matchRowId
+        );
+        return cursor.keyReadCount - keyReadCount;
+    }
+
     private static HorizonJoinTimeFrameHelper newHelper(boolean isWindowSwitchEnabled) {
         return new HorizonJoinTimeFrameHelper(
                 configuration,
@@ -1132,6 +1239,7 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
                 BWD_SCAN_ABSOLUTE_THRESHOLD,
                 BWD_SCAN_MIN_GAP,
                 BWD_SCAN_SWITCH_FACTOR,
+                null,
                 null,
                 null,
                 isWindowSwitchEnabled
@@ -1164,6 +1272,35 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
         );
     }
 
+    // The check of the master key (key, key2), whose two positions compare the slave key column.
+    private static Function newSharedKeyCheck() {
+        return new BooleanFunction() {
+            @Override
+            public boolean getBool(Record rec) {
+                return rec.getInt(MasterRecord.KEY_COLUMN) == rec.getInt(MasterRecord.KEY2_COLUMN);
+            }
+        };
+    }
+
+    // An aggregating helper for the master key (key, key2), with or without the check of that key.
+    private static HorizonJoinTimeFrameHelper newSharedKeyHelper(boolean hasCheck) {
+        return new HorizonJoinTimeFrameHelper(
+                configuration,
+                configuration.getSqlAsOfJoinLookAhead(),
+                1,
+                BWD_SCAN_ABSOLUTE_THRESHOLD,
+                BWD_SCAN_MIN_GAP,
+                BWD_SCAN_SWITCH_FACTOR,
+                null,
+                SHARED_KEY_TYPES,
+                hasCheck ? newSharedKeyCheck() : null
+        );
+    }
+
+    private static Map newSharedKeyMap() {
+        return MapFactory.createUnorderedMap(configuration, SHARED_KEY_TYPES, new SingleColumnType(ColumnType.LONG));
+    }
+
     private static Map newMap() {
         // The INT key selects the same map implementation as a SYMBOL join key.
         return MapFactory.createUnorderedMap(
@@ -1180,7 +1317,7 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
                     Map map = newMap();
                     HorizonJoinTimeFrameHelper helper = new HorizonJoinTimeFrameHelper(
                             configuration, 64, 1, BWD_SCAN_ABSOLUTE_THRESHOLD, BWD_SCAN_MIN_GAP,
-                            BWD_SCAN_SWITCH_FACTOR, filter, new SingleColumnType(ColumnType.INT), true
+                            BWD_SCAN_SWITCH_FACTOR, filter, new SingleColumnType(ColumnType.INT), null, true
                     )
             ) {
                 final MasterRecord master = new MasterRecord();
@@ -1239,15 +1376,17 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
     }
 
     private static final class KeySink implements RecordSink {
-        private final int columnIndex;
+        private final int[] columnIndexes;
 
-        private KeySink(int columnIndex) {
-            this.columnIndex = columnIndex;
+        private KeySink(int... columnIndexes) {
+            this.columnIndexes = columnIndexes;
         }
 
         @Override
         public void copy(Record r, RecordSinkSPI w) {
-            w.putInt(r.getInt(columnIndex));
+            for (int columnIndex : columnIndexes) {
+                w.putInt(r.getInt(columnIndex));
+            }
         }
 
         @Override
@@ -1256,13 +1395,18 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
     }
 
     private static final class MasterRecord implements Record {
+        private static final int KEY2_COLUMN = 1;
         private static final int KEY_COLUMN = 0;
         private int key;
+        private int key2;
         private long keyReadCount;
 
         @Override
         public int getInt(int col) {
             keyReadCount++;
+            if (col == KEY2_COLUMN) {
+                return key2;
+            }
             Assert.assertEquals(KEY_COLUMN, col);
             return key;
         }

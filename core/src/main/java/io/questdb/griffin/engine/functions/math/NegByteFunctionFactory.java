@@ -25,17 +25,30 @@
 package io.questdb.griffin.engine.functions.math;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.engine.functions.ByteFunction;
 
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
-public class NegByteFunctionFactory implements FunctionFactory {
+public class NegByteFunctionFactory implements FunctionFactory, ArithmeticFunctionFactory {
+
+    @Override
+    public Operation getArithmeticOperation() {
+        return Operation.NEGATE;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BYTE;
+    }
+
     @Override
     public String getSignature() {
         return "-(B)";

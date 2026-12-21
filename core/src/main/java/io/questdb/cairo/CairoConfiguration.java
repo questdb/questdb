@@ -1128,6 +1128,13 @@ public interface CairoConfiguration {
 
     double getSqlDistinctTimestampLoadFactor();
 
+    /**
+     * The operators and function calls an expression may nest in one another before the parser rejects it at the
+     * first node past the limit. Compiling and running an expression walks it recursively, so the default leaves the
+     * deepest expression room on the stack of a thread of the JVM's default stack size.
+     */
+    int getSqlExpressionMaxDepth();
+
     int getSqlExpressionPoolCapacity();
 
     double getSqlFastMapLoadFactor();
@@ -1220,6 +1227,14 @@ public interface CairoConfiguration {
     int getSqlPageFrameMaxRows();
 
     int getSqlPageFrameMinRows();
+
+    /**
+     * Returns the rows of the first page frame of a parallel filter that a LIMIT above may stop
+     * early, such as the filter of the rows a join reads first. Its frames ramp up to the regular
+     * size, see {@link io.questdb.cairo.sql.PageFrameCursor#rampUpFrameSizes(int)}; 0 gives every
+     * frame the regular size.
+     */
+    int getSqlPageFrameRampStartRows();
 
     int getSqlParallelFilterDispatchLimit();
 
@@ -1314,6 +1329,13 @@ public interface CairoConfiguration {
 
     int getSqlWindowInitialRangeBufferSize();
 
+    /**
+     * The model levels a statement may nest below its top level before the binder rejects it as too complex. A
+     * sub-query and its query block each add a level, and every further branch of a set operation chain nests one
+     * level below the branch before it, so the default 128 admits 63 nested sub-queries, 62 chained CTEs or 128
+     * UNION branches. A sub-query of an expression nests its levels below its own top level, as the legacy planner
+     * counts them, so sub-queries of expressions nest in one another without this limit.
+     */
     int getSqlWindowMaxRecursion();
 
     long getSqlWindowRowIdMaxBytes();
@@ -1583,18 +1605,6 @@ public interface CairoConfiguration {
     boolean isCairoMetadataCacheSnapshotOrdered();
 
     /**
-     * Rollback flag for the by-name column emit to UNION siblings in the SQL optimizer's top-down
-     * column propagation. The optimizer matches UNION columns by position; the legacy by-name emit
-     * could prune one branch inconsistently and crash code generation when branch aliases differed.
-     * When {@code true}, restores the legacy by-name behavior. Defaults to {@code false}.
-     *
-     * @return whether to restore the legacy by-name UNION column propagation
-     */
-    default boolean isCairoSqlLegacyUnionColumnPropagation() {
-        return false;
-    }
-
-    /**
      * A flag to enable/disable checkpoint recovery mechanism. Defaults to {@code true}.
      *
      * @return enable/disable flag for recovering from the checkpoint
@@ -1721,6 +1731,25 @@ public interface CairoConfiguration {
     boolean isMatViewParallelSqlEnabled();
 
     /**
+     * When false (the default), the mat-view REFRESH LIMIT boundary uses
+     * {@code min(maxBaseTimestamp, wallClock) - LIMIT}, so a stale-ingestion
+     * gap on the base table does not move the boundary forward and accidentally
+     * push managed-zone rows into the frozen zone.
+     * <p>
+     * When true, the boundary reverts to the pre-frozen-zone formula
+     * {@code wallClock - LIMIT}. The frozen-zone feature (FULL preserving
+     * older rows, backfill via direct INSERT, ILP, QWP and HTTP /imp) then reverts to
+     * pre-feature behaviour as well; the flag is a "revert to pre-feature
+     * behaviour" escape hatch, not a "use a different formula" switch.
+     *
+     * @return true if the boundary should use wall-clock only (pre-feature
+     * behaviour), false otherwise (default)
+     */
+    default boolean isMatViewRefreshLimitWallClockEnabled() {
+        return false;
+    }
+
+    /**
      * Returns true if the materialized view with the given name is in the configured refresh block
      * list ({@code cairo.mat.view.refresh.block.list}). Blocked views are skipped by every refresh
      * path; they may still be invalidated by a base-table/parent cascade or an explicit INVALIDATE.
@@ -1772,23 +1801,14 @@ public interface CairoConfiguration {
 
     boolean isReadOnlyInstance();
 
-    // Test-only seam, with no backing production property: always true in a running server, so
-    // the optimiser always rewrites SELECT DISTINCT to GROUP BY. Tests override it to false in a
-    // CairoConfiguration subclass to keep DISTINCT as a Distinct factory and reach
-    // DistinctTimeSeriesRecordCursorFactory.
-    boolean isSqlDistinctGroupByRewriteEnabled();
-
-    // Test-only seam, with no backing production property: always true in a running server, so the
-    // optimiser always rewrites a LATEST ON over a plain sub-query into a direct table read. Tests
-    // override it to false in a CairoConfiguration subclass to obtain the un-rewritten plan, which
-    // LatestByHoistEquivalenceTest compares against, shape by shape.
-    default boolean isSqlLatestOnHoistEnabled() {
-        return true;
-    }
-
     boolean isSqlJitDebugEnabled();
 
     boolean isSqlLatestByJitEnabled();
+
+    /**
+     * Whether statements compile with the legacy planner rather than the logical-plan one. Reloadable.
+     */
+    boolean isSqlLegacyPlannerEnabled();
 
     boolean isSqlOrderBySortEnabled();
 

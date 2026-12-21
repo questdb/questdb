@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.EmptySymbolMapReader;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -37,6 +38,8 @@ import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
 
 class ExtraNullColumnRecordCursor implements RecordCursor {
+    // The symbol table of a spliced SYMBOL column, which holds NULL in every row: empty, and containing NULL.
+    static final NullIncludingSymbolTable NULL_SYMBOL_TABLE = new NullIncludingSymbolTable(EmptySymbolMapReader.INSTANCE, false);
     private final int columnSplit;
     private final ExtraNullColumnRecord recordA;
     private final ExtraNullColumnRecord recordB;
@@ -82,7 +85,7 @@ class ExtraNullColumnRecordCursor implements RecordCursor {
 
     @Override
     public SymbolTable getSymbolTable(int columnIndex) {
-        return columnIndex < columnSplit ? baseCursor.getSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
+        return columnIndex < columnSplit ? baseCursor.getSymbolTable(columnIndex) : NULL_SYMBOL_TABLE;
     }
 
     @Override
@@ -99,7 +102,7 @@ class ExtraNullColumnRecordCursor implements RecordCursor {
 
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
-        return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
+        return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : NULL_SYMBOL_TABLE;
     }
 
     @Override

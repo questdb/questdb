@@ -194,9 +194,10 @@ public class SubsampleOuterWhereTest extends AbstractCairoTest {
                     """;
             assertFusedQuery("SELECT s.ts, s.x, s.v, r.x AS rx FROM (" + SAMPLE + ") s ASOF JOIN t r WHERE s.x > 0")
                     .timestamp("ts").noRandomAccess().returns(expected);
-            // A predicate on the nullable side must remain a post-join filter, not just a right scan filter.
+            // A predicate on the nullable side drops the NULL-extended rows, so the join runs as an inner join, which
+            // may hash the smaller input and then declares no timestamp.
             assertFusedQuery("SELECT s.ts, s.x, s.v, r.x AS rx FROM (" + SAMPLE + ") s LEFT JOIN t r ON s.x = r.x WHERE r.x > 0")
-                    .timestamp("ts").noRandomAccess().returns(expected);
+                    .withPlanContaining("Hash Join Light").noRandomAccess().returns(expected);
         });
     }
 

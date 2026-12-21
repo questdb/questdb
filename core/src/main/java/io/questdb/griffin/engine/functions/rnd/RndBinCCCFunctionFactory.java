@@ -25,24 +25,69 @@
 package io.questdb.griffin.engine.functions.rnd;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class RndBinCCCFunctionFactory implements FunctionFactory {
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final long lo = ((ConstantExpression) args.getQuick(0)).getLong();
+        final long hi = ((ConstantExpression) args.getQuick(1)).getLong();
+        final int nullRate = ((ConstantExpression) args.getQuick(2)).getInt();
+        if (nullRate < 0) {
+            throw SqlException.$(argPositions.getQuick(2), "invalid null rate");
+        }
+        if (lo > hi) {
+            throw SqlException.$(position, "invalid range");
+        }
+        if (lo < 1) {
+            throw SqlException.$(argPositions.getQuick(0), "minimum has to be grater than 0");
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BINARY;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return "rnd_bin(lli)";
+    }
+
+    @Override
+    public boolean isRandom() {
+        return true;
     }
 
     @Override
@@ -98,7 +143,7 @@ public class RndBinCCCFunctionFactory implements FunctionFactory {
 
         @Override
         public long getBinLen(Record rec) {
-            return sequence.len;
+            return getBin(rec) == null ? TableUtils.NULL_LEN : sequence.len;
         }
 
         @Override
@@ -160,12 +205,22 @@ public class RndBinCCCFunctionFactory implements FunctionFactory {
 
         @Override
         public long getBinLen(Record rec) {
-            return sequence.len;
+            return getBin(rec) == null ? TableUtils.NULL_LEN : sequence.len;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.sequence.rnd = executionContext.getRandom();
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return true;
+        }
+
+        @Override
+        public boolean isRandom() {
+            return true;
         }
 
         @Override

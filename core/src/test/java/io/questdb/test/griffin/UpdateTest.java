@@ -48,6 +48,7 @@ import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -1660,6 +1661,28 @@ public class UpdateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUpdateFromOrderByNullsLast() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, v INT)");
+            execute("INSERT INTO t VALUES (1, 20), (2, NULL), (3, 10), (4, 30), (5, NULL)");
+            execute(
+                    "CREATE TABLE up (ts TIMESTAMP, k INT, l INT) TIMESTAMP(ts) PARTITION BY DAY"
+                            + (walEnabled ? " WAL" : "")
+            );
+            execute("INSERT INTO up VALUES ('2024-01-01', 1, 0)");
+            drainWalQueue();
+            final String update = "UPDATE up SET l = x.id FROM (SELECT id, 1 k FROM t ORDER BY v NULLS LAST LIMIT 1) x WHERE up.k = x.k";
+            if (walEnabled) {
+                // a WAL table takes no UPDATE with a join yet, whatever the sub-query holds
+                assertException(update, 0, "UPDATE statements with join are not supported yet for WAL tables");
+                return;
+            }
+            update(update);
+            assertQuery("SELECT l FROM up").noLeakCheck().inferRandomAccess().sizeMayVary().returns("l\n3\n");
+        });
+    }
+
+    @Test
     public void testUpdateGeohashColumnWithColumnTop() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table up as" +
@@ -1787,6 +1810,47 @@ public class UpdateTest extends AbstractCairoTest {
                             1970-01-01T00:00:02.000000Z\t3
                             1970-01-01T00:00:03.000000Z\t4
                             1970-01-01T00:00:04.000000Z\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testUpdateLongFromDesignatedTimestamp() throws Exception {
+        // The UPDATE converts the designated timestamp it assigns to LONG, a column that designates no timestamp.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE up (ts TIMESTAMP, l LONG) TIMESTAMP(ts) PARTITION BY DAY" + (walEnabled ? " WAL" : ""));
+            execute("""
+                    INSERT INTO up VALUES
+                        ('1970-01-01T00:00:00.000001Z', 0),
+                        ('2024-01-01T00:00:00.000000Z', 2),
+                        ('2024-02-29T12:00:00.000001Z', 3)
+                    """);
+            assertUpdateTimestampIndex("UPDATE up SET l = ts", -1);
+
+            update("UPDATE up SET l = ts WHERE l > 1");
+
+            assertQuery("up")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tl
+                            1970-01-01T00:00:00.000001Z\t0
+                            2024-01-01T00:00:00.000000Z\t1704067200000000
+                            2024-02-29T12:00:00.000001Z\t1709208000000001
+                            """);
+
+            update("UPDATE up SET l = ts");
+
+            assertQuery("up")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tl
+                            1970-01-01T00:00:00.000001Z\t1
+                            2024-01-01T00:00:00.000000Z\t1704067200000000
+                            2024-02-29T12:00:00.000001Z\t1709208000000001
                             """);
         });
     }
@@ -3054,6 +3118,49 @@ public class UpdateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUpdateTimestampFromDesignatedTimestamp() throws Exception {
+        // The UPDATE passes the designated timestamp it assigns to a TIMESTAMP or a TIMESTAMP_NS column through
+        // unconverted, so the column keeps the designation, and converts its precision as it writes TIMESTAMP_NS.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE up (ts TIMESTAMP, tsm TIMESTAMP, tsn TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY" + (walEnabled ? " WAL" : ""));
+            execute("""
+                    INSERT INTO up VALUES
+                        ('1970-01-01T00:00:00.000001Z', NULL, NULL),
+                        ('2024-01-01T00:00:00.000000Z', NULL, NULL),
+                        ('2024-02-29T12:00:00.000001Z', NULL, NULL)
+                    """);
+            assertUpdateTimestampIndex("UPDATE up SET tsm = ts", 0);
+            assertUpdateTimestampIndex("UPDATE up SET tsn = ts", 0);
+
+            update("UPDATE up SET tsm = ts, tsn = ts WHERE ts > '1970-01-01T00:00:00.000001Z'");
+
+            assertQuery("up")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ttsm\ttsn
+                            1970-01-01T00:00:00.000001Z\t\t
+                            2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000000Z
+                            2024-02-29T12:00:00.000001Z\t2024-02-29T12:00:00.000001Z\t2024-02-29T12:00:00.000001000Z
+                            """);
+
+            update("UPDATE up SET tsn = ts");
+
+            assertQuery("SELECT ts, tsn FROM up")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ttsn
+                            1970-01-01T00:00:00.000001Z\t1970-01-01T00:00:00.000001000Z
+                            2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000000Z
+                            2024-02-29T12:00:00.000001Z\t2024-02-29T12:00:00.000001000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testUpdateTimestampToStringLiteral() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table up as" +
@@ -3886,6 +3993,43 @@ public class UpdateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUpdateWithJoinSetsColumnOfWiderType() throws Exception {
+        // no joins in UPDATE for WAL tables yet
+        assertMemoryLeak(() -> {
+            execute("create table up (k int, l long, ts timestamp) timestamp(ts) partition by DAY BYPASS WAL");
+            execute("create table down (k int, i int, l long, ts timestamp) timestamp(ts) partition by DAY BYPASS WAL");
+            execute("insert into up values (1, 10, 0), (2, 20, 1_000_000), (3, 30, 2_000_000)");
+            execute("insert into down values (1, 5, 500, 0), (3, null, 700, 1_000_000), (4, -7, 900, 2_000_000)");
+
+            // the INT column of down widens to the LONG column of up, with NULL as NULL; k = 2 has no row in down
+            update("UPDATE up SET l = down.i FROM down WHERE up.k = down.k");
+            assertQuery("up")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            k\tl\tts
+                            1\t5\t1970-01-01T00:00:00.000000Z
+                            2\t20\t1970-01-01T00:00:01.000000Z
+                            3\tnull\t1970-01-01T00:00:02.000000Z
+                            """);
+
+            // a LONG column of down sets the LONG column of up as it is
+            update("UPDATE up SET l = down.l FROM down WHERE up.k = down.k");
+            assertQuery("up")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            k\tl\tts
+                            1\t500\t1970-01-01T00:00:00.000000Z
+                            2\t20\t1970-01-01T00:00:01.000000Z
+                            3\t700\t1970-01-01T00:00:02.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testUpdateWithJoinUnsupported() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table up as" +
@@ -4304,6 +4448,33 @@ public class UpdateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUpdateWithWindowOrAggregateUnsupported() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE up (x INT, y INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY" + (walEnabled ? " WAL" : ""));
+            assertQuery("UPDATE up SET x = row_number() OVER ()")
+                    .fails(18, "window function called in non-window context, make sure to add OVER clause");
+            assertQuery("UPDATE up SET y = 1, x = row_number() OVER ()")
+                    .fails(25, "window function called in non-window context, make sure to add OVER clause");
+            assertQuery("UPDATE up SET x = sum(y) OVER ()")
+                    .fails(18, "Window function is not allowed in context of aggregation. Use sub-query.");
+            assertQuery("UPDATE up SET x = abs(row_number() OVER ()), y = count()")
+                    .fails(22, "Window function is not allowed in context of aggregation. Use sub-query.");
+            assertQuery("UPDATE up SET y = count(), x = row_number() OVER ()")
+                    .fails(31, "Window function is not allowed in context of aggregation. Use sub-query.");
+            assertQuery("UPDATE up SET x = sum(row_number() OVER ())")
+                    .fails(18, "Unsupported function in SET clause");
+            assertQuery("UPDATE up SET x = row_number() OVER () + 1")
+                    .fails(7, "Unsupported SQL complexity for the UPDATE statement");
+            assertQuery("UPDATE up SET x = abs(sum(y) OVER ())")
+                    .fails(7, "Unsupported SQL complexity for the UPDATE statement");
+            assertQuery("UPDATE up SET x = abs(sum(y))")
+                    .fails(7, "Unsupported SQL complexity for the UPDATE statement");
+            assertQuery("UPDATE up SET x = count() + 1")
+                    .fails(7, "Unsupported SQL complexity for the UPDATE statement");
+        });
+    }
+
+    @Test
     public void testVarcharToIpv4() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table up as" +
@@ -4413,6 +4584,20 @@ public class UpdateTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .returns(expected);
         });
+    }
+
+    /**
+     * Asserts the column the projection of the UPDATE's assigned values designates as its timestamp.
+     */
+    private void assertUpdateTimestampIndex(String updateSql, int expectedIndex) throws SqlException {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            final CompiledQuery cq = compiler.compile(updateSql, sqlExecutionContext);
+            try {
+                Assert.assertEquals(updateSql, expectedIndex, compiler.getPlanForTesting().getOutput().getTimestampIndex());
+            } finally {
+                cq.closeAllButSelect();
+            }
+        }
     }
 
     private SqlExecutionContext createAllowAllExecutionContext() {

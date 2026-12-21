@@ -1286,6 +1286,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getSqlExpressionMaxDepth() {
+        return 1000;
+    }
+
+    @Override
     public int getSqlExpressionPoolCapacity() {
         return 8192;
     }
@@ -1442,6 +1447,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public int getSqlPageFrameMinRows() {
+        return 1_000;
+    }
+
+    @Override
+    public int getSqlPageFrameRampStartRows() {
         return 1_000;
     }
 
@@ -2086,11 +2096,6 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
-    public boolean isSqlDistinctGroupByRewriteEnabled() {
-        return true;
-    }
-
-    @Override
     public boolean isSqlJitDebugEnabled() {
         return false;
     }
@@ -2098,6 +2103,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public boolean isSqlLatestByJitEnabled() {
         return true;
+    }
+
+    @Override
+    public boolean isSqlLegacyPlannerEnabled() {
+        return false;
     }
 
     @Override

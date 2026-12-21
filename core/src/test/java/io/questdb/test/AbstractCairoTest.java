@@ -40,6 +40,7 @@ import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.O3PartitionPurgeJob;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -65,10 +66,12 @@ import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.SqlCodeGenerator;
+import io.questdb.griffin.codegen.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.catalogue.DumpThreadStacksFunctionFactory;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
@@ -424,6 +427,8 @@ public abstract class AbstractCairoTest extends AbstractTest {
     @AfterClass
     public static void tearDownStatic() {
         staticOverrides.reset();
+        inputRoot = null;
+        inputWorkRoot = null;
         forEachNode(QuestDBTestNode::closeCairo);
         circuitBreaker = Misc.free(circuitBreaker);
         nodes.clear();
@@ -514,6 +519,8 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     @After
     public void tearDown() throws Exception {
+        // a test that failed half-way must not leave the next test's CREATE MATERIALIZED VIEW without the rules
+        SqlParser.setMatViewExplicitNamesCheckSkipped(false);
         try {
             tearDown(true);
             super.tearDown();
@@ -1006,6 +1013,20 @@ public abstract class AbstractCairoTest extends AbstractTest {
     }
 
     /**
+     * Runs a statement, typically CREATE MATERIALIZED VIEW, without the explicit column name rules that CREATE
+     * MATERIALIZED VIEW applies, the way versions before the rules ran it: the view's SQL may rely on generated
+     * column names and call zero-argument functions without parentheses.
+     */
+    protected static void executeWithoutExplicitNamesCheck(CharSequence sqlText) throws SqlException {
+        SqlParser.setMatViewExplicitNamesCheckSkipped(true);
+        try {
+            execute(sqlText);
+        } finally {
+            SqlParser.setMatViewExplicitNamesCheckSkipped(false);
+        }
+    }
+
+    /**
      * Runs {@code runnable} on its own ad-hoc {@link CairoEngine} bound to {@code pool}, same as a
      * plain {@link TestUtils#execute} call, except the shared engine's table-registry lock is
      * released first so the ad-hoc engine can create WAL tables of its own (the registry lock is
@@ -1058,6 +1079,24 @@ public abstract class AbstractCairoTest extends AbstractTest {
         return engine.getWriter(tt, "testing");
     }
 
+    /**
+     * A session that checked the name before another session took it: its statements see no table, view or
+     * materialized view of the name, and run into what holds the name when they create it.
+     */
+    protected static SqlExecutionContextImpl newContextMissing(CharSequence tableName) {
+        return new SqlExecutionContextImpl(engine, 1) {
+            @Override
+            public int getTableStatus(Path path, CharSequence name) {
+                return Chars.equalsIgnoreCase(name, tableName) ? TableUtils.TABLE_DOES_NOT_EXIST : super.getTableStatus(path, name);
+            }
+
+            @Override
+            public TableToken getTableTokenIfExists(CharSequence name) {
+                return Chars.equalsIgnoreCase(name, tableName) ? null : super.getTableTokenIfExists(name);
+            }
+        }.with(sqlExecutionContext.getSecurityContext(), bindVariableService);
+    }
+
     protected static QuestDBTestNode newNode(int nodeId) {
         String root = TestUtils.unchecked(() -> temp.newFolder("dbRoot" + nodeId).getAbsolutePath());
         return newNode(root, true, nodeId, new Overrides(), getEngineFactory(), getConfigurationFactory());
@@ -1087,6 +1126,24 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     protected static TableWriter newOffPoolWriter(CharSequence tableName) {
         return TestUtils.newOffPoolWriter(configuration, engine.verifyTableName(tableName), engine);
+    }
+
+    protected static String planText(RecordCursorFactory factory) {
+        final TextPlanSink planSink = new TextPlanSink();
+        planSink.of(factory, sqlExecutionContext);
+        final StringSink text = new StringSink();
+        for (int i = 1, n = planSink.getLineCount(); i <= n; i++) {
+            text.put(planSink.getLine(i)).put('\n');
+        }
+        return text.toString();
+    }
+
+    protected static String printFactory(RecordCursorFactory factory) throws Exception {
+        final StringSink sink = new StringSink();
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);
+        }
+        return sink.toString();
     }
 
     protected static void printSql(CharSequence sql) throws SqlException {
@@ -1281,6 +1338,24 @@ public abstract class AbstractCairoTest extends AbstractTest {
         SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = true;
     }
 
+    protected void assertCastQuery(String sql, String expectedTypes, String expectedRows) throws Exception {
+        final int jitMode = sqlExecutionContext.getJitMode();
+        sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+        try (RecordCursorFactory factory = select(sql)) {
+            final StringSink types = new StringSink();
+            for (int i = 0, n = factory.getMetadata().getColumnCount(); i < n; i++) {
+                if (i > 0) {
+                    types.put(',');
+                }
+                types.put(ColumnType.nameOf(factory.getMetadata().getColumnType(i)));
+            }
+            TestUtils.assertEquals(sql, expectedTypes, types);
+            assertRowsOnly(factory, expectedRows);
+        } finally {
+            sqlExecutionContext.setJitMode(jitMode);
+        }
+    }
+
     protected void assertCursor(CharSequence expected, RecordCursor cursor, RecordMetadata metadata, boolean header) {
         TestUtils.assertCursor(expected, cursor, metadata, header, sink);
     }
@@ -1348,6 +1423,14 @@ public abstract class AbstractCairoTest extends AbstractTest {
                 .noRandomAccess()
                 .expectSize()
                 .returns("count\n" + 2 * rowCount + "\n");
+    }
+
+    protected void assertRowsOnly(RecordCursorFactory factory, String expected) throws Exception {
+        assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns(expected);
+    }
+
+    protected void assertRowsOnly(String sql, String expected) throws Exception {
+        assertQuery(sql).noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(expected);
     }
 
     protected File assertSegmentExistence(boolean expectExists, String tableName, int walId, int segmentId) {

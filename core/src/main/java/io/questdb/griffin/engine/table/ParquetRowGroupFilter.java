@@ -26,16 +26,19 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.vm.MemoryCARWImpl;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.table.parquet.ParquetRowGroupSkipper;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -57,6 +60,9 @@ public final class ParquetRowGroupFilter {
     public static final int FILTER_BUFFER_MAX_PAGES = 1_048_576; // 128MB with 128-byte pages
     public static final long FILTER_BUFFER_PAGE_SIZE = 128;
     public static final int LONGS_PER_FILTER = 3;
+    // Set in a filter's op when NULL rows satisfy the filter as well, as they do a negated range comparison. The
+    // native pruner then lets the filter prune only a row group whose statistics prove it holds no SQL NULL.
+    public static final int NULL_MATCHING_OP_FLAG = 0x80;
     // The compiled filter's f32 tolerance (jit/impl/consts.h FLOAT_EPSILON). It is
     // (float) DOUBLE_TOLERANCE, i.e. 1.0000000133514320e-10 - slightly LARGER than the double one,
     // and the f32 arm applies it to a difference computed at f32 as well.
@@ -129,7 +135,7 @@ public final class ParquetRowGroupFilter {
      */
     public static boolean prepareFilterList(
             ParquetFileDecoder.Metadata metadata,
-            ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions,
+            ObjList<PushdownFilterCondition> pushdownFilterConditions,
             DirectLongList filterList,
             MemoryCARWImpl filterValues,
             boolean resolveByColumnId
@@ -142,7 +148,7 @@ public final class ParquetRowGroupFilter {
      */
     public static boolean prepareFilterList(
             ParquetMetaFileReader parquetMetaReader,
-            ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions,
+            ObjList<PushdownFilterCondition> pushdownFilterConditions,
             DirectLongList filterList,
             MemoryCARWImpl filterValues,
             boolean resolveByColumnId
@@ -153,7 +159,7 @@ public final class ParquetRowGroupFilter {
     private static boolean prepareFilterListImpl(
             ParquetFileDecoder.Metadata legacyMetadata,
             ParquetMetaFileReader parquetMetaReader,
-            ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions,
+            ObjList<PushdownFilterCondition> pushdownFilterConditions,
             DirectLongList filterList,
             MemoryCARWImpl filterValues,
             boolean resolveByColumnId
@@ -167,7 +173,7 @@ public final class ParquetRowGroupFilter {
             filterValues.jumpTo(0);
 
             for (int i = 0, n = pushdownFilterConditions.size(); i < n; i++) {
-                final PushdownFilterExtractor.PushdownFilterCondition condition = pushdownFilterConditions.getQuick(i);
+                final PushdownFilterCondition condition = pushdownFilterConditions.getQuick(i);
                 final int opType = condition.getOperationType();
                 final ObjList<Function> valueFunctions = condition.getValueFunctions();
                 final int valueCount = valueFunctions.size();
@@ -198,14 +204,14 @@ public final class ParquetRowGroupFilter {
                     continue;
                 }
 
-                if (opType == PushdownFilterExtractor.OP_IS_NULL || opType == PushdownFilterExtractor.OP_IS_NOT_NULL) {
+                if (opType == PushdownFilterCondition.OP_IS_NULL || opType == PushdownFilterCondition.OP_IS_NOT_NULL) {
                     filterList.add(encodeColumnCountAndOp(columnIndex, 0, opType));
                     filterList.add(0);
                     filterList.add(condition.getColumnType());
                     continue;
                 }
 
-                if (valueCount == 0) {
+                if (valueCount == 0 || condition.isNullMatching() && hasNullValue(valueFunctions)) {
                     continue;
                 }
 
@@ -234,7 +240,7 @@ public final class ParquetRowGroupFilter {
                 // appending, which the next partition may well clear - so it must not be cached.
                 boolean isDeclineDeterministic = false;
                 // A bound the arms below cannot materialise throws rather than returning a
-                // flag: PushdownFilterExtractor compiles every value standalone with no target
+                // flag: PushdownFilterConditionBuilder compiles every value standalone with no target
                 // type, so a string literal against a TIMESTAMP column arrives as a StrConstant
                 // whose getLong() raises ImplicitCastException. Scope the catch to this one
                 // condition -- an outer catch would abandon the whole filter list and cost every
@@ -333,7 +339,7 @@ public final class ParquetRowGroupFilter {
                                     long v = f.getLong(null);
                                     if (v != Numbers.LONG_NULL && (v < Integer.MIN_VALUE || v > Integer.MAX_VALUE)) {
                                         effectiveOp = unsatisfiableIntOp(opType, valueCount, v > 0);
-                                        if (effectiveOp == PushdownFilterExtractor.OP_UNSUPPORTED) {
+                                        if (effectiveOp == PushdownFilterCondition.OP_UNSUPPORTED) {
                                             supported = false;
                                             break;
                                         }
@@ -349,7 +355,7 @@ public final class ParquetRowGroupFilter {
                                     }
                                     if (b < Integer.MIN_VALUE || b > Integer.MAX_VALUE) {
                                         effectiveOp = unsatisfiableIntOp(opType, valueCount, b > 0);
-                                        if (effectiveOp == PushdownFilterExtractor.OP_UNSUPPORTED) {
+                                        if (effectiveOp == PushdownFilterCondition.OP_UNSUPPORTED) {
                                             supported = false;
                                             break;
                                         }
@@ -365,7 +371,7 @@ public final class ParquetRowGroupFilter {
                             }
                             break;
                         case ColumnType.TIMESTAMP: {
-                            if (opType == PushdownFilterExtractor.OP_EQ) {
+                            if (opType == PushdownFilterCondition.OP_EQ) {
                                 boolean isAllCompatible = true;
                                 for (int j = 0; j < valueCount; j++) {
                                     int vType = valueFunctions.getQuick(j).getType();
@@ -380,16 +386,15 @@ public final class ParquetRowGroupFilter {
                                 }
                             }
 
-                            TimestampDriver driver = ColumnType.getTimestampDriver(columnType);
+                            final TimestampDriver driver = ColumnType.getTimestampDriver(columnType);
+                            if (condition.getTemporalReading() == TemporalReading.SYMMETRIC && putSymmetricBounds(filterValues, valueFunctions, driver)) {
+                                break;
+                            }
                             for (int j = 0; j < valueCount; j++) {
                                 Function f = valueFunctions.getQuick(j);
                                 int vType = f.getType();
                                 if (ColumnType.isTimestamp(vType) || vType == ColumnType.DATE) {
-                                    if (columnType == vType) {
-                                        filterValues.putLong(f.getTimestamp(null));
-                                    } else {
-                                        filterValues.putLong(driver.from(f.getTimestamp(null), ColumnType.getTimestampType(vType)));
-                                    }
+                                    filterValues.putLong(temporalBound(f, driver, condition.getTemporalReading()));
                                 } else if (vType == ColumnType.FLOAT || vType == ColumnType.DOUBLE) {
                                     // getLong() throws on a FLOAT/DOUBLE function, and the row-level filter
                                     // compares this column at double width, so the bound takes the same
@@ -398,6 +403,12 @@ public final class ParquetRowGroupFilter {
                                         supported = false;
                                         break;
                                     }
+                                } else if (ColumnType.isSymbolOrStringOrVarchar(vType)) {
+                                    // Text reads as an instant or as intervals by the rule of the function that reads
+                                    // it, which getLong() does not share: it reads '2024' as 2024, where an IN searches
+                                    // the year.
+                                    supported = false;
+                                    break;
                                 } else {
                                     filterValues.putLong(f.getLong(null));
                                 }
@@ -418,11 +429,15 @@ public final class ParquetRowGroupFilter {
                             }
                             break;
                         case ColumnType.DATE:
+                            if (condition.getTemporalReading() == TemporalReading.SYMMETRIC
+                                    && putSymmetricBounds(filterValues, valueFunctions, MillisTimestampDriver.INSTANCE)) {
+                                break;
+                            }
                             for (int j = 0; j < valueCount; j++) {
                                 Function f = valueFunctions.getQuick(j);
                                 int vType = f.getType();
-                                if (ColumnType.isTimestamp(vType)) {
-                                    filterValues.putLong(f.getDate(null));
+                                if (ColumnType.isTimestamp(vType) || vType == ColumnType.DATE) {
+                                    filterValues.putLong(temporalBound(f, MillisTimestampDriver.INSTANCE, condition.getTemporalReading()));
                                 } else if (vType == ColumnType.FLOAT || vType == ColumnType.DOUBLE) {
                                     // Same as the TIMESTAMP arm: getLong() throws on a FLOAT/DOUBLE
                                     // function, and the row-level filter compares at double width.
@@ -430,6 +445,10 @@ public final class ParquetRowGroupFilter {
                                         supported = false;
                                         break;
                                     }
+                                } else if (ColumnType.isSymbolOrStringOrVarchar(vType)) {
+                                    // Same as the TIMESTAMP arm: text reads by the rule of its function.
+                                    supported = false;
+                                    break;
                                 } else {
                                     filterValues.putLong(f.getLong(null));
                                 }
@@ -444,14 +463,14 @@ public final class ParquetRowGroupFilter {
                             }
                             break;
                         case ColumnType.DOUBLE:
-                            if (opType == PushdownFilterExtractor.OP_EQ) {
+                            if (opType == PushdownFilterCondition.OP_EQ) {
                                 final int rewrittenCount = putDoubleEq(filterValues, valueFunctions, valueCount);
                                 if (rewrittenCount < 0) {
                                     supported = false;
                                     break;
                                 }
                                 if (rewrittenCount != valueCount) {
-                                    effectiveOp = PushdownFilterExtractor.OP_BETWEEN;
+                                    effectiveOp = PushdownFilterCondition.OP_BETWEEN;
                                     effectiveCount = rewrittenCount;
                                 }
                                 break;
@@ -594,7 +613,11 @@ public final class ParquetRowGroupFilter {
                     continue;
                 }
 
-                filterList.add(encodeColumnCountAndOp(columnIndex, effectiveCount, effectiveOp));
+                filterList.add(encodeColumnCountAndOp(
+                        columnIndex,
+                        effectiveCount,
+                        condition.isNullMatching() ? effectiveOp | NULL_MATCHING_OP_FLAG : effectiveOp
+                ));
                 filterList.add(valuesOffset);
                 filterList.add(columnType);
             }
@@ -637,6 +660,45 @@ public final class ParquetRowGroupFilter {
         return (int) v;
     }
 
+    /**
+     * Writes the two bounds of a BETWEEN over a TIMESTAMP or DATE column of {@code driver}'s precision, which BETWEEN
+     * takes in either order: the first value not before the lower bound and the last one not after the upper bound, each
+     * read from its ceiling to its value, see {@link TimestampDriver#ceilOf}. False, writing nothing, when a value is
+     * of another type.
+     */
+    private static boolean putSymmetricBounds(MemoryCARWImpl filterValues, ObjList<Function> valueFunctions, TimestampDriver driver) {
+        long lo = Long.MAX_VALUE;
+        long hi = Long.MIN_VALUE;
+        for (int j = 0, n = valueFunctions.size(); j < n; j++) {
+            final Function f = valueFunctions.getQuick(j);
+            final int vType = f.getType();
+            if (!ColumnType.isTimestamp(vType) && vType != ColumnType.DATE) {
+                return false;
+            }
+            final int valueType = ColumnType.getTimestampType(vType);
+            final long value = f.getTimestamp(null);
+            if (value == Numbers.LONG_NULL) {
+                return false;
+            }
+            lo = Math.min(lo, driver.ceilOf(f, value, valueType));
+            hi = Math.max(hi, driver.floorFrom(value, valueType));
+        }
+        filterValues.putLong(lo);
+        filterValues.putLong(hi);
+        return true;
+    }
+
+    /**
+     * The bound a TIMESTAMP or DATE value is at {@code driver}'s precision, the column's, as the comparison reads it, see
+     * {@link TemporalReading}: the first value not before it for a {@link TemporalReading#CEIL} reading, otherwise the
+     * last one not after it. A value finer than the column rounds to the side that keeps every row the comparison keeps.
+     */
+    private static long temporalBound(Function value, TimestampDriver driver, TemporalReading reading) {
+        final int valueType = ColumnType.getTimestampType(value.getType());
+        final long timestamp = value.getTimestamp(null);
+        return reading == TemporalReading.CEIL ? driver.ceilOf(value, timestamp, valueType) : driver.floorFrom(timestamp, valueType);
+    }
+
     private static long encodeColumnCountAndOp(int columnIndex, int count, int op) {
         return (columnIndex & 0xFFFFFFFFL) | ((long) (count & 0x00FFFFFF) << 32) | ((long) (op & 0xFF) << 56);
     }
@@ -646,10 +708,10 @@ public final class ParquetRowGroupFilter {
     // (which needs no narrowing, only the tolerance corrections).
     private static double firstPrunedDouble(double bound, int opType) {
         switch (opType) {
-            case PushdownFilterExtractor.OP_LT:
-            case PushdownFilterExtractor.OP_GT:
+            case PushdownFilterCondition.OP_LT:
+            case PushdownFilterCondition.OP_GT:
                 return bound;
-            case PushdownFilterExtractor.OP_LE:
+            case PushdownFilterCondition.OP_LE:
                 return Math.nextUp(bound);
             default: // OP_GE
                 return Math.nextDown(bound);
@@ -662,14 +724,23 @@ public final class ParquetRowGroupFilter {
     // GE on "max < bound", which already exclude it, so its neighbour is.
     private static float firstPrunedFloat(float bound, int opType) {
         switch (opType) {
-            case PushdownFilterExtractor.OP_LT:
-            case PushdownFilterExtractor.OP_GT:
+            case PushdownFilterCondition.OP_LT:
+            case PushdownFilterCondition.OP_GT:
                 return bound;
-            case PushdownFilterExtractor.OP_LE:
+            case PushdownFilterCondition.OP_LE:
                 return Math.nextUp(bound);
             default: // OP_GE
                 return Math.nextDown(bound);
         }
+    }
+
+    private static boolean hasNullValue(ObjList<Function> valueFunctions) {
+        for (int i = 0, n = valueFunctions.size(); i < n; i++) {
+            if (isNullValue(valueFunctions.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -707,8 +778,8 @@ public final class ParquetRowGroupFilter {
             return Double.NaN;
         }
         return switch (opType) {
-            case PushdownFilterExtractor.OP_LT, PushdownFilterExtractor.OP_GE -> Math.ceil(toleranceBound(d, opType));
-            case PushdownFilterExtractor.OP_LE, PushdownFilterExtractor.OP_GT -> Math.floor(toleranceBound(d, opType));
+            case PushdownFilterCondition.OP_LT, PushdownFilterCondition.OP_GE -> Math.ceil(toleranceBound(d, opType));
+            case PushdownFilterCondition.OP_LE, PushdownFilterCondition.OP_GT -> Math.floor(toleranceBound(d, opType));
             default -> d == Math.floor(d) ? d : Double.NaN;
         };
     }
@@ -775,6 +846,39 @@ public final class ParquetRowGroupFilter {
         return FLOAT_TOLERANCE > Math.abs(l - bound);
     }
 
+    // A type without a NULL check here reads as NULL, which only costs the pruning of a null-matching condition.
+    private static boolean isNullValue(Function value) {
+        return switch (ColumnType.tagOf(value.getType())) {
+            case ColumnType.BYTE, ColumnType.SHORT -> false;
+            case ColumnType.CHAR -> value.getChar(null) == Numbers.CHAR_NULL;
+            case ColumnType.INT -> value.getInt(null) == Numbers.INT_NULL;
+            case ColumnType.IPv4 -> value.getIPv4(null) == Numbers.IPv4_NULL;
+            case ColumnType.LONG -> value.getLong(null) == Numbers.LONG_NULL;
+            case ColumnType.DATE -> value.getDate(null) == Numbers.LONG_NULL;
+            case ColumnType.TIMESTAMP -> value.getTimestamp(null) == Numbers.LONG_NULL;
+            case ColumnType.FLOAT -> Numbers.isNull(value.getFloat(null));
+            case ColumnType.DOUBLE -> Numbers.isNull(value.getDouble(null));
+            case ColumnType.STRING, ColumnType.SYMBOL -> value.getStrA(null) == null;
+            case ColumnType.VARCHAR -> value.getVarcharA(null) == null;
+            case ColumnType.UUID -> Uuid.isNull(value.getLong128Lo(null), value.getLong128Hi(null));
+            case ColumnType.DECIMAL8 -> value.getDecimal8(null) == Decimals.DECIMAL8_NULL;
+            case ColumnType.DECIMAL16 -> value.getDecimal16(null) == Decimals.DECIMAL16_NULL;
+            case ColumnType.DECIMAL32 -> value.getDecimal32(null) == Decimals.DECIMAL32_NULL;
+            case ColumnType.DECIMAL64 -> value.getDecimal64(null) == Decimals.DECIMAL64_NULL;
+            case ColumnType.DECIMAL128 -> {
+                final Decimal128 d = Misc.getThreadLocalDecimal128();
+                value.getDecimal128(null, d);
+                yield d.isNull();
+            }
+            case ColumnType.DECIMAL256 -> {
+                final Decimal256 d = Misc.getThreadLocalDecimal256();
+                value.getDecimal256(null, d);
+                yield d.isNull();
+            }
+            default -> true;
+        };
+    }
+
     /**
      * Whether row group pruning may push a FLOAT/DOUBLE bound at all.
      * <p>
@@ -791,7 +895,7 @@ public final class ParquetRowGroupFilter {
      * <p>
      * Only a runtime constant delivers an infinity here. A constant expression such as
      * {@code 1e308 * 10.0} folds through {@code DoubleConstant#newInstance} to NULL long before
-     * pushdown sees it, but {@code PushdownFilterExtractor} accepts any
+     * pushdown sees it, but {@code ParquetPushdownPlanning} accepts any
      * {@code isConstantOrRuntimeConstant()} function and reads it at scan time, and the PGWire
      * DOUBLE binder passes raw IEEE bits straight through {@code Double.longBitsToDouble}.
      */
@@ -836,11 +940,11 @@ public final class ParquetRowGroupFilter {
         final boolean isEq = Numbers.equals(l, d);
         final boolean isEqStrict = isEq && Math.abs(l - d) < Numbers.DOUBLE_TOLERANCE;
         switch (opType) {
-            case PushdownFilterExtractor.OP_LT:
+            case PushdownFilterCondition.OP_LT:
                 return !isEqStrict && l < d;
-            case PushdownFilterExtractor.OP_LE:
+            case PushdownFilterCondition.OP_LE:
                 return isEq || l < d;
-            case PushdownFilterExtractor.OP_GT:
+            case PushdownFilterCondition.OP_GT:
                 return !isEqStrict && l > d;
             default: // OP_GE
                 return isEq || l > d;
@@ -879,13 +983,13 @@ public final class ParquetRowGroupFilter {
         final boolean isEq = isFloatEqAtSinglePrecision(l, bound);
         final boolean isEqStrict = isFloatEqStrictAtSinglePrecision(l, bound);
         switch (opType) {
-            case PushdownFilterExtractor.OP_LT:
+            case PushdownFilterCondition.OP_LT:
                 return !isEqStrict && l < bound;
-            case PushdownFilterExtractor.OP_LE:
+            case PushdownFilterCondition.OP_LE:
                 return isEq || l < bound;
-            case PushdownFilterExtractor.OP_GT:
+            case PushdownFilterCondition.OP_GT:
                 return !isEqStrict && l > bound;
-            case PushdownFilterExtractor.OP_EQ:
+            case PushdownFilterCondition.OP_EQ:
                 return isEq;
             default: // OP_GE
                 return isEq || l > bound;
@@ -993,9 +1097,9 @@ public final class ParquetRowGroupFilter {
      */
     private static double toleranceBound(double d, int opType) {
         return switch (opType) {
-            case PushdownFilterExtractor.OP_LT, PushdownFilterExtractor.OP_GT -> d;
-            case PushdownFilterExtractor.OP_LE -> Math.nextUp(d + Numbers.DOUBLE_TOLERANCE);
-            case PushdownFilterExtractor.OP_GE -> Math.nextDown(d - Numbers.DOUBLE_TOLERANCE);
+            case PushdownFilterCondition.OP_LT, PushdownFilterCondition.OP_GT -> d;
+            case PushdownFilterCondition.OP_LE -> Math.nextUp(d + Numbers.DOUBLE_TOLERANCE);
+            case PushdownFilterCondition.OP_GE -> Math.nextDown(d - Numbers.DOUBLE_TOLERANCE);
             default -> Double.NaN;
         };
     }
@@ -1016,14 +1120,14 @@ public final class ParquetRowGroupFilter {
         }
         final boolean isStepUp;  // the direction that makes the bound SAFER, not tighter
         switch (opType) {
-            case PushdownFilterExtractor.OP_LT:
-            case PushdownFilterExtractor.OP_GT:
+            case PushdownFilterCondition.OP_LT:
+            case PushdownFilterCondition.OP_GT:
                 filterValues.putDouble(d);
                 return true;
-            case PushdownFilterExtractor.OP_LE:
+            case PushdownFilterCondition.OP_LE:
                 isStepUp = true;
                 break;
-            case PushdownFilterExtractor.OP_GE:
+            case PushdownFilterCondition.OP_GE:
                 isStepUp = false;
                 break;
             default:
@@ -1107,23 +1211,23 @@ public final class ParquetRowGroupFilter {
         final boolean isRoundUp;  // "<" / ">=" pivot on d - tolerance, "<=" / ">" on d + tolerance
         final boolean isStepUp;   // the direction that makes the bound SAFER, not tighter
         switch (opType) {
-            case PushdownFilterExtractor.OP_LT:
+            case PushdownFilterCondition.OP_LT:
                 isRoundUp = true;
                 isStepUp = true;
                 break;
-            case PushdownFilterExtractor.OP_GE:
+            case PushdownFilterCondition.OP_GE:
                 isRoundUp = true;
                 isStepUp = false;
                 break;
-            case PushdownFilterExtractor.OP_LE:
+            case PushdownFilterCondition.OP_LE:
                 isRoundUp = false;
                 isStepUp = true;
                 break;
-            case PushdownFilterExtractor.OP_GT:
+            case PushdownFilterCondition.OP_GT:
                 isRoundUp = false;
                 isStepUp = false;
                 break;
-            case PushdownFilterExtractor.OP_EQ: {
+            case PushdownFilterCondition.OP_EQ: {
                 final float nearest = (float) d;
                 final float up = Math.nextUp(nearest);
                 final float down = Math.nextDown(nearest);
@@ -1216,7 +1320,7 @@ public final class ParquetRowGroupFilter {
 
     /**
      * Maps a comparison whose bound lies outside the INT range onto the (op, bound) pair that
-     * prunes every row group, or {@link PushdownFilterExtractor#OP_UNSUPPORTED} to decline
+     * prunes every row group, or {@link PushdownFilterCondition#OP_UNSUPPORTED} to decline
      * pushdown. The caller pushes {@link #unsatisfiableIntBound} as the value.
      * <p>
      * No INT row can be greater than a bound above INT_MAX - not even a NULL one, since the
@@ -1238,15 +1342,15 @@ public final class ParquetRowGroupFilter {
      */
     private static int unsatisfiableIntOp(int opType, int valueCount, boolean isAboveRange) {
         if (valueCount != 1) {
-            return PushdownFilterExtractor.OP_UNSUPPORTED;
+            return PushdownFilterCondition.OP_UNSUPPORTED;
         }
         if (isAboveRange) {
-            return opType == PushdownFilterExtractor.OP_GT || opType == PushdownFilterExtractor.OP_GE
-                    ? PushdownFilterExtractor.OP_GT
-                    : PushdownFilterExtractor.OP_UNSUPPORTED;
+            return opType == PushdownFilterCondition.OP_GT || opType == PushdownFilterCondition.OP_GE
+                    ? PushdownFilterCondition.OP_GT
+                    : PushdownFilterCondition.OP_UNSUPPORTED;
         }
-        return opType == PushdownFilterExtractor.OP_LT || opType == PushdownFilterExtractor.OP_LE
-                ? PushdownFilterExtractor.OP_LT
-                : PushdownFilterExtractor.OP_UNSUPPORTED;
+        return opType == PushdownFilterCondition.OP_LT || opType == PushdownFilterCondition.OP_LE
+                ? PushdownFilterCondition.OP_LT
+                : PushdownFilterCondition.OP_UNSUPPORTED;
     }
 }

@@ -75,11 +75,42 @@ public class LatestByCompiledFilter extends BooleanFunction implements UnaryFunc
         this.compiledFilter = compiledFilter;
         this.bindVarFunctions = bindVarFunctions;
         this.filterColumnIndexes = filterColumnIndexes;
-        bindVarMemory = Vm.getCARWInstance(configuration.getSqlJitBindVarsMemoryPageSize(),
-                configuration.getSqlJitBindVarsMemoryMaxPages(), MemoryTag.NATIVE_JIT);
-        filteredRows = new DirectLongList(Math.min(BATCH_SIZE, configuration.getPageFrameReduceRowIdListCapacity()), MemoryTag.NATIVE_OFFLOAD, true);
-        dataAddresses = new DirectLongList(configuration.getPageFrameReduceColumnListCapacity(), MemoryTag.NATIVE_OFFLOAD, true);
-        auxAddresses = new DirectLongList(configuration.getPageFrameReduceColumnListCapacity(), MemoryTag.NATIVE_OFFLOAD, true);
+        MemoryCARW bindVarMemory = null;
+        DirectLongList filteredRows = null;
+        DirectLongList dataAddresses = null;
+        DirectLongList auxAddresses = null;
+        try {
+            bindVarMemory = Vm.getCARWInstance(
+                    configuration.getSqlJitBindVarsMemoryPageSize(),
+                    configuration.getSqlJitBindVarsMemoryMaxPages(),
+                    MemoryTag.NATIVE_JIT
+            );
+            filteredRows = new DirectLongList(
+                    Math.min(BATCH_SIZE, configuration.getPageFrameReduceRowIdListCapacity()),
+                    MemoryTag.NATIVE_OFFLOAD,
+                    true
+            );
+            dataAddresses = new DirectLongList(
+                    configuration.getPageFrameReduceColumnListCapacity(),
+                    MemoryTag.NATIVE_OFFLOAD,
+                    true
+            );
+            auxAddresses = new DirectLongList(
+                    configuration.getPageFrameReduceColumnListCapacity(),
+                    MemoryTag.NATIVE_OFFLOAD,
+                    true
+            );
+        } catch (Throwable th) {
+            Misc.free(auxAddresses, th);
+            Misc.free(dataAddresses, th);
+            Misc.free(filteredRows, th);
+            Misc.free(bindVarMemory, th);
+            throw th;
+        }
+        this.bindVarMemory = bindVarMemory;
+        this.filteredRows = filteredRows;
+        this.dataAddresses = dataAddresses;
+        this.auxAddresses = auxAddresses;
     }
 
     public static @Nullable DirectLongList apply(
@@ -161,12 +192,17 @@ public class LatestByCompiledFilter extends BooleanFunction implements UnaryFunc
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         batchObserver = TEST_BATCH_OBSERVER.get();
         preparedFrameIndex = -1;
-        filteredRows.reopen();
-        dataAddresses.reopen();
-        auxAddresses.reopen();
-        filter.init(symbolTableSource, executionContext);
-        Function.init(bindVarFunctions, symbolTableSource, executionContext, null);
-        AsyncFilterUtils.prepareBindVarMemory(executionContext, symbolTableSource, bindVarFunctions, bindVarMemory);
+        try {
+            filteredRows.reopen();
+            dataAddresses.reopen();
+            auxAddresses.reopen();
+            filter.init(symbolTableSource, executionContext);
+            Function.init(bindVarFunctions, symbolTableSource, executionContext, null);
+            AsyncFilterUtils.prepareBindVarMemory(executionContext, symbolTableSource, bindVarFunctions, bindVarMemory);
+        } catch (Throwable th) {
+            closeBuffers(th);
+            throw th;
+        }
     }
 
     @Override

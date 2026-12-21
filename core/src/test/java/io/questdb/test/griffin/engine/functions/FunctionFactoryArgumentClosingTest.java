@@ -43,6 +43,7 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TypeConstant;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.BinFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
@@ -84,6 +85,7 @@ import io.questdb.griffin.engine.functions.constants.Long128Constant;
 import io.questdb.griffin.engine.functions.constants.Long256Constant;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
+import io.questdb.griffin.engine.functions.constants.RegProcedureTypeConstant;
 import io.questdb.griffin.engine.functions.constants.ShortConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
@@ -93,7 +95,14 @@ import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.engine.functions.table.ReadParquetFunctionFactory;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BindVariableExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.BinarySequence;
+import io.questdb.std.Chars;
+import io.questdb.std.Decimal128;
+import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
@@ -103,6 +112,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.TestBindCallContext;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -122,6 +132,10 @@ import java.util.TreeMap;
  * holds, as FunctionParser does. When it returns a function, the test closes that function. Either
  * way, every probe must then be closed exactly once.
  * <p>
+ * Before newInstance(), the test calls {@link FunctionFactory#resolveResultType} and
+ * {@link FunctionFactory#bindCall} with corresponding bound arguments, as the binder does, and
+ * checks that neither mutates the argument list or positions.
+ * <p>
  * Before it closes a returned function, the test calls its {@link Function#init} and then its
  * {@link Function#cursorClosed()}. Each must reach every non-constant probe that the function keeps,
  * that is, every one still open when newInstance() returns: such an argument may build cursor state
@@ -139,6 +153,7 @@ import java.util.TreeMap;
  * that the rule is checked on it, unless {@link #NEVER_RETURNING_SIGNATURES} names it.
  */
 public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
+    private static final String ALTERED_BY_BIND_CHECK = "resolveResultType() or bindCall() replaces or moves an argument";
     private static final String CLOSED_ON_THROW = "closes an argument that it leaves in args, and fails";
     private static final String CLOSED_TWICE = "closes an argument more than once";
     private static final String CLOSE_THROWS = "the returned function throws from close()";
@@ -163,7 +178,9 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
         }
     };
     // signature -> why it throws for every combination of the probes
-    private static final Map<String, String> NEVER_RETURNING_SIGNATURES = Map.of();
+    private static final Map<String, String> NEVER_RETURNING_SIGNATURES = Map.of(
+            "test_worker_clone(TD)", "it builds only in dev mode, on a thread a test armed"
+    );
     private static final String STALE_EXEMPTION = "returns a function, but NEVER_RETURNING_SIGNATURES names it";
     // grouping() and grouping_id() keep their arguments only to print them in the plan, and read
     // their value from the grouping set of the row, so they never evaluate the arguments
@@ -183,6 +200,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
     };
     private final IntList argPositions = new IntList();
     private final ObjList<Function> args = new ObjList<>();
+    private final ObjList<BoundExpression> boundArgs = new ObjList<>();
+    private final ObjList<BoundExpression> builtBoundArgs = new ObjList<>();
+    private final Decimal128 decimal128 = new Decimal128();
+    private final Decimal256 decimal256 = new Decimal256();
+    private final TestBindCallContext bindCallContext = new TestBindCallContext(engine, sqlExecutionContext);
     private final ArrayColumnTypes partitionByKeyTypes = new ArrayColumnTypes().add(ColumnType.INT);
     private final RecordSink partitionBySink = new RecordSink() {
         @Override
@@ -1529,6 +1551,22 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     }));
                 }
             }
+            case ColumnType.REGPROCEDURE -> v.add(constant("regprocedure", p -> new RegProcedureTypeConstant() {
+                @Override
+                public void close() {
+                    p.onClose();
+                }
+
+                @Override
+                public void cursorClosed() {
+                    p.onCursorClosed();
+                }
+
+                @Override
+                public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+                    p.onInit();
+                }
+            }));
             case ColumnType.RECORD -> {
                 final GenericRecordMetadata metadata = new GenericRecordMetadata();
                 metadata.add(new TableColumnMetadata("bbb", ColumnType.INT));
@@ -1631,13 +1669,20 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
     private void checkCombination(FunctionFactory factory, String name, ObjList<ObjList<Variant>> slots, int[] choice) {
         args.clear();
         argPositions.clear();
+        boundArgs.clear();
+        builtBoundArgs.clear();
+        bindCallContext.clear();
         probes.clear();
         final StringBuilder call = new StringBuilder(name).append('(');
         for (int s = 0, n = slots.size(); s < n; s++) {
             final Variant variant = slots.getQuick(s).getQuick(choice[s]);
             final Probe probe = new Probe(variant.isConstant, variant.isRuntimeConstant);
             probes.add(probe);
-            args.add(variant.maker.make(probe));
+            final Function arg = variant.maker.make(probe);
+            args.add(arg);
+            final BoundExpression bound = toBoundExpression(arg, s);
+            boundArgs.add(bound);
+            builtBoundArgs.add(bound);
             if (s > 0) {
                 call.append(", ");
             }
@@ -1655,6 +1700,29 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
 
         final String factoryName = factoryName(factory);
         try {
+            try {
+                factory.resolveResultType(0, boundArgs, argPositions, engine.getConfiguration(), bindCallContext);
+            } catch (Throwable ignore) {
+                // validation errors are expected for invalid probe combinations; check non-mutation below
+            }
+            int altered = firstAlteredBoundArgument();
+            if (altered > -1) {
+                addViolation(ALTERED_BY_BIND_CHECK, factoryName, "argument " + altered, call.toString());
+                Misc.freeObjList(args);
+                return;
+            }
+            try {
+                factory.bindCall(0, boundArgs, argPositions, engine.getConfiguration(), bindCallContext);
+            } catch (Throwable ignore) {
+                // validation errors are expected for invalid probe combinations; check non-mutation below
+            }
+            altered = firstAlteredBoundArgument();
+            if (altered > -1) {
+                addViolation(ALTERED_BY_BIND_CHECK, factoryName, "argument " + altered, call.toString());
+                Misc.freeObjList(args);
+                return;
+            }
+
             Function function;
             String error = null;
             try {
@@ -1671,7 +1739,7 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                             partitionByRecord,
                             isWindowPartitioned ? partitionBySink : null,
                             isWindowPartitioned ? partitionByKeyTypes : null,
-                            isWindowOrdered, PageFrameRecordCursorFactory.SCAN_DIRECTION_FORWARD, -1, true,
+                            isWindowOrdered, PageFrameRecordCursorFactory.SCAN_DIRECTION_FORWARD, -1,
                             WindowExpression.FRAMING_RANGE, Long.MIN_VALUE, (char) 0, 10, 10, 0, (char) 0, 20, 20,
                             WindowExpression.EXCLUDE_NO_OTHERS, 0, -1, ColumnType.NULL, false, 0
                     );
@@ -1867,6 +1935,86 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             isWindowPartitioned = (context & 2) != 0;
             checkSlots(factory, name, slots);
         }
+    }
+
+    /**
+     * The index of the first argument that resolveResultType() or bindCall() took out of its place
+     * in boundArgs or argPositions; -1 when it left them all as built.
+     */
+    private int firstAlteredBoundArgument() {
+        final int n = builtBoundArgs.size();
+        for (int i = 0; i < n; i++) {
+            if (i == boundArgs.size() || boundArgs.getQuick(i) != builtBoundArgs.getQuick(i)
+                    || i == argPositions.size() || argPositions.getQuick(i) != 0) {
+                return i;
+            }
+        }
+        return boundArgs.size() > n || argPositions.size() > n ? n : -1;
+    }
+
+    private BoundExpression toBoundExpression(Function arg, int index) {
+        final int type = arg.getType();
+        if (arg instanceof TypeConstant) {
+            return new TypeExpression().of(type, 0);
+        }
+        if (arg.isConstant()) {
+            if (arg.isNullConstant()) {
+                return type == ColumnType.NULL ? bindCallContext.nextConstant().ofNull(0) : bindCallContext.nextConstant().ofNullOfType(type, 0);
+            }
+            return switch (ColumnType.tagOf(type)) {
+                case ColumnType.BOOLEAN -> bindCallContext.nextConstant().ofBoolean(arg.getBool(null), 0);
+                case ColumnType.BYTE -> bindCallContext.nextConstant().ofByte(arg.getByte(null), 0);
+                case ColumnType.SHORT -> bindCallContext.nextConstant().ofShort(arg.getShort(null), 0);
+                case ColumnType.CHAR -> bindCallContext.nextConstant().ofChar(arg.getChar(null), 0);
+                case ColumnType.INT -> bindCallContext.nextConstant().ofInt(arg.getInt(null), 0);
+                case ColumnType.IPv4 -> bindCallContext.nextConstant().ofIPv4(arg.getIPv4(null), 0);
+                case ColumnType.LONG -> bindCallContext.nextConstant().ofLong(arg.getLong(null), 0);
+                case ColumnType.DATE -> bindCallContext.nextConstant().ofDate(arg.getDate(null), 0);
+                case ColumnType.TIMESTAMP ->
+                        bindCallContext.nextConstant().ofTimestamp(arg.getTimestamp(null), type, 0);
+                case ColumnType.FLOAT -> bindCallContext.nextConstant().ofFloat(arg.getFloat(null), 0);
+                case ColumnType.DOUBLE -> bindCallContext.nextConstant().ofDouble(arg.getDouble(null), 0);
+                case ColumnType.STRING -> bindCallContext.nextConstant().ofString(Chars.toString(arg.getStrA(null)), 0);
+                case ColumnType.SYMBOL ->
+                        bindCallContext.nextConstant().ofSymbol(Chars.toString(arg.getSymbol(null)), 0);
+                case ColumnType.VARCHAR -> bindCallContext.nextConstant().ofVarchar(arg.getVarcharA(null), 0);
+                case ColumnType.UUID ->
+                        bindCallContext.nextConstant().ofUuid(arg.getLong128Lo(null), arg.getLong128Hi(null), 0);
+                case ColumnType.LONG128 ->
+                        bindCallContext.nextConstant().ofLong128(arg.getLong128Lo(null), arg.getLong128Hi(null), 0);
+                case ColumnType.LONG256 -> bindCallContext.nextConstant().ofLong256(arg.getLong256A(null), 0);
+                case ColumnType.GEOBYTE -> bindCallContext.nextConstant().ofGeoHash(arg.getGeoByte(null), type, 0);
+                case ColumnType.GEOSHORT -> bindCallContext.nextConstant().ofGeoHash(arg.getGeoShort(null), type, 0);
+                case ColumnType.GEOINT -> bindCallContext.nextConstant().ofGeoHash(arg.getGeoInt(null), type, 0);
+                case ColumnType.GEOLONG -> bindCallContext.nextConstant().ofGeoHash(arg.getGeoLong(null), type, 0);
+                case ColumnType.INTERVAL -> {
+                    final Interval interval = arg.getInterval(null);
+                    yield bindCallContext.nextConstant().ofInterval(interval.getLo(), interval.getHi(), type, 0);
+                }
+                case ColumnType.DECIMAL8 ->
+                        bindCallContext.nextConstant().ofDecimal(type, 0, 0, 0, arg.getDecimal8(null), 0);
+                case ColumnType.DECIMAL16 ->
+                        bindCallContext.nextConstant().ofDecimal(type, 0, 0, 0, arg.getDecimal16(null), 0);
+                case ColumnType.DECIMAL32 ->
+                        bindCallContext.nextConstant().ofDecimal(type, 0, 0, 0, arg.getDecimal32(null), 0);
+                case ColumnType.DECIMAL64 ->
+                        bindCallContext.nextConstant().ofDecimal(type, 0, 0, 0, arg.getDecimal64(null), 0);
+                case ColumnType.DECIMAL128 -> {
+                    arg.getDecimal128(null, decimal128);
+                    yield bindCallContext.nextConstant().ofDecimal(type, 0, 0, decimal128.getHigh(), decimal128.getLow(), 0);
+                }
+                case ColumnType.DECIMAL256 -> {
+                    arg.getDecimal256(null, decimal256);
+                    yield bindCallContext.nextConstant().ofDecimal(type, decimal256.getHh(), decimal256.getHl(), decimal256.getLh(), decimal256.getLl(), 0);
+                }
+                case ColumnType.BINARY -> bindCallContext.nextConstant().ofBinaryNull(0);
+                default -> new ColumnExpression().of(index, type, 0);
+            };
+        }
+        if (arg.isRuntimeConstant()) {
+            return new BindVariableExpression().of("$1", type, BoundExpression.RUNTIME_CONSTANT, 0);
+        }
+        return new ColumnExpression().of(index, type, 0);
     }
 
     private static final class Probe {

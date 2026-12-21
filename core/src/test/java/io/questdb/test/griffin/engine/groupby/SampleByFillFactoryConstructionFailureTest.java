@@ -31,6 +31,7 @@ import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
+import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -43,23 +44,20 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRandomRecordCursor;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.LongFunction;
+import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.SampleByFillNoneNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.SampleByFillNoneRecordCursorFactory;
-import io.questdb.griffin.engine.groupby.SampleByFillNullNotKeyedRecordCursorFactory;
-import io.questdb.griffin.engine.groupby.SampleByFillNullRecordCursorFactory;
-import io.questdb.griffin.engine.groupby.SampleByFillPrevNotKeyedRecordCursorFactory;
-import io.questdb.griffin.engine.groupby.SampleByFillPrevRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.SampleByFillRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.SampleByFillValueNotKeyedRecordCursorFactory;
-import io.questdb.griffin.engine.groupby.SampleByFillValueRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.SampleByFirstLastRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.SampleByInterpolateRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.SimpleTimestampSampler;
-import io.questdb.griffin.model.QueryModel;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
@@ -70,8 +68,8 @@ import org.junit.Test;
 /**
  * The SAMPLE BY factories run fallible work after their superclass constructor adopted the
  * record functions, the base factory, the map (keyed variants), and the temporal parameter
- * functions: record-sink and group-by updater bytecode generation, placeholder-function
- * assembly, and cursor construction. Java cannot run close() on the unreturned partial object,
+ * functions: record-sink and group-by updater bytecode generation and cursor construction.
+ * Java cannot run close() on the unreturned partial object,
  * and the generator has already transferred ownership, so the constructors themselves must free
  * every adopted resource exactly once when that post-super work throws. Every fill variant
  * (none/null/prev/value), keyed and not-keyed, plus the interpolation and index-backed
@@ -108,9 +106,20 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                         fixture.sampleFromFunc,
                         0,
                         fixture.sampleToFunc,
-                        0
+                        0,
+                        'h'
                 )
         );
+    }
+
+    @Test
+    public void testFillNoneInitFailureClosesBaseAndAllowsRetry() throws Exception {
+        assertFillNoneInitFailureClosesBaseAndAllowsRetry(false);
+    }
+
+    @Test
+    public void testFillNoneInitFailureWithThrowingCloseClosesBaseAndAllowsRetry() throws Exception {
+        assertFillNoneInitFailureClosesBaseAndAllowsRetry(true);
     }
 
     @Test
@@ -135,8 +144,7 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                         0,
                         fixture.sampleToFunc,
                         0,
-                        false,
-                        false
+                        'h'
                 )
         );
     }
@@ -174,8 +182,7 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                             0,
                             fixture.sampleToFunc,
                             0,
-                            false,
-                            false
+                            'h'
                     )
             );
 
@@ -198,122 +205,6 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
     }
 
     @Test
-    public void testFillNullConstructorFailureClosesAdoptedResources() throws Exception {
-        assertConstructionFailureClosesAdoptedResources(UPDATER_FAILURE, true, fixture ->
-                new SampleByFillNullRecordCursorFactory(
-                        new TargetFailingAssembler(GroupByFunctionsUpdater.class, UPDATER_FAILURE),
-                        configuration,
-                        fixture.base(),
-                        fixture.sampler(),
-                        fixture.listColumnFilter,
-                        fixture.keyTypes,
-                        fixture.valueTypes,
-                        fixture.groupByMetadata,
-                        new ObjList<>(),
-                        fixture.recordFunctions,
-                        fixture.recordFunctionPositions,
-                        1,
-                        ColumnType.TIMESTAMP,
-                        fixture.timezoneNameFunc,
-                        0,
-                        fixture.offsetFunc,
-                        0,
-                        fixture.sampleFromFunc,
-                        0,
-                        fixture.sampleToFunc,
-                        0
-                )
-        );
-    }
-
-    @Test
-    public void testFillNullNotKeyedConstructorFailureClosesAdoptedResources() throws Exception {
-        assertConstructionFailureClosesAdoptedResources(UPDATER_FAILURE, true, fixture ->
-                new SampleByFillNullNotKeyedRecordCursorFactory(
-                        new TargetFailingAssembler(GroupByFunctionsUpdater.class, UPDATER_FAILURE),
-                        configuration,
-                        fixture.base(),
-                        fixture.sampler(),
-                        fixture.groupByMetadata,
-                        new ObjList<>(),
-                        fixture.recordFunctions,
-                        fixture.recordFunctionPositions,
-                        1,
-                        1,
-                        ColumnType.TIMESTAMP,
-                        fixture.timezoneNameFunc,
-                        0,
-                        fixture.offsetFunc,
-                        0,
-                        fixture.sampleFromFunc,
-                        0,
-                        fixture.sampleToFunc,
-                        0,
-                        false,
-                        false,
-                        false
-                )
-        );
-    }
-
-    @Test
-    public void testFillPrevConstructorFailureClosesAdoptedResources() throws Exception {
-        assertConstructionFailureClosesAdoptedResources(UPDATER_FAILURE, true, fixture ->
-                new SampleByFillPrevRecordCursorFactory(
-                        new TargetFailingAssembler(GroupByFunctionsUpdater.class, UPDATER_FAILURE),
-                        configuration,
-                        fixture.base(),
-                        fixture.sampler(),
-                        fixture.listColumnFilter,
-                        fixture.keyTypes,
-                        fixture.valueTypes,
-                        fixture.groupByMetadata,
-                        new ObjList<>(),
-                        fixture.recordFunctions,
-                        1,
-                        ColumnType.TIMESTAMP,
-                        fixture.timezoneNameFunc,
-                        0,
-                        fixture.offsetFunc,
-                        0,
-                        fixture.sampleFromFunc,
-                        0,
-                        fixture.sampleToFunc,
-                        0
-                )
-        );
-    }
-
-    @Test
-    public void testFillPrevNotKeyedConstructorFailureClosesAdoptedResources() throws Exception {
-        assertConstructionFailureClosesAdoptedResources(UPDATER_FAILURE, true, fixture ->
-                new SampleByFillPrevNotKeyedRecordCursorFactory(
-                        new TargetFailingAssembler(GroupByFunctionsUpdater.class, UPDATER_FAILURE),
-                        configuration,
-                        fixture.base(),
-                        fixture.sampler(),
-                        fixture.groupByMetadata,
-                        new ObjList<>(),
-                        fixture.recordFunctions,
-                        1,
-                        ColumnType.TIMESTAMP,
-                        1,
-                        fixture.timezoneNameFunc,
-                        0,
-                        fixture.offsetFunc,
-                        0,
-                        fixture.sampleFromFunc,
-                        0,
-                        fixture.sampleToFunc,
-                        0,
-                        false,
-                        false,
-                        false
-                )
-        );
-    }
-
-    @Test
     public void testFillRecordFunctionInitFailureReleasesMapAndAllowsRetry() throws Exception {
         assertFillRecordFunctionInitFailureReleasesMapAndAllowsRetry(false);
     }
@@ -324,64 +215,33 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
     }
 
     @Test
-    public void testFillValueConstructorFailureClosesAdoptedResources() throws Exception {
-        assertConstructionFailureClosesAdoptedResources(UPDATER_FAILURE, true, fixture ->
-                new SampleByFillValueRecordCursorFactory(
-                        new TargetFailingAssembler(GroupByFunctionsUpdater.class, UPDATER_FAILURE),
-                        configuration,
-                        fixture.base(),
-                        fixture.sampler(),
-                        fixture.listColumnFilter,
-                        new ObjList<>(),
-                        fixture.keyTypes,
-                        fixture.valueTypes,
-                        fixture.groupByMetadata,
-                        new ObjList<>(),
-                        fixture.recordFunctions,
-                        fixture.recordFunctionPositions,
-                        1,
-                        ColumnType.TIMESTAMP,
-                        fixture.timezoneNameFunc,
-                        0,
-                        fixture.offsetFunc,
-                        0,
-                        fixture.sampleFromFunc,
-                        0,
-                        fixture.sampleToFunc,
-                        0
-                )
-        );
-    }
-
-    @Test
     public void testFillValueNotKeyedConstructorFailureClosesAdoptedResources() throws Exception {
-        assertConstructionFailureClosesAdoptedResources(UPDATER_FAILURE, true, fixture ->
-                new SampleByFillValueNotKeyedRecordCursorFactory(
-                        new TargetFailingAssembler(GroupByFunctionsUpdater.class, UPDATER_FAILURE),
-                        configuration,
-                        fixture.base(),
-                        fixture.sampler(),
-                        new ObjList<>(),
-                        fixture.groupByMetadata,
-                        new ObjList<>(),
-                        fixture.recordFunctions,
-                        fixture.recordFunctionPositions,
-                        1,
-                        1,
-                        ColumnType.TIMESTAMP,
-                        fixture.timezoneNameFunc,
-                        0,
-                        fixture.offsetFunc,
-                        0,
-                        fixture.sampleFromFunc,
-                        0,
-                        fixture.sampleToFunc,
-                        0,
-                        false,
-                        false,
-                        false
-                )
-        );
+        assertConstructionFailureClosesAdoptedResources(UPDATER_FAILURE, true, fixture -> {
+            fixture.fillValues.add(fixture.fillValue);
+            new SampleByFillValueNotKeyedRecordCursorFactory(
+                    new TargetFailingAssembler(GroupByFunctionsUpdater.class, UPDATER_FAILURE),
+                    configuration,
+                    fixture.base(),
+                    fixture.sampler(),
+                    new ObjList<>(fixture.recordFunctions),
+                    fixture.fillValues,
+                    fixture.groupByMetadata,
+                    new ObjList<>(),
+                    fixture.recordFunctions,
+                    1,
+                    1,
+                    ColumnType.TIMESTAMP,
+                    fixture.timezoneNameFunc,
+                    0,
+                    fixture.offsetFunc,
+                    0,
+                    fixture.sampleFromFunc,
+                    0,
+                    fixture.sampleToFunc,
+                    0,
+                    'h'
+            );
+        });
     }
 
     @Test
@@ -394,7 +254,9 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                         fixture.base(),
                         fixture.sampler(),
                         fixture.groupByMetadata,
-                        new ObjList<>(),
+                        new IntList(),
+                        new IntList(),
+                        new IntList(),
                         fixture.baseMetadata,
                         fixture.timezoneNameFunc,
                         0,
@@ -416,7 +278,8 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                         fixture.sampleFromFunc,
                         0,
                         fixture.sampleToFunc,
-                        0
+                        0,
+                        'U'
                 )
         );
     }
@@ -436,7 +299,9 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                             base,
                             fixture.sampler(),
                             fixture.groupByMetadata,
-                            new ObjList<>(),
+                            new IntList(),
+                            new IntList(),
+                            new IntList(),
                             fixture.baseMetadata,
                             throwingTimezoneFunc,
                             0,
@@ -458,7 +323,8 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                             throwingSampleFromFunc,
                             0,
                             fixture.sampleToFunc,
-                            0
+                            0,
+                            'U'
                     )
             );
 
@@ -497,7 +363,7 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                     new ObjList<>(),
                     fixture.recordFunctions,
                     fixture.sampler(),
-                    QueryModel.FACTORY.newInstance(),
+                    'd',
                     fixture.listColumnFilter,
                     fixture.keyTypes,
                     fixture.valueTypes,
@@ -535,7 +401,7 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                     new ObjList<>(),
                     aliasedFixture.recordFunctions,
                     aliasedFixture.sampler(),
-                    QueryModel.FACTORY.newInstance(),
+                    'd',
                     aliasedFixture.listColumnFilter,
                     aliasedFixture.keyTypes,
                     aliasedFixture.valueTypes,
@@ -568,7 +434,7 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                         new ObjList<>(),
                         fixture.recordFunctions,
                         fixture.sampler(),
-                        QueryModel.FACTORY.newInstance(),
+                        'd',
                         fixture.listColumnFilter,
                         new ArrayColumnTypes(),
                         new ArrayColumnTypes(),
@@ -588,20 +454,20 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
 
     @Test
     public void testKeyedSuperConstructorSinkFailureClosesAdoptedResources() throws Exception {
-        // the shared keyed-fill superclass generates the record sink itself; when that throws,
-        // its own catch - not the leaf constructor's - must free the adopted resources
+        // Keyed fill(none) generates its map RecordSink after super() adopted resources; a
+        // failure there must close every adopted resource before propagating.
         assertConstructionFailureClosesAdoptedResources(SINK_FAILURE, true, fixture ->
-                new SampleByFillPrevRecordCursorFactory(
+                new SampleByFillNoneRecordCursorFactory(
                         new TargetFailingAssembler(RecordSink.class, SINK_FAILURE),
                         configuration,
                         fixture.base(),
+                        fixture.groupByMetadata,
+                        new ObjList<>(),
+                        fixture.recordFunctions,
                         fixture.sampler(),
                         fixture.listColumnFilter,
                         fixture.keyTypes,
                         fixture.valueTypes,
-                        fixture.groupByMetadata,
-                        new ObjList<>(),
-                        fixture.recordFunctions,
                         1,
                         ColumnType.TIMESTAMP,
                         fixture.timezoneNameFunc,
@@ -611,9 +477,64 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                         fixture.sampleFromFunc,
                         0,
                         fixture.sampleToFunc,
-                        0
+                        0,
+                        'h'
                 )
         );
+
+        // Unified keyed fill over a non-random-access base creates keysMap first and then builds a
+        // RecordChain with a generated RecordSink; when sink generation throws, the catch block
+        // must free keysMap and every adopted resource.
+        assertConstructionFailureClosesAdoptedResources(SINK_FAILURE, false, fixture -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("k", ColumnType.INT));
+            metadata.add(new TableColumnMetadata("value", ColumnType.LONG));
+            metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+            metadata.setTimestampIndex(2);
+            final IntList fillModes = new IntList();
+            fillModes.add(SampleByFillRecordCursorFactory.FILL_KEY);
+            fillModes.add(SampleByFillRecordCursorFactory.FILL_CONSTANT);
+            fillModes.add(SampleByFillRecordCursorFactory.FILL_CONSTANT);
+            final ObjList<Function> constantFills = new ObjList<>();
+            constantFills.add(NullConstant.NULL);
+            constantFills.add(fixture.fillValue);
+            constantFills.add(NullConstant.NULL);
+            fixture.fillValues.add(fixture.fillValue);
+            final IntList keyColIndices = new IntList();
+            keyColIndices.add(0);
+            final ArrayColumnTypes mapValueTypes = new ArrayColumnTypes();
+            SampleByFillRecordCursorFactory.populateMapValueTypes(mapValueTypes);
+            new SampleByFillRecordCursorFactory(
+                    new TargetFailingAssembler(RecordSink.class, SINK_FAILURE),
+                    configuration,
+                    metadata,
+                    fixture.nonRandomAccessBase(metadata),
+                    fixture.sampleFromFunc,
+                    fixture.sampleToFunc,
+                    0,
+                    1,
+                    'h',
+                    fixture.sampler(),
+                    fillModes,
+                    constantFills,
+                    2,
+                    ColumnType.TIMESTAMP,
+                    null,
+                    fixture.keyTypes,
+                    mapValueTypes,
+                    keyColIndices,
+                    new IntList(),
+                    fixture.offsetFunc,
+                    0,
+                    fixture.timezoneNameFunc,
+                    0,
+                    new IntList(),
+                    new IntList(),
+                    new IntList(),
+                    false,
+                    false
+            );
+        });
     }
 
     @Test
@@ -659,6 +580,7 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                     new IntList(),
                     new IntList(),
                     new IntList(),
+                    false,
                     false
             );
 
@@ -702,6 +624,7 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                     new IntList(),
                     new IntList(),
                     new IntList(),
+                    false,
                     false
             );
             Assert.assertSame(aliased.failure, Assert.assertThrows(Throwable.class, aliasedFactory::close));
@@ -757,6 +680,7 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                     new IntList(),
                     new IntList(),
                     new IntList(),
+                    false,
                     false
             );
 
@@ -796,6 +720,7 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                 Assert.assertEquals("record functions must close exactly once", 1, fixture.recordFunc.closeCount);
             }
             Assert.assertEquals("adopted base factory must be closed", 1, fixture.baseFactory.closeCount);
+            Assert.assertEquals("adopted fill values must close exactly once", fixture.fillValues.size(), fixture.fillValue.closeCount);
             Assert.assertEquals("timezone function must close exactly once", 1, fixture.timezoneNameFunc.closeCount);
             Assert.assertEquals("offset function must close exactly once", 1, fixture.offsetFunc.closeCount);
             Assert.assertEquals("FROM function must close exactly once", 1, fixture.sampleFromFunc.closeCount);
@@ -803,7 +728,7 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
         });
     }
 
-    private void assertFillRecordFunctionInitFailureReleasesMapAndAllowsRetry(boolean isCloseFailing) throws Exception {
+    private void assertFillNoneInitFailureClosesBaseAndAllowsRetry(boolean isCloseFailing) throws Exception {
         assertMemoryLeak(() -> {
             final GenericRecordMetadata baseMetadata = new GenericRecordMetadata();
             baseMetadata.add(new TableColumnMetadata("k", ColumnType.INT));
@@ -815,48 +740,47 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
             final ObjList<Function> recordFunctions = new ObjList<>();
             final ToggleFailingInitFunction recordFunction = new ToggleFailingInitFunction();
             recordFunctions.add(recordFunction);
-            final IntList recordFunctionPositions = new IntList();
-            recordFunctionPositions.add(0);
             final ListColumnFilter keyColumnFilter = new ListColumnFilter();
             keyColumnFilter.add(1);
             final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
             keyTypes.add(ColumnType.INT);
             final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
             valueTypes.add(ColumnType.LONG);
+            final ToggleFailingInitTimestampFunction sampleFromFunc = new ToggleFailingInitTimestampFunction();
             final Function timestampNull = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP).getTimestampConstantNull();
 
             final CloseThrowingBaseFactory baseFactory = new CloseThrowingBaseFactory(baseMetadata);
-            try (SampleByFillNullRecordCursorFactory factory = new SampleByFillNullRecordCursorFactory(
+            try (SampleByFillNoneRecordCursorFactory factory = new SampleByFillNoneRecordCursorFactory(
                     new BytecodeAssembler(),
                     configuration,
                     baseFactory,
+                    groupByMetadata,
+                    new ObjList<>(),
+                    recordFunctions,
                     new SimpleTimestampSampler(100L, ColumnType.TIMESTAMP),
                     keyColumnFilter,
                     keyTypes,
                     valueTypes,
-                    groupByMetadata,
-                    new ObjList<>(),
-                    recordFunctions,
-                    recordFunctionPositions,
                     1,
                     ColumnType.TIMESTAMP,
                     StrConstant.NULL,
                     0,
                     StrConstant.NULL,
                     0,
-                    timestampNull,
+                    sampleFromFunc,
                     0,
                     timestampNull,
-                    0
+                    0,
+                    'h'
             )) {
-                // Establish the reused-cursor state: one successful open and close leaves the
-                // lazy map closed, ready for getCursor() to reopen it on the next execution.
+                // Establish the reused-cursor state before injecting failures.
                 try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
                     // no rows required
                 }
 
-                final long memoryBeforeFailure = Unsafe.getMemUsed();
-                final int closeCountBeforeFailure = baseFactory.cursor.closeCount;
+                // Path 1: Function.init(recordFunctions, ...) throws -> Misc.free(baseCursor, th).
+                final long memoryBeforeRecordFailure = Unsafe.getMemUsed();
+                final int closeCountBeforeRecordFailure = baseFactory.cursor.closeCount;
                 baseFactory.cursor.isCloseFailing = isCloseFailing;
                 recordFunction.isFailing = true;
                 try {
@@ -874,6 +798,157 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                 }
                 Assert.assertEquals(
                         "base cursor close must be attempted",
+                        closeCountBeforeRecordFailure + 1,
+                        baseFactory.cursor.closeCount
+                );
+                Assert.assertEquals(
+                        "failed record-function init must keep native memory balanced",
+                        memoryBeforeRecordFailure,
+                        Unsafe.getMemUsed()
+                );
+
+                // Retry succeeds and leaves memory balanced.
+                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                    // no rows required
+                }
+                Assert.assertEquals(
+                        "successful retry must keep native memory balanced",
+                        memoryBeforeRecordFailure,
+                        Unsafe.getMemUsed()
+                );
+
+                // Path 2: cursor.of(baseCursor, ...) throws -> Misc.free(cursor, th).
+                final long memoryBeforeCursorFailure = Unsafe.getMemUsed();
+                final int closeCountBeforeCursorFailure = baseFactory.cursor.closeCount;
+                baseFactory.cursor.isCloseFailing = isCloseFailing;
+                sampleFromFunc.isFailing = true;
+                try {
+                    factory.getCursor(sqlExecutionContext);
+                    Assert.fail("temporal-function init failure expected");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "injected temporal-function init failure");
+                    Assert.assertEquals(isCloseFailing ? 1 : 0, e.getSuppressed().length);
+                    if (isCloseFailing) {
+                        TestUtils.assertContains(e.getSuppressed()[0].getMessage(), "injected base-cursor close failure");
+                    }
+                } finally {
+                    baseFactory.cursor.isCloseFailing = false;
+                    sampleFromFunc.isFailing = false;
+                }
+                Assert.assertEquals(
+                        "base cursor close must be attempted",
+                        closeCountBeforeCursorFailure + 1,
+                        baseFactory.cursor.closeCount
+                );
+                Assert.assertEquals(
+                        "failed cursor.of() init must keep native memory balanced",
+                        memoryBeforeCursorFailure,
+                        Unsafe.getMemUsed()
+                );
+
+                // A later execution of the same cached factory must open and close normally.
+                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                    // no rows required
+                }
+                Assert.assertEquals(
+                        "successful retry must keep native memory balanced",
+                        memoryBeforeCursorFailure,
+                        Unsafe.getMemUsed()
+                );
+            }
+        });
+    }
+
+    private void assertFillRecordFunctionInitFailureReleasesMapAndAllowsRetry(boolean isCloseFailing) throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("k", ColumnType.INT));
+            metadata.add(new TableColumnMetadata("value", ColumnType.LONG));
+            metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+            metadata.setTimestampIndex(2);
+
+            final IntList fillModes = new IntList();
+            fillModes.add(SampleByFillRecordCursorFactory.FILL_KEY);
+            fillModes.add(SampleByFillRecordCursorFactory.FILL_CONSTANT);
+            fillModes.add(SampleByFillRecordCursorFactory.FILL_CONSTANT);
+            final ToggleFailingInitFunction constantFill = new ToggleFailingInitFunction();
+            final ObjList<Function> constantFills = new ObjList<>();
+            constantFills.add(NullConstant.NULL);
+            constantFills.add(constantFill);
+            constantFills.add(NullConstant.NULL);
+            final IntList keyColIndices = new IntList();
+            keyColIndices.add(0);
+            final ListColumnFilter keyColumnFilter = new ListColumnFilter();
+            keyColumnFilter.add(1);
+            final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+            keyTypes.add(ColumnType.INT);
+            final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+            SampleByFillRecordCursorFactory.populateMapValueTypes(valueTypes);
+            final Function timestampNull = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP).getTimestampConstantNull();
+            final BytecodeAssembler asm = new BytecodeAssembler();
+            final RecordSink keySink = RecordSinkFactory.getInstance(configuration, asm, metadata, keyColumnFilter);
+
+            final CloseThrowingBaseFactory baseFactory = new CloseThrowingBaseFactory(metadata);
+            try (SampleByFillRecordCursorFactory factory = new SampleByFillRecordCursorFactory(
+                    asm,
+                    configuration,
+                    metadata,
+                    baseFactory,
+                    timestampNull,
+                    timestampNull,
+                    0,
+                    1,
+                    'h',
+                    new SimpleTimestampSampler(100L, ColumnType.TIMESTAMP),
+                    fillModes,
+                    constantFills,
+                    2,
+                    ColumnType.TIMESTAMP,
+                    keySink,
+                    keyTypes,
+                    valueTypes,
+                    keyColIndices,
+                    new IntList(),
+                    StrConstant.NULL,
+                    0,
+                    StrConstant.NULL,
+                    0,
+                    new IntList(),
+                    new IntList(),
+                    new IntList(),
+                    false,
+                    false
+            )) {
+                // Establish the reused-cursor state: one successful open and close leaves the
+                // lazy keysMap closed, ready for getCursor() to reopen it on the next execution.
+                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                    // no rows required
+                }
+
+                final long memoryBeforeFailure = Unsafe.getMemUsed();
+                final int closeCountBeforeFailure = baseFactory.cursor.closeCount;
+                baseFactory.cursor.isCloseFailing = isCloseFailing;
+                constantFill.isFailing = true;
+                constantFill.memUsedAtInit = -1;
+                try {
+                    factory.getCursor(sqlExecutionContext);
+                    Assert.fail("record-function init failure expected");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "injected record-function init failure");
+                    Assert.assertEquals(isCloseFailing ? 1 : 0, e.getSuppressed().length);
+                    if (isCloseFailing) {
+                        TestUtils.assertContains(e.getSuppressed()[0].getMessage(), "injected base-cursor close failure");
+                    }
+                } finally {
+                    baseFactory.cursor.isCloseFailing = false;
+                    constantFill.isFailing = false;
+                }
+                Assert.assertTrue(
+                        "keysMap.reopen() must allocate native memory before constantFills init runs",
+                        constantFill.memUsedAtInit > memoryBeforeFailure
+                );
+                Assert.assertEquals(
+                        "base cursor close must be attempted",
                         closeCountBeforeFailure + 1,
                         baseFactory.cursor.closeCount
                 );
@@ -884,9 +959,14 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
                 );
 
                 // A later execution of the same cached factory must reopen and close normally.
+                constantFill.memUsedAtInit = -1;
                 try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
                     // no rows required
                 }
+                Assert.assertTrue(
+                        "retry must reopen keysMap",
+                        constantFill.memUsedAtInit > memoryBeforeFailure
+                );
                 Assert.assertEquals(
                         "successful retry must keep native memory balanced",
                         memoryBeforeFailure,
@@ -906,11 +986,22 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
      * count of 1 means the constructor freed the adopted base and 0 means it leaked.
      */
     private static class CloseCountingBaseFactory extends EmptyTableRecordCursorFactory {
+        private final boolean isRandomAccessSupported;
         String closeFailure;
         int closeCount;
 
         CloseCountingBaseFactory(GenericRecordMetadata metadata) {
+            this(metadata, true);
+        }
+
+        CloseCountingBaseFactory(GenericRecordMetadata metadata, boolean isRandomAccessSupported) {
             super(metadata);
+            this.isRandomAccessSupported = isRandomAccessSupported;
+        }
+
+        @Override
+        public boolean recordCursorSupportsRandomAccess() {
+            return isRandomAccessSupported;
         }
 
         @Override
@@ -1009,6 +1100,8 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
     private static class Fixture {
         final GenericRecordMetadata baseMetadata = new GenericRecordMetadata();
         CloseCountingBaseFactory baseFactory;
+        final CloseCountingFunction fillValue = new CloseCountingFunction();
+        final ObjList<Function> fillValues = new ObjList<>();
         final GenericRecordMetadata groupByMetadata = new GenericRecordMetadata();
         final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
         final ListColumnFilter listColumnFilter = new ListColumnFilter();
@@ -1036,6 +1129,11 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
 
         CloseCountingBaseFactory base() {
             baseFactory = new CloseCountingBaseFactory(baseMetadata);
+            return baseFactory;
+        }
+
+        CloseCountingBaseFactory nonRandomAccessBase(GenericRecordMetadata metadata) {
+            baseFactory = new CloseCountingBaseFactory(metadata, false);
             return baseFactory;
         }
 
@@ -1083,6 +1181,7 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
 
     private static class ToggleFailingInitFunction extends LongFunction {
         private boolean isFailing;
+        private long memUsedAtInit;
 
         @Override
         public long getLong(Record rec) {
@@ -1091,8 +1190,29 @@ public class SampleByFillFactoryConstructionFailureTest extends AbstractCairoTes
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            memUsedAtInit = Unsafe.getMemUsed();
             if (isFailing) {
                 throw SqlException.$(0, "injected record-function init failure");
+            }
+        }
+    }
+
+    private static class ToggleFailingInitTimestampFunction extends TimestampFunction {
+        private boolean isFailing;
+
+        ToggleFailingInitTimestampFunction() {
+            super(ColumnType.TIMESTAMP);
+        }
+
+        @Override
+        public long getTimestamp(Record rec) {
+            return Numbers.LONG_NULL;
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isFailing) {
+                throw SqlException.$(0, "injected temporal-function init failure");
             }
         }
     }

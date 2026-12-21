@@ -47,12 +47,15 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -120,8 +123,61 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
     private static final ArrayColumnTypes SUM_DECIMAL_NARROW_TYPES_LV;
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc());
+        final int tag = ColumnType.tagOf(args.getQuick(0).getDataType());
+        if (!ColumnType.isDecimalType(tag)) {
+            throw SqlException.$(argPositions.getQuick(0), "sum is not yet implemented for ").put(ColumnType.nameOf(tag));
+        }
+        if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
+            return 0;
+        }
+        return bindStandardFrameWindowBody(position, windowContext);
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        final int argType = argTypes.getQuick(0);
+        return ColumnType.tagOf(argType) == ColumnType.DECIMAL256 ? ColumnType.UNDEFINED : ResultTypes.decimalSum(argType);
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        final int argType = args.getQuick(0).getDataType();
+        final int tag = ColumnType.tagOf(argType);
+        if (!ColumnType.isDecimalType(tag)) {
+            return ColumnType.UNDEFINED;
+        }
+        if (tag == ColumnType.DECIMAL256) {
+            final WindowContext windowContext = bindContext.getExecutionContext().getWindowContext();
+            return !windowContext.isEmpty() && windowContext.getRowsHi() < windowContext.getRowsLo()
+                    ? ResultTypes.decimalSum(argType)
+                    : argType;
+        }
+        return ResultTypes.decimalSum(argType);
     }
 
     @Override
@@ -143,17 +199,10 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         int argType = arg.getType();
         int tag = ColumnType.tagOf(argType);
         int argPos = argPositions.getQuick(0);
-        int argScale = ColumnType.getDecimalScale(argType);
-        // sum widens: D8/D16 -> D64, D32/D64 -> D128, D128/D256 -> D256
-        int outputType = switch (tag) {
-            case ColumnType.DECIMAL8, ColumnType.DECIMAL16 ->
-                    ColumnType.getDecimalType(Decimals.getDecimalTagPrecision(ColumnType.DECIMAL64), argScale);
-            case ColumnType.DECIMAL32, ColumnType.DECIMAL64 ->
-                    ColumnType.getDecimalType(Decimals.getDecimalTagPrecision(ColumnType.DECIMAL128), argScale);
-            case ColumnType.DECIMAL128, ColumnType.DECIMAL256 ->
-                    ColumnType.getDecimalType(Decimals.getDecimalTagPrecision(ColumnType.DECIMAL256), argScale);
-            default -> throw SqlException.$(argPos, "sum is not yet implemented for ").put(ColumnType.nameOf(tag));
-        };
+        if (!ColumnType.isDecimalType(tag)) {
+            throw SqlException.$(argPos, "sum is not yet implemented for ").put(ColumnType.nameOf(tag));
+        }
+        int outputType = ResultTypes.decimalSum(argType);
 
         if (rowsHi < rowsLo) {
             boolean isRange = framingMode == WindowExpression.FRAMING_RANGE;
@@ -166,6 +215,8 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         new Decimal256NullFunction(arg, NAME, rowsLo, rowsHi, isRange, partitionByRecord, outputType);
             };
         }
+
+        validateRowsBounds(windowContext);
 
         return switch (tag) {
             case ColumnType.DECIMAL8 ->
@@ -219,7 +270,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL128_TYPES);
                     try {
                         return new Decimal128SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -272,8 +323,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         throw th;
                     }
                 } else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal128SumOverCurrentRowFunction(arg, outputType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL128_TYPES);
                     try {
                         return new Decimal128SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -301,7 +353,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal128SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal128SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
@@ -317,7 +369,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal128SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal128SumOverCurrentRowFunction(arg, outputType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal128SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -348,7 +400,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL16_TYPES);
                     try {
                         return new Decimal16SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType);
@@ -401,8 +453,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         throw th;
                     }
                 } else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal16SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL16_TYPES);
                     try {
                         return new Decimal16SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType);
@@ -430,7 +483,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal16SumOverWholeResultSetFunction(arg, outputType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal16SumOverUnboundedRowsFrameFunction(arg, outputType);
@@ -446,7 +499,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal16SumOverUnboundedRowsFrameFunction(arg, outputType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal16SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal16SumOverWholeResultSetFunction(arg, outputType);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -478,7 +531,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL128_TYPES);
                     try {
                         return new Decimal256SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -531,8 +584,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         throw th;
                     }
                 } else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal256SumOverCurrentRowFunction(arg, outputType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL128_TYPES);
                     try {
                         return new Decimal256SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -560,7 +614,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal256SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal256SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
@@ -576,7 +630,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal256SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal256SumOverCurrentRowFunction(arg, outputType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal256SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -608,7 +662,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL64_TYPES);
                     try {
                         return new Decimal32SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -661,8 +715,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         throw th;
                     }
                 } else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal32SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL64_TYPES);
                     try {
                         return new Decimal32SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -690,7 +745,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal32SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal32SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
@@ -706,7 +761,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal32SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal32SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal32SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -738,7 +793,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL64_TYPES);
                     try {
                         return new Decimal64SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -791,8 +846,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         throw th;
                     }
                 } else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal64SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL64_TYPES);
                     try {
                         return new Decimal64SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -820,7 +876,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal64SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal64SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
@@ -836,7 +892,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal64SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal64SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal64SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -867,7 +923,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL8_TYPES);
                     try {
                         return new Decimal8SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType);
@@ -920,8 +976,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         throw th;
                     }
                 } else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal8SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL8_TYPES);
                     try {
                         return new Decimal8SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType);
@@ -949,7 +1006,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal8SumOverWholeResultSetFunction(arg, outputType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal8SumOverUnboundedRowsFrameFunction(arg, outputType);
@@ -965,7 +1022,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal8SumOverUnboundedRowsFrameFunction(arg, outputType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal8SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal8SumOverWholeResultSetFunction(arg, outputType);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -1292,10 +1349,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -1304,14 +1360,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 acc.subtract(h < 0 ? -1L : 0L, h < 0 ? -1L : 0L, h, scratch.getLow(), 0);
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (!inputNull) {
                     if (size == capacity) {
@@ -1321,7 +1377,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                     memory.putLong(slotOffset, timestamp);
                     memory.putLong(slotOffset + Long.BYTES, inHigh);
                     memory.putLong(slotOffset + Long.BYTES + Long.BYTES, inLow);
@@ -1329,8 +1385,8 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
@@ -1344,14 +1400,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                             }
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             memory.getDecimal128(startOffset + idx * RECORD_SIZE + Long.BYTES, scratch);
@@ -1364,13 +1420,13 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
 
                 if (frameSize != 0) {
@@ -1800,7 +1856,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
                 long hiOffset = frameIncludesCurrentValue
                         ? -1
-                        : startOffset + ((loIdx + frameSize - 1) % bufferSize) * Decimal128.BYTES;
+                        : startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES;
                 long hiH;
                 long hiL;
                 if (frameIncludesCurrentValue) {
@@ -1839,7 +1895,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
             mv.putDecimal256(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, (loIdx + 1) % bufferSize);
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putLong(startOffset + loIdx * Decimal128.BYTES, inHigh);
             memory.putLong(startOffset + loIdx * Decimal128.BYTES + Long.BYTES, inLow);
@@ -2097,10 +2153,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             boolean isNull = scratch.isNull();
             long inHigh = scratch.getHigh();
             long inLow = scratch.getLow();
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -2109,14 +2164,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             acc.subtract(h < 0 ? -1L : 0L, h < 0 ? -1L : 0L, h, scratch.getLow(), 0);
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (!isNull) {
                 if (size == capacity) {
@@ -2134,7 +2189,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                 memory.putLong(slotOffset, timestamp);
                 memory.putLong(slotOffset + Long.BYTES, inHigh);
                 memory.putLong(slotOffset + Long.BYTES + Long.BYTES, inLow);
@@ -2142,8 +2197,8 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
@@ -2157,14 +2212,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                         }
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         memory.getDecimal128(startOffset + idx * RECORD_SIZE + Long.BYTES, scratch);
@@ -2177,13 +2232,13 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             if (frameSize != 0) {
                 value.copyRaw(acc);
@@ -2328,11 +2383,11 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             long hiH;
             long hiL;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                long off = (long) ((loIdx + frameSize - 1) % bufferSize) * Decimal128.BYTES;
+                long off = wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES;
                 hiH = buffer.getLong(off);
                 hiL = buffer.getLong(off + Long.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                long off = (long) (loIdx % bufferSize) * Decimal128.BYTES;
+                long off = (long) loIdx * Decimal128.BYTES;
                 hiH = buffer.getLong(off);
                 hiL = buffer.getLong(off + Long.BYTES);
             } else {
@@ -2369,7 +2424,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             long writeOff = (long) loIdx * Decimal128.BYTES;
             buffer.putLong(writeOff, inHigh);
             buffer.putLong(writeOff + Long.BYTES, inLow);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -3128,10 +3183,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -3139,14 +3193,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 acc -= val;
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (s != Decimals.DECIMAL16_NULL) {
                     if (size == capacity) {
@@ -3156,40 +3210,41 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putShort(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, s);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putShort(slotOffset + Long.BYTES, s);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             short val = memory.getShort(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             acc += val;
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             short val = memory.getShort(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             acc += val;
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
 
                 if (frameSize != 0) {
@@ -3578,7 +3633,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 loIdx = mv.getLong(2);
                 startOffset = mv.getLong(3);
 
-                short hiValue = frameIncludesCurrentValue ? s : memory.getShort(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Short.BYTES);
+                short hiValue = frameIncludesCurrentValue ? s : memory.getShort(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Short.BYTES);
                 if (hiValue != Decimals.DECIMAL16_NULL) {
                     count++;
                     acc += hiValue;
@@ -3599,7 +3654,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
             mv.putLong(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, (loIdx + 1) % bufferSize);
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putShort(startOffset + loIdx * Short.BYTES, s);
         }
@@ -3834,10 +3889,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             short s = arg.getDecimal16(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -3845,14 +3899,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             acc -= val;
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (s != Decimals.DECIMAL16_NULL) {
                 if (size == capacity) {
@@ -3870,40 +3924,41 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putShort(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, s);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putShort(slotOffset + Long.BYTES, s);
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         short val = memory.getShort(startOffset + idx * RECORD_SIZE + Long.BYTES);
                         acc += val;
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         short val = memory.getShort(startOffset + idx * RECORD_SIZE + Long.BYTES);
                         acc += val;
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             value = frameSize != 0 ? acc : Decimals.DECIMAL64_NULL;
         }
@@ -4032,9 +4087,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             short s = arg.getDecimal16(record);
             short hiValue = s;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getShort((long) ((loIdx + frameSize - 1) % bufferSize) * Short.BYTES);
+                hiValue = buffer.getShort(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Short.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getShort((long) (loIdx % bufferSize) * Short.BYTES);
+                hiValue = buffer.getShort((long) loIdx * Short.BYTES);
             }
             if (hiValue != Decimals.DECIMAL16_NULL) {
                 acc += hiValue;
@@ -4050,7 +4105,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 }
             }
             buffer.putShort((long) loIdx * Short.BYTES, s);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -4783,10 +4838,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -4794,14 +4848,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 Decimal256.uncheckedSubtract(acc, scratch);
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (!isNull) {
                     if (size == capacity) {
@@ -4811,15 +4865,15 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                     memory.putLong(slotOffset, timestamp);
                     writeD256(memory, slotOffset + Long.BYTES, input);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
@@ -4833,14 +4887,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                             }
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             readD256(memory, startOffset + idx * RECORD_SIZE + Long.BYTES, scratch);
@@ -4853,13 +4907,13 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
 
                 if (frameSize != 0) {
@@ -5311,7 +5365,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         count++;
                     }
                 } else {
-                    readD256(memory, startOffset + ((loIdx + frameSize - 1) % bufferSize) * Decimal256.BYTES, scratch);
+                    readD256(memory, startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES, scratch);
                     if (!scratch.isNull()) {
                         try {
                             Decimal256.uncheckedAdd(acc, scratch);
@@ -5340,7 +5394,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
             mv.putDecimal256(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, (loIdx + 1) % bufferSize);
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             long writeOff = startOffset + loIdx * Decimal256.BYTES;
             memory.putLong(writeOff, inHh);
@@ -5612,10 +5666,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             long inHl = scratch.getHl();
             long inLh = scratch.getLh();
             long inLl = scratch.getLl();
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -5623,14 +5676,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             Decimal256.uncheckedSubtract(acc, scratch);
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (!isNull) {
                 if (size == capacity) {
@@ -5648,7 +5701,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                 memory.putLong(slotOffset, timestamp);
                 memory.putLong(slotOffset + Long.BYTES, inHh);
                 memory.putLong(slotOffset + Long.BYTES + Long.BYTES, inHl);
@@ -5658,8 +5711,8 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
@@ -5673,14 +5726,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                         }
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         readD256(memory, startOffset + idx * RECORD_SIZE + Long.BYTES, scratch);
@@ -5693,13 +5746,13 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             if (frameSize != 0) {
                 value.copyRaw(acc);
@@ -5857,8 +5910,8 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 }
             } else {
                 long hiOff = frameLoBounded
-                        ? (long) ((loIdx + frameSize - 1) % bufferSize) * Decimal256.BYTES
-                        : (long) (loIdx % bufferSize) * Decimal256.BYTES;
+                        ? wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES
+                        : (long) loIdx * Decimal256.BYTES;
                 readD256(buffer, hiOff, scratch);
                 if (!scratch.isNull()) {
                     try {
@@ -5890,7 +5943,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             buffer.putLong(writeOff + Long.BYTES, inHl);
             buffer.putLong(writeOff + 2 * Long.BYTES, inLh);
             buffer.putLong(writeOff + 3 * Long.BYTES, inLl);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -6674,10 +6727,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -6685,14 +6737,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 acc.subtract(val < 0 ? -1L : 0L, val, 0);
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (d != Decimals.DECIMAL32_NULL) {
                     if (size == capacity) {
@@ -6702,14 +6754,15 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putInt(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putInt(slotOffset + Long.BYTES, d);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
@@ -6719,14 +6772,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                             }
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             int val = memory.getInt(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -6735,13 +6788,13 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
 
                 if (frameSize != 0) {
@@ -7145,7 +7198,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 loIdx = mv.getLong(2);
                 startOffset = mv.getLong(3);
 
-                int hiValue = frameIncludesCurrentValue ? d : memory.getInt(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Integer.BYTES);
+                int hiValue = frameIncludesCurrentValue ? d : memory.getInt(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
                 if (hiValue != Decimals.DECIMAL32_NULL) {
                     count++;
                     Decimal128.uncheckedAdd(acc, hiValue);
@@ -7169,7 +7222,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
             mv.putDecimal128(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, (loIdx + 1) % bufferSize);
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putInt(startOffset + loIdx * Integer.BYTES, d);
         }
@@ -7411,10 +7464,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             int d = arg.getDecimal32(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -7422,14 +7474,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             acc.subtract(val < 0 ? -1L : 0L, val, 0);
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (d != Decimals.DECIMAL32_NULL) {
                 if (size == capacity) {
@@ -7447,14 +7499,15 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putInt(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putInt(slotOffset + Long.BYTES, d);
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
@@ -7464,14 +7517,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                         }
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         int val = memory.getInt(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -7480,13 +7533,13 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             if (frameSize != 0) {
                 value.copyFrom(acc);
@@ -7622,9 +7675,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             int d = arg.getDecimal32(record);
             int hiValue = d;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getInt((long) ((loIdx + frameSize - 1) % bufferSize) * Integer.BYTES);
+                hiValue = buffer.getInt(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getInt((long) (loIdx % bufferSize) * Integer.BYTES);
+                hiValue = buffer.getInt((long) loIdx * Integer.BYTES);
             }
             if (hiValue != Decimals.DECIMAL32_NULL) {
                 Decimal128.uncheckedAdd(acc, hiValue);
@@ -7647,7 +7700,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 }
             }
             buffer.putInt((long) loIdx * Integer.BYTES, d);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -8395,10 +8448,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -8406,14 +8458,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 acc.subtract(val < 0 ? -1L : 0L, val, 0);
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (d != Decimals.DECIMAL64_NULL) {
                     if (size == capacity) {
@@ -8423,14 +8475,15 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putLong(slotOffset + Long.BYTES, d);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
@@ -8440,14 +8493,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                             }
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             long val = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -8456,13 +8509,13 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
 
                 if (frameSize != 0) {
@@ -8868,7 +8921,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 loIdx = mv.getLong(2);
                 startOffset = mv.getLong(3);
 
-                long hiValue = frameIncludesCurrentValue ? d : memory.getLong(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Long.BYTES);
+                long hiValue = frameIncludesCurrentValue ? d : memory.getLong(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Long.BYTES);
                 if (hiValue != Decimals.DECIMAL64_NULL) {
                     count++;
                     Decimal128.uncheckedAdd(acc, hiValue);
@@ -8892,7 +8945,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
             mv.putDecimal128(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, (loIdx + 1) % bufferSize);
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
@@ -9137,10 +9190,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             long d = arg.getDecimal64(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -9148,14 +9200,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             acc.subtract(val < 0 ? -1L : 0L, val, 0);
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (d != Decimals.DECIMAL64_NULL) {
                 if (size == capacity) {
@@ -9173,14 +9225,15 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putLong(slotOffset + Long.BYTES, d);
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
@@ -9190,14 +9243,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                         }
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         long val = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -9206,13 +9259,13 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             throw CairoException.nonCritical().position(position).put("sum aggregation failed: an overflow occurred");
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             if (frameSize != 0) {
                 value.copyFrom(acc);
@@ -9350,9 +9403,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             long d = arg.getDecimal64(record);
             long hiValue = d;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getLong((long) ((loIdx + frameSize - 1) % bufferSize) * Long.BYTES);
+                hiValue = buffer.getLong(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Long.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getLong((long) (loIdx % bufferSize) * Long.BYTES);
+                hiValue = buffer.getLong((long) loIdx * Long.BYTES);
             }
             if (hiValue != Decimals.DECIMAL64_NULL) {
                 Decimal128.uncheckedAdd(acc, hiValue);
@@ -9375,7 +9428,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 }
             }
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -10106,10 +10159,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -10117,14 +10169,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 acc -= val;
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (b != Decimals.DECIMAL8_NULL) {
                     if (size == capacity) {
@@ -10134,40 +10186,41 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putByte(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, b);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putByte(slotOffset + Long.BYTES, b);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             byte val = memory.getByte(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             acc += val;
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             byte val = memory.getByte(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             acc += val;
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
 
                 if (frameSize != 0) {
@@ -10558,7 +10611,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 loIdx = mv.getLong(2);
                 startOffset = mv.getLong(3);
 
-                byte hiValue = frameIncludesCurrentValue ? b : memory.getByte(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Byte.BYTES);
+                byte hiValue = frameIncludesCurrentValue ? b : memory.getByte(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
                 if (hiValue != Decimals.DECIMAL8_NULL) {
                     count++;
                     acc += hiValue;
@@ -10579,7 +10632,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
             mv.putLong(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, (loIdx + 1) % bufferSize);
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putByte(startOffset + loIdx * Byte.BYTES, b);
         }
@@ -10816,10 +10869,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             byte b = arg.getDecimal8(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -10827,14 +10879,14 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             acc -= val;
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (b != Decimals.DECIMAL8_NULL) {
                 if (size == capacity) {
@@ -10852,40 +10904,41 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putByte(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, b);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putByte(slotOffset + Long.BYTES, b);
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         byte val = memory.getByte(startOffset + idx * RECORD_SIZE + Long.BYTES);
                         acc += val;
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         byte val = memory.getByte(startOffset + idx * RECORD_SIZE + Long.BYTES);
                         acc += val;
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             value = frameSize != 0 ? acc : Decimals.DECIMAL64_NULL;
         }
@@ -11015,9 +11068,9 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             byte b = arg.getDecimal8(record);
             byte hiValue = b;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getByte((long) ((loIdx + frameSize - 1) % bufferSize) * Byte.BYTES);
+                hiValue = buffer.getByte(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getByte((long) (loIdx % bufferSize) * Byte.BYTES);
+                hiValue = buffer.getByte((long) loIdx * Byte.BYTES);
             }
             if (hiValue != Decimals.DECIMAL8_NULL) {
                 acc += hiValue;
@@ -11033,7 +11086,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 }
             }
             buffer.putByte((long) loIdx * Byte.BYTES, b);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

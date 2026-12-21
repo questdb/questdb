@@ -41,6 +41,11 @@ public class ToTimestampFunctionFactory implements FunctionFactory {
     private static final String NAME = "to_timestamp";
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.TIMESTAMP_MICRO;
+    }
+
+    @Override
     public String getSignature() {
         return "to_timestamp(S)";
     }
@@ -64,6 +69,11 @@ public class ToTimestampFunctionFactory implements FunctionFactory {
         @Override
         public Function getArg() {
             return arg;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override

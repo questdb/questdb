@@ -71,6 +71,14 @@ public class TableReferenceOutOfDateException extends RuntimeException implement
         return ex;
     }
 
+    public static TableReferenceOutOfDateException ofExpiryPolicyChange(TableToken tableToken) {
+        TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
+        ex.message.clear();
+        ex.message.put("cached statement cannot be used because the EXPIRE ROWS policy of the materialized view has changed [view=")
+                .put(tableToken.getTableName()).put(']');
+        return ex;
+    }
+
     public static TableReferenceOutOfDateException ofOutdatedView(TableToken tableToken, long expectedTxn, long actualTxn) {
         TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
         // This is to have correct stack trace in local debugging with -ea option
@@ -99,6 +107,13 @@ public class TableReferenceOutOfDateException extends RuntimeException implement
         ex.message.put(tableToken.getTableName())
                 .put("', expectedTableId=").put(expectedTableId)
                 .put(", actualTableId=").put(actualTableId).put(']');
+        return ex;
+    }
+
+    public static TableReferenceOutOfDateException ofRowCountChange(TableToken tableToken) {
+        TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
+        ex.message.clear();
+        ex.message.put("cached query plan cannot be used because table row count has changed [table=").put(tableToken.getTableName()).put(']');
         return ex;
     }
 

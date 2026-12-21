@@ -217,6 +217,13 @@ public class EqSymFunctionFactoryTest extends AbstractCairoTest {
                             k2\ta2\ta4
                             k3\ta3\t
                             """);
+            // the text of such a SYMBOL compares as text too
+            assertQuery("SELECT k, a FROM (SELECT k, a FROM x UNION ALL SELECT k, a FROM y) WHERE a::string = 'a1' ORDER BY k")
+                    .returns("""
+                            k\ta
+                            k1\ta1
+                            k1\ta1
+                            """);
         });
     }
 
