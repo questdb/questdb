@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
@@ -48,6 +49,11 @@ import org.jetbrains.annotations.Nullable;
 public class CastDateToSymbolFunctionFactory implements FunctionFactory {
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.SYMBOL;
+    }
+
+    @Override
     public String getSignature() {
         return "cast(Mk)";
     }
@@ -62,6 +68,10 @@ public class CastDateToSymbolFunctionFactory implements FunctionFactory {
     ) {
         final Function arg = args.getQuick(0);
         if (arg.isConstant()) {
+            if (arg.getDate(null) == Numbers.LONG_NULL) {
+                Misc.freeObjList(args);
+                return SymbolConstant.NULL;
+            }
             final StringSink sink = Misc.getThreadLocalSink();
             sink.put(arg.getDate(null));
             final Function result = SymbolConstant.newInstance(sink);

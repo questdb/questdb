@@ -35,8 +35,11 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.vm.api.MemoryARW;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -47,8 +50,34 @@ public class LeadDateFunctionFactory extends AbstractWindowFunctionFactory {
     private static final String SIGNATURE = LeadLagWindowFunctionFactoryHelper.LEAD_NAME + "(MV)";
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final long offset = LeadLagWindowFunctionFactoryHelper.validateBindWindow(position, args, argPositions, windowContext);
+        if (args.size() == 3 && !ColumnType.isSameOrBuiltInWideningCast(args.getQuick(2).getDataType(), ColumnType.DATE)) {
+            throw SqlException.$(argPositions.getQuick(2), "default value must be can cast to date");
+        }
+        return offset == 0 ? 0 : BoundExpression.MULTI_PASS;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return argTypes.getQuick(0);
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isLookingAhead() {
+        return true;
     }
 
     @Override

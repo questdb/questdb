@@ -273,8 +273,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     // One per processor: a processor serves one worker, and the skip runs
     // synchronously inside handleQueryRequest.
     private final RecordCursor.Counter rowWindowSkipCounter = new RecordCursor.Counter();
-    // builds the principal-qualified select cache key, see SelectCacheKey
-    private final StringSink scopedSelectCacheKeySink = new StringSink();
+    private final SelectCacheKey selectCacheKey = new SelectCacheKey();
     /**
      * Per-worker cache of compiled {@link RecordCursorFactory} keyed by SQL text.
      * {@code HttpServer.bind} calls {@code factory.newInstance()} once per HTTP
@@ -1470,7 +1469,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             }
         } catch (QwpParseException e) {
             LOG.error().$("Egress CANCEL malformed [fd=").$(context.getFd())
-                    .$(", error=").$(e.getFlyweightMessage()).I$();
+                    .$(", error=").$safe(e.getFlyweightMessage()).I$();
         }
     }
 
@@ -1574,7 +1573,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             }
         } catch (QwpParseException e) {
             LOG.error().$("Egress CREDIT malformed [fd=").$(context.getFd())
-                    .$(", error=").$(e.getFlyweightMessage()).I$();
+                    .$(", error=").$safe(e.getFlyweightMessage()).I$();
         }
     }
 
@@ -1710,16 +1709,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // present so factories compiled under different bind signatures
             // occupy different cache slots. A SQL-only key can otherwise
             // return a factory whose bind signature does not match the
-            // current request. Mirrors pgwire's TypesAndSelect design. The principal's
-            // select cache scope qualifies the key, see SecurityContext.getSelectCacheScope(),
-            // and so do the variables the query declares outside its text, whose values
-            // the compiled factory holds.
-            final CharSequence cacheKey = SelectCacheKey.of(
-                    sqlCtx.getSecurityContext().getSelectCacheScope(),
-                    decoder.buildSelectCacheKey(state.getBindVariableService()),
-                    decoder.variables,
-                    scopedSelectCacheKeySink
-            );
+            // current request. Mirrors pgwire's TypesAndSelect design. SelectCacheKey
+            // qualifies the key further, e.g. by the principal's select cache scope, and
+            // by the variables the query declares outside its text, whose values the
+            // compiled factory holds.
+            final CharSequence typedSql = decoder.buildSelectCacheKey(state.getBindVariableService());
+            final CharSequence lookupKey = selectCacheKey.of(sqlCtx).key(typedSql, decoder.variables);
             short compiledQueryType = CompiledQuery.SELECT;
             boolean queryCacheable = true;
             // A row window (QUERY_FLAG_SKIP_ROWS / QUERY_FLAG_MAX_ROWS) streams
@@ -1731,7 +1726,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 try {
                     // Cache lookup only on first attempt. Retry always recompiles.
                     if (retries == 0) {
-                        factory = selectCache.poll(cacheKey);
+                        factory = selectCache.poll(lookupKey);
                     }
                     if (factory == null) {
                         try (SqlCompiler compiler = engine.getSqlCompiler()) {
@@ -1747,6 +1742,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                                 sqlCtx.setQueryVariables(null, null);
                             }
                             state.addQueryCompileNanos(nanosecondClock.getTicks() - compileStartNanos);
+                            selectCacheKey.ofCompiled(cq);
                             short type = cq.getType();
                             compiledQueryType = type;
                             queryCacheable = type == CompiledQuery.SELECT && cq.isCacheable();
@@ -1845,10 +1841,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // the stream has released the factory.
             state.setQueryDesignatedTimestamp(metadata.getTimestampIndex());
             // Hand the composite cache key to beginStreaming so cache-back
-            // on successful completion writes under the same [types]sql key
-            // used to poll. State stringifies the CharSequence into its own
-            // heap copy, so the decoder's scratch is free to be overwritten
-            // by the next request on this connection.
+            // on successful completion writes under the [types]sql key that
+            // SelectCacheKey qualifies by the compiled query, or the one the
+            // factory was polled from. State stringifies the CharSequence into its own heap copy,
+            // so the decoder's scratch is free to be overwritten by the next
+            // request on this connection.
+            final CharSequence cacheKey = selectCacheKey.key(typedSql, decoder.variables);
             if (pageFrameCursor != null) {
                 // SEQUENTIAL_CACHED hints the kernel to read ahead and to drop
                 // page cache after streaming, so a 10M-row scan doesn't evict

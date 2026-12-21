@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.groupby;
 
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
+import io.questdb.std.Numbers;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -193,6 +194,36 @@ public class MonthTimestampSamplerTest {
     }
 
     @Test
+    public void testNegativeOffsetOneHourWalk() throws Exception {
+        // OFFSET '-01:00' starts each month at 23:00 on the last day of the previous month.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final TimestampSampler sampler = timestampDriver.getTimestampSampler(1, 'M', 0);
+        sampler.setOffset(-timestampDriver.fromHours(1));
+        final String[] buckets = {
+                "2020-12-31T23:00:00.000000Z",
+                "2021-01-31T23:00:00.000000Z",
+                "2021-02-28T23:00:00.000000Z",
+                "2021-03-31T23:00:00.000000Z",
+        };
+        for (int i = 0; i < buckets.length; i++) {
+            final long bucket = timestampDriver.parseFloorLiteral(buckets[i]);
+            Assert.assertEquals(buckets[i], bucket, sampler.round(bucket));
+            Assert.assertEquals(buckets[i], bucket, sampler.round(bucket + timestampDriver.fromHours(2)));
+            if (i > 0) {
+                Assert.assertEquals(buckets[i], timestampDriver.parseFloorLiteral(buckets[i - 1]), sampler.round(bucket - 1));
+                Assert.assertEquals(buckets[i], timestampDriver.parseFloorLiteral(buckets[i - 1]), sampler.previousTimestamp(bucket));
+            }
+            if (i < buckets.length - 1) {
+                Assert.assertEquals(buckets[i], timestampDriver.parseFloorLiteral(buckets[i + 1]), sampler.nextTimestamp(bucket));
+            }
+        }
+        Assert.assertEquals(
+                timestampDriver.parseFloorLiteral(buckets[3]),
+                sampler.nextTimestamp(timestampDriver.parseFloorLiteral(buckets[0]), 3)
+        );
+    }
+
+    @Test
     public void testNextTimestampWithStep() throws Exception {
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final TimestampSampler sampler = timestampDriver.getTimestampSampler(1, 'M', 0);
@@ -223,7 +254,7 @@ public class MonthTimestampSamplerTest {
         // at the last day of December 1969 and used to put the end of a month shorter than 31 days into the
         // previous bucket.
         final TimestampDriver timestampDriver = timestampType.getDriver();
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorMethod = timestampDriver.getTimestampFloorWithOffsetMethod('M');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorMethod = timestampDriver.getTimestampFloorWithOriginMethod('M');
         final long[] offsets = {
                 timestampDriver.fromMinutes(-(23 * 60 + 59)),
                 timestampDriver.fromMinutes(-60),
@@ -354,13 +385,13 @@ public class MonthTimestampSamplerTest {
 
         final TimestampDriver.TimestampFloorMethod floorMethod = timestampDriver.getTimestampFloorMethod("month");
         final TimestampDriver.TimestampFloorWithStrideMethod floorWithStrideMethod = timestampDriver.getTimestampFloorWithStrideMethod("month");
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorWithOffsetMethod = timestampDriver.getTimestampFloorWithOffsetMethod('M');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorWithOffsetMethod = timestampDriver.getTimestampFloorWithOriginMethod('M');
         for (int i = 0; i < src.length; i++) {
             final long ts = timestampDriver.parseFloorLiteral(src[i]);
             final long roundedTs = sampler.round(ts);
             Assert.assertEquals(floorMethod.floor(ts), roundedTs);
             Assert.assertEquals(floorWithStrideMethod.floor(ts, 1), roundedTs);
-            Assert.assertEquals(floorWithOffsetMethod.floor(ts, 1, 0), roundedTs);
+            Assert.assertEquals(floorWithOffsetMethod.floor(ts, 1, Numbers.LONG_NULL), roundedTs);
         }
     }
 
@@ -650,7 +681,7 @@ public class MonthTimestampSamplerTest {
         // earlier in their month than the anchor, and it counted multi-month strides from January.
         // timestamp_floor_utc() on the GROUP BY path counts months from the anchor that FROM sets.
         final TimestampDriver timestampDriver = timestampType.getDriver();
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorMethod = timestampDriver.getTimestampFloorWithOffsetMethod('M');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorMethod = timestampDriver.getTimestampFloorWithOriginMethod('M');
         final String[] anchors = {
                 "2018-01-15T08:00:00.000000Z",
                 "2018-02-15T08:00:00.000000Z",

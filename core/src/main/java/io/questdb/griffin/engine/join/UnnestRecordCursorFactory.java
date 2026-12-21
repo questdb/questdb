@@ -31,7 +31,6 @@ import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.RecordFanOut;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
@@ -42,25 +41,13 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
-public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory implements RecordFanOut {
-    // Under unlimited queries (or generous memory limits), retain up to 2 MiB per buffer so
-    // sub-400 KiB JSON documents keep their parser and sinks warm across frames while multi-MiB
-    // documents still deflate.
-    static final long DEFAULT_MAX_RETAINED_FAN_OUT_BUFFER_BYTES = 2 * 1024 * 1024L;
-    // Lower bound under tight query or Resource Group memory limits so oversized JSON scratch
-    // buffers deflate between frames instead of starving subsequent Parquet decodes or workers.
-    private static final long MIN_RETAINED_FAN_OUT_BUFFER_BYTES = 64 * 1024L;
-    // Reserve at most ~3/32 of the effective memory limit across all fan-out copies
-    // (up to 3 retained buffers per copy: parser, jsonSink, and destUtf8Sink).
-    private static final long RETENTION_LIMIT_DIVISOR = 32L;
+public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
     private final ObjList<CharSequence> columnNames;
     private final boolean hasOrdinality;
     private RecordCursorFactory baseFactory;
     private UnnestRecordCursor cursor;
     private ObjList<Function> functions;
-    private long maxRetainedFanOutBufferBytes = DEFAULT_MAX_RETAINED_FAN_OUT_BUFFER_BYTES;
     private ObjList<UnnestSource> sources;
 
     public UnnestRecordCursorFactory(
@@ -78,10 +65,15 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
         this.sources = sources;
         this.hasOrdinality = hasOrdinality;
         this.columnNames = columnNames;
-        if (hasOrdinality) {
-            sources.add(new OrdinalityUnnestSource());
+        try {
+            if (hasOrdinality) {
+                sources.add(new OrdinalityUnnestSource());
+            }
+            this.cursor = new UnnestRecordCursor(columnSplit, functions, sources);
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
         }
-        this.cursor = new UnnestRecordCursor(columnSplit, functions, sources);
     }
 
     @Override
@@ -93,82 +85,29 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
     public RecordCursor getCursor(
             SqlExecutionContext executionContext
     ) throws SqlException {
-        RecordCursor baseCursor = baseFactory.getCursor(executionContext);
-        int initializedFunctions = 0;
+        final RecordCursor baseCursor = baseFactory.getCursor(executionContext);
         try {
             final MemoryTracker memoryTracker = executionContext.getMemoryTracker();
-            maxRetainedFanOutBufferBytes = maxRetainedFanOutBufferBytes(
-                    memoryTracker,
-                    executionContext.getSharedQueryWorkerCount() + 1
-            );
             for (int i = 0, n = sources.size(); i < n; i++) {
                 sources.getQuick(i).setMemoryTracker(memoryTracker);
             }
-            for (int i = 0, n = functions.size(); i < n; i++) {
-                functions.getQuick(i).init(baseCursor, executionContext);
-                initializedFunctions = i + 1;
-            }
+            Function.init(functions, baseCursor, executionContext, null);
             cursor.of(
                     baseCursor,
-                    executionContext.getCircuitBreaker(),
-                    functions
+                    executionContext.getCircuitBreaker()
             );
             return cursor;
-        } catch (Throwable ex) {
-            Throwable cleanupFailure = Misc.freeBestEffort(null, baseCursor);
-            cleanupFailure = clearSourcesAndFunctions(cleanupFailure, sources, functions, initializedFunctions);
-            if (cleanupFailure != null && cleanupFailure != ex) {
-                ex.addSuppressed(cleanupFailure);
-            }
-            throw ex;
+        } catch (Throwable th) {
+            Misc.free(baseCursor, th);
+            Function.cursorClosedBestEffort(th, functions);
+            clearSourcesBestEffort(th, sources);
+            throw th;
         }
-    }
-
-    /**
-     * Returns the rows that UNNEST returns for a row of the scan below it: one for each element of its longest
-     * array. The scan calls it ahead of the cursor, on its own rows, so the code generator hands UNNEST over
-     * only when its expressions read the columns of the scan alone, see SqlCodeGenerator.attachUnnestFanOut().
-     * The cursor binds the sources to each row again before it returns the row.
-     */
-    @Override
-    public long getFanOut(Record scanRecord) {
-        return countSources(sources, scanRecord);
     }
 
     @Override
     public int getScanDirection() {
         return baseFactory.getScanDirection();
-    }
-
-    @Override
-    public @Nullable RecordCursorFactory getTailWindowBase() {
-        return isFanOutStable() ? baseFactory : null;
-    }
-
-    @Override
-    public boolean isTailWindowBlocking() {
-        return true;
-    }
-
-    /**
-     * Returns the base factory, which the factory does not expose through getBaseFactory().
-     */
-    @TestOnly
-    public RecordCursorFactory getUnnestBaseFactory() {
-        return baseFactory;
-    }
-
-    /**
-     * Returns true when every UNNEST expression returns the same array whenever it reads the same row, so
-     * that a scan below can count the rows of UNNEST ahead of it, see getFanOut().
-     */
-    public boolean isFanOutStable() {
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            if (!functions.getQuick(i).isStableWithinExecution()) {
-                return false;
-            }
-        }
-        return true;
     }
 
     @Override
@@ -179,11 +118,6 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
     @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
-    }
-
-    @Override
-    public void releaseOversizedBuffers() {
-        releaseOversizedSourcesAndFunctions(sources, functions, functions.size(), maxRetainedFanOutBufferBytes);
     }
 
     @Override
@@ -224,94 +158,40 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    // Counts the rows that the sources produce for baseRecord without extracting column values when possible.
-    static int countSources(ObjList<UnnestSource> sources, Record baseRecord) {
-        int maxArrayLen = 0;
-        for (int i = 0, n = sources.size(); i < n; i++) {
-            final int len = sources.getQuick(i).count(baseRecord);
-            if (len > maxArrayLen) {
-                maxArrayLen = len;
-            }
-        }
-        return maxArrayLen;
-    }
-
-    // Binds the sources to the base row and returns the length of the longest of them, 0 when every array
-    // of the row is empty or NULL.
-    static int initSources(ObjList<UnnestSource> sources, Record baseRecord) {
-        int maxArrayLen = 0;
-        for (int i = 0, n = sources.size(); i < n; i++) {
-            final int len = sources.getQuick(i).init(baseRecord);
-            if (len > maxArrayLen) {
-                maxArrayLen = len;
-            }
-        }
-        return maxArrayLen;
-    }
-
-    static long maxRetainedFanOutBufferBytes(@Nullable MemoryTracker memoryTracker, int copyCount) {
-        final long limit = memoryTracker != null ? memoryTracker.getEffectiveLimit() : 0L;
-        if (limit <= 0L) {
-            return DEFAULT_MAX_RETAINED_FAN_OUT_BUFFER_BYTES;
-        }
-        final long budget = limit / (RETENTION_LIMIT_DIVISOR * Math.max(1, copyCount));
-        return Math.clamp(budget, MIN_RETAINED_FAN_OUT_BUFFER_BYTES, DEFAULT_MAX_RETAINED_FAN_OUT_BUFFER_BYTES);
-    }
-
-    static void releaseOversizedSourcesAndFunctions(
-            ObjList<UnnestSource> sources,
-            ObjList<Function> functions,
-            int initializedFunctionCount,
-            long maxBytes
-    ) {
-        for (int i = 0, n = sources.size(); i < n; i++) {
-            sources.getQuick(i).releaseOversizedBuffers(maxBytes);
-        }
-        for (int i = 0; i < initializedFunctionCount; i++) {
-            functions.getQuick(i).releaseOversizedBuffers(maxBytes);
-        }
-    }
-
-    private static Throwable addFailure(Throwable failure, Throwable th) {
-        if (failure == null) {
-            return th;
-        }
-        if (failure != th) {
-            failure.addSuppressed(th);
-        }
-        return failure;
-    }
-
-    private static Throwable clearSourcesAndFunctions(
-            Throwable failure,
-            ObjList<UnnestSource> sources,
-            ObjList<Function> functions,
-            int initializedFunctionCount
-    ) {
+    static @Nullable Throwable clearSourcesBestEffort(@Nullable Throwable failure, ObjList<UnnestSource> sources) {
         for (int i = 0, n = sources.size(); i < n; i++) {
             try {
                 sources.getQuick(i).clear();
             } catch (Throwable th) {
-                failure = addFailure(failure, th);
-            }
-        }
-        for (int i = 0; i < initializedFunctionCount; i++) {
-            try {
-                functions.getQuick(i).cursorClosed();
-            } catch (Throwable th) {
-                failure = addFailure(failure, th);
+                if (failure == null) {
+                    failure = th;
+                } else if (failure != th) {
+                    failure.addSuppressed(th);
+                }
             }
         }
         return failure;
     }
 
+    /**
+     * The rows UNNEST returns for the base row: one for each element of the longest array of the sources.
+     */
+    static int countSources(ObjList<UnnestSource> sources, Record baseRecord) {
+        int maxArrayLen = 0;
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            maxArrayLen = Math.max(maxArrayLen, sources.getQuick(i).count(baseRecord));
+        }
+        return maxArrayLen;
+    }
+
     private static class UnnestRecordCursor implements NoRandomAccessRecordCursor {
+        // getCursor() initializes the factory's functions, and close() releases their cursor state
+        private final ObjList<Function> functions;
         private final UnnestRecord record;
         private final ObjList<UnnestSource> sources;
         private int arrayIndex;
         private RecordCursor baseCursor;
         private SqlExecutionCircuitBreaker circuitBreaker;
-        private ObjList<Function> functions;
         private boolean isMasterPending;
         private int maxArrayLen;
 
@@ -327,32 +207,33 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
 
         @Override
         public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
-            while (hasNext()) {
-                counter.inc();
+            if (!isMasterPending) {
+                counter.add(maxArrayLen - arrayIndex);
+                isMasterPending = true;
+            }
+            final Record baseRecord = baseCursor.getRecord();
+            while (baseCursor.hasNext()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                counter.add(countSources(sources, baseRecord));
             }
         }
 
         @Override
         public void close() {
             if (baseCursor != null) {
+                final RecordCursor baseCursor = this.baseCursor;
+                this.baseCursor = null;
                 Throwable failure = Misc.freeBestEffort(null, baseCursor);
-                baseCursor = null;
-                final ObjList<Function> functionsToClose = functions;
-                functions = null;
-                failure = clearSourcesAndFunctions(
-                        failure,
-                        sources,
-                        functionsToClose,
-                        functionsToClose != null ? functionsToClose.size() : 0
-                );
+                failure = Function.cursorClosedBestEffort(failure, functions);
+                failure = clearSourcesBestEffort(failure, sources);
                 CairoException.rethrowCleanupFailure(failure);
             }
         }
 
         @Override
         public void expectLimitedIteration() {
-            // UNNEST reads its base as it returns rows, as a join reads its master, and skips the rows of
-            // an empty array: the cap limits how far the tasks of the base run ahead, never the rows it returns
+            // UNNEST reads its base as it returns rows and skips the rows of an empty array: the cap limits how
+            // far the tasks of the base run ahead, never the rows it returns
             baseCursor.expectLimitedIteration();
         }
 
@@ -371,27 +252,13 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
 
         @Override
         public boolean hasNext() {
-            while (true) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                if (isMasterPending) {
-                    if (!baseCursor.hasNext()) {
-                        return false;
-                    }
-                    initSources();
-                    isMasterPending = false;
-                    arrayIndex = 0;
-                    if (maxArrayLen == 0) {
-                        isMasterPending = true;
-                        continue;
-                    }
-                }
-                if (arrayIndex < maxArrayLen) {
-                    record.setArrayIndex(arrayIndex);
-                    arrayIndex++;
-                    return true;
-                }
-                isMasterPending = true;
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            if ((isMasterPending || arrayIndex == maxArrayLen) && !nextMasterRow()) {
+                return false;
             }
+            record.setArrayIndex(arrayIndex);
+            arrayIndex++;
+            return true;
         }
 
         @Override
@@ -408,8 +275,24 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
         }
 
         @Override
+        public long remainingMasterRowCount() {
+            // the arrays of the master rows left tell the rows they join, which reading those rows alone finds
+            return baseCursor.remainingMasterRowCount() == 0 ? maxArrayLen - arrayIndex : -1;
+        }
+
+        @Override
         public long size() {
             return -1;
+        }
+
+        @Override
+        public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
+            while (rowCount.get() > 0 && (!isMasterPending || nextMasterRow())) {
+                final long skippedRowCount = Math.min(rowCount.get(), maxArrayLen - arrayIndex);
+                rowCount.dec(skippedRowCount);
+                arrayIndex += (int) skippedRowCount;
+                isMasterPending = arrayIndex == maxArrayLen;
+            }
         }
 
         @Override
@@ -420,18 +303,33 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
             maxArrayLen = 0;
         }
 
-        private void initSources() {
-            maxArrayLen = UnnestRecordCursorFactory.initSources(sources, baseCursor.getRecord());
+        /**
+         * Moves on to the first element of the next master row whose arrays hold one.
+         */
+        private boolean nextMasterRow() {
+            isMasterPending = true;
+            arrayIndex = 0;
+            maxArrayLen = 0;
+            final Record baseRecord = baseCursor.getRecord();
+            while (baseCursor.hasNext()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                for (int i = 0, n = sources.size(); i < n; i++) {
+                    maxArrayLen = Math.max(maxArrayLen, sources.getQuick(i).init(baseRecord));
+                }
+                if (maxArrayLen > 0) {
+                    isMasterPending = false;
+                    return true;
+                }
+            }
+            return false;
         }
 
         void of(
                 RecordCursor baseCursor,
-                SqlExecutionCircuitBreaker circuitBreaker,
-                ObjList<Function> functions
+                SqlExecutionCircuitBreaker circuitBreaker
         ) {
             this.baseCursor = baseCursor;
             this.circuitBreaker = circuitBreaker;
-            this.functions = functions;
             this.isMasterPending = true;
             this.arrayIndex = 0;
             this.maxArrayLen = 0;

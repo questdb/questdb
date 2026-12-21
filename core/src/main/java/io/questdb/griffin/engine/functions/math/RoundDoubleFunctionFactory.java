@@ -25,20 +25,48 @@
 package io.questdb.griffin.engine.functions.math;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.constants.DoubleConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class RoundDoubleFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(1) instanceof ConstantExpression scale) {
+            final int scaleValue = scale.getInt();
+            if (isNullScale(scaleValue)) {
+                return bindContext.nullConstant(ColumnType.DOUBLE, position);
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
+
     @Override
     public String getSignature() {
         return "round(DI)";
@@ -48,24 +76,31 @@ public class RoundDoubleFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function arg = args.getQuick(0);
         final Function scale = args.getQuick(1);
+        if (isNullScale(scale)) {
+            Misc.free(arg);
+            Misc.free(scale);
+            return DoubleConstant.NULL;
+        }
         if (scale.isConstant()) {
             final int scaleValue = scale.getInt(null);
             Misc.free(scale);
-            if (scaleValue != Numbers.INT_NULL) {
-                if (scaleValue == 0) {
-                    return new RoundDoubleZeroScaleFunctionFactory.RoundDoubleZeroScaleFunction(arg);
-                }
-                if (scaleValue > -1 && scaleValue + 2 < Numbers.pow10max) {
-                    return new FuncPosConst(arg, scaleValue);
-                }
-                if (scaleValue < 0 && scaleValue > -Numbers.pow10max) {
-                    return new FuncNegConst(arg, -scaleValue);
-                }
+            if (scaleValue == 0) {
+                return new RoundDoubleZeroScaleFunctionFactory.RoundDoubleZeroScaleFunction(arg);
             }
-            Misc.free(arg);
-            return DoubleConstant.NULL;
+            return scaleValue > 0 ? new FuncPosConst(arg, scaleValue) : new FuncNegConst(arg, -scaleValue);
         }
         return new Func(arg, args.getQuick(1));
+    }
+
+    private static boolean isNullScale(int scaleValue) {
+        return scaleValue == Numbers.INT_NULL || (scaleValue > -1 ? scaleValue + 2 >= Numbers.pow10max : scaleValue <= -Numbers.pow10max);
+    }
+
+    /**
+     * Whether the scale is a constant NULL or out of the supported range, which makes the call a NULL constant.
+     */
+    private static boolean isNullScale(Function scale) {
+        return scale.isConstant() && isNullScale(scale.getInt(null));
     }
 
     private static class Func extends DoubleFunction implements ArithmeticBinaryFunction {

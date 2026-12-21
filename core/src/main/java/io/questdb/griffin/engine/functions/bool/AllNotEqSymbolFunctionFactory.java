@@ -22,16 +22,17 @@
  *
  ******************************************************************************/
 
-
 package io.questdb.griffin.engine.functions.bool;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.FunctionExtension;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -40,15 +41,40 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class AllNotEqSymbolFunctionFactory implements FunctionFactory {
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return AllNotEqStrFunctionFactory.bindEmptyArray(position, args, bindContext);
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    @Override
     public String getSignature() {
         return "<>all(Kw)";
+    }
+
+    @Override
+    public SymbolRead getSymbolReadBound(@Transient ObjList<BoundExpression> args) {
+        return SymbolRead.KEY_OR_TEXT;
     }
 
     @Override
@@ -62,6 +88,7 @@ public class AllNotEqSymbolFunctionFactory implements FunctionFactory {
         final FunctionExtension arrayFunction = args.getQuick(1).extendedOps();
         final int arraySize = arrayFunction.getArrayLength();
         if (arraySize == 0) {
+            Misc.freeObjList(args);
             return BooleanConstant.TRUE;
         }
 

@@ -63,6 +63,59 @@ public class IntHashSetTest {
     }
 
     @Test
+    public void testClearAndTrim() {
+        final IntHashSet set = new IntHashSet(16);
+        for (int i = 0; i < 1_000; i++) {
+            set.add(i);
+        }
+        final int capacity = set.capacity();
+        Assert.assertTrue(capacity >= 1_000);
+        set.clearAndTrim(capacity);
+        Assert.assertEquals(0, set.size());
+        Assert.assertEquals(capacity, set.capacity());
+        Assert.assertTrue(set.excludes(5));
+        for (int i = 0; i < 1_000; i++) {
+            set.add(i);
+        }
+        set.clearAndTrim(capacity - 1);
+        Assert.assertEquals(0, set.size());
+        Assert.assertEquals(16, set.capacity());
+        for (int i = 0; i < 1_000; i++) {
+            Assert.assertTrue(set.excludes(i));
+        }
+        for (int i = 0; i < 100; i++) {
+            Assert.assertTrue(set.add(i * 3));
+        }
+        Assert.assertEquals(100, set.size());
+        Assert.assertEquals(297, set.get(99));
+        Assert.assertTrue(set.contains(150));
+        Assert.assertFalse(set.contains(151));
+    }
+
+    @Test
+    public void testClearAfterRemovingEveryKey() {
+        final IntHashSet set = new IntHashSet();
+        Assert.assertTrue(set.excludes(0));
+        for (int i = 0; i < 100; i++) {
+            Assert.assertTrue(set.add(i));
+        }
+        for (int i = 0; i < 100; i++) {
+            Assert.assertTrue(set.remove(i) > -1);
+        }
+        set.clear();
+        Assert.assertEquals(0, set.size());
+        for (int i = 0; i < 100; i++) {
+            Assert.assertTrue(set.excludes(i));
+        }
+        Assert.assertTrue(set.add(7));
+        Assert.assertEquals(1, set.size());
+        Assert.assertEquals(7, set.get(0));
+        set.clear();
+        Assert.assertEquals(0, set.size());
+        Assert.assertTrue(set.excludes(7));
+    }
+
+    @Test
     public void testRemove() {
         Rnd rnd = new Rnd();
         IntHashSet set = new IntHashSet();
@@ -127,5 +180,28 @@ public class IntHashSetTest {
         // A clear keeps the table the set grew.
         set.clear();
         Assert.assertEquals(128, set.getSlotCount());
+    }
+
+    @Test
+    public void testTakePeakSize() {
+        final IntHashSet set = new IntHashSet();
+        Assert.assertEquals(0, set.takePeakSize());
+        for (int i = 0; i < 10; i++) {
+            set.add(i);
+        }
+        Assert.assertEquals(10, set.takePeakSize());
+        set.clear();
+        Assert.assertEquals(10, set.takePeakSize());
+        Assert.assertEquals(0, set.takePeakSize());
+
+        for (int i = 0; i < 9; i++) {
+            set.add(i);
+        }
+        set.remove(3);
+        Assert.assertEquals(9, set.takePeakSize());
+        Assert.assertEquals(8, set.takePeakSize());
+        set.restoreInitialCapacity();
+        Assert.assertEquals(8, set.takePeakSize());
+        Assert.assertEquals(0, set.takePeakSize());
     }
 }

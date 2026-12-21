@@ -33,6 +33,25 @@ public class WideKeyIndexTest {
     private static final int KEY_COUNT = 1_000;
 
     @Test
+    public void testClear() {
+        // The binder reuses one index for the keys of every switch it binds: after a clear, no key
+        // of the grown index is left, and the keys index from 0 again
+        final WideKeyIndex index = new WideKeyIndex();
+        for (int i = 0; i < KEY_COUNT; i++) {
+            Assert.assertEquals(-1, add(index, 0, i));
+        }
+        index.clear();
+        Assert.assertEquals(0, index.size());
+        for (int i = 0; i < KEY_COUNT; i++) {
+            Assert.assertEquals(-1, indexOf(index, 0, i));
+        }
+        Assert.assertEquals(-1, add(index, 0, KEY_COUNT - 1));
+        Assert.assertEquals(0, indexOf(index, 0, KEY_COUNT - 1));
+        Assert.assertEquals(0, add(index, 0, KEY_COUNT - 1));
+        Assert.assertEquals(1, index.size());
+    }
+
+    @Test
     public void testKeysThatDifferInOneLong() {
         // Enough keys that the index grows several times and the lookups of most values that are
         // no key probe slots that hold keys differing from them in that long only

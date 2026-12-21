@@ -57,28 +57,7 @@ public abstract class AbstractHashOuterJoinLightRecordCursor extends AbstractJoi
             LongChain slaveChain,
             @Nullable SymbolTranslatingRecord translatingRecord
     ) {
-        this(columnSplit, joinKeyMap, slaveChain, translatingRecord, null);
-    }
-
-    public AbstractHashOuterJoinLightRecordCursor(
-            int columnSplit,
-            Map joinKeyMap,
-            LongChain slaveChain,
-            @Nullable SymbolTranslatingRecord translatingRecord,
-            @Nullable CoalescedTagSpec tagSpec
-    ) {
-        this(columnSplit, joinKeyMap, slaveChain, translatingRecord, tagSpec, false);
-    }
-
-    public AbstractHashOuterJoinLightRecordCursor(
-            int columnSplit,
-            Map joinKeyMap,
-            LongChain slaveChain,
-            @Nullable SymbolTranslatingRecord translatingRecord,
-            @Nullable CoalescedTagSpec tagSpec,
-            boolean isFullOuterJoin
-    ) {
-        super(columnSplit, tagSpec, isFullOuterJoin);
+        super(columnSplit);
         isOpen = false;
         this.joinKeyMap = joinKeyMap;
         this.slaveChain = slaveChain;
@@ -140,7 +119,11 @@ public abstract class AbstractHashOuterJoinLightRecordCursor extends AbstractJoi
         }
     }
 
-    protected static void populateRowIDHashMapWithFilterState(
+    /**
+     * Hashes the row ids of the cursor by key, as {@link #populateRowIDHashMap} does, and marks each key's rows
+     * untested by the match filter, see {@link HashJoinBucketStates#UNFILTERED}, in the LONG at value index 1.
+     */
+    protected static void populateRowIDHashMapWithBucketState(
             SqlExecutionCircuitBreaker circuitBreaker,
             RecordCursor cursor,
             Map keyMap,
@@ -156,8 +139,8 @@ public abstract class AbstractHashOuterJoinLightRecordCursor extends AbstractJoi
             key.put(keyRecord, recordSink);
             MapValue value = key.createValue();
             if (value.isNew()) {
-                value.putInt(0, rowIDChain.put(record.getRowId(), LongChain.CHAIN_END));
-                value.putInt(1, HashOuterJoinFilteredLightRecordCursorFactory.BUCKET_UNFILTERED);
+                value.putInt(0, rowIDChain.put(record.getRowId(), -1));
+                value.putLong(1, HashJoinBucketStates.UNFILTERED);
             } else {
                 value.putInt(0, rowIDChain.put(record.getRowId(), value.getInt(0)));
             }
@@ -204,7 +187,6 @@ public abstract class AbstractHashOuterJoinLightRecordCursor extends AbstractJoi
             joinKeyMap.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
             joinKeyMap.reopen();
         }
-        initDynamicSymbolDicts(sqlExecutionContext);
         if (translatingRecord != null) {
             translatingRecord.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
         }

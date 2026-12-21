@@ -38,7 +38,6 @@ import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.str.Utf8Sequence;
 
-import static io.questdb.std.Numbers.IPv4_NULL;
 import static io.questdb.std.Numbers.getIPv4Subnet;
 
 public class ContainsIPv4Utils {
@@ -130,6 +129,7 @@ public class ContainsIPv4Utils {
         private final Function ipv4Func;
         private final Function strFunc;
         private final int strFuncPosition;
+        private boolean isNullText;
         private int netmask;
         private int subnet;
 
@@ -142,7 +142,7 @@ public class ContainsIPv4Utils {
         @Override
         public boolean getBool(Record rec) {
             // if netmask = 32 then IP can't be strictly contained, if netmask = -1 that means arg is a single host - both are invalid
-            if (netmask == 32 || netmask == -1) {
+            if (isNullText || netmask == 32 || netmask == -1) {
                 return false;
             }
             return (ipv4Func.getIPv4(rec) & netmask) == subnet;
@@ -163,11 +163,8 @@ public class ContainsIPv4Utils {
             BinaryFunction.super.init(symbolTableSource, executionContext);
 
             final CharSequence value = strFunc.getStrA(null);
-            if (value == null) {
-                // act as a null check
-                subnet = IPv4_NULL;
-                netmask = -1;
-            } else {
+            isNullText = value == null;
+            if (!isNullText) {
                 try {
                     long subnetAndNetmask = getIPv4Subnet(value);
                     subnet = (int) (subnetAndNetmask >> 32);
