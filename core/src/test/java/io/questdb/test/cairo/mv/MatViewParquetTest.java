@@ -47,6 +47,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestTimestampType;
@@ -849,6 +850,50 @@ public class MatViewParquetTest extends AbstractCairoTest {
                             .returns(showCreate(view, VIEW_SQL, " PARTITION BY DAY FORMAT PARQUET;"));
                 }
             }
+        });
+    }
+
+    @Test
+    public void testShowCreateDatabaseKeepsFormat() throws Exception {
+        // SHOW CREATE DATABASE dumps each view with the statement of SHOW CREATE MATERIALIZED VIEW, FORMAT PARQUET
+        // included, whether CREATE or ALTER set it. The dump's statements create views of the same formats.
+        assertMemoryLeak(() -> {
+            createBase();
+            execute("CREATE MATERIALIZED VIEW altered_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("ALTER MATERIALIZED VIEW altered_1h SET FORMAT PARQUET");
+            execute("CREATE MATERIALIZED VIEW created_1h AS (" + VIEW_SQL + ") PARTITION BY DAY FORMAT PARQUET");
+            execute("CREATE MATERIALIZED VIEW native_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalQueue();
+            final String[] viewNames = {"altered_1h", "created_1h", "native_1h"};
+            final String[] clauses = {" PARTITION BY DAY FORMAT PARQUET;", " PARTITION BY DAY FORMAT PARQUET;", " PARTITION BY DAY;"};
+            final StringBuilder expected = new StringBuilder("ddl\n");
+            for (int i = 0; i < viewNames.length; i++) {
+                expected.append(showCreate(viewNames[i], VIEW_SQL, clauses[i]).substring("ddl\n".length()));
+            }
+            final String dumpSql = "SHOW CREATE DATABASE INCLUDE (MATERIALIZED_VIEWS)";
+            assertQuery(dumpSql).noLeakCheck().noRandomAccess().returns(expected.toString());
+
+            final ObjList<String> statements = new ObjList<>();
+            try (
+                    RecordCursorFactory factory = select(dumpSql);
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                while (cursor.hasNext()) {
+                    statements.add(cursor.getRecord().getVarcharA(0).toString());
+                }
+            }
+            Assert.assertEquals(viewNames.length, statements.size());
+            for (String viewName : viewNames) {
+                execute("DROP MATERIALIZED VIEW " + viewName);
+            }
+            for (int i = 0, n = statements.size(); i < n; i++) {
+                execute(statements.getQuick(i));
+            }
+            drainWalQueue();
+            assertTableFormat("altered_1h", TableUtils.TABLE_FORMAT_PARQUET);
+            assertTableFormat("created_1h", TableUtils.TABLE_FORMAT_PARQUET);
+            assertTableFormat("native_1h", TableUtils.TABLE_FORMAT_NATIVE);
+            assertQuery(dumpSql).noLeakCheck().noRandomAccess().returns(expected.toString());
         });
     }
 

@@ -92,8 +92,9 @@ public class ServerMainMatViewSealedBackfillTest extends AbstractBootstrapTest {
     @Test
     public void testIlpHttpRowInSealedPartitionRefusedBeforeOtherTables() throws Exception {
         // A request that writes a plain table's row and a view row in the sealed day is refused before any table
-        // commits, as a client error that the sender does not send again. The same request with the view row in a
-        // writable day of the frozen zone lands.
+        // commits, as a client error that the sender does not send again, and so is a request whose view rows lie on
+        // both sides of the sealed day. The first request with the view row in a writable day of the frozen zone
+        // lands.
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain serverMain = startSealingServer()) {
                 final CairoEngine engine = serverMain.getEngine();
@@ -113,6 +114,23 @@ public class ServerMainMatViewSealedBackfillTest extends AbstractBootstrapTest {
                         TestUtils.assertContains(e.getMessage(), ", code: invalid]");
                     }
                     Assert.assertEquals(tSeqTxn, seqTxn(engine, "t"));
+                    Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
+
+                    // The check knows only the range of the request's view rows, so rows on both sides of the sealed
+                    // day, none in it, are refused too.
+                    sender.reset();
+                    writeViewRow(sender, 7.0, "2024-09-08T05:00");
+                    writeViewRow(sender, 8.0, "2024-09-10T05:00");
+                    try {
+                        sender.flush();
+                        Assert.fail("the request must be refused");
+                    } catch (LineSenderException e) {
+                        Assert.assertFalse(e.isRetryable());
+                        TestUtils.assertContains(e.getMessage(), "Could not flush buffer: commit error for table: v, errno: -1, "
+                                + "error: backfill rows fall into a read-only partition of materialized view [view=v, "
+                                + "minRowTs=2024-09-08T05:00:00.000000Z, maxRowTs=2024-09-10T05:00:00.000000Z, "
+                                + "partitionTs=2024-09-09T00:00:00.000000Z] [http-status=400, id: ");
+                    }
                     Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
 
                     sender.reset();
