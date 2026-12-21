@@ -199,32 +199,18 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
 
         @Override
         public void updateTableToken(TableToken tableToken) {
+            super.updateTableToken(tableToken);
             final TableToken metaToken = getMetadata().getTableToken();
-            if (!metaToken.getTableName().equals(tableToken.getTableName())) {
-                // Reconcile the two rename paths:
-                // 1) SQL RENAME TABLE updates sequencer/metadata and registers metaToken via addTableAlias
-                //    before TableNameRegistry drops the old name, so a live metaToken is newer than a
-                //    stale pre-rename caller token.
-                // 2) CairoEngine.applyTableRename updates TableNameRegistry and sequencer.notifyRename
-                //    without bumping structureVersion, leaving metaToken on the old name while the
-                //    registry holds tableToken (or a later renamed token for the same dirName).
-                if (metaToken.equals(engine.getTableTokenIfExists(metaToken.getTableName()))) {
-                    super.updateTableToken(metaToken);
-                    return;
-                }
-                if (tableToken.equals(engine.getTableTokenIfExists(tableToken.getTableName()))) {
-                    notifyTableRenamed(tableToken);
-                    return;
-                }
+            if (!metaToken.equals(engine.getTableTokenIfExists(metaToken.getTableName()))) {
+                // CairoEngine.applyTableRename updates TableNameRegistry and sequencer.notifyRename
+                // without bumping structureVersion, leaving metadata on the pre-rename name.
+                // Sync metadata (for DdlListener resolution) without changing this.tableToken so
+                // a stale caller token still fails the sequencer's rename check on commit.
                 final TableToken current = engine.getTableTokenByDirName(tableToken.getDirName());
                 if (current != null && !current.getTableName().equals(metaToken.getTableName())) {
-                    notifyTableRenamed(current);
-                    return;
+                    notifyMetadataTableRenamed(current);
                 }
-                super.updateTableToken(metaToken);
-                return;
             }
-            super.updateTableToken(tableToken);
         }
 
         @Override

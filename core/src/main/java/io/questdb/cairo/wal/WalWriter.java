@@ -3660,8 +3660,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         return ddlListener;
     }
 
-    protected void notifyTableRenamed(TableToken tableToken) {
-        this.tableToken = tableToken;
+    protected void notifyMetadataTableRenamed(TableToken tableToken) {
         if (metadata != null) {
             metadata.notifyRenameTable(tableToken);
         }
