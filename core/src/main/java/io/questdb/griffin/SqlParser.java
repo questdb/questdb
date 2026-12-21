@@ -2147,7 +2147,20 @@ public class SqlParser {
     }
 
     private ExpressionNode expectExpr(GenericLexer lexer, SqlParserCallback sqlParserCallback, LowerCaseCharSequenceObjHashMap<ExpressionNode> decls) throws SqlException {
-        final ExpressionNode n = expr(lexer, (QueryModel) null, sqlParserCallback, decls);
+        return expectExpr(lexer, null, sqlParserCallback, decls);
+    }
+
+    /**
+     * Parses an expression that must be present. A non-null {@code model} admits sub-queries in it and registers them
+     * with the model, as a WHERE clause does.
+     */
+    private ExpressionNode expectExpr(
+            GenericLexer lexer,
+            @Nullable QueryModel model,
+            SqlParserCallback sqlParserCallback,
+            LowerCaseCharSequenceObjHashMap<ExpressionNode> decls
+    ) throws SqlException {
+        final ExpressionNode n = expr(lexer, model, sqlParserCallback, decls);
         if (n != null) {
             return n;
         }
@@ -5863,6 +5876,7 @@ public class SqlParser {
                                     && target.getNestedModel() == null
                                     && target.getSampleBy() == null
                                     && target.getGroupBy().size() == 0
+                                    && target.getHavingClause() == null
                                     // GROUPING SETS (()) has no GROUP BY key, so the shorthand
                                     // "(t GROUP BY GROUPING SETS (()))" must keep its sub-query too
                                     && !target.hasGroupingSets()
@@ -6158,6 +6172,17 @@ public class SqlParser {
             tok = parseGroupByColumns(lexer, model, sqlParserCallback);
         }
 
+        // expect [having]
+        // HAVING filters the groups; it lives on the model that holds GROUP BY, with or without GROUP BY keys
+        if (tok != null && isHavingKeyword(tok)) {
+            final int havingPosition = lexer.lastTokenPosition();
+            if (model.isPivot()) {
+                model = pivotParent(model);
+            }
+            model.setHavingClause(expectExpr(lexer, model, sqlParserCallback, model.getDecls()), havingPosition);
+            tok = optTok(lexer);
+        }
+
         // expect [window]
         // WINDOW clause for named window definitions: WINDOW w AS (PARTITION BY ... ORDER BY ...)
         // SQL standard places WINDOW between HAVING/GROUP BY and ORDER BY.
@@ -6383,11 +6408,12 @@ public class SqlParser {
             throw SqlException.$(lexer.lastTokenPosition(), "SUBSAMPLE must be placed before ORDER BY and LIMIT");
         }
         if (model.getSubsample() != null
-                && (isWhereKeyword(tok) || isLatestKeyword(tok) || isSampleKeyword(tok) || isGroupKeyword(tok) || isWindowKeyword(tok))) {
+                && (isWhereKeyword(tok) || isLatestKeyword(tok) || isSampleKeyword(tok) || isGroupKeyword(tok) || isHavingKeyword(tok)
+                || isWindowKeyword(tok))) {
             throw SqlException.unexpectedToken(
                     lexer.lastTokenPosition(),
                     tok,
-                    "SUBSAMPLE must be placed after the WHERE, LATEST ON, SAMPLE BY, GROUP BY and WINDOW clauses"
+                    "SUBSAMPLE must be placed after the WHERE, LATEST ON, SAMPLE BY, GROUP BY, HAVING and WINDOW clauses"
             );
         }
     }
@@ -10462,6 +10488,7 @@ public class SqlParser {
         tableAliasStop.add(";");
         tableAliasStop.add("union");
         tableAliasStop.add("group");
+        tableAliasStop.add("having");
         tableAliasStop.add("except");
         tableAliasStop.add("intersect");
         tableAliasStop.add("from");

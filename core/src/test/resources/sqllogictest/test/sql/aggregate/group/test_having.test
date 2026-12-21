@@ -1,0 +1,116 @@
+# name: test/sql/aggregate/group/test_having.test
+# description: HAVING filters the groups of an aggregation
+# group: [group]
+#
+# The expected rows come from DuckDB. QuestDB differs from it in two places, each noted below:
+# NULL <> 'c' holds in QuestDB, and HAVING does not read the aliases of the SELECT list.
+
+statement ok
+CREATE TABLE t (k VARCHAR, v INT);
+
+statement ok
+INSERT INTO t VALUES ('a', 1), ('a', 2), ('b', 10), ('c', 5), ('c', 6), (NULL, 7);
+
+query TI
+SELECT k, sum(v) FROM t GROUP BY k HAVING sum(v) > 5 ORDER BY k NULLS FIRST
+----
+NULL	7
+b	10
+c	11
+
+# an aggregate that only HAVING calls
+query T
+SELECT k FROM t GROUP BY k HAVING count(*) > 1 ORDER BY k
+----
+a
+c
+
+query TI
+SELECT k, count(*) FROM t GROUP BY k HAVING k IS NULL
+----
+NULL	1
+
+# without GROUP BY, HAVING filters the one group of the whole table
+query I
+SELECT sum(v) FROM t HAVING sum(v) > 100
+----
+
+query I
+SELECT sum(v) FROM t HAVING sum(v) > 1
+----
+31
+
+query I
+SELECT count(*) FROM t WHERE v < 0 HAVING count(*) = 0
+----
+0
+
+query TI
+SELECT k, sum(v) s FROM t GROUP BY k HAVING count(*) > 1 ORDER BY s DESC LIMIT 1
+----
+c	11
+
+query TI
+SELECT k, sum(v) FROM t GROUP BY k HAVING sum(v) > (SELECT avg(v) FROM t) ORDER BY k NULLS FIRST
+----
+NULL	7
+b	10
+c	11
+
+query I
+SELECT DISTINCT count(*) c FROM t GROUP BY k HAVING count(*) > 1
+----
+2
+
+query TI
+SELECT k, sum(v) FROM t GROUP BY k HAVING sum(v) > 5 OR k = 'a' ORDER BY k NULLS FIRST
+----
+NULL	7
+a	3
+b	10
+c	11
+
+# QuestDB differs from DuckDB: NULL <> 'c' holds in QuestDB, as it does in WHERE, so the NULL group stays
+query TI
+SELECT k, sum(v) FROM t GROUP BY k HAVING sum(v) > 5 AND k <> 'c' ORDER BY k NULLS FIRST
+----
+NULL	7
+b	10
+
+query TI
+WITH g AS (SELECT k, sum(v) s FROM t GROUP BY k HAVING sum(v) > 5) SELECT * FROM g ORDER BY k NULLS FIRST
+----
+NULL	7
+b	10
+c	11
+
+query T
+SELECT k FROM t GROUP BY k HAVING count(*) > 1 UNION ALL SELECT k FROM t GROUP BY k HAVING count(*) = 1 ORDER BY k NULLS FIRST
+----
+NULL
+a
+b
+c
+
+query TI
+SELECT t1.k, count(*) FROM t t1 JOIN t t2 ON t1.k = t2.k GROUP BY t1.k HAVING count(*) > 1 ORDER BY t1.k
+----
+a	4
+c	4
+
+query TI
+SELECT k, sum(v) s FROM t GROUP BY ROLLUP(k) HAVING sum(v) > 10 ORDER BY s
+----
+c	11
+NULL	31
+
+# a column that is neither grouped nor aggregated
+statement error column must appear in GROUP BY clause or aggregate function
+SELECT k, sum(v) FROM t GROUP BY k HAVING v > 1
+
+statement error boolean expression expected
+SELECT k, sum(v) FROM t GROUP BY k HAVING sum(v)
+
+# QuestDB differs from DuckDB: like PostgreSQL, HAVING does not read the aliases of the SELECT list
+statement error Invalid column: total
+SELECT k, sum(v) total FROM t GROUP BY k HAVING total > 5

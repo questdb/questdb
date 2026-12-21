@@ -576,7 +576,8 @@ final class BindContext implements Mutable {
      * Whether the block aggregates: it groups, or a selected or ORDER BY expression holds an aggregate.
      */
     boolean hasAggregation(QueryModel model, QueryModel source) {
-        if (hasBlockGrouping(model, source)) {
+        // HAVING filters groups, so a block with HAVING aggregates even when nothing else in it does
+        if (hasBlockGrouping(model, source) || groupingBlock(model, source).getHavingClause() != null) {
             return true;
         }
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {

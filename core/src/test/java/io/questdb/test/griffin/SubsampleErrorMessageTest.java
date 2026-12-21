@@ -43,7 +43,7 @@ import org.junit.Test;
  */
 public class SubsampleErrorMessageTest extends AbstractCairoTest {
 
-    private static final String CLAUSE_ORDER_HINT = "SUBSAMPLE must be placed after the WHERE, LATEST ON, SAMPLE BY, GROUP BY and WINDOW clauses";
+    private static final String CLAUSE_ORDER_HINT = "SUBSAMPLE must be placed after the WHERE, LATEST ON, SAMPLE BY, GROUP BY, HAVING and WINDOW clauses";
     private static final String EXPRESSION_VALUE = "SUBSAMPLE value argument must be a column name; alias the expression in the SELECT list and reference the alias";
     private static final String GAP_CONSTANT = "gap threshold must be a string constant such as '1h'";
     private static final String GAP_FORMAT = "; expected a number followed by a unit, such as '30s', '5m', '1h' or '1d'";
@@ -66,6 +66,7 @@ public class SubsampleErrorMessageTest extends AbstractCairoTest {
             assertError("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^LATEST ON ts PARTITION BY k", "unexpected token [LATEST] - " + CLAUSE_ORDER_HINT);
             assertError("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^SAMPLE BY 1h", "unexpected token [SAMPLE] - " + CLAUSE_ORDER_HINT);
             assertError("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^GROUP BY ts, v", "unexpected token [GROUP] - " + CLAUSE_ORDER_HINT);
+            assertError("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^HAVING count() > 1", "unexpected token [HAVING] - " + CLAUSE_ORDER_HINT);
             assertError("SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^WINDOW w AS (ORDER BY ts)", "unexpected token [WINDOW] - " + CLAUSE_ORDER_HINT);
             assertError("SELECT * FROM (SELECT ts, v FROM t SUBSAMPLE lttb(v, 3) ^WHERE v > 0)", "unexpected token [WHERE] - " + CLAUSE_ORDER_HINT);
             assertError("SELECT ts, v FROM t ^SUBSAMPLE lttb(v, 3) UNION SELECT ts, v FROM t", "unexpected token 'subsample'");

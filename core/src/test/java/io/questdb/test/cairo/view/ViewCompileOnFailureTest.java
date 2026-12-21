@@ -63,6 +63,8 @@ public class ViewCompileOnFailureTest extends AbstractViewTest {
             new Shape("IN", "", ViewCompileOnFailureTest::wrapIn, "SELECT s FROM v"),
             new Shape("NOT IN", "", q -> "SELECT s FROM t WHERE s NOT IN (" + q + ")", "SELECT s FROM v"),
             new Shape("scalar", "", q -> "SELECT max(x) x FROM t WHERE x > (" + q + ")", "SELECT max(x) x FROM v"),
+            // HAVING with no GROUP BY keeps one group, so the sub-query stays scalar at every level
+            new Shape("HAVING", "", q -> "SELECT max(x) x FROM t HAVING max(x) > (" + q + ")", "SELECT max(x) x FROM v"),
             new Shape("select-list scalar", "", q -> "SELECT CASE WHEN x = (" + q + ") THEN x END x FROM t LIMIT 1", "SELECT max(x) x FROM v"),
             new Shape("EXISTS", "", q -> "SELECT s FROM t WHERE EXISTS (" + q + ")", "SELECT s FROM v"),
             new Shape("LIMIT", "", q -> "SELECT count() c FROM t LIMIT (" + q + ")", "SELECT count() c FROM v"),

@@ -439,6 +439,21 @@ final class AggregateBinder implements Mutable {
         return index;
     }
 
+    /**
+     * Binds HAVING over the outputs of the aggregate, see {@link #bindAggregateOutput}: its grouping keys and aggregate
+     * calls read their output columns, the aggregate calls that only HAVING states among them, and the filter keeps the
+     * groups for which it holds.
+     */
+    private LogicalPlan bindHaving(ExpressionNode having, QueryModel source, GroupingPlan aggregate, SqlExecutionContext executionContext)
+            throws SqlException {
+        final BoundExpression predicate = bindAggregateOutput(having, source, aggregate, executionContext);
+        // as in WHERE, an untyped NULL is no predicate
+        if (predicate.getDataType() != ColumnType.BOOLEAN) {
+            throw SqlException.$(having.position, "boolean expression expected");
+        }
+        return ctx.planNodes.filters.next().of(aggregate, predicate, having.position);
+    }
+
     private LogicalPlan bindAggregateOrder(
             QueryModel model, QueryModel source, GroupingPlan aggregate, ProjectPlan project, ObjList<ExpressionNode> orders,
             SqlExecutionContext executionContext
@@ -577,8 +592,13 @@ final class AggregateBinder implements Mutable {
         return ctx.functionBinder.bind(order, project.getOutput(), null, substitution.nodes, agg.substitutions, executionContext);
     }
 
+    /**
+     * Binds the DISTINCT of an aggregation whose groups, {@code groups}, are the rows of {@code aggregate} that HAVING
+     * keeps, or the rows of {@code aggregate} without HAVING.
+     */
     private LogicalPlan bindDistinctAggregation(
-            QueryModel model, QueryModel source, GroupingPlan aggregate, ProjectPlan selected, SqlExecutionContext executionContext
+            QueryModel model, QueryModel source, GroupingPlan aggregate, LogicalPlan groups, ProjectPlan selected,
+            SqlExecutionContext executionContext
     ) throws SqlException {
         final BindScope scope = ctx.scope();
         final BindScope.AggregateScope agg = scope.aggregate();
@@ -589,7 +609,7 @@ final class AggregateBinder implements Mutable {
         if (hasOuterProjection) {
             tuple = selected;
         } else {
-            tuple = ctx.planNodes.projects.next().of(aggregate, selected.getPosition());
+            tuple = ctx.planNodes.projects.next().of(groups, selected.getPosition());
             scope.resetAliases();
             final OutputSchema output = aggregate.getOutput();
             for (int i = 0, n = output.getColumnCount(); i < n; i++) {
@@ -1897,6 +1917,14 @@ final class AggregateBinder implements Mutable {
                 collectAggregateNodes(agg.orderExpressions.getQuick(i), true, executionContext);
             }
         }
+        final ExpressionNode having = groupingBlock.getHavingClause();
+        if (having != null) {
+            // a fill adds groups after HAVING would filter them
+            if (SampleByBinder.hasFill(source)) {
+                throw SqlException.$(groupingBlock.getHavingPosition(), "HAVING cannot be used with SAMPLE BY FILL");
+            }
+            collectAggregateNodes(having, true, executionContext);
+        }
 
         final boolean isCountDistinctRewritten = rewriteCountDistinct(model, source, aggregate, executionContext);
         final OutputSchema aggregateScope = selectExpressions == null ? aggregate.getChild().getOutput() : ctx.windowBindingScope(aggregate.getChild().getOutput());
@@ -1946,7 +1974,8 @@ final class AggregateBinder implements Mutable {
         }
 
         scope.resetAliases();
-        LogicalPlan aggregation = aggregate;
+        final LogicalPlan groups = having == null ? aggregate : bindHaving(having, source, aggregate, executionContext);
+        LogicalPlan aggregation = groups;
         if (sampleBy != null && SampleByBinder.isFillPlanned(source)) {
             aggregation = sampleByBinder.bindFill(source, aggregate, agg.nodes, executionContext);
         }
@@ -2012,7 +2041,7 @@ final class AggregateBinder implements Mutable {
         final boolean isDistinctBound = isDistinctRetained
                 || model.isDistinct() && groupBy.size() > 0 && hasUnprojectedGroupingKey(aggregate, project);
         final LogicalPlan result = isDistinctBound
-                ? bindDistinctAggregation(model, source, aggregate, project, executionContext)
+                ? bindDistinctAggregation(model, source, aggregate, groups, project, executionContext)
                 : bindAggregateOrder(model, source, aggregate, project, orders, executionContext);
         if (groupingSets != null) {
             rejectCorrelatedGroupingSets(result, model, source, groupBy);

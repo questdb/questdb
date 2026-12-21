@@ -838,6 +838,7 @@ public final class SqlBinder implements Mutable {
                 && !model.getColumns().getQuick(0).isWindowExpression()
                 && source.getSampleBy() == null
                 && !hasBlockGrouping(model, source)
+                && groupingBlock(model, source).getHavingClause() == null
                 && bindScope.outerColumnCount() == outerColumnBase
                 && isRowCountColumn(model, 0, executionContext)
                 && orderBinder.isRowCountOrder(model, 0, source, executionContext)) {

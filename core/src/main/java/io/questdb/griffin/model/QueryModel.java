@@ -150,6 +150,9 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     private boolean explicitTimestamp;
     private boolean isCommaJoin;
     private int groupByPosition;
+    // the HAVING condition of the query block, on the model that holds its GROUP BY, null for none
+    private ExpressionNode havingClause;
+    private int havingPosition;
     // Each IntList contains indices into groupBy for columns active in that grouping set.
     // Empty IntList = empty set () = grand total. Null means no GROUPING SETS syntax.
     private ObjList<IntList> groupingSets;
@@ -309,6 +312,8 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         groupBy.clear();
         groupByPosition = 0;
         groupingSets = null;
+        havingClause = null;
+        havingPosition = 0;
         whereClause = null;
         nestedModel = null;
         tableNameExpr = null;
@@ -447,6 +452,20 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
 
     public int getGroupByPosition() {
         return groupByPosition;
+    }
+
+    /**
+     * The HAVING condition of the query block, which filters the groups its aggregation produces; null for none.
+     */
+    public ExpressionNode getHavingClause() {
+        return havingClause;
+    }
+
+    /**
+     * The position of the HAVING keyword, meaningful while {@link #getHavingClause()} is not null.
+     */
+    public int getHavingPosition() {
+        return havingPosition;
     }
 
     public ObjList<IntList> getGroupingSets() {
@@ -857,6 +876,11 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         this.groupByPosition = groupByPosition;
     }
 
+    public void setHavingClause(ExpressionNode havingClause, int havingPosition) {
+        this.havingClause = havingClause;
+        this.havingPosition = havingPosition;
+    }
+
     public void setIsCteModel(boolean isCteModel) {
         this.isCteModel = isCteModel;
     }
@@ -1133,6 +1157,11 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
                 }
                 sink.put(groupBy.get(i));
             }
+        }
+
+        if (havingClause != null) {
+            sink.putAscii(" having ");
+            havingClause.toSink(sink);
         }
 
         if (showOrderBy && orderBy.size() > 0) {

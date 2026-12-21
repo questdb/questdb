@@ -690,7 +690,7 @@ public class SubsampleParenShorthandTest extends AbstractCairoTest {
             assertException(
                     "SELECT v FROM (t SUBSAMPLE uniform(2) WHERE v > 0)",
                     38,
-                    "SUBSAMPLE must be placed after the WHERE, LATEST ON, SAMPLE BY, GROUP BY and WINDOW clauses"
+                    "SUBSAMPLE must be placed after the WHERE, LATEST ON, SAMPLE BY, GROUP BY, HAVING and WINDOW clauses"
             );
         });
     }

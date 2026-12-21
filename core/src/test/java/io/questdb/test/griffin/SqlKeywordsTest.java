@@ -102,6 +102,22 @@ public class SqlKeywordsTest {
     }
 
     @Test
+    public void testIsHavingKeywordIsCaseInsensitive() {
+        Assert.assertTrue(isHavingKeyword("having"));
+        Assert.assertTrue(isHavingKeyword("HAVING"));
+        Assert.assertTrue(isHavingKeyword("HaViNg"));
+        // each position, the length and the first letter reject a near miss
+        Assert.assertFalse(isHavingKeyword("xaving"));
+        Assert.assertFalse(isHavingKeyword("hxving"));
+        Assert.assertFalse(isHavingKeyword("haxing"));
+        Assert.assertFalse(isHavingKeyword("havxng"));
+        Assert.assertFalse(isHavingKeyword("havixg"));
+        Assert.assertFalse(isHavingKeyword("havinx"));
+        Assert.assertFalse(isHavingKeyword("havin"));
+        Assert.assertFalse(isHavingKeyword("havings"));
+    }
+
+    @Test
     public void testIsHourKeywordIsCaseInsensitive() {
         Assert.assertTrue(isHourKeyword("hour"));
         Assert.assertTrue(isHourKeyword("houR"));
