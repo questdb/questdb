@@ -41,6 +41,7 @@ import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalTxnTypeHandler;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -1279,6 +1280,129 @@ public class MatViewParquetTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testValidationOnlyReportsErrors() throws Exception {
+        // A validation-only compile, which the web console's syntax check runs, refuses what execution refuses, with
+        // the same message at the same position: the grammar, a filter on a column other than the designated
+        // timestamp, a bloom filter on a column the view lacks, and CONVERT TO NATIVE of a sealed partition. Neither
+        // the compile nor the execution reaches the view's WAL or creates a view.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            execute("ALTER MATERIALIZED VIEW price_1h CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'");
+            drainWalQueue();
+            seal("price_1h", "2024-01-01");
+            final long viewTxns = walTxnCount("price_1h");
+            final String sealedMessage = "cannot convert parquet partition to native, partition is read-only [table=price_1h, partition=2024-01-01]";
+            final String convert = "ALTER MATERIALIZED VIEW price_1h CONVERT PARTITION TO ";
+            final String create = "CREATE MATERIALIZED VIEW v AS (" + VIEW_SQL + ") PARTITION BY DAY";
+            for (String[] sqlTokenMessage : new String[][]{
+                    {convert + "NATIVE LIST '2024-01-02', '2024-01-01'", "'2024-01-01'", sealedMessage},
+                    {convert + "NATIVE WHERE ts < '2024-01-03'", "ts <", sealedMessage},
+                    {convert + "foo LIST '2024-01-03'", "foo", "'parquet' or 'native' expected"},
+                    {convert + "PARQUET foo", "foo", "'list' or 'where' expected"},
+                    {convert + "PARQUET LIST '2024-01-no'", "'2024-01-no'", "'yyyy-MM-dd' expected, found [ts=2024-01-no]"},
+                    {convert + "PARQUET WHERE sym = 'a'", "sym", "Invalid column: sym"},
+                    {convert + "PARQUET LIST '2024-01-03' WITH (bloom_filter_columns = 'nope')", "'nope'", "bloom_filter_columns contains non-existent column: nope"},
+                    {"ALTER MATERIALIZED VIEW price_1h SET FORMAT foo", "foo", "'parquet' or 'native' expected"},
+                    {"ALTER MATERIALIZED VIEW price_1h SET FORMAT", null, "'parquet' or 'native' expected"},
+                    {create + " FORMAT foo", "foo", "'parquet' or 'native' expected"},
+                    {create + " FORMAT PARQUET FORMAT NATIVE", "FORMAT NATIVE", "duplicate FORMAT clause"},
+                    {create + " FORMAT PARQUET TTL 3 DAYS", "TTL", "unexpected token [TTL]"},
+                    {"CREATE MATERIALIZED VIEW v AS (" + VIEW_SQL + ") FORMAT PARQUET PARTITION BY DAY", "PARTITION", "unexpected token [PARTITION]"}
+            }) {
+                assertValidationOnlyError(sqlTokenMessage[0], sqlTokenMessage[1], sqlTokenMessage[2]);
+                assertError(sqlTokenMessage[0], sqlTokenMessage[1], sqlTokenMessage[2]);
+            }
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(viewTxns, walTxnCount("price_1h"));
+            Assert.assertNull(engine.getTableTokenIfExists("v"));
+            assertTableFormat("price_1h", TableUtils.TABLE_FORMAT_NATIVE);
+            assertPartitions("price_1h", """
+                    name\tisParquet\treadOnly
+                    2024-01-01\ttrue\ttrue
+                    2024-01-02\ttrue\tfalse
+                    2024-01-03\tfalse\tfalse
+                    2024-01-04\tfalse\tfalse
+                    """);
+            assertViewRows("price_1h", FOUR_DAYS);
+        });
+    }
+
+    @Test
+    public void testValidationOnlyWritesNothing() throws Exception {
+        // A validation-only compile, which the web console's syntax check runs, of CONVERT PARTITION both ways, by LIST
+        // and by WHERE, of SET FORMAT both ways, and of CREATE ... FORMAT PARQUET reports the statement's type and
+        // writes nothing: the views' WALs get no transaction, no partition changes format, each view's next partition
+        // is born in the format the view had, and no view is created. The same CREATE then executes.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            execute("CREATE MATERIALIZED VIEW parquet_1h AS (" + VIEW_SQL + ") PARTITION BY DAY FORMAT PARQUET");
+            execute("ALTER MATERIALIZED VIEW price_1h CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            drainWalAndMatViewQueues();
+            final String nativePartitions = """
+                    name\tisParquet\treadOnly
+                    2024-01-01\tfalse\tfalse
+                    2024-01-02\ttrue\tfalse
+                    2024-01-03\tfalse\tfalse
+                    2024-01-04\tfalse\tfalse
+                    """;
+            final String parquetPartitions = """
+                    name\tisParquet\treadOnly
+                    2024-01-01\ttrue\tfalse
+                    2024-01-02\ttrue\tfalse
+                    2024-01-03\ttrue\tfalse
+                    2024-01-04\ttrue\tfalse
+                    """;
+            assertPartitions("price_1h", nativePartitions);
+            assertPartitions("parquet_1h", parquetPartitions);
+            final long nativeViewTxns = walTxnCount("price_1h");
+            final long parquetViewTxns = walTxnCount("parquet_1h");
+
+            for (String sql : new String[]{
+                    "ALTER MATERIALIZED VIEW price_1h CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-03'",
+                    "ALTER MATERIALIZED VIEW price_1h CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02' WITH (bloom_filter_columns = 'sym', fpp = '0.05')",
+                    "ALTER MATERIALIZED VIEW price_1h CONVERT PARTITION TO NATIVE LIST '2024-01-02'",
+                    "ALTER MATERIALIZED VIEW price_1h CONVERT PARTITION TO NATIVE WHERE ts > '2024-01-01'",
+                    "ALTER MATERIALIZED VIEW parquet_1h CONVERT PARTITION TO NATIVE WHERE ts >= '2024-01-01'",
+                    "ALTER MATERIALIZED VIEW price_1h SET FORMAT PARQUET",
+                    "ALTER MATERIALIZED VIEW parquet_1h SET FORMAT NATIVE"
+            }) {
+                Assert.assertEquals(sql, CompiledQuery.ALTER, compileValidationOnly(sql));
+            }
+            final String createSql = "CREATE MATERIALIZED VIEW price_1d AS (" + VIEW_SQL.replace("1h", "1d") + ") PARTITION BY MONTH FORMAT PARQUET";
+            Assert.assertEquals(CompiledQuery.CREATE_MAT_VIEW, compileValidationOnly(createSql));
+            Assert.assertTrue(engine.getMatViewStateStore().isRefreshQueueEmpty());
+            Assert.assertNull(engine.getTableTokenIfExists("price_1d"));
+
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(nativeViewTxns, walTxnCount("price_1h"));
+            Assert.assertEquals(parquetViewTxns, walTxnCount("parquet_1h"));
+            assertTableFormat("price_1h", TableUtils.TABLE_FORMAT_NATIVE);
+            assertTableFormat("parquet_1h", TableUtils.TABLE_FORMAT_PARQUET);
+            assertShowCreate("price_1h", VIEW_SQL, " PARTITION BY DAY;");
+            assertShowCreate("parquet_1h", VIEW_SQL, " PARTITION BY DAY FORMAT PARQUET;");
+            assertPartitions("price_1h", nativePartitions);
+            assertPartitions("parquet_1h", parquetPartitions);
+
+            execute("INSERT INTO base VALUES ('e', 5.0, '2024-01-05T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertPartitions("price_1h", nativePartitions + "2024-01-05\tfalse\tfalse\n");
+            assertPartitions("parquet_1h", parquetPartitions + "2024-01-05\ttrue\tfalse\n");
+            assertSqlEquals("parquet_1h ORDER BY ts, sym", "price_1h ORDER BY ts, sym");
+            assertViewMatchesQuery();
+            assertViewValid("price_1h");
+            assertViewValid("parquet_1h");
+
+            execute(createSql);
+            drainWalAndMatViewQueues();
+            assertTableFormat("price_1d", TableUtils.TABLE_FORMAT_PARQUET);
+            assertPartitions("price_1d", """
+                    name\tisParquet\treadOnly
+                    2024-01\ttrue\tfalse
+                    """);
+        });
+    }
+
     // The engine's WalTxnTypeHandler: makes the partition at the event's timestamp read-only, and commits the change
     // with the event's seqTxn, as Enterprise's PARTITION_SEAL does.
     private static int applySeal(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn) {
@@ -1322,6 +1446,30 @@ public class MatViewParquetTest extends AbstractCairoTest {
     private static void assertTableFormat(String tableName, int expectedFormat) {
         try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName(tableName))) {
             Assert.assertEquals(expectedFormat, metadata.getTableFormat());
+        }
+    }
+
+    // Asserts that a validation-only compile of the statement fails as assertError() expects its execution to fail.
+    private static void assertValidationOnlyError(String sql, String offendingText, String message) {
+        final int position = offendingText != null ? sql.indexOf(offendingText) : sql.length();
+        Assert.assertTrue(sql, position > -1);
+        try {
+            compileValidationOnly(sql);
+            Assert.fail("the validation-only compile must fail: " + sql);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(sql, message, e.getFlyweightMessage());
+            Assert.assertEquals(sql, position, e.getPosition());
+        }
+    }
+
+    // Compiles the statement as the web console's syntax check does, and returns the type the compile reports.
+    private static short compileValidationOnly(String sql) throws SqlException {
+        final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
+        context.setValidationOnly(true);
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            return compiler.compile(sql, context).getType();
+        } finally {
+            context.setValidationOnly(false);
         }
     }
 
