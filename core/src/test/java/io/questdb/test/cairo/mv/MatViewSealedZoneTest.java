@@ -372,6 +372,140 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testColumnChangesKeepSealedPartitionRows() throws Exception {
+        // View DROP COLUMN, ADD COLUMN and ALTER ... AS change the columns and the SQL of every partition of the view,
+        // but only a refresh writes rows, and no refresh writes into a sealed partition. So the sealed day keeps the
+        // rows of the SQL it was sealed under, and reads NULL in a column added after the seal, in a native and in a
+        // Parquet partition alike. The writable days take each change from their next refresh on, and a FULL refresh
+        // brings them all to the new SQL. Dropping the sealed partition and a RANGE refresh, the repair path of a
+        // sealed day, recompute the day under the new SQL too.
+        assertMemoryLeak(() -> {
+            // A fixed clock keeps the views' refresh timestamps, and so their status, deterministic.
+            currentMicros = parseFloorPartialTimestamp("2024-01-05T00:00:00.000000Z");
+            execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, amount DOUBLE, ts " + tsType() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String viewSql = "SELECT ts, sym, last(price) AS price, sum(amount) AS amount FROM base SAMPLE BY 1h";
+            execute("CREATE MATERIALIZED VIEW native_1h AS (" + viewSql + ") PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW parquet_1h AS (" + viewSql + ") PARTITION BY DAY FORMAT PARQUET");
+            final String[] views = {"native_1h", "parquet_1h"};
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0, 10.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', 2.0, 20.0, '2024-01-02T00:10:00.000000Z'),
+                    ('c', 3.0, 30.0, '2024-01-03T00:10:00.000000Z'),
+                    ('d', 4.0, 40.0, '2024-01-04T00:10:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                seal(view, "2024-01-02");
+                // the SQL still produces amount, which refresh no longer writes
+                execute("ALTER MATERIALIZED VIEW " + view + " DROP COLUMN amount");
+            }
+            drainWalAndMatViewQueues();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 11.0, 1.0, '2024-01-01T00:20:00.000000Z'),
+                    ('b', 22.0, 2.0, '2024-01-02T00:20:00.000000Z'),
+                    ('c', 33.0, 3.0, '2024-01-03T00:20:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                assertViewRows(view, """
+                        ts\tsym\tprice
+                        2024-01-01T00:00:00.000000Z\ta\t11.0
+                        2024-01-02T00:00:00.000000Z\tb\t2.0
+                        2024-01-03T00:00:00.000000Z\tc\t33.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0
+                        """);
+                // refresh writes the SQL's amount into the new column from the next refresh on
+                execute("ALTER MATERIALIZED VIEW " + view + " ADD COLUMN amount DOUBLE");
+            }
+            drainWalAndMatViewQueues();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 12.0, 2.0, '2024-01-01T00:30:00.000000Z'),
+                    ('b', 0.5, 3.0, '2024-01-02T00:30:00.000000Z'),
+                    ('c', 0.5, 4.0, '2024-01-03T00:30:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            final String newViewSql = "SELECT ts, sym, max(price) AS price, sum(amount) AS amount FROM base SAMPLE BY 1h";
+            for (String view : views) {
+                assertViewRows(view, """
+                        ts\tsym\tprice\tamount
+                        2024-01-01T00:00:00.000000Z\ta\t12.0\t13.0
+                        2024-01-02T00:00:00.000000Z\tb\t2.0\tnull
+                        2024-01-03T00:00:00.000000Z\tc\t0.5\t37.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0\tnull
+                        """);
+                execute("ALTER MATERIALIZED VIEW " + view + " AS (" + newViewSql + ")");
+            }
+            drainWalAndMatViewQueues();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 0.25, 4.0, '2024-01-01T00:40:00.000000Z'),
+                    ('b', 0.25, 5.0, '2024-01-02T00:40:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                // the late row reaches 2024-01-01 alone, which takes the new SQL's max(price)
+                assertViewRows(view, """
+                        ts\tsym\tprice\tamount
+                        2024-01-01T00:00:00.000000Z\ta\t12.0\t17.0
+                        2024-01-02T00:00:00.000000Z\tb\t2.0\tnull
+                        2024-01-03T00:00:00.000000Z\tc\t0.5\t37.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0\tnull
+                        """);
+                execute("REFRESH MATERIALIZED VIEW " + view + " FULL");
+            }
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                assertViewRows(view, """
+                        ts\tsym\tprice\tamount
+                        2024-01-01T00:00:00.000000Z\ta\t12.0\t17.0
+                        2024-01-02T00:00:00.000000Z\tb\t2.0\tnull
+                        2024-01-03T00:00:00.000000Z\tc\t33.0\t37.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0\t40.0
+                        """);
+                assertQuery("SELECT name, readOnly, isParquet FROM table_partitions('" + view + "') ORDER BY name")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                name\treadOnly\tisParquet
+                                2024-01-01\tfalse\t%1$s
+                                2024-01-02\ttrue\t%1$s
+                                2024-01-03\tfalse\t%1$s
+                                2024-01-04\tfalse\t%1$s
+                                """.formatted(view.equals("parquet_1h")));
+                assertWalApplied(view);
+                assertViewValid(view);
+                assertViewCaughtUp(view);
+
+                execute("ALTER MATERIALIZED VIEW " + view + " DROP PARTITION LIST '2024-01-02'");
+            }
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                execute("REFRESH MATERIALIZED VIEW " + view + " RANGE FROM '2024-01-02T00:00' TO '2024-01-02T23:59'");
+            }
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                assertViewRows(view, """
+                        ts\tsym\tprice\tamount
+                        2024-01-01T00:00:00.000000Z\ta\t12.0\t17.0
+                        2024-01-02T00:00:00.000000Z\tb\t22.0\t30.0
+                        2024-01-03T00:00:00.000000Z\tc\t33.0\t37.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0\t40.0
+                        """);
+                assertSqlEquals(view + " ORDER BY ts, sym", "(" + newViewSql + ") ORDER BY ts, sym");
+                assertQuery("SELECT DISTINCT readOnly, isParquet FROM table_partitions('" + view + "')")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("readOnly\tisParquet\nfalse\t" + view.equals("parquet_1h") + '\n');
+                assertWalApplied(view);
+                assertViewValid(view);
+            }
+        });
+    }
+
+    @Test
     public void testDropPartitionRemovesSealedRemotelyServedPartition() throws Exception {
         // An Enterprise storage policy's DROP REMOTE removes a cold view partition, which is read-only and remotely
         // served, with ALTER MATERIALIZED VIEW ... DROP PARTITION. The drop removes it, and the view stays valid. A
@@ -785,6 +919,88 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                     """);
             assertViewValid("price_1h");
             assertViewCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testIndexAndSymbolCapacityChangesKeepSealedPartition() throws Exception {
+        // ADD INDEX indexes every partition of the view, a sealed one included, as it does a read-only partition of a
+        // table: the index describes the rows that the partition holds and changes none of them. A filter on the
+        // column then finds the sealed day's row through the index, in a native and in a Parquet partition. SYMBOL
+        // CAPACITY rebuilds the column's symbol table, which the sealed day's keys still resolve against. Through each
+        // change the view's WAL applies, the sealed day keeps its row and its flag, and refreshes leave it out.
+        assertMemoryLeak(() -> {
+            createBase();
+            execute("CREATE MATERIALIZED VIEW native_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW parquet_1h AS (" + VIEW_SQL + ") PARTITION BY DAY FORMAT PARQUET");
+            final String[] views = {"native_1h", "parquet_1h"};
+            insertFourDays("base");
+            drainWalAndMatViewQueues();
+            final String sealedRow = """
+                    ts\tsym\tprice
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    """;
+            for (String view : views) {
+                seal(view, "2024-01-02");
+                execute("ALTER MATERIALIZED VIEW " + view + " ALTER COLUMN sym ADD INDEX");
+            }
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                assertSymbolRows(view, "b", true, sealedRow);
+            }
+
+            // the late rows of a new symbol reach the writable 2024-01-03 alone
+            execute("INSERT INTO base VALUES ('e', 5.0, '2024-01-02T01:10:00.000000Z'), ('e', 6.0, '2024-01-03T01:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                assertSymbolRows(view, "e", true, """
+                        ts\tsym\tprice
+                        2024-01-03T01:00:00.000000Z\te\t6.0
+                        """);
+                execute("ALTER MATERIALIZED VIEW " + view + " ALTER COLUMN sym SYMBOL CAPACITY 1024");
+            }
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base VALUES ('f', 7.0, '2024-01-02T02:10:00.000000Z'), ('f', 8.0, '2024-01-01T02:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                assertSymbolRows(view, "b", true, sealedRow);
+                assertSymbolRows(view, "f", true, """
+                        ts\tsym\tprice
+                        2024-01-01T02:00:00.000000Z\tf\t8.0
+                        """);
+                assertSymbolColumn(view, "true\t1024");
+                execute("ALTER MATERIALIZED VIEW " + view + " ALTER COLUMN sym DROP INDEX");
+            }
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base VALUES ('g', 9.0, '2024-01-02T03:10:00.000000Z'), ('g', 10.0, '2024-01-04T03:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                assertSymbolRows(view, "b", false, sealedRow);
+                assertSymbolColumn(view, "false\t1024");
+                assertViewRows(view, """
+                        ts\tsym\tprice
+                        2024-01-01T00:00:00.000000Z\ta\t1.0
+                        2024-01-01T02:00:00.000000Z\tf\t8.0
+                        2024-01-02T00:00:00.000000Z\tb\t2.0
+                        2024-01-03T00:00:00.000000Z\tc\t3.0
+                        2024-01-03T01:00:00.000000Z\te\t6.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0
+                        2024-01-04T03:00:00.000000Z\tg\t10.0
+                        """);
+                assertQuery("SELECT name, readOnly, isParquet FROM table_partitions('" + view + "') ORDER BY name")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                name\treadOnly\tisParquet
+                                2024-01-01\tfalse\t%1$s
+                                2024-01-02\ttrue\t%1$s
+                                2024-01-03\tfalse\t%1$s
+                                2024-01-04\tfalse\t%1$s
+                                """.formatted(view.equals("parquet_1h")));
+                assertWalApplied(view);
+                assertViewValid(view);
+                assertViewCaughtUp(view);
+            }
         });
     }
 
@@ -2070,6 +2286,30 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .expectSize()
                 .returns(expected);
+    }
+
+    // Asserts whether the view's sym column is indexed, and its symbol capacity, as "indexed\tsymbolCapacity".
+    private void assertSymbolColumn(String viewName, String expected) throws Exception {
+        assertQuery("SELECT indexed, symbolCapacity FROM table_columns('" + viewName + "') WHERE column = 'sym'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("indexed\tsymbolCapacity\n" + expected + '\n');
+    }
+
+    // Asserts the view's rows of the given symbol, and whether the filter reads them through the index of sym.
+    private void assertSymbolRows(String viewName, String symbol, boolean isIndexScan, String expected) throws Exception {
+        final String sql = "SELECT ts, sym, price FROM " + viewName + " WHERE sym = '" + symbol + "' ORDER BY ts";
+        if (isIndexScan) {
+            assertQuery(sql).timestamp("ts").noLeakCheck().withPlanContaining("Index forward scan on: sym").returns(replaceTs(expected));
+        } else {
+            assertQuery(sql).timestamp("ts").noLeakCheck().withPlan("""
+                    Async JIT Filter workers: 1
+                      filter: sym='%s'
+                        PageFrame
+                            Row forward scan
+                            Frame forward scan on: %s
+                    """.formatted(symbol, viewName)).returns(replaceTs(expected));
+        }
     }
 
     private void assertSplitPartitions(String expected) throws Exception {
