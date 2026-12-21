@@ -32,7 +32,6 @@ import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
-import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -117,7 +116,6 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     private String volumeAlias;
     private int volumePosition;
     private boolean walEnabled;
-    private int writeMode = TableWriteMode.WAL_SEGMENTS;
 
     public CreateTableOperationImpl(
             String selectText,
@@ -190,7 +188,6 @@ public class CreateTableOperationImpl implements CreateTableOperation {
             int tableFormat,
             int dedupMode,
             boolean walEnabled,
-            int writeMode,
             boolean autoIncludeTimestamp
     ) throws SqlException {
         this.autoIncludeTimestamp = autoIncludeTimestamp;
@@ -203,7 +200,6 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         this.ignoreIfExists = ignoreIfExists;
         this.partitionByPosition = partitionByPosition;
         this.tableFormat = tableFormat;
-        this.writeMode = writeMode;
         this.dedupMode = dedupMode;
         for (int i = 0, n = columnNames.size(); i < n; i++) {
             CharSequence colName = columnNames.get(i);
@@ -297,7 +293,6 @@ public class CreateTableOperationImpl implements CreateTableOperation {
             int tableFormat,
             int dedupMode,
             boolean walEnabled,
-            int writeMode,
             int defaultSymbolCapacity,
             int maxUncommittedRows,
             long o3MaxLag,
@@ -334,7 +329,6 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         this.o3MaxLag = o3MaxLag;
         this.maxUncommittedRows = maxUncommittedRows;
         this.walEnabled = walEnabled;
-        this.writeMode = writeMode;
 
         this.likeTableName = null;
         this.likeTableNamePosition = -1;
@@ -544,11 +538,6 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     }
 
     @Override
-    public int getWriteMode() {
-        return writeMode;
-    }
-
-    @Override
     public boolean ignoreIfExists() {
         return ignoreIfExists;
     }
@@ -677,7 +666,6 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         this.partitionBy = likeTableMetadata.getPartitionBy();
         this.timestampIndex = likeTableMetadata.getTimestampIndex();
         this.walEnabled = likeTableMetadata.isWalEnabled();
-        this.writeMode = likeTableMetadata.getWriteMode();
         this.ttlHoursOrMonths = likeTableMetadata.getTtlHoursOrMonths();
         // Deliberately DO NOT inherit an EXPIRE ROWS policy: EXPIRE is materialized-view-only and CREATE
         // TABLE (LIKE ...) always creates a plain table. Copying it would put a policy on a plain table that

@@ -72,8 +72,6 @@ import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.InsertOperation;
 import io.questdb.cairo.sql.OperationFuture;
-import io.questdb.cairo.sql.PageFrameCursor;
-import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -3031,9 +3029,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 int colIndex = tableMetadata.getColumnIndexQuiet(columnName);
                 if (colIndex < 0) {
                     throw SqlException.position(lexer.lastTokenPosition()).put("deduplicate key column not found [column=").put(columnName).put(']');
-                }
-                if (ColumnType.isArray(tableMetadata.getColumnType(colIndex))) {
-                    throw SqlException.position(lexer.lastTokenPosition()).put("deduplicate key column cannot be of ARRAY type [column=").put(columnName).put(']');
                 }
 
                 if (colIndex == tableMetadata.getTimestampIndex()) {
@@ -7023,11 +7018,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             SqlExecutionContext context,
             TableToken tableToken,
             boolean isWalEnabled,
-            RecordCursorFactory factory,
-            PageFrameCursor pageFrameCursor,
             RecordCursor cursor,
             RecordMetadata cursorMetadata,
-            boolean isAdaptive,
             long batchSize,
             long o3MaxLag,
             CopyDataProgressReporter reporter
@@ -7052,49 +7044,26 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 writerAPI = engine.getTableWriterAPI(tableToken, "create as select");
             }
 
-            final TableRecordMetadata writerMetadata = writerAPI.getMetadata();
-            final IntList writerIndexes = new IntList(writerMetadata.getColumnCount());
-            for (int i = 0, n = writerMetadata.getColumnCount(); i < n; i++) {
-                writerIndexes.add(writerMetadata.getColumnMetadata(i).getOriginalWriterIndex());
-            }
-            if (pageFrameCursor != null && writerAPI.getColumnarRowAppender() != null && writerAPI.getTableToken().isDelta()
-                    && InsertAsSelectOperationImpl.haveMatchingBatchTypes(cursorMetadata, writerMetadata, writerIndexes)) {
-                reporter.onProgress(CopyDataProgressReporter.Stage.Start, pageFrameCursor.size());
-                insertCount = InsertAsSelectOperationImpl.copyPageFrames(context, writerAPI, factory, pageFrameCursor,
-                        writerIndexes, writerMetadata.getTimestampIndex(), isAdaptive, batchSize, o3MaxLag);
-                writerAPI.commitWithRoleFence(engine, false);
-                reporter.onProgress(CopyDataProgressReporter.Stage.Finish, insertCount);
-            } else {
-                // Release any opened page-frame cursor before falling back to factory.getCursor(context)
-                // so a shared FullPartitionFrameCursorFactory does not overwrite an active TableReader.
-                Misc.free(pageFrameCursor);
-                final RecordCursor effectiveCursor = cursor != null ? cursor : factory.getCursor(context);
-                try {
-                    entityColumnFilter.of(writerMetadata.getColumnCount());
-                    this.insertCount = copyTableData(
-                            context,
-                            effectiveCursor,
+            RecordMetadata writerMetadata = writerAPI.getMetadata();
+            entityColumnFilter.of(writerMetadata.getColumnCount());
+            this.insertCount = copyTableData(
+                    context,
+                    cursor,
+                    cursorMetadata,
+                    writerAPI,
+                    writerMetadata,
+                    RecordToRowCopierUtils.generateCopier(
+                            asm,
                             cursorMetadata,
-                            writerAPI,
                             writerMetadata,
-                            RecordToRowCopierUtils.generateCopier(
-                                    asm,
-                                    cursorMetadata,
-                                    writerMetadata,
-                                    entityColumnFilter,
-                                    configuration
-                            ),
-                            batchSize,
-                            o3MaxLag,
-                            reporter,
-                            configuration.getParquetExportCopyReportFrequencyLines()
-                    );
-                } finally {
-                    if (cursor == null) {
-                        Misc.free(effectiveCursor);
-                    }
-                }
-            }
+                            entityColumnFilter,
+                            configuration
+                    ),
+                    batchSize,
+                    o3MaxLag,
+                    reporter,
+                    configuration.getParquetExportCopyReportFrequencyLines()
+            );
         } catch (CairoException e) {
             // Close writer, the table will be removed
             writerAPI = Misc.free(writerAPI);
@@ -7374,8 +7343,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     this.insertCount = -1;
                     final int position = createTableOp.getTableNamePosition();
                     RecordCursorFactory newFactory = null;
-                    RecordCursor newCursor = null;
-                    PageFrameCursor newPageFrameCursor = null;
+                    RecordCursor newCursor;
                     for (int retryCount = 0; ; retryCount++) {
                         try {
                             lexer.of(createTableOp.getSelectText());
@@ -7383,12 +7351,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             compileInner(executionContext, createTableOp.getSelectText(), false);
                             Misc.free(newFactory);
                             newFactory = compiledQuery.getRecordCursorFactory();
-                            if (createTableOp.getWriteMode() == TableWriteMode.DELTA_RUNS
-                                    && InsertAsSelectOperationImpl.canCopyPageFrames(executionContext, newFactory)) {
-                                newPageFrameCursor = newFactory.getPageFrameCursor(executionContext, PartitionFrameCursorFactory.ORDER_ASC);
-                            } else {
-                                newCursor = newFactory.getCursor(executionContext);
-                            }
+                            newCursor = newFactory.getCursor(executionContext);
                             break;
                         } catch (TableReferenceOutOfDateException e) {
                             if (retryCount == maxRecompileAttempts) {
@@ -7408,7 +7371,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
                     try (
                             RecordCursorFactory factory = newFactory;
-                            PageFrameCursor pageFrameCursor = newPageFrameCursor;
                             RecordCursor cursor = newCursor
                     ) {
                         final RecordMetadata metadata = factory.getMetadata();
@@ -7456,11 +7418,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                             executionContext,
                                             tableToken,
                                             createTableOp.isWalEnabled(),
-                                            factory,
-                                            pageFrameCursor,
                                             cursor,
                                             metadata,
-                                            !createTableOp.isBatchExplicit(),
                                             createTableOp.getBatchSize(),
                                             createTableOp.getBatchO3MaxLag(),
                                             createTableOp.getCopyDataProgressReporter()

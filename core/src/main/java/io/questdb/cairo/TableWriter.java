@@ -17320,11 +17320,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 // so no checkpoint, reader, or uploader can reference them - safe to remove immediately.
                 final boolean isRollbackOrphan = txn >= lastCommittedTxn;
                 if (deltaWriter != null) {
-                    deltaWriter.cancel(engine, tableToken, other, isRollbackOrphan);
+                    deltaWriter.cancel(engine, tableToken, other);
                 }
                 if ((!anyReadersBeforeCommittedTxn && !checkpointInProgress) || isRollbackOrphan) {
                     engine.getPartitionOverwriteControl().notifyPartitionMutates(tableToken, timestampType, timestamp, txn, 0);
-                    if (deltaWriter != null && !deltaWriter.purge(engine, tableToken, other, isRollbackOrphan)) {
+                    if (deltaWriter != null && !deltaWriter.purge(engine, tableToken, other)) {
                         // Delta files of this version remain; the async purge retries both.
                         scheduleAsyncPurge = true;
                     } else if (!ff.unlinkOrRemove(other, LOG)) {

@@ -79,8 +79,8 @@ public class TableTokenTest {
         Assert.assertTrue(delta.isDelta());
         Assert.assertTrue(delta.isWal());
         Assert.assertEquals(TableToken.Type.TABLE, delta.getType());
-        Assert.assertEquals(wal, delta);
-        Assert.assertEquals(delta, wal);
+        Assert.assertNotEquals(wal, delta);
+        Assert.assertNotEquals(delta, wal);
         Assert.assertEquals(wal.hashCode(), delta.hashCode());
         Assert.assertNotEquals(delta, new TableToken("table1", "dir1", "db", 43, TableToken.Type.TABLE, true, true, true, true).withDelta());
         Assert.assertNotEquals(delta, new TableToken("table1", "differentDir", "db", 42, TableToken.Type.TABLE, true, true, true, true).withDelta());

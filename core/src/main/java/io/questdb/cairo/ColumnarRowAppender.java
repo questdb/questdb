@@ -539,7 +539,9 @@ public interface ColumnarRowAppender {
      * native auxiliary vector; offsets address the supplied data buffer.
      * Symbol keys must instead go through putNativeSymbolColumn.
      */
-    void putNativeColumn(int columnIndex, long dataAddress, long dataSize, long auxAddress, long auxSize, int rowCount);
+    default void putNativeColumn(int columnIndex, long dataAddress, long dataSize, long auxAddress, long auxSize, int rowCount) {
+        throw new UnsupportedOperationException("native column append is not supported by this appender");
+    }
 
     /**
      * Appends source-local symbol keys, resolving them through the source dictionary.

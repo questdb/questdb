@@ -640,11 +640,6 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 return;
 
                             default:
-                                if (writer.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
-                                    // The coordinator validates the referenced event before recovering Run payloads.
-                                    engine.getWalTxnTypeHandler().applyDeltaRunWrite(engine, writer, seqTxn);
-                                    return;
-                                }
                                 // Always set full path when using thread static path
                                 operationExecutor.setNowAndFixClock(commitTimestamp, writer.getTimestampType());
                                 tempPath.of(engine.getConfiguration().getDbRoot()).concat(tableToken).slash().putAscii(WAL_NAME_BASE).put(walId).slash().put(segmentId);

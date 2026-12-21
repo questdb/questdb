@@ -54,16 +54,6 @@ public interface PartitionDeltaWriter extends QuietCloseable {
     default void cancel(CairoEngine engine, TableToken tableToken, Path partitionDir) {
     }
 
-    /**
-     * Variant of {@link #cancel(CairoEngine, TableToken, Path)} that tells the Delta writer when
-     * {@code partitionDir} is a rollback orphan ({@code txn >= lastCommittedTxn}) that was never
-     * committed to {@code _txn} (or accepted by the sequencer after Delta recovery), so no uploader
-     * can depend on it.
-     */
-    default void cancel(CairoEngine engine, TableToken tableToken, Path partitionDir, boolean isRollbackOrphan) {
-        cancel(engine, tableToken, partitionDir);
-    }
-
     @Override
     default void close() {
     }
@@ -105,15 +95,6 @@ public interface PartitionDeltaWriter extends QuietCloseable {
      * primary still has to upload the transactions it holds.
      */
     boolean purge(CairoEngine engine, TableToken tableToken, Path partitionDir);
-
-    /**
-     * Variant of {@link #purge(CairoEngine, TableToken, Path)} that skips the uploader retention
-     * check for rollback orphans ({@code txn >= lastCommittedTxn}) that were never committed to
-     * {@code _txn} or accepted by the sequencer.
-     */
-    default boolean purge(CairoEngine engine, TableToken tableToken, Path partitionDir, boolean isRollbackOrphan) {
-        return purge(engine, tableToken, partitionDir);
-    }
 
     /**
      * Writes the physical base the catalog selects at the writer's current sequence transaction.

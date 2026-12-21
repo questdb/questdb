@@ -29,7 +29,6 @@ import io.questdb.cairo.IndexType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
-import io.questdb.cairo.TableWriteMode;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.ShowCreateTableRecordCursorFactory;
@@ -82,7 +81,6 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
     private CharSequence volumeAlias;
     private int volumePosition;
     private boolean walEnabled;
-    private int writeMode = TableWriteMode.WAL_SEGMENTS;
 
     public void addColumnModel(CharSequence columnName, CreateTableColumnModel model) throws SqlException {
         if (columnModels.get(columnName) != null) {
@@ -121,7 +119,6 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                     tableFormat,
                     dedupMode,
                     walEnabled,
-                    writeMode,
                     defaultSymbolCapacity,
                     maxUncommittedRows,
                     o3MaxLag,
@@ -178,7 +175,6 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                 tableFormat,
                 dedupMode,
                 walEnabled,
-                writeMode,
                 autoIncludeTs
         );
         return op;
@@ -214,7 +210,6 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         expiryPredicate = null;
         expiryCleanupIntervalMicros = 0;
         walEnabled = false;
-        writeMode = TableWriteMode.WAL_SEGMENTS;
         tableKind = TableUtils.TABLE_KIND_REGULAR_TABLE;
     }
 
@@ -279,10 +274,6 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
 
     public CharSequence getVolumeAlias() {
         return volumeAlias;
-    }
-
-    public int getWriteMode() {
-        return writeMode;
     }
 
     public boolean isAtomic() {
@@ -416,10 +407,6 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         this.walEnabled = walEnabled;
     }
 
-    public void setWriteMode(int writeMode) {
-        this.writeMode = writeMode;
-    }
-
     @Override
     public void toSink(@NotNull CharSink<?> sink) {
         sink.putAscii("create");
@@ -480,9 +467,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
             sink.putAscii(" partition by ").put(partitionByExpr.token);
             ttlToSink(sink);
             ShowCreateTableRecordCursorFactory.tableFormatToSink(tableFormat, sink);
-            if (writeMode == TableWriteMode.DELTA_RUNS) {
-                sink.putAscii(" delta");
-            } else if (walEnabled) {
+            if (walEnabled) {
                 sink.putAscii(" wal");
             }
         }
