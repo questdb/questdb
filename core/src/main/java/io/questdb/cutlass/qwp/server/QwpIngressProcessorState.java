@@ -2038,10 +2038,10 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 // Read BEFORE the append: the cursor is consumed by it, and a
                 // metadata-change retry resets row iteration.
                 final boolean blockHasRows = tableBlock.getRowCount() > 0;
-                if (blockHasRows) {
-                    throwIfReplicatedAckRefused(tud.getTableToken());
-                }
                 try {
+                    if (blockHasRows) {
+                        throwIfReplicatedAckRefused(tud.getTableToken());
+                    }
                     walAppender.appendToWalStreaming(securityContext, tableBlock, tud);
                 } catch (Throwable th) {
                     captureErrorSchemaFeedback(tud);

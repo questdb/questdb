@@ -1844,6 +1844,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         }
         if (state.isDurableAckEnabled()) {
             trySendDurableAck(context, state);
+            trySendUnreplicableDurableError(context, state);
         }
     }
 
