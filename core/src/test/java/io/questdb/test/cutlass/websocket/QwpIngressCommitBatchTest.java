@@ -547,7 +547,7 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     public void testCommitBatchFuzzPinnedPendingLimitWriterFaultSeed() throws Exception {
         assertMemoryLeak(() -> {
             final Rnd rnd = new Rnd(FUZZ_PINNED_PENDING_LIMIT_SEED0, FUZZ_PINNED_PENDING_LIMIT_SEED1);
-            final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, 0);
+            final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, 0, false);
             addViewFrames(rnd, it);
             markViewLimitPending(rnd, it);
             Assert.assertTrue("test setup: the seed must generate the pinned shape [" + it + ']', it.hasPinnedPendingLimitWriterFaultShape());
@@ -3110,8 +3110,14 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                 Assert.assertEquals(kind, 2, responses.size());
                 final WebSocketResponse nack = responses.getQuick(1);
                 Assert.assertFalse(kind, nack.isSuccess());
-                Assert.assertEquals(kind, WebSocketResponse.STATUS_WRITE_ERROR, nack.getStatus());
-                TestUtils.assertContains(nack.getErrorMessage(), "too many distinct tables");
+                if ("malformed_utf8".equals(kind)) {
+                    // The table header refuses a name that is not valid UTF-8, before the table count is checked.
+                    Assert.assertEquals(kind, WebSocketResponse.STATUS_PARSE_ERROR, nack.getStatus());
+                    TestUtils.assertContains(nack.getErrorMessage(), "table name is not valid UTF-8");
+                } else {
+                    Assert.assertEquals(kind, WebSocketResponse.STATUS_WRITE_ERROR, nack.getStatus());
+                    TestUtils.assertContains(nack.getErrorMessage(), "too many distinct tables");
+                }
                 Assert.assertFalse(kind, nack.isSchemaInvalidation());
                 Assert.assertEquals(kind, 0, nack.getSchemaUpdateCount());
             });
@@ -5869,6 +5875,15 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
      * One fuzz iteration's faults and frames, over tables fa, fb and fc suffixed with {@code iteration}.
      */
     private static FuzzIteration generateCommitBatchFuzzIteration(Rnd rnd, int iteration) {
+        return generateCommitBatchFuzzIteration(rnd, iteration, true);
+    }
+
+    /**
+     * Same as {@link #generateCommitBatchFuzzIteration(Rnd, int)}, drawing rollback frames only when
+     * {@code isRollbackDrawn}. FUZZ_ROLLBACK is the last kind, so without it a seed draws the frames it drew before the
+     * kind existed: the view fuzz, whose pinned seeds were drawn that way, leaves it out.
+     */
+    private static FuzzIteration generateCommitBatchFuzzIteration(Rnd rnd, int iteration, boolean isRollbackDrawn) {
         final FuzzIteration it = new FuzzIteration();
         it.iteration = iteration;
         it.tables = new String[]{"fa" + iteration, "fb" + iteration, "fc" + iteration};
@@ -5890,7 +5905,7 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         // frame since the last frame that committed.
         int openGroupStart = 0;
         for (int f = 0; f < frameCount; f++) {
-            int kind = rnd.nextInt(it.isDataErrorsOnly ? FUZZ_DATA_KINDS : FUZZ_KINDS);
+            int kind = rnd.nextInt(it.isDataErrorsOnly ? FUZZ_DATA_KINDS : isRollbackDrawn ? FUZZ_KINDS : FUZZ_ROLLBACK);
             if ((it.cap < 1_000_000 && (kind == FUZZ_TWO_BLOCKS || kind == FUZZ_BAD_SECOND_BLOCK || kind == FUZZ_NEW_COLUMN_SECOND_BLOCK))
                     || (kind == FUZZ_DEFERRED && (it.cap < 1_000_000 || it.isCommitFaulty()))
                     || (kind > FUZZ_PLAIN && kind < FUZZ_TWO_BLOCKS)) {
@@ -6233,7 +6248,7 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             // A local run raises the budget, see CLAUDE.md's fuzzing rule.
             final int budget = Integer.getInteger("questdb.fuzz.qwp.batch.iterations", iterationCount);
             for (int iteration = 0; iteration < budget; iteration++) {
-                final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, iteration);
+                final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, iteration, false);
                 addViewFrames(viewRnd, it);
                 markViewLimitPending(viewLimitRnd, it);
                 iterations.add(it);
@@ -6266,7 +6281,7 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             final Rnd viewLimitRnd = new Rnd(FUZZ_VIEW_LIMIT_SEED0, FUZZ_VIEW_LIMIT_SEED1);
             final ObjList<FuzzIteration> iterations = new ObjList<>();
             for (int iteration = 0; iteration < 40; iteration++) {
-                final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, iteration);
+                final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, iteration, false);
                 addViewFrames(viewRnd, it);
                 markViewLimitPending(viewLimitRnd, it);
                 iterations.add(it);
@@ -6476,10 +6491,13 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             hasCommittedAboveAck |= value / 10 > acked;
             Assert.assertTrue("I2: a row of a frame above the ack is committed [" + context + ", value=" + value
                     + ", acked=" + acked + "]", value / 10 <= acked || isCommitFaulty);
-            // Frame s sends the values 10s and 10s + 1.
-            final int frame = (int) (value / 10);
-            Assert.assertTrue("I5: a committed row was not sent to commit [" + context + ", value=" + value + "]",
-                    frame <= lastSeq && frameValues.getQuick(frame).indexOf(value) > -1);
+            // Frame s sends the values 10s and 10s + 1. The negative values are the view's, from the rows its base
+            // table holds before the iteration, which no frame sends.
+            if (value >= 0) {
+                final int frame = (int) (value / 10);
+                Assert.assertTrue("I5: a committed row was not sent to commit [" + context + ", value=" + value + "]",
+                        frame <= lastSeq && frameValues.getQuick(frame).indexOf(value) > -1);
+            }
         }
         if (hasCommittedAboveAck) {
             // Only a commit of several tables that failed on one after others committed:
