@@ -2531,6 +2531,9 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             final String[] queries = {
                     "SELECT v FROM w WHERE v IN (" + waits + "1 ELSE 2 END, 3) AND v <= (SELECT v FROM w WHERE v = 40)",
                     "SELECT v FROM w WHERE v <= (SELECT v FROM w WHERE v = 40) AND v IN (" + waits + "1 ELSE 2 END, 3)",
+                    // a DECIMAL sub-query reads as a value of its type, before and after the wait
+                    "SELECT v FROM w WHERE v IN (" + waits + "1 ELSE 2 END, 3) AND v::DECIMAL(10,0) <= (SELECT v::DECIMAL(10,0) FROM w WHERE v = 40)",
+                    "SELECT v FROM w WHERE v::DECIMAL(10,0) <= (SELECT v::DECIMAL(10,0) FROM w WHERE v = 40) AND v IN (" + waits + "1 ELSE 2 END, 3)",
                     "SELECT v, v IN (" + waits + "1 ELSE 2 END) m, v < (SELECT v FROM w WHERE v = 30) l FROM w",
                     "SELECT v FROM w WHERE v < (SELECT v FROM w WHERE v = " + waits + "9 END)",
                     "SELECT v FROM w WHERE ts > " + waits + "10::TIMESTAMP END AND ts < (SELECT ts FROM w WHERE v = 40)",

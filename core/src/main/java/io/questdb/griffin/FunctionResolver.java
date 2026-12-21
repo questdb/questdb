@@ -1817,8 +1817,11 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         }
 
         boolean isCoerced = false;
+        // IN reads the rows of a sub-query as a set, never as a scalar of any type but BOOLEAN, as it always has
+        final boolean isMembership = SqlKeywords.isInKeyword(name);
         for (int i = 0; i < argCount; i++) {
-            final BoundExpression wrapped = maybeWrapBooleanSubquery(args.getQuick(i), planNodes);
+            final BoundExpression argument = args.getQuick(i);
+            final BoundExpression wrapped = isMembership ? maybeWrapBooleanSubquery(argument, planNodes) : maybeWrapScalarSubquery(argument, planNodes);
             if (wrapped != null) {
                 args.setQuick(i, wrapped);
                 isCoerced = true;
@@ -2167,10 +2170,12 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                 && isExactNumber(constant);
     }
 
-    // a fold computes over constants only
+    // a fold computes over constants, except that NULL propagation folds a call that reads a column, such as
+    // i - NULL::DOUBLE, whose column is no exact number
     private static boolean isExactNumber(BoundExpression expression) {
-        assert expression instanceof ConstantExpression : "a fold reads constants";
-        final ConstantExpression constant = (ConstantExpression) expression;
+        if (!(expression instanceof ConstantExpression constant)) {
+            return false;
+        }
         return switch (ColumnType.tagOf(constant.getDataType())) {
             case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> !constant.isNull();
             case ColumnType.DOUBLE -> {
@@ -2242,18 +2247,42 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     private static @Nullable BoundExpression maybeWrapBooleanSubquery(BoundExpression expression, PlanNodePools planNodes) {
+        final int type = scalarSubqueryType(expression);
+        return ColumnType.tagOf(type) == ColumnType.BOOLEAN ? wrapScalarSubquery((CursorExpression) expression, type, planNodes) : null;
+    }
+
+    /**
+     * The value of a sub-query of one column whose type has a scalar reading, BOOLEAN or DECIMAL, which an argument
+     * reads when no overload takes the cursor itself, see {@link #scalarSubqueryType}; null for any other argument.
+     */
+    private static @Nullable BoundExpression maybeWrapScalarSubquery(BoundExpression expression, PlanNodePools planNodes) {
+        final int type = scalarSubqueryType(expression);
+        return ColumnType.tagOf(type) == ColumnType.BOOLEAN || ColumnType.isDecimal(type)
+                ? wrapScalarSubquery((CursorExpression) expression, type, planNodes) : null;
+    }
+
+    /**
+     * The type of the one column of the sub-query {@code expression} when it is an unread cursor of one column, which
+     * a scalar reading of the sub-query has; {@link ColumnType#UNDEFINED} for any other expression.
+     */
+    private static int scalarSubqueryType(BoundExpression expression) {
         if (expression instanceof CursorExpression cursor && ColumnType.isCursor(cursor.getDataType())) {
             final OutputSchema output = cursor.getPlan().getOutput();
-            if (output.getColumnCount() == 1 && ColumnType.tagOf(output.getColumnType(0)) == ColumnType.BOOLEAN) {
-                return planNodes.cursors.next().ofBoolean(
-                        cursor,
-                        BoundExpression.RUNTIME_CONSTANT
-                                | BoundExpression.SCALAR_SUBQUERY
-                                | (cursor.getFunctionFlags() & (BoundExpression.STABLE_WITHIN_EXECUTION | BoundExpression.NON_DETERMINISTIC))
-                );
+            if (output.getColumnCount() == 1) {
+                return output.getColumnType(0);
             }
         }
-        return null;
+        return ColumnType.UNDEFINED;
+    }
+
+    private static BoundExpression wrapScalarSubquery(CursorExpression cursor, int type, PlanNodePools planNodes) {
+        return planNodes.cursors.next().ofScalar(
+                cursor,
+                type,
+                BoundExpression.RUNTIME_CONSTANT
+                        | BoundExpression.SCALAR_SUBQUERY
+                        | (cursor.getFunctionFlags() & (BoundExpression.STABLE_WITHIN_EXECUTION | BoundExpression.NON_DETERMINISTIC))
+        );
     }
 
     private static void recordConversion(Resolution resolution, int index, FunctionFactoryDescriptor conversion, int targetType) {

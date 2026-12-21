@@ -48,6 +48,7 @@ import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.functions.ScalarSubQueryBoundRefFunction;
+import io.questdb.griffin.engine.functions.ScalarSubQueryDecimalFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
 import io.questdb.griffin.engine.functions.columns.RecordColumn;
@@ -1067,6 +1068,9 @@ public final class FunctionInstantiator implements Mutable {
                 if (ColumnType.isTimestamp(cursor.getDataType())) {
                     assert GenerationFault.SUBQUERY.isClear();
                     return new ScalarSubQueryTimestampFunction(function, cursor.getPosition(), cursor.getDataType());
+                }
+                if (ColumnType.isDecimal(cursor.getDataType())) {
+                    return new ScalarSubQueryDecimalFunction(function, cursor.getPosition(), cursor.getDataType());
                 }
                 return function;
             } catch (Throwable th) {

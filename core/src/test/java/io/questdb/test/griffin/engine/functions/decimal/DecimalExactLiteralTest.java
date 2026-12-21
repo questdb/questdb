@@ -82,6 +82,9 @@ public class DecimalExactLiteralTest extends AbstractCairoTest {
             assertException("SELECT x FROM d WHERE x = 1e-2 + 0.04", 24, mismatch);
             assertException("SELECT x FROM d WHERE x = 0.04 + '0.01'", 24, mismatch);
             assertException("SELECT x FROM d WHERE x = 0.05 + NULL::INT", 24, mismatch);
+            // NULL propagation folds an operation that reads a column, which is no exact number either
+            assertException("SELECT x FROM d WHERE x = i - NULL::DOUBLE", 24, mismatch);
+            assertException("SELECT x FROM d WHERE x = NULL::DOUBLE * i", 24, mismatch);
             assertException("SELECT x FROM d WHERE x = 0.05 * 1::FLOAT", 24, mismatch);
             assertException("SELECT x FROM d WHERE x = least(0.05, 0.06, 0.07)", 24, mismatch);
             // 2e36 * 1e40 = 2e76 fits the 256 bits of a decimal but not its 76 digits
@@ -96,6 +99,22 @@ public class DecimalExactLiteralTest extends AbstractCairoTest {
             final String first = "SELECT x FROM d WHERE x < " + wide + " * " + wide + " * 1";
             assertException(first, first.indexOf('*'), "decimal overflow: the exact value of the constant needs more than 76 digits");
         });
+    }
+
+    @Test
+    public void testNullPropagationFoldOfAColumnStaysDouble() throws Exception {
+        // i - NULL::DOUBLE folds to a DOUBLE NULL that reads the column i, which no overload reads as exact; QuestDB
+        // compares NULL as false, where DuckDB gives NULL
+        assertQuery("SELECT i, 5 > (i - NULL::DOUBLE) a, f < (-(i * NULL::DOUBLE)) b FROM d")
+                .ddl(DDL)
+                .expectSize()
+                .returns("""
+                        i\ta\tb
+                        5\tfalse\tfalse
+                        6\tfalse\tfalse
+                        8\tfalse\tfalse
+                        null\tfalse\tfalse
+                        """);
     }
 
     @Test
