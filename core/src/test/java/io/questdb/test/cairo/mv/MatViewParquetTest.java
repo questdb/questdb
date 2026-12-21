@@ -69,7 +69,7 @@ import java.util.Collection;
  * PARTITION TO PARQUET | NATIVE} converts existing partitions, and {@code FORMAT PARQUET}, on {@code CREATE
  * MATERIALIZED VIEW} or through {@code ALTER MATERIALIZED VIEW ... SET FORMAT}, makes the partitions the view gets
  * from then on born in Parquet. Refreshes write their replace commits into such partitions, and the view equals its
- * query.
+ * query. Backfills into the frozen zone of a view with {@code REFRESH LIMIT} land in them as well.
  * <p>
  * The tests seal a view partition the way Enterprise's storage policy does, as {@link MatViewSealedZoneTest} does: with
  * an event in the view's WAL whose apply, through this class's engine, sets the partition's read-only flag.
@@ -230,6 +230,261 @@ public class MatViewParquetTest extends AbstractCairoTest {
             execute("alter materialized view \"price_1h\" set format parquet");
             drainWalQueue();
             assertTableFormat("price_1h", TableUtils.TABLE_FORMAT_PARQUET);
+        });
+    }
+
+    @Test
+    public void testBackfillIntoEmptyFormatParquetView() throws Exception {
+        // A backfill into a FORMAT PARQUET view without rows gives the view its first partition, born in Parquet.
+        // Later backfills append to that partition and add one after it. The view's first refresh then writes the
+        // days past its REFRESH LIMIT into a Parquet partition and keeps the backfilled rows, and so does a FULL
+        // refresh.
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-10T00:00:00.000000Z");
+            createBase();
+            insertFourDays();
+            execute("INSERT INTO base VALUES ('i', 9.0, '2024-01-09T00:10:00.000000Z')");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY FORMAT PARQUET");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 DAYS");
+            drainWalAndMatViewQueues();
+            assertViewRows("price_1h", "ts\tsym\tprice\n");
+
+            execute("INSERT INTO price_1h VALUES ('2024-01-02T05:00:00.000000Z', 'x', 20.0)");
+            drainWalQueue();
+            assertPartitions("price_1h", """
+                    name\tisParquet\treadOnly
+                    2024-01-02\ttrue\tfalse
+                    """);
+            execute("INSERT INTO price_1h VALUES ('2024-01-02T07:00:00.000000Z', 'x', 21.0), ('2024-01-02T09:00:00.000000Z', 'x', 22.0)");
+            execute("INSERT INTO price_1h VALUES ('2024-01-03T05:00:00.000000Z', 'y', 30.0)");
+            drainWalQueue();
+            final String backfilledRows = """
+                    ts\tsym\tprice
+                    2024-01-02T05:00:00.000000Z\tx\t20.0
+                    2024-01-02T07:00:00.000000Z\tx\t21.0
+                    2024-01-02T09:00:00.000000Z\tx\t22.0
+                    2024-01-03T05:00:00.000000Z\ty\t30.0
+                    """;
+            assertViewRows("price_1h", backfilledRows);
+            assertPartitions("price_1h", """
+                    name\tisParquet\treadOnly
+                    2024-01-02\ttrue\tfalse
+                    2024-01-03\ttrue\tfalse
+                    """);
+
+            final String refreshedRows = backfilledRows + "2024-01-09T00:00:00.000000Z\ti\t9.0\n";
+            final String refreshedPartitions = """
+                    name\tisParquet\treadOnly
+                    2024-01-02\ttrue\tfalse
+                    2024-01-03\ttrue\tfalse
+                    2024-01-09\ttrue\tfalse
+                    """;
+            for (String refresh : new String[]{"INCREMENTAL", "FULL"}) {
+                execute("REFRESH MATERIALIZED VIEW price_1h " + refresh);
+                drainWalAndMatViewQueues();
+                assertViewRows("price_1h", refreshedRows);
+                assertPartitions("price_1h", refreshedPartitions);
+            }
+            assertNotSuspended("price_1h");
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testBackfillIntoParquetPartitions() throws Exception {
+        // A view with REFRESH LIMIT takes user rows below its limit, the frozen zone, and refreshes leave them alone,
+        // in Parquet partitions as in native ones. Two views take the same backfills: price_1h, FORMAT PARQUET with an
+        // indexed SYMBOL, and conv_1h, native, whose frozen days CONVERT PARTITION turned to Parquet. In both views
+        // 2024-01-02 spans two row groups of 4 rows. The backfills go before its first row, into its first row group
+        // and between its row groups; after the last row of a partition and into the next partition, in one commit;
+        // and into a day without a partition, which price_1h gets in Parquet and conv_1h in native. A refresh of late
+        // base rows, in the frozen zone and past it, and a FULL refresh keep the backfilled rows. Once a longer limit
+        // takes the frozen days back, a FULL refresh replaces them with the rows of the views' SQL.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-10T00:00:00.000000Z");
+            final String[] views = {"price_1h", "conv_1h"};
+            createBase();
+            execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + "), INDEX (sym) PARTITION BY DAY FORMAT PARQUET");
+            execute("CREATE MATERIALIZED VIEW conv_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0, '2024-01-01T02:10:00.000000Z'), ('a', 1.1, '2024-01-01T06:10:00.000000Z'), ('a', 1.2, '2024-01-01T10:10:00.000000Z'),
+                    ('b', 2.0, '2024-01-02T01:10:00.000000Z'), ('b', 2.1, '2024-01-02T03:10:00.000000Z'), ('b', 2.2, '2024-01-02T05:10:00.000000Z'),
+                    ('b', 2.3, '2024-01-02T07:10:00.000000Z'), ('b', 2.4, '2024-01-02T09:10:00.000000Z'), ('b', 2.5, '2024-01-02T11:10:00.000000Z'),
+                    ('b', 2.6, '2024-01-02T13:10:00.000000Z'), ('b', 2.7, '2024-01-02T15:10:00.000000Z'),
+                    ('c', 3.0, '2024-01-03T02:10:00.000000Z'), ('c', 3.1, '2024-01-03T06:10:00.000000Z'), ('c', 3.2, '2024-01-03T10:10:00.000000Z'),
+                    ('d', 4.0, '2024-01-04T02:10:00.000000Z'), ('d', 4.1, '2024-01-04T06:10:00.000000Z'), ('d', 4.2, '2024-01-04T10:10:00.000000Z'),
+                    ('i', 9.0, '2024-01-09T00:10:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW conv_1h CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-05'");
+            for (String view : views) {
+                execute("ALTER MATERIALIZED VIEW " + view + " SET REFRESH LIMIT 2 DAYS");
+            }
+            drainWalAndMatViewQueues();
+            // 01:00 to 07:00, and 09:00 to 15:00
+            for (String view : views) {
+                Assert.assertEquals(view, 2, ParquetCommitTestUtils.parquetRowGroupCount(engine, view, 1));
+                Assert.assertEquals(view, 4, ParquetCommitTestUtils.parquetRowGroupRowCount(engine, view, 1, 0));
+                Assert.assertEquals(view, 4, ParquetCommitTestUtils.parquetRowGroupRowCount(engine, view, 1, 1));
+            }
+            // 2 days before the base's last row, which is before the clock, at the floor of its bucket
+            assertQuery("SELECT view_name, backfill_max_ts FROM materialized_views() ORDER BY view_name")
+                    .noLeakCheck()
+                    .returns("""
+                            view_name\tbackfill_max_ts
+                            conv_1h\t2024-01-07T00:00:00.000000Z
+                            price_1h\t2024-01-07T00:00:00.000000Z
+                            """);
+
+            final String[] backfills = {
+                    """
+                    VALUES
+                    ('2024-01-02T00:00:00.000000Z', 'x', 20.0),
+                    ('2024-01-02T04:00:00.000000Z', 'x', 21.0),
+                    ('2024-01-02T08:00:00.000000Z', 'x', 22.0)
+                    """,
+                    "VALUES ('2024-01-03T12:00:00.000000Z', 'y', 30.0), ('2024-01-04T04:00:00.000000Z', 'y', 31.0)",
+                    "VALUES ('2024-01-06T05:00:00.000000Z', 'z', 40.0)"
+            };
+            for (String view : views) {
+                for (String backfill : backfills) {
+                    execute("INSERT INTO " + view + ' ' + backfill);
+                }
+            }
+            drainWalAndMatViewQueues();
+            final String frozenRows = """
+                    ts\tsym\tprice
+                    2024-01-01T02:00:00.000000Z\ta\t1.0
+                    2024-01-01T06:00:00.000000Z\ta\t1.1
+                    2024-01-01T10:00:00.000000Z\ta\t1.2
+                    2024-01-02T00:00:00.000000Z\tx\t20.0
+                    2024-01-02T01:00:00.000000Z\tb\t2.0
+                    2024-01-02T03:00:00.000000Z\tb\t2.1
+                    2024-01-02T04:00:00.000000Z\tx\t21.0
+                    2024-01-02T05:00:00.000000Z\tb\t2.2
+                    2024-01-02T07:00:00.000000Z\tb\t2.3
+                    2024-01-02T08:00:00.000000Z\tx\t22.0
+                    2024-01-02T09:00:00.000000Z\tb\t2.4
+                    2024-01-02T11:00:00.000000Z\tb\t2.5
+                    2024-01-02T13:00:00.000000Z\tb\t2.6
+                    2024-01-02T15:00:00.000000Z\tb\t2.7
+                    2024-01-03T02:00:00.000000Z\tc\t3.0
+                    2024-01-03T06:00:00.000000Z\tc\t3.1
+                    2024-01-03T10:00:00.000000Z\tc\t3.2
+                    2024-01-03T12:00:00.000000Z\ty\t30.0
+                    2024-01-04T02:00:00.000000Z\td\t4.0
+                    2024-01-04T04:00:00.000000Z\ty\t31.0
+                    2024-01-04T06:00:00.000000Z\td\t4.1
+                    2024-01-04T10:00:00.000000Z\td\t4.2
+                    2024-01-06T05:00:00.000000Z\tz\t40.0
+                    """;
+            final String parquetPartitions = """
+                    name\tisParquet\treadOnly
+                    2024-01-01\ttrue\tfalse
+                    2024-01-02\ttrue\tfalse
+                    2024-01-03\ttrue\tfalse
+                    2024-01-04\ttrue\tfalse
+                    2024-01-06\ttrue\tfalse
+                    2024-01-09\ttrue\tfalse
+                    """;
+            final String convertedPartitions = """
+                    name\tisParquet\treadOnly
+                    2024-01-01\ttrue\tfalse
+                    2024-01-02\ttrue\tfalse
+                    2024-01-03\ttrue\tfalse
+                    2024-01-04\ttrue\tfalse
+                    2024-01-06\tfalse\tfalse
+                    2024-01-09\tfalse\tfalse
+                    """;
+            for (String view : views) {
+                assertViewRows(view, frozenRows + "2024-01-09T00:00:00.000000Z\ti\t9.0\n");
+            }
+            assertPartitions("price_1h", parquetPartitions);
+            assertPartitions("conv_1h", convertedPartitions);
+            // the index of price_1h finds the backfilled rows
+            final String[][] backfilledRowsBySymbol = {
+                    {"x", """
+                            2024-01-02T00:00:00.000000Z\tx\t20.0
+                            2024-01-02T04:00:00.000000Z\tx\t21.0
+                            2024-01-02T08:00:00.000000Z\tx\t22.0
+                            """},
+                    {"y", """
+                            2024-01-03T12:00:00.000000Z\ty\t30.0
+                            2024-01-04T04:00:00.000000Z\ty\t31.0
+                            """},
+                    {"z", "2024-01-06T05:00:00.000000Z\tz\t40.0\n"}
+            };
+            for (String[] symbolAndRows : backfilledRowsBySymbol) {
+                assertQuery("price_1h WHERE sym = '" + symbolAndRows[0] + "'")
+                        .timestamp("ts")
+                        .noLeakCheck()
+                        .withPlanContaining("Index forward scan on: sym")
+                        .returns(replaceTs("ts\tsym\tprice\n" + symbolAndRows[1]));
+            }
+
+            // late base rows into a frozen bucket that holds a backfilled row, into a frozen day without a view
+            // partition, and past the limit
+            execute("""
+                    INSERT INTO base VALUES
+                    ('b', 99.0, '2024-01-02T04:20:00.000000Z'),
+                    ('e', 5.0, '2024-01-05T01:10:00.000000Z'),
+                    ('i', 19.0, '2024-01-09T00:20:00.000000Z'),
+                    ('j', 10.0, '2024-01-09T05:10:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            final String refreshedRows = frozenRows + """
+                    2024-01-09T00:00:00.000000Z\ti\t19.0
+                    2024-01-09T05:00:00.000000Z\tj\t10.0
+                    """;
+            for (String view : views) {
+                assertViewRows(view, refreshedRows);
+                execute("REFRESH MATERIALIZED VIEW " + view + " FULL");
+            }
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                assertViewRows(view, refreshedRows);
+            }
+            assertPartitions("price_1h", parquetPartitions);
+            assertPartitions("conv_1h", convertedPartitions);
+
+            for (String view : views) {
+                execute("ALTER MATERIALIZED VIEW " + view + " SET REFRESH LIMIT 30 DAYS");
+            }
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                execute("REFRESH MATERIALIZED VIEW " + view + " FULL");
+            }
+            drainWalAndMatViewQueues();
+            for (String view : views) {
+                assertSqlEquals(view + " ORDER BY ts, sym", "(" + VIEW_SQL + ") ORDER BY ts, sym");
+            }
+            assertPartitions("price_1h", """
+                    name\tisParquet\treadOnly
+                    2024-01-01\ttrue\tfalse
+                    2024-01-02\ttrue\tfalse
+                    2024-01-03\ttrue\tfalse
+                    2024-01-04\ttrue\tfalse
+                    2024-01-05\ttrue\tfalse
+                    2024-01-09\ttrue\tfalse
+                    """);
+            assertPartitions("conv_1h", """
+                    name\tisParquet\treadOnly
+                    2024-01-01\ttrue\tfalse
+                    2024-01-02\ttrue\tfalse
+                    2024-01-03\ttrue\tfalse
+                    2024-01-04\ttrue\tfalse
+                    2024-01-05\tfalse\tfalse
+                    2024-01-09\tfalse\tfalse
+                    """);
+            for (String view : views) {
+                assertNotSuspended(view);
+                assertViewValid(view);
+                assertViewCaughtUp(view);
+            }
         });
     }
 
