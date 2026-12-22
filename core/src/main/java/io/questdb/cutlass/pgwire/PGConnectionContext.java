@@ -29,6 +29,7 @@ import io.questdb.Metrics;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableModeGate;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.pool.WriterSource;
@@ -370,25 +371,38 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
+        TableToken parkedKey = null;
         TableWriterAPI parked = null;
         final int index = pendingWriters.keyIndex(tableToken);
         if (index < 0) {
+            parkedKey = tableToken;
             parked = pendingWriters.valueAt(index);
         } else if (pendingWriters.size() > 0) {
             // A concurrent RENAME TABLE changes TableToken.tableName (which TableToken.equals includes);
-            // match parked writers by tableId + dirName so we never open a second writer for the same table.
+            // match parked writers by tableId + dirName so we never open a second writer for the same table
+            // or bypass the modeChanged guard below.
             for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
                 final TableWriterAPI candidate = entry.value;
                 if (candidate != null
                         && entry.key.getTableId() == tableToken.getTableId()
                         && entry.key.getDirName().equals(tableToken.getDirName())) {
+                    parkedKey = entry.key;
                     parked = candidate;
                     break;
                 }
             }
         }
         if (parked != null) {
-            return parked;
+            if (TableModeGate.isStaleWalWriter(engine, parked)) {
+                if (parked.getUncommittedRowCount() == 0) {
+                    pendingWriters.remove(parkedKey);
+                    Misc.free(parked);
+                } else {
+                    throw CairoException.tableModeTransition().put("table switched to Delta [table=").put(tableToken).put(']');
+                }
+            } else {
+                return parked;
+            }
         }
         return engine.getTableWriterAPI(tableToken, lockReason);
     }

@@ -266,7 +266,7 @@ public class TableUpdateDetails implements Closeable {
                 if (ex.isReadOnlyAccessRefusal()) {
                     throw ex;
                 }
-                if (!ex.isTableDropped()) {
+                if (!ex.isTableDropped() && !ex.isTableModeTransition()) {
                     handleCommitException(ex);
                 }
                 throw CommitFailedException.instance(ex, ex.isTableDropped());
@@ -301,7 +301,7 @@ public class TableUpdateDetails implements Closeable {
         } catch (EntryUnavailableException retryable) {
             return false;
         } catch (CairoException ex) {
-            if (!ex.isTableDropped() && !ex.isReadOnlyAccessRefusal()) {
+            if (!ex.isTableDropped() && !ex.isReadOnlyAccessRefusal() && !ex.isTableModeTransition()) {
                 putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), ex).I$();
             }
             writerAPI = Misc.free(writerAPI);

@@ -115,6 +115,19 @@ public abstract class AbstractTableNameRegistry implements TableNameRegistry {
     }
 
     @Override
+    public boolean hasPendingDeltaTableSwitch() {
+        for (Map.Entry<CharSequence, TableModeState> entry : dirNameToModeStateMap.entrySet()) {
+            if (entry.getValue().isSwitchPending()) {
+                final ReverseTableMapItem item = dirNameToTableTokenMap.get(entry.getKey());
+                if (item != null && !item.isDropped()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    @Override
     public boolean isTableDropped(TableToken tableToken) {
         if (tableToken.isWal()) {
             return isWalTableDropped(tableToken.getDirName());

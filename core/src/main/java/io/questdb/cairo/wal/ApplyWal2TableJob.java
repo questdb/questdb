@@ -35,6 +35,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ErrorTag;
+import io.questdb.cairo.TableModeState;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriteMode;
@@ -637,6 +638,20 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 final TableToken effectiveDropToken = dropToken != null ? dropToken : tableToken;
                                 engine.notifyDropped(effectiveDropToken);
                                 purgeTableFiles(effectiveDropToken, writer, engine, tempPath);
+                                return;
+
+                            case DELTA_TABLE_SWITCH_WAL_ID:
+                                if (segmentId != DELTA_TABLE_SWITCH_VERSION || segmentTxn != TableWriteMode.DELTA_RUNS) {
+                                    throw CairoException.critical(0).put("invalid Delta table switch record");
+                                }
+                                writer.forceWalLagCommit(pressureControl);
+                                if (writer.getSeqTxn() != seqTxn - 1 || writer.getTxWriter().getLagTxnCount() != 0
+                                        || writer.getTxWriter().getLagRowCount() != 0) {
+                                    throw CairoException.critical(0).put("Delta switch requires a fully committed WAL prefix");
+                                }
+                                engine.getTableSequencerAPI().ensureDeltaTableSwitchBoundary(tableToken, seqTxn);
+                                engine.getWalTxnTypeHandler().applyDeltaTableSwitch(writer, seqTxn);
+                                // Ownership passes to the Delta writer. Do not run legacy queued commands.
                                 return;
 
                             default:
@@ -1998,7 +2013,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // normal one: the request is asked again at a later purge pass.
                 final boolean idleRunOnly = txnTracker.isIdleEpochRequested() && txnTracker.getSeqTxn() <= txnTracker.getWriterTxn();
                 TableWriterPressureControlImpl pressureControl = txnTracker.getMemPressureControl();
-                final boolean isDeltaReady = engine.getTableModeState(updatedToken).isDelta();
+                final TableModeState modeState = engine.getTableModeState(updatedToken);
+                final boolean isDeltaReady = modeState.isDelta();
+                final long switchTxn = modeState.switchTxn();
                 if (isDeltaReady) {
                     final TableSequencerAPI sequencer = engine.getTableSequencerAPI();
                     if (txnTracker.isSuspended() || (!txnTracker.isInitialised() && sequencer.isSuspended(updatedToken))) {
@@ -2020,6 +2037,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     }
                 }
                 TableWriter writer = null;
+                boolean isDelta = false;
                 try {
                     writer = engine.getWriterUnsafe(updatedToken, WAL_2_TABLE_WRITE_REASON);
                     assert writer.getMetadata().getTableId() == tableToken.getTableId();
@@ -2046,7 +2064,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                             return;
                         }
                         pressureControl.onApplyStart();
-                        applyOutstandingWalTransactions(tableToken, writer, engine, operationExecutor, tempPath, runStatus, pressureControl);
+                        if (switchTxn > 0 && writer.getSeqTxn() >= switchTxn) {
+                            // The table commit survived a crash before mode/registry publication finished.
+                            engine.getWalTxnTypeHandler().applyDeltaTableSwitch(writer, switchTxn);
+                        } else {
+                            applyOutstandingWalTransactions(tableToken, writer, engine, operationExecutor, tempPath, runStatus, pressureControl);
+                        }
+                        isDelta = writer.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS;
                         // A role switch during the batch is reconciled before the writer goes back to the pool: the
                         // table may get no next batch, and a notification dropped while the writer was busy is not
                         // republished.
@@ -2115,6 +2139,18 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     throw th;
                 } finally {
                     Misc.free(writer);
+                }
+                if (isDelta) {
+                    // Advance writerTxn before finishSwitch admits direct Delta commits, so a
+                    // concurrent Delta commit cannot be regressed by a late updateWriterTxns call.
+                    engine.getTableSequencerAPI().updateWriterTxns(updatedToken, writerTxn, dirtyWriterTxn);
+                    if (!engine.isTableDropped(updatedToken)) {
+                        engine.getDeltaTableCoordinator().finishSwitch(updatedToken);
+                    }
+                    if (queueDriven && txnTracker.isIdleEpochRequested()) {
+                        engine.notifyWalTxnCommitted(updatedToken);
+                    }
+                    return;
                 }
                 if (isDeltaReady) {
                     if (queueDriven && txnTracker.isIdleEpochRequested()) {

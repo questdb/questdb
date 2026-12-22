@@ -121,6 +121,8 @@ public interface TableNameRegistry extends Closeable {
      */
     @Nullable TableToken getTokenByDirName(CharSequence dirName);
 
+    boolean hasPendingDeltaTableSwitch();
+
     default boolean isDeltaTable(@Nullable TableToken tableToken) {
         return getTableModeState(tableToken).isDelta();
     }

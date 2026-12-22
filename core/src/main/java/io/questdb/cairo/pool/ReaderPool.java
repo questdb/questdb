@@ -31,6 +31,7 @@ import io.questdb.cairo.PartitionOverwriteControl;
 import io.questdb.cairo.SymbolMapCachePool;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TxnScoreboardPool;
 import io.questdb.std.Misc;
 import io.questdb.std.str.CharSink;
@@ -38,12 +39,15 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.function.Predicate;
+
 public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
 
     private final MessageBus messageBus;
     private final PartitionOverwriteControl partitionOverwriteControl;
     private final SymbolMapCachePool symbolMapCachePool;
     private final TxnScoreboardPool txnScoreboardPool;
+    private volatile @Nullable Predicate<TableToken> isDeltaOrSwitchPendingPredicate;
     private ReaderListener readerListener;
 
     public ReaderPool(CairoConfiguration configuration, TxnScoreboardPool scoreboardPool, MessageBus messageBus, PartitionOverwriteControl partitionOverwriteControl) {
@@ -112,6 +116,10 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
         return ((ReaderPool.R) reader).isDetached();
     }
 
+    public void setDeltaOrSwitchPendingPredicate(@Nullable Predicate<TableToken> predicate) {
+        this.isDeltaOrSwitchPendingPredicate = predicate;
+    }
+
     @TestOnly
     public void setTableReaderListener(ReaderListener readerListener) {
         this.readerListener = readerListener;
@@ -146,6 +154,14 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
     @Override
     protected R newTenant(TableToken tableToken, Entry<R> rootEntry, Entry<R> entry, int index, ResourcePoolSupervisor<R> supervisor) {
         return new R(this, rootEntry, entry, index, tableToken, txnScoreboardPool, symbolMapCachePool, messageBus, readerListener, partitionOverwriteControl, supervisor);
+    }
+
+    @Override
+    protected boolean shouldReturnToPool(R tenant) {
+        final Predicate<TableToken> predicate = isDeltaOrSwitchPendingPredicate;
+        return tenant.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS
+                || predicate == null
+                || !predicate.test(tenant.getTableToken());
     }
 
     @TestOnly

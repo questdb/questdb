@@ -26,12 +26,20 @@ package io.questdb.cairo.pool;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriteMode;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.Predicate;
+
 public class TableMetadataPool extends AbstractMultiTenantPool<TableReaderMetadataTenantImpl> {
+    private volatile @Nullable Predicate<TableToken> isDeltaOrSwitchPendingPredicate;
 
     public TableMetadataPool(CairoConfiguration configuration) {
         super(configuration, configuration.getMetadataPoolCapacity(), configuration.getInactiveReaderTTL());
+    }
+
+    public void setDeltaOrSwitchPendingPredicate(@Nullable Predicate<TableToken> predicate) {
+        this.isDeltaOrSwitchPendingPredicate = predicate;
     }
 
     @Override
@@ -48,5 +56,13 @@ public class TableMetadataPool extends AbstractMultiTenantPool<TableReaderMetada
             @Nullable ResourcePoolSupervisor<TableReaderMetadataTenantImpl> supervisor
     ) {
         return new TableReaderMetadataTenantImpl(this, rootEntry, entry, index, tableToken, false);
+    }
+
+    @Override
+    protected boolean shouldReturnToPool(TableReaderMetadataTenantImpl tenant) {
+        final Predicate<TableToken> predicate = isDeltaOrSwitchPendingPredicate;
+        return tenant.getWriteMode() == TableWriteMode.DELTA_RUNS
+                || predicate == null
+                || !predicate.test(tenant.getTableToken());
     }
 }

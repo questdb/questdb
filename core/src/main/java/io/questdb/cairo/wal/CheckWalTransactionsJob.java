@@ -102,7 +102,8 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
             notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
         } else {
             if (engine.getTableSequencerAPI().isTxnTrackerInitialised(tableToken)) {
-                if (engine.getTableSequencerAPI().notifyOnCheck(tableToken, seqTxn)) {
+                if (engine.getTableSequencerAPI().notifyOnCheck(tableToken, seqTxn)
+                        || isPendingDeltaTableSwitch(tableToken, seqTxn)) {
                     notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
                 }
             } else {
@@ -111,7 +112,8 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
                     // only seqTxn is read, so _meta is not needed: it may be missing until the writer repairs it
                     try (TxReader txReader = this.txReader.ofRO(txnPath, ColumnType.TIMESTAMP, PartitionBy.NONE)) {
                         TableUtils.safeReadTxn(this.txReader, millisecondClock, spinLockTimeout);
-                        if (engine.getTableSequencerAPI().initTxnTracker(tableToken, txReader.getSeqTxn(), seqTxn)) {
+                        if (engine.getTableSequencerAPI().initTxnTracker(tableToken, txReader.getSeqTxn(), seqTxn)
+                                || isPendingDeltaTableSwitch(tableToken, seqTxn)) {
                             notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
                         }
                     } catch (CairoException e) {
@@ -149,6 +151,12 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
         return !notificationQueueIsFull;
     }
 
+    private boolean isPendingDeltaTableSwitch(TableToken tableToken, long seqTxn) {
+        return seqTxn > 0
+                && engine.getTableModeState(tableToken).isSwitchPending()
+                && !engine.getTableSequencerAPI().isSuspended(tableToken);
+    }
+
     private boolean republishNotificationsFromTrackers() {
         engine.getTableTokens(tableTokenBucket, false);
         for (int i = 0, n = tableTokenBucket.size(); i < n; i++) {
@@ -157,7 +165,8 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
                 continue;
             }
             SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
-            if (!tracker.isSuspended() && tracker.getWriterTxn() < tracker.getSeqTxn()) {
+            if (!tracker.isSuspended() && (tracker.getWriterTxn() < tracker.getSeqTxn()
+                    || engine.getTableModeState(tableToken).isSwitchPending())) {
                 if (!engine.notifyWalTxnCommitted(tableToken)) {
                     return false;
                 }

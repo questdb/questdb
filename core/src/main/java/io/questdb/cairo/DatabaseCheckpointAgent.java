@@ -75,6 +75,7 @@ import org.jetbrains.annotations.TestOnly;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
@@ -335,8 +336,15 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
     private void checkpointCreate(SqlExecutionCircuitBreaker circuitBreaker, CharSequence checkpointRoot, boolean isIncrementalBackup) throws SqlException {
         try {
             final long startedAt = microClock.getTicks();
-            if (!startedAtTimestamp.compareAndSet(Numbers.LONG_NULL, startedAt)) {
-                throw SqlException.position(0).put("Waiting for CHECKPOINT RELEASE to be called");
+            final Lock ddlGate = engine.getDeltaTableCoordinator().getDdlGateLock();
+            ddlGate.lock();
+            try {
+                TableModeGate.checkNoSwitchPendingForCheckpoint(engine);
+                if (!startedAtTimestamp.compareAndSet(Numbers.LONG_NULL, startedAt)) {
+                    throw SqlException.position(0).put("Waiting for CHECKPOINT RELEASE to be called");
+                }
+            } finally {
+                ddlGate.unlock();
             }
 
             try {
@@ -402,6 +410,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                     LOG.info().$("skipping, table is dropped [table=").$(tableToken).I$();
                                     continue;
                                 }
+                                TableModeGate.checkNotSwitchPending(engine, tableToken, "create checkpoint");
                                 checkDeltaTableSupported(tableToken, false);
 
                                 boolean isWalTable = engine.isWalTable(tableToken);
@@ -1230,6 +1239,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         }
 
         // Refuse before replacing either an existing checkpoint or a legacy snapshot.
+        TableModeGate.checkNoSwitchPendingForCheckpoint(engine);
         final ObjHashSet<TableToken> tables = new ObjHashSet<>();
         engine.getTableTokens(tables, false);
         for (int i = 0, n = tables.size(); i < n; i++) {

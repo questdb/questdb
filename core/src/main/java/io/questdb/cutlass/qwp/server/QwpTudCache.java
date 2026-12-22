@@ -35,6 +35,7 @@ import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.StagedTableWriter;
 import io.questdb.cairo.StagedTableWriterBatch;
+import io.questdb.cairo.TableModeGate;
 import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
@@ -1228,7 +1229,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     private void evictStaleTud(int key, Utf8Sequence tableNameUtf8, WalTableUpdateDetails tud) {
         final boolean hadBufferedRows = !tud.isFirstRow();
         final TableToken liveByDir = engine.getTableTokenByDirName(tud.getTableToken().getDirName());
-        final boolean isRenamed = liveByDir != null;
+        final boolean switchedToDelta = liveByDir != null && TableModeGate.isStaleWalWriter(engine, tud.getWriter());
+        final boolean isRenamed = liveByDir != null && !switchedToDelta;
         boolean isSalvaged = false;
         Throwable reportFailure = null;
         if (hadBufferedRows && isRenamed && tud.getWriter() instanceof WalWriter walWriter) {
@@ -1285,6 +1287,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         // rejects instead of acknowledging them; the UDP receiver has no ack and
         // simply drops the datagram.
         if (hadBufferedRows && !isSalvaged) {
+            if (switchedToDelta) {
+                throw CairoException.tableModeTransition()
+                        .put("table switched to Delta and discarded buffered rows, cannot acknowledge: ")
+                        .put(tableNameUtf8);
+            }
             throw CairoException.nonCritical()
                     .put(isRenamed ? "renamed" : "dropped")
                     .put(" table discarded buffered rows, cannot acknowledge: ")
@@ -1383,6 +1390,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     }
 
     private boolean isTableTokenStale(WalTableUpdateDetails tud) {
+        if (TableModeGate.isStaleWalWriter(engine, tud.getWriter())) {
+            return true;
+        }
         final TableToken cachedToken = tud.getTableToken();
         final TableToken byName = engine.getTableTokenIfExists(cachedToken.getTableName());
         if (byName == cachedToken) {

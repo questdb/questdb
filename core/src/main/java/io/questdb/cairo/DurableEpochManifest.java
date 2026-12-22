@@ -72,6 +72,36 @@ public final class DurableEpochManifest {
     }
 
     /**
+     * Returns whether the saved {@code _meta} section inside the specified adaptive save point
+     * generation is in Delta write mode ({@link TableWriteMode#DELTA_RUNS}).
+     */
+    public static boolean isDeltaMeta(FilesFacade ff, Path tablePath, int rootLen, int generation) {
+        final int savedLen = tablePath.size();
+        try {
+            tablePath.trimTo(rootLen).concat(FILE_NAME).put('.').put(generation);
+            final long fd = ff.openRO(tablePath.$());
+            if (fd < 0) {
+                return false;
+            }
+            try {
+                final long txnSize = ff.readNonNegativeLong(fd, OFFSET_TXN_SIZE);
+                final long cvSize = ff.readNonNegativeLong(fd, OFFSET_CV_SIZE);
+                final long metaSize = ff.readNonNegativeLong(fd, OFFSET_META_SIZE);
+                if (txnSize < 0 || cvSize < 0 || metaSize < TableUtils.META_OFFSET_WRITE_MODE + Integer.BYTES) {
+                    return false;
+                }
+                final long metaOffset = FILE_SIZE + txnSize + cvSize;
+                return ff.readNonNegativeInt(fd, metaOffset + TableUtils.META_OFFSET_VERSION) == TableUtils.META_FORMAT_VERSION_DELTA
+                        && ff.readNonNegativeInt(fd, metaOffset + TableUtils.META_OFFSET_WRITE_MODE) == TableWriteMode.DELTA_RUNS;
+            } finally {
+                ff.close(fd);
+            }
+        } finally {
+            tablePath.trimTo(savedLen);
+        }
+    }
+
+    /**
      * The generations whose header is valid, the current one (the higher seqTxn, then txn) first. Reads only the
      * headers; {@link #validateSections} checks the rest. A {@code tableId} of {@code -1} accepts any table.
      */
@@ -130,6 +160,72 @@ public final class DurableEpochManifest {
             tablePath.trimTo(rootLen);
         }
         return lowest;
+    }
+
+    /**
+     * Removes only adaptive save point generations whose header is {@link #HEADER_VALID} and whose
+     * saved {@code _meta} section is genuinely non-Delta (pre-switch WAL). Damaged or unreadable
+     * manifests are left untouched or fail closed so {@link RecoveryCoordinator} never bypasses
+     * recovery on corruption.
+     *
+     * @return whether at least one pre-switch WAL manifest was removed
+     */
+    public static boolean removePreSwitchWalManifests(
+            CairoConfiguration configuration,
+            Path tablePath,
+            int rootLen,
+            int tableId
+    ) {
+        final FilesFacade ff = configuration.getFilesFacade();
+        final long scratch = Unsafe.malloc(FILE_SIZE, MemoryTag.NATIVE_DEFAULT);
+        boolean removed = false;
+        try {
+            for (int generation = 0; generation < GENERATION_COUNT; generation++) {
+                tablePath.trimTo(rootLen).concat(FILE_NAME).put('.').put(generation);
+                if (readHeader(ff, tablePath, tableId, generation, scratch) != HEADER_VALID) {
+                    continue;
+                }
+                final long txnSize = Unsafe.getUnsafe().getLong(scratch + OFFSET_TXN_SIZE);
+                final long cvSize = Unsafe.getUnsafe().getLong(scratch + OFFSET_CV_SIZE);
+                final long metaSize = Unsafe.getUnsafe().getLong(scratch + OFFSET_META_SIZE);
+                if (txnSize < 0 || cvSize < 0 || metaSize < TableUtils.META_OFFSET_WRITE_MODE + Integer.BYTES) {
+                    continue;
+                }
+                final long fd = ff.openRO(tablePath.$());
+                if (fd < 0) {
+                    throw CairoException.critical(ff.errno())
+                            .put("could not open adaptive save point to inspect write mode [path=").put(tablePath).put(']');
+                }
+                final int metaVersion;
+                final int writeMode;
+                try {
+                    final long metaOffset = FILE_SIZE + txnSize + cvSize;
+                    metaVersion = ff.readNonNegativeInt(fd, metaOffset + TableUtils.META_OFFSET_VERSION);
+                    writeMode = ff.readNonNegativeInt(fd, metaOffset + TableUtils.META_OFFSET_WRITE_MODE);
+                } finally {
+                    ff.close(fd);
+                }
+                if (metaVersion < 0 || writeMode < 0) {
+                    throw CairoException.critical(ff.errno())
+                            .put("could not read saved _meta write mode from adaptive save point [path=").put(tablePath).put(']');
+                }
+                if (metaVersion == TableUtils.META_FORMAT_VERSION_DELTA && writeMode == TableWriteMode.DELTA_RUNS) {
+                    continue;
+                }
+                if (!ff.removeQuiet(tablePath.$())) {
+                    throw CairoException.critical(ff.errno())
+                            .put("could not remove pre-switch WAL adaptive save point [path=").put(tablePath).put(']');
+                }
+                removed = true;
+            }
+        } finally {
+            Unsafe.free(scratch, FILE_SIZE, MemoryTag.NATIVE_DEFAULT);
+            tablePath.trimTo(rootLen);
+        }
+        if (removed) {
+            fsyncDirectory(configuration, tablePath, rootLen);
+        }
+        return removed;
     }
 
     /**

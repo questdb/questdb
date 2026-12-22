@@ -50,6 +50,7 @@ import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.RowExpiryUtil;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableModeGate;
 import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -3542,9 +3543,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Converting a WAL table to non-WAL is allowed with parquet partitions: the conversion does
                 // not rewrite them, so they stay parquet and remain readable either way.
             }
-            if (engine.getTableModeState(engine.verifyTableToken(tableToken)).isDeltaOrSwitchPending()) {
-                throw SqlException.$(pos, "cannot change table type of a Delta table");
-            }
+            TableModeGate.checkNotDeltaOrSwitchPending(engine, engine.verifyTableToken(tableToken), "cannot change table type of a Delta table");
             if (!isCancel) {
                 validateAlterTableSetType(pos, tableToken);
             }
@@ -3566,12 +3565,19 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     if (engine.isReadOnlyMode()) {
                         throw CairoException.readOnlyAccess();
                     }
-                    engine.fireRoleSwitchMintObserver();
-                    path.of(configuration.getDbRoot()).concat(tableToken.getDirName());
-                    if (isCancel) {
-                        ff.removeQuiet(path.concat(WalUtils.CONVERT_FILE_NAME).$());
-                    } else {
-                        TableUtils.createConvertFile(ff, path, walFlag);
+                    final Lock ddlGate = engine.getDeltaTableCoordinator().getDdlGateLock();
+                    ddlGate.lock();
+                    try {
+                        TableModeGate.checkNotDeltaOrSwitchPending(engine, engine.verifyTableToken(tableToken), "cannot change table type of a Delta table");
+                        engine.fireRoleSwitchMintObserver();
+                        path.of(configuration.getDbRoot()).concat(tableToken.getDirName());
+                        if (isCancel) {
+                            ff.removeQuiet(path.concat(WalUtils.CONVERT_FILE_NAME).$());
+                        } else {
+                            TableUtils.createConvertFile(ff, path, walFlag);
+                        }
+                    } finally {
+                        ddlGate.unlock();
                     }
                 } finally {
                     lock.unlock();
@@ -3587,6 +3593,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     private void alterTableSuspend(int tableNamePosition, TableToken tableToken, ErrorTag errorTag, String errorMessage, SqlExecutionContext executionContext) {
         try {
+            TableModeGate.checkNotSwitchPending(engine, tableToken, "suspend WAL");
             if (!executionContext.isValidationOnly()) {
                 engine.addWalApplySuspended(tableToken);
                 engine.getTableSequencerAPI().suspendTable(tableToken, errorTag, errorMessage);
@@ -4697,7 +4704,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 } else if (isFormatKeyword(tok)) {
                     alterTableSetFormat(tableToken, tableNamePosition, tableMetadata);
                 } else if (isTypeKeyword(tok)) {
-                    tok = expectToken(lexer, "'bypass' or 'wal'");
+                    tok = expectToken(lexer, "'bypass', 'wal' or 'delta'");
                     if (isBypassKeyword(tok)) {
                         tok = expectToken(lexer, "'wal'");
                         if (isWalKeyword(tok)) {
@@ -4707,8 +4714,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         }
                     } else if (isWalKeyword(tok)) {
                         alterTableSetType(executionContext, tableNamePosition, tableToken, (byte) 1);
+                    } else if (SqlKeywords.isDeltaKeyword(tok)) {
+                        executionContext.getSecurityContext().authorizeAlterTableSetType(tableToken);
+                        compiledQuery.ofAlter(alterOperationBuilder.ofSetTableTypeDelta(tableNamePosition, tableToken).build());
                     } else {
-                        throw SqlException.$(lexer.lastTokenPosition(), "'bypass' or 'wal' expected");
+                        throw SqlException.$(lexer.lastTokenPosition(), "'bypass', 'wal' or 'delta' expected");
                     }
                 }
             } else if (isResumeKeyword(tok)) {

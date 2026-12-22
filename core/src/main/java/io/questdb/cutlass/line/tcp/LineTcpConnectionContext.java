@@ -180,6 +180,11 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                         LOG.info().$("closing writer because table has been dropped (2) [table=").$(tud.getTableToken()).I$();
                         tud.setWriterInError();
                         tud.releaseWriter(false);
+                    } else if (ex.getReason() instanceof CairoException ce && ce.isTableModeTransition()) {
+                        LOG.info().$("closing WAL writer and disconnecting due to Delta table switch [table=").$(tud.getTableToken()).I$();
+                        tud.setWriterInError();
+                        tud.releaseWriter(false);
+                        peerDisconnected = true;
                     } else if (TableUpdateDetails.isCleanRowRefusal(ex.getReason())) {
                         // The table refused the sender's rows and rolled them back, as a materialized view refuses a
                         // backfill row past its frozen zone, or every row once its REFRESH LIMIT is gone: bad data, not a
@@ -225,7 +230,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             try {
                 IOContextResult parseResult = parseMeasurements(netIoJob);
                 doMaintenance(milliClock.getTicks());
-                return parseResult;
+                return peerDisconnected ? IOContextResult.NEEDS_DISCONNECT : parseResult;
             } finally {
                 netIoJob.releaseWalTableDetails();
             }
@@ -430,6 +435,13 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                     }
                 }
             } catch (CairoException ex) {
+                if (ex.isTableModeTransition()) {
+                    LOG.info()
+                            .$('[').$(getFd()).$("] disconnecting ILP/TCP client during Delta table switch [table=").$safe(parser.getMeasurementName())
+                            .$(", msg=").$safe(ex.getFlyweightMessage())
+                            .I$();
+                    return IOContextResult.NEEDS_DISCONNECT;
+                }
                 LogRecord error = ex.isCritical() ? LOG.critical() : LOG.error();
                 error
                         .$('[').$(getFd()).$("] could not process line data 1 [table=").$safe(parser.getMeasurementName())

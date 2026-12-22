@@ -32,8 +32,9 @@ import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DeltaTableCoordinator;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ErrorTag;
-import io.questdb.cairo.TableStructure;
+import io.questdb.cairo.TableModeGate;
 import io.questdb.cairo.TableModeState;
+import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
@@ -60,8 +61,12 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 
 import static io.questdb.cairo.TableUtils.WAL_2_TABLE_RESUME_REASON;
+import static io.questdb.cairo.wal.WalUtils.DELTA_TABLE_SWITCH_WAL_ID;
 import static io.questdb.cairo.wal.WalUtils.SEQ_DIR;
 import static io.questdb.cairo.wal.WalUtils.TXNLOG_FILE_NAME;
+import static io.questdb.cairo.wal.WalUtils.TXNLOG_PARTS_DIR;
+import static io.questdb.cairo.wal.WalUtils.WAL_SEQUENCER_FORMAT_VERSION_V1;
+import static io.questdb.cairo.wal.WalUtils.WAL_SEQUENCER_FORMAT_VERSION_V2;
 
 public class TableSequencerAPI implements QuietCloseable {
     private static final Log LOG = LogFactory.getLog(TableSequencerAPI.class);
@@ -92,6 +97,22 @@ public class TableSequencerAPI implements QuietCloseable {
         try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
             try {
                 sequencer.notifyRename(tableToken);
+            } finally {
+                sequencer.unlockWrite();
+            }
+        }
+    }
+
+    public long beginDeltaTableSwitch(TableToken tableToken, long validatedMetadataVersion, long validatedAppliedTxn) {
+        try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
+            try {
+                if (!sequencer.getTableToken().equals(tableToken)) {
+                    throw TableReferenceOutOfDateException.of(tableToken);
+                }
+                if (!engine.getTableModeState(tableToken).isDeltaOrSwitchPending()) {
+                    engine.fireRoleSwitchMintObserver();
+                }
+                return sequencer.beginDeltaTableSwitch(validatedMetadataVersion, validatedAppliedTxn);
             } finally {
                 sequencer.unlockWrite();
             }
@@ -165,6 +186,16 @@ public class TableSequencerAPI implements QuietCloseable {
                 }
             }
             WalTxnFiberWait.sleepOrPark(engine, 1);
+        }
+    }
+
+    /**
+     * Sets an accepted SWITCH's pack boundary if a failed flush left it unset, before the table
+     * commits the switch.
+     */
+    public void ensureDeltaTableSwitchBoundary(TableToken tableToken, long switchTxn) {
+        if (getPackStartTxn(tableToken) == 0) {
+            setPackStartTxn(tableToken, switchTxn + 1);
         }
     }
 
@@ -293,7 +324,7 @@ public class TableSequencerAPI implements QuietCloseable {
             if (engine.isTableDropped(tableToken)) {
                 throw CairoException.tableDropped(tableToken);
             }
-            throw CairoException.nonCritical().put("WAL writers are not supported for Delta tables");
+            TableModeGate.checkWalWriteAllowed(engine, current, "WAL writers are not supported for Delta tables");
         }
         return getNextEventWalId(tableToken);
     }
@@ -498,11 +529,12 @@ public class TableSequencerAPI implements QuietCloseable {
                 }
                 final TableToken current = engine.getUpdatedTableToken(tableToken);
                 final TableModeState modeState = current != null ? engine.getTableModeState(current) : TableModeState.WalSegments.INSTANCE;
-                if (delta ? !modeState.isDelta() : modeState.isDeltaOrSwitchPending()) {
-                    if (delta) {
+                if (delta) {
+                    if (!modeState.isDelta()) {
                         throw CairoException.nonCritical().put("Delta schema changes require a Delta table");
                     }
-                    throw CairoException.nonCritical().put("WAL schema changes are not supported for Delta tables");
+                } else {
+                    TableModeGate.checkWalWriteAllowed(engine, tableSequencer.getTableToken(), "WAL schema changes are not supported for Delta tables");
                 }
                 if (reservedTxn != 0) {
                     txn = tableSequencer.acceptDeltaStructureTxn(reservedTxn, structureVersion, alterOp, walId, segmentId, segmentTxn);
@@ -525,9 +557,7 @@ public class TableSequencerAPI implements QuietCloseable {
                 if (!tableSequencer.getTableToken().equals(tableToken)) {
                     throw TableReferenceOutOfDateException.of(tableToken);
                 }
-                if (engine.getTableModeState(tableSequencer.getTableToken()).isDeltaOrSwitchPending()) {
-                    throw CairoException.nonCritical().put("WAL writes are not supported for Delta tables");
-                }
+                TableModeGate.checkWalWriteAllowed(engine, tableSequencer.getTableToken(), "WAL writes are not supported for Delta tables");
                 txn = tableSequencer.nextTxn(expectedSchemaVersion, walId, segmentId, segmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
             } finally {
                 tableSequencer.unlockWrite();
@@ -550,9 +580,7 @@ public class TableSequencerAPI implements QuietCloseable {
                 if (!tableSequencer.getTableToken().equals(tableToken)) {
                     throw TableReferenceOutOfDateException.of(tableToken);
                 }
-                if (engine.getTableModeState(tableSequencer.getTableToken()).isDeltaOrSwitchPending()) {
-                    throw CairoException.nonCritical().put("WAL writes are not supported for Delta tables");
-                }
+                TableModeGate.checkWalWriteAllowed(engine, tableSequencer.getTableToken(), "WAL writes are not supported for Delta tables");
                 txn = tableSequencer.nextTxnIfLastTxn(expectedLastTxn, expectedSchemaVersion, walId, segmentId, segmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
             } finally {
                 tableSequencer.unlockWrite();
@@ -688,6 +716,48 @@ public class TableSequencerAPI implements QuietCloseable {
         }
     }
 
+    /**
+     * Boot pass restoring {@link TableModeState.SwitchPending} and repairing any unset
+     * {@code packStartTxn = S + 1} header for tables whose {@code _txnlog} holds an accepted
+     * {@code SWITCH} before the engine opens ingress or DDL.
+     */
+    public void recoverPendingDeltaTableSwitches() {
+        if (configuration.isReadOnlyInstance()) {
+            return;
+        }
+        final ObjHashSet<TableToken> tableTokenBucket = new ObjHashSet<>();
+        engine.getTableTokens(tableTokenBucket, false);
+        final FilesFacade ff = configuration.getFilesFacade();
+        final CharSequence root = configuration.getDbRoot();
+        final long header = Unsafe.malloc(SCAN_HEADER_SIZE, MemoryTag.NATIVE_DEFAULT);
+        try (Path path = new Path()) {
+            for (int i = 0, n = tableTokenBucket.size(); i < n; i++) {
+                final TableToken token = tableTokenBucket.get(i);
+                if (!token.isWal()
+                        || token.getType() != TableToken.Type.TABLE
+                        || engine.isTableDropped(token)
+                        || engine.getTableModeState(token).isDelta()) {
+                    continue;
+                }
+                if (hasPotentialPendingDeltaSwitch(ff, path, root, token, header)) {
+                    try (TableSequencerImpl sequencer = openSequencerLocked(token, SequencerLockType.WRITE)) {
+                        sequencer.unlockWrite();
+                    } catch (CairoException ex) {
+                        if (ex.isTableDropped() || ex.isFileCannotRead()) {
+                            continue;
+                        }
+                        throw ex;
+                    }
+                    if (engine.getTableModeState(token).isSwitchPending() && !isSuspended(token)) {
+                        engine.notifyWalTxnCommitted(token);
+                    }
+                }
+            }
+        } finally {
+            Unsafe.free(header, SCAN_HEADER_SIZE, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
     public boolean releaseAll() {
         seqTxnTrackers.clear();
         return releaseAll(Long.MAX_VALUE);
@@ -727,9 +797,7 @@ public class TableSequencerAPI implements QuietCloseable {
         final SeqTxnTracker tracker = getTxnTracker(tableToken);
         try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
             try {
-                if (resumeFromTxn > 0 && engine.getTableModeState(sequencer.getTableToken()).isDeltaOrSwitchPending()) {
-                    throw CairoException.nonCritical().put("cannot use WAL skip on a Delta table");
-                }
+                checkResumeModeAllowed(sequencer.getTableToken(), resumeFromTxn);
                 // A replica keeps no save point, so the boot arm owes nothing there.
                 final boolean isCompletionOutstanding = tracker.isDurableEpochCompletionRequired()
                         && engine.getResolvedCommitMode() == CommitMode.ADAPTIVE;
@@ -755,6 +823,7 @@ public class TableSequencerAPI implements QuietCloseable {
             try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
                 try {
                     if (resumeFromTxn > 0 && isSuspended(tableToken) && resumeFromTxn - 1 > writer.getAppliedSeqTxn()) {
+                        checkResumeModeAllowed(sequencer.getTableToken(), resumeFromTxn);
                         if (writer.isEnrolledAdaptive() && engine.getResolvedCommitMode() == CommitMode.ADAPTIVE) {
                             tracker.setDurableEpochCompletionRequired(true);
                         }
@@ -799,6 +868,19 @@ public class TableSequencerAPI implements QuietCloseable {
             }
             // Opening the writer, the skip and the resume fail with their own error, errno and severity.
             throw e;
+        }
+    }
+
+    private void checkResumeModeAllowed(TableToken tableToken, long resumeFromTxn) {
+        if (resumeFromTxn <= 0) {
+            return;
+        }
+        final TableModeState modeState = engine.getTableModeState(tableToken);
+        if (modeState.isSwitchPending() && resumeFromTxn > modeState.switchTxn()) {
+            throw CairoException.tableModeTransition().put("cannot skip a pending Delta table switch");
+        }
+        if (modeState.isDelta()) {
+            throw CairoException.nonCritical().put("cannot use WAL skip on a Delta table");
         }
     }
 
@@ -977,6 +1059,60 @@ public class TableSequencerAPI implements QuietCloseable {
             }
         }
         throw CairoException.critical(0).put("sequencer is distressed [table=").put(tableToken.getDirName()).put(']');
+    }
+
+    private boolean hasPotentialPendingDeltaSwitch(FilesFacade ff, Path path, CharSequence root, TableToken token, long header) {
+        path.of(root).concat(token.getDirName()).concat(SEQ_DIR);
+        final int seqLen = path.size();
+        long fd = -1;
+        try {
+            fd = ff.openRO(path.concat(TXNLOG_FILE_NAME).$());
+            if (fd < 0 || ff.read(fd, header, SCAN_HEADER_SIZE, 0) != SCAN_HEADER_SIZE) {
+                return false;
+            }
+            final int formatVersion = Unsafe.getInt(header);
+            final long maxTxn = Unsafe.getLong(header + TableTransactionLogFile.MAX_TXN_OFFSET_64);
+            if (maxTxn <= 0) {
+                return false;
+            }
+            final long packStartTxn = Unsafe.getLong(header + TableTransactionLogFile.PACK_START_TXN_OFFSET_64);
+            if (packStartTxn > 0) {
+                return true;
+            }
+            if (formatVersion == WAL_SEQUENCER_FORMAT_VERSION_V1) {
+                final long walIdOffset = TableTransactionLogFile.HEADER_SIZE
+                        + (maxTxn - 1) * TableTransactionLogV1.RECORD_SIZE
+                        + TableTransactionLogFile.TX_LOG_WAL_ID_OFFSET;
+                return ff.read(fd, header, Integer.BYTES, walIdOffset) == Integer.BYTES
+                        && Unsafe.getInt(header) == DELTA_TABLE_SWITCH_WAL_ID;
+            }
+            if (formatVersion == WAL_SEQUENCER_FORMAT_VERSION_V2) {
+                final int partTxnCount = Unsafe.getInt(header + TableTransactionLogFile.HEADER_SEQ_PART_SIZE_32);
+                if (partTxnCount < 1) {
+                    return false;
+                }
+                final long prevTxn = maxTxn - 1;
+                final long partId = prevTxn / partTxnCount;
+                final long walIdOffset = (prevTxn % partTxnCount) * TableTransactionLogV2.RECORD_SIZE
+                        + TableTransactionLogFile.TX_LOG_WAL_ID_OFFSET;
+                path.trimTo(seqLen).concat(TXNLOG_PARTS_DIR).slash().put(partId);
+                final long partFd = ff.openRO(path.$());
+                if (partFd < 0) {
+                    return false;
+                }
+                try {
+                    return ff.read(partFd, header, Integer.BYTES, walIdOffset) == Integer.BYTES
+                            && Unsafe.getInt(header) == DELTA_TABLE_SWITCH_WAL_ID;
+                } finally {
+                    ff.close(partFd);
+                }
+            }
+            return false;
+        } finally {
+            if (fd >= 0) {
+                ff.close(fd);
+            }
+        }
     }
 
     // An unreadable log has no publication to wait for: release the name, as the DROP of a WAL table does, and

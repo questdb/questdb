@@ -943,7 +943,7 @@ public class WalTxnDetails implements QuietCloseable {
                     } else {
                         walTxnType = NONE;
                     }
-                    // ALTER, UPDATE and sequencer control records must
+                    // ALTER, UPDATE and sequencer control records, including Delta switches, must
                     // flush everything before this transaction without keeping anything in the lag.
                     transactionMeta.set(txnMetaOffset + SEQ_TXN_OFFSET, seqTxn);
                     transactionMeta.set(txnMetaOffset + COMMIT_TO_TIMESTAMP_OFFSET, FORCE_FULL_COMMIT); // commit to timestamp

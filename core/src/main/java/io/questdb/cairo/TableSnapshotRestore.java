@@ -368,7 +368,12 @@ public class TableSnapshotRestore implements QuietCloseable {
                             // same sector, so the records an older binary appends afterwards are trusted.
                             TableTransactionLogV2.lowerMaxTxn(memFile, newMaxTxn);
                         } else {
-                            // A V1 log clamps its hint to the max txn at its next open.
+                            // A V1 log clamps its hint to the max txn at its next open; clear a pack boundary
+                            // whose SWITCH transaction was truncated away by this restore.
+                            final long packStartTxn = memFile.getLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64);
+                            if (packStartTxn > newMaxTxn + 1) {
+                                memFile.putLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64, 0L);
+                            }
                             memFile.putLong(TableTransactionLogFile.MAX_TXN_OFFSET_64, newMaxTxn);
                         }
                         LOG.info()

@@ -34,6 +34,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableModeGate;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriteMode;
@@ -338,11 +339,18 @@ public class LineTcpMeasurementScheduler implements Closeable {
                     tud = getTableUpdateDetailsFromSharedArea(securityContext, netIoJob, ctx, parser);
                 }
             } else if (tud.isWriterInError() || tud.getWriter() == null
-                    || (tud.isWal() && tud.getWriter().getUncommittedRowCount() == 0 && tud.isTableRenamed())) {
+                    || (tud.isWal() && tud.getWriter().getUncommittedRowCount() == 0
+                    && (tud.isTableRenamed()
+                    || (TableModeGate.isStaleWalWriter(engine, tud.getWriter())
+                    && engine.getTableModeState(tud.getTableToken()).isDelta())))) {
                 TableUpdateDetails removed = ctx.removeTableUpdateDetails(measurementName);
                 assert tud == removed;
                 removed.close();
                 tud = getTableUpdateDetailsFromSharedArea(securityContext, netIoJob, ctx, parser);
+            } else if (tud.isWal() && TableModeGate.isStaleWalWriter(engine, tud.getWriter())) {
+                tud.setWriterInError();
+                tud.releaseWriter(false);
+                throw TableModeGate.staleWalWriterException(tud.getTableToken());
             }
         } catch (EntryUnavailableException ex) {
             // Table writer is locked or a Delta table switch is in progress.
@@ -388,6 +396,11 @@ public class LineTcpMeasurementScheduler implements Closeable {
                     tud.releaseWriter(false);
                     // continue to next line
                     return SCHEDULE_OK;
+                }
+                if (ex.getReason() instanceof CairoException ce && ce.isTableModeTransition()) {
+                    tud.setWriterInError();
+                    tud.releaseWriter(false);
+                    throw ce;
                 }
                 if (TableUpdateDetails.isCleanRowRefusal(ex.getReason())) {
                     // The table refused the sender's rows at the max-uncommitted-rows commit and rolled them back: bad
@@ -819,7 +832,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 logDeferredDropAndRelease(tud, "deferred close retry exhausted");
             } catch (CairoException ex) {
                 tud.releaseWriter(false);
-                if (!ex.isReadOnlyAccessRefusal()) {
+                if (!ex.isReadOnlyAccessRefusal() && !ex.isTableModeTransition()) {
                     LOG.error().$("could not commit deferred WAL writer [table=").$(tud.getTableToken())
                             .$(", ex=").$((Throwable) ex).I$();
                 }

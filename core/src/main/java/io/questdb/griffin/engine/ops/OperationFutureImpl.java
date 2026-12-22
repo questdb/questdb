@@ -26,11 +26,14 @@ package io.questdb.griffin.engine.ops;
 
 import io.questdb.cairo.AlterTableContextException;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.AsyncWriterCommand;
 import io.questdb.cairo.sql.OperationFuture;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -58,8 +61,10 @@ class OperationFutureImpl extends AbstractSelfReturningObject<OperationFutureImp
     private final CairoEngine engine;
     private long affectedRowsCount;
     private AsyncWriterCommand asyncWriterCommand;
+    private SqlExecutionCircuitBreaker circuitBreaker;
     private boolean closing;
     private long correlationId;
+    private long deltaSwitchTxn = -1;
     private SCSequence eventSubSeq;
     private QueryFutureUpdateListener queryFutureUpdateListener;
     private int status;
@@ -97,6 +102,8 @@ class OperationFutureImpl extends AbstractSelfReturningObject<OperationFutureImp
             eventSubSeq = null;
         }
         correlationId = -1;
+        deltaSwitchTxn = -1;
+        circuitBreaker = null;
         tableToken = null;
         asyncWriterCommand = Misc.free(asyncWriterCommand);
 
@@ -173,12 +180,58 @@ class OperationFutureImpl extends AbstractSelfReturningObject<OperationFutureImp
         }
     }
 
+    public void ofDeltaTableSwitch(
+            TableToken tableToken,
+            long switchTxn,
+            SqlExecutionContext executionContext,
+            int tableNamePositionInSql
+    ) {
+        this.affectedRowsCount = 0;
+        this.circuitBreaker = executionContext.getCircuitBreaker();
+        this.correlationId = engine.getCommandCorrelationId();
+        this.deltaSwitchTxn = switchTxn;
+        this.queryFutureUpdateListener = executionContext.getQueryFutureUpdateListener();
+        this.status = QUERY_STARTED;
+        this.tableNamePositionInSql = tableNamePositionInSql;
+        this.tableToken = tableToken;
+        try {
+            queryFutureUpdateListener.reportStart(tableToken, correlationId);
+        } catch (Throwable th) {
+            close();
+            throw th;
+        }
+    }
+
     private int await0(long timeout) throws SqlException {
         if (status == QUERY_COMPLETE) {
             return status;
         }
-        status = Math.max(status, awaitWriterEvent(timeout));
+        status = Math.max(status, deltaSwitchTxn >= 0 ? awaitDeltaTableSwitch(timeout) : awaitWriterEvent(timeout));
         return status;
+    }
+
+    private int awaitDeltaTableSwitch(long timeout) throws SqlException {
+        final MillisecondClock clock = engine.getConfiguration().getMillisecondClock();
+        final long start = clock.getTicks();
+        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
+        while (!engine.getDeltaTableCoordinator().isSwitchComplete(tableToken, deltaSwitchTxn)) {
+            if (tracker.isDropped() || engine.isTableDropped(tableToken) || engine.getUpdatedTableToken(tableToken) == null) {
+                throw CairoException.tableDoesNotExist(tableToken.getTableName());
+            }
+            if (tracker.isSuspended() || engine.isWalApplySuspended(tableToken, tracker)) {
+                throw SqlException.$(tableNamePositionInSql, "Delta table switch is suspended: ").put(tracker.getErrorMessage());
+            }
+            if (circuitBreaker != null) {
+                circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+            }
+            if (clock.getTicks() - start > timeout) {
+                queryFutureUpdateListener.reportBusyWaitExpired(tableToken, correlationId);
+                return QUERY_STARTED;
+            }
+            Os.sleep(1);
+        }
+        queryFutureUpdateListener.reportProgress(correlationId, QUERY_COMPLETE);
+        return QUERY_COMPLETE;
     }
 
     private int awaitWriterEvent(long timeout) throws SqlException {

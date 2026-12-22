@@ -62,6 +62,9 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
                 // persistDeltaFlag() must not log a live record after the drop record.
                 synchronized (this) {
                     nameStore.logDropTable(token);
+                    if (getTableModeState(token).isSwitchPending()) {
+                        dirNameToModeStateMap.put(token.getDirName(), TableModeState.WalSegments.INSTANCE);
+                    }
                     dirNameToTableTokenMap.put(token.getDirName(), ReverseTableMapItem.ofDropped(token));
                 }
             } else {
@@ -118,7 +121,7 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             if (liveToken.getTableId() == tableToken.getTableId()
                     && liveToken.isWal()
                     && liveToken.getType() == TableToken.Type.TABLE
-                    && getTableModeState(liveToken).isDelta()) {
+                    && getTableModeState(liveToken).isDeltaOrSwitchPending()) {
                 nameStore.logSwapTable(liveToken, liveToken, true);
             }
         }
@@ -283,7 +286,7 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         validateModeState(tableToken, modeState);
         synchronized (this) {
             final ReverseTableMapItem item = dirNameToTableTokenMap.get(tableToken.getDirName());
-            if (item == null || item.getToken().getTableId() != tableToken.getTableId()) {
+            if (item == null || item.isDropped() || item.getToken().getTableId() != tableToken.getTableId()) {
                 return;
             }
             dirNameToModeStateMap.put(tableToken.getDirName(), modeState);

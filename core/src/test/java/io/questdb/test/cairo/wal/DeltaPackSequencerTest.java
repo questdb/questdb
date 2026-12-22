@@ -31,6 +31,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MemorySerializer;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryA;
@@ -66,6 +67,8 @@ import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static io.questdb.cairo.wal.WalUtils.DELTA_TABLE_SWITCH_VERSION;
+import static io.questdb.cairo.wal.WalUtils.DELTA_TABLE_SWITCH_WAL_ID;
 import static io.questdb.cairo.wal.WalUtils.DROP_TABLE_WAL_ID;
 import static io.questdb.cairo.wal.WalUtils.SEQ_DIR;
 import static io.questdb.cairo.wal.WalUtils.TXNLOG_FILE_NAME;
@@ -163,7 +166,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testBoundaryActivatesAtCreation() throws Exception {
+    public void testBoundaryActivatesAtCreationAndSwitch() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE d (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
             execute("CREATE TABLE w (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -173,10 +176,42 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             Assert.assertEquals(1, api.getPackStartTxn(delta));
             Assert.assertEquals(0, api.getPackStartTxn(wal));
             Assert.assertThrows(CairoException.class, () -> api.setPackStartTxn(wal, 1));
+            Assert.assertEquals(1, api.beginDeltaTableSwitch(wal, 0, 0));
+            Assert.assertEquals(2, api.getPackStartTxn(wal));
+            api.setPackStartTxn(wal, 2);
             api.setPackStartTxn(delta, 1);
             Assert.assertTrue(api.releaseAll());
             Assert.assertEquals(1, api.getPackStartTxn(delta));
-            Assert.assertEquals(0, api.getPackStartTxn(wal));
+            Assert.assertEquals(2, api.getPackStartTxn(wal));
+        });
+    }
+
+    @Test
+    public void testBoundaryFlushFailureFencesSequencer() throws Exception {
+        AtomicBoolean fail = new AtomicBoolean();
+        FilesFacadeImpl ff = new FilesFacadeImpl() {
+            @Override
+            public void fdatasync(long fd) {
+                if (fail.getAndSet(false)) {
+                    throw CairoException.dataSyncFailure(this, 5, "fdatasync", "injected boundary flush failure");
+                }
+                super.fdatasync(fd);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE d (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            TableToken token = engine.verifyTableName("d");
+            TableSequencerAPI api = engine.getTableSequencerAPI();
+            Assert.assertEquals(0, api.getPackStartTxn(token));
+            fail.set(true);
+            Assert.assertThrows(CairoException.class, () -> api.beginDeltaTableSwitch(token, 0, 0));
+            Assert.assertTrue(api.getTxnTracker(token).isDurableFrontierFenced());
+            Assert.assertEquals(0, api.getPackStartTxn(token));
+            Assert.assertEquals(1, api.lastTxn(token));
+            Assert.assertTrue(api.releaseAll());
+            // The accepted SWITCH survives the failed boundary flush. Recovery
+            // restores its transport even when no client retries or inserts.
+            Assert.assertEquals(2, api.getPackStartTxn(token));
         });
     }
 
@@ -222,17 +257,21 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
                     log.open(path);
                     log.beginMetadataChangeEntry(1, SERIALIZER, null, 10_000_000_001L);
                     Assert.assertEquals(1, log.endMetadataChangeEntry());
-                    log.setPackStartTxn(2);
-                    log.beginMetadataChangeEntry(2, SERIALIZER, null, 10_000_000_002L, -1, -1, -1);
-                    Assert.assertEquals(2, log.endMetadataChangeEntry());
-                    Assert.assertEquals(3, log.addEntry(2, 0, 0, 4, 10_000_000_003L, 1, 1, 1));
-                    // Controls keep their meaning after the boundary.
-                    Assert.assertEquals(4, log.addEntry(2, DROP_TABLE_WAL_ID, -1, -1, 10_000_000_004L, 0, 0, 0));
+                    Assert.assertEquals(2, log.addDeltaTableSwitchEntry(1, 10_000_000_002L));
+                    log.setPackStartTxn(3);
+                    log.beginMetadataChangeEntry(2, SERIALIZER, null, 10_000_000_003L, -1, -1, -1);
+                    Assert.assertEquals(3, log.endMetadataChangeEntry());
+                    Assert.assertEquals(4, log.addEntry(2, 0, 0, 4, 10_000_000_004L, 1, 1, 1));
+                    // Controls keep their meaning on either side of the boundary.
+                    Assert.assertEquals(5, log.addDeltaTableSwitchEntry(2, 10_000_000_005L));
+                    Assert.assertEquals(6, log.addEntry(2, DROP_TABLE_WAL_ID, -1, -1, 10_000_000_006L, 0, 0, 0));
                     try (TransactionLogCursor cursor = log.getCursor(0, path)) {
                         assertCursorEntry(cursor, 1, -1, -1, -1, false);
-                        assertCursorEntry(cursor, 2, -1, -1, -1, true);
-                        assertCursorEntry(cursor, 3, 0, 0, 4, true);
-                        assertCursorEntry(cursor, 4, DROP_TABLE_WAL_ID, -1, -1, false);
+                        assertCursorEntry(cursor, 2, DELTA_TABLE_SWITCH_WAL_ID, DELTA_TABLE_SWITCH_VERSION, TableWriteMode.DELTA_RUNS, false);
+                        assertCursorEntry(cursor, 3, -1, -1, -1, true);
+                        assertCursorEntry(cursor, 4, 0, 0, 4, true);
+                        assertCursorEntry(cursor, 5, DELTA_TABLE_SWITCH_WAL_ID, DELTA_TABLE_SWITCH_VERSION, TableWriteMode.DELTA_RUNS, false);
+                        assertCursorEntry(cursor, 6, DROP_TABLE_WAL_ID, -1, -1, false);
                         Assert.assertFalse(cursor.hasNext());
                     }
                 }
@@ -258,6 +297,68 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
     @Test
     public void testLegacyRecoveryWithBoundaryBeforeFirstPackedTransaction() throws Exception {
         testLegacyRecoveryBeforeFirstPackedTransaction(true);
+    }
+
+    @Test
+    public void testLowerMaxTxnClearsPackStartTxnOnlyWhenSwitchTruncated() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = new Path(); MemoryCMARW header = Vm.getCMARWInstance()) {
+                path.of(root).concat("lower-max-txn");
+                configuration.getFilesFacade().mkdir(path.$(), configuration.getMkDirMode());
+                int dirLen = path.size();
+                try (TableTransactionLogFile log = newLog(2)) {
+                    log.create(path, 10_000_000_000L);
+                    log.open(path);
+                    Assert.assertEquals(1, log.addEntry(0, 1, 0, 0, 10_000_000_001L, 1, 1, 1));
+                    Assert.assertEquals(2, log.addDeltaTableSwitchEntry(0, 10_000_000_002L));
+                    log.setPackStartTxn(3);
+                    Assert.assertEquals(3, log.addEntry(0, 0, 1, 4, 10_000_000_003L, 2, 2, 1));
+                    log.fdatasyncTxnLog();
+                }
+                header.smallFile(configuration.getFilesFacade(), path.concat(TXNLOG_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
+                // Restoring at txn = S (2) keeps packStartTxn = 3 because packStartTxn == newMaxTxn + 1.
+                TableTransactionLogV2.lowerMaxTxn(header, 2);
+                Assert.assertEquals(2, header.getLong(TableTransactionLogFile.MAX_TXN_OFFSET_64));
+                Assert.assertEquals(3, header.getLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64));
+                // Restoring before S (txn = 1) truncates away SWITCH and clears packStartTxn to 0.
+                TableTransactionLogV2.lowerMaxTxn(header, 1);
+                Assert.assertEquals(1, header.getLong(TableTransactionLogFile.MAX_TXN_OFFSET_64));
+                Assert.assertEquals(0, header.getLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64));
+                // Born-Delta (packStartTxn == 1) stays 1 even when lowering to txn 0.
+                header.putLong(TableTransactionLogFile.MAX_TXN_OFFSET_64, 2);
+                header.putLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64, 1);
+                TableTransactionLogV2.lowerMaxTxn(header, 0);
+                Assert.assertEquals(0, header.getLong(TableTransactionLogFile.MAX_TXN_OFFSET_64));
+                Assert.assertEquals(1, header.getLong(TableTransactionLogFile.PACK_START_TXN_OFFSET_64));
+                path.trimTo(dirLen);
+            }
+        });
+    }
+
+    @Test
+    public void testMalformedSwitchRecordsFailOnReopen() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int partCount : new int[]{0, 2}) {
+                node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, partCount);
+                for (int corruption = 1; corruption < 3; corruption++) {
+                    String tableName = "invalid_kind_" + partCount + "_" + corruption;
+                    execute("CREATE TABLE " + tableName + " (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
+                    TableToken token = engine.verifyTableName(tableName);
+                    TableSequencerAPI api = engine.getTableSequencerAPI();
+                    api.setPackStartTxn(token, 1);
+                    Assert.assertTrue(api.releaseAll());
+                    try (Path path = new Path(); TableTransactionLogFile log = newLog(partCount)) {
+                        path.of(root).concat(token).concat(SEQ_DIR);
+                        log.open(path);
+                        int segmentId = corruption == 2 ? DELTA_TABLE_SWITCH_VERSION : 0;
+                        Assert.assertEquals(1, log.addEntry(0, DELTA_TABLE_SWITCH_WAL_ID, segmentId, 0, 10_000_000_001L, 0, 0, 0));
+                        log.fdatasyncTxnLog();
+                    }
+                    CairoException error = Assert.assertThrows(CairoException.class, () -> api.lastTxn(token));
+                    TestUtils.assertContains(error.getFlyweightMessage(), "invalid Delta table switch record");
+                }
+            }
+        });
     }
 
     @Test
@@ -365,6 +466,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             // Their trailing min/max timestamps and row count are zero.
             long[][] fixtures = {
                     {0, 3, 4, 5, 1000, 0xdaafa8f432889639L},
+                    {1, -3, 1, 1, 1002, 0xc5e5edcfb6013fa1L},
                     {1, 0, 0, 4, 1003, 0x08c248a3c96ffa49L},
                     {1, Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, 1004, 0x8f50659e47b2ac44L},
                     {2, -1, -1, -1, 1005, 0xd3ae046e26109e7eL}
@@ -384,6 +486,16 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
                 Unsafe.free(address, size, MemoryTag.NATIVE_DEFAULT);
             }
         });
+    }
+
+    @Test
+    public void testSwitchedV1Boundary() throws Exception {
+        testSwitchedLog(0);
+    }
+
+    @Test
+    public void testSwitchedV2Boundary() throws Exception {
+        testSwitchedLog(2);
     }
 
     @Test
@@ -793,6 +905,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             try {
                 for (int[] coordinates : new int[][]{
                         {DROP_TABLE_WAL_ID, 0, 4},
+                        {DELTA_TABLE_SWITCH_WAL_ID, 0, 4},
                         {0, 0, 0}, {0, 0, 1}, {0, 0, 2}, {0, 0, 3}
                 }) {
                     final CairoException error = Assert.assertThrows(CairoException.class,
@@ -896,6 +1009,34 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
         });
     }
 
+    private void testSwitchedLog(int partCount) throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = new Path(); TableTransactionLogFile log = newLog(partCount)) {
+                path.of(root).concat("switch-seq");
+                configuration.getFilesFacade().mkdir(path.$(), configuration.getMkDirMode());
+                log.create(path, 10_000_000_000L);
+                log.open(path);
+                Assert.assertEquals(1, log.addEntry(0, 1, 0, 0, 10_000_000_001L, 1, 1, 1));
+                Assert.assertEquals(2, log.addDeltaTableSwitchEntry(0, 10_000_000_002L));
+                log.setPackStartTxn(3);
+                log.close();
+                try (TableTransactionLogFile reopened = newLog(partCount)) {
+                    reopened.open(path);
+                    Assert.assertEquals(3, reopened.getPackStartTxn());
+                    Assert.assertEquals(2, reopened.lastTxn());
+                    try (TransactionLogCursor cursor = reopened.getCursor(0, path)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertFalse(cursor.isPacked());
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertFalse(cursor.isPacked());
+                        Assert.assertEquals(DELTA_TABLE_SWITCH_WAL_ID, cursor.getWalId());
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                }
+            }
+        });
+    }
+
     private void testPackedMetadata(int partCount) throws Exception {
         assertMemoryLeak(() -> {
             node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, partCount);
@@ -917,6 +1058,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
                 Assert.assertThrows(CairoException.class, () -> api.nextDeltaStructureTxn(token, 0, alter));
                 for (int[] coordinates : new int[][]{
                         {DROP_TABLE_WAL_ID, 0, 4},
+                        {DELTA_TABLE_SWITCH_WAL_ID, 0, 4},
                         {0, 0, 0},
                         {0, 0, 1},
                         {0, 0, 2},

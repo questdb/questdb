@@ -27,16 +27,18 @@ package io.questdb.cairo;
 import io.questdb.cairo.sql.PartitionFrameSource;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 
 import static io.questdb.cairo.TableUtils.*;
 
 /**
- * Package-private Delta storage helpers extracted from {@link TableWriter} (Parquet base timestamp
- * bounds and cold-Delta indexing).
+ * Package-private Delta storage helpers extracted from {@link TableWriter} (filesystem base sync,
+ * Parquet base timestamp bounds, and cold-Delta indexing).
  */
 final class TableWriterDeltaSupport {
     private static final Log LOG = LogFactory.getLog(TableWriterDeltaSupport.class);
@@ -162,5 +164,75 @@ final class TableWriterDeltaSupport {
             }
             deltaWriter.replaceIndexCovers(writer, partitionIndex, columnIndex, seqTxn);
         }
+    }
+
+    static void syncFile(FilesFacade ff, Path syncPath, boolean listed) {
+        final long size = ff.length(syncPath.$());
+        long fd = -1;
+        if (size >= 0) {
+            fd = Os.isWindows() ? ff.openRWExisting(syncPath.$()) : ff.openRO(syncPath.$());
+        }
+        if (fd < 0) {
+            final int errno = ff.errno();
+            // While the writer holds the table, only purge jobs delete its files, and only obsolete versions.
+            // A listed file they removed before its sync is not part of the base.
+            if (listed && !ff.exists(syncPath.$())) {
+                return;
+            }
+            throw CairoException.critical(errno).put(size < 0 ? "missing Delta base file [path=" : "cannot open Delta base file [path=")
+                    .put(syncPath).put(']');
+        }
+        try {
+            if (ff.length(fd) != size) {
+                throw CairoException.critical(0).put("Delta base changed during sync [path=").put(syncPath).put(']');
+            }
+            ff.fsync(fd);
+        } finally {
+            ff.close(fd);
+        }
+    }
+
+    static void syncFiles(FilesFacade ff, Path syncPath) {
+        final int len = syncPath.size();
+        final long find = ff.findFirst(syncPath.$());
+        if (find <= 0) {
+            throw CairoException.critical(ff.errno()).put("cannot sync Delta base [path=").put(syncPath).put(']');
+        }
+        try {
+            int next;
+            do {
+                long name = ff.findName(find);
+                if (Files.notDots(name)) {
+                    int type = ff.findType(find);
+                    syncPath.trimTo(len).concat(name);
+                    if (type == Files.DT_UNKNOWN) {
+                        if (ff.isSoftLink(syncPath.$())) {
+                            type = Files.DT_LNK;
+                        } else if (ff.isDirOrSoftLinkDir(syncPath.$())) {
+                            type = Files.DT_DIR;
+                        } else if (ff.exists(syncPath.$())) {
+                            type = Files.DT_FILE;
+                        } else {
+                            // Entry vanished concurrently (e.g. background purge) before stat.
+                            continue;
+                        }
+                    }
+                    if (type == Files.DT_DIR) {
+                        syncFiles(ff, syncPath);
+                    } else if (type == Files.DT_FILE) {
+                        syncFile(ff, syncPath, true);
+                    } else {
+                        throw CairoException.nonCritical().put("unsupported linked Delta base file [path=").put(syncPath).put(']');
+                    }
+                }
+            } while ((next = ff.findNext(find)) > 0);
+            if (next < 0) {
+                throw CairoException.critical(ff.errno()).put("cannot list Delta base [path=").put(syncPath).put(']');
+            }
+        } finally {
+            ff.findClose(find);
+            syncPath.trimTo(len);
+        }
+        TableUtils.fsyncDirDurable(ff, syncPath.$());
     }
 }

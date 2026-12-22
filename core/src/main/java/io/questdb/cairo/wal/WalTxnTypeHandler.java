@@ -35,6 +35,12 @@ public interface WalTxnTypeHandler {
                 .put(writer.getTableToken()).put(", txn=").put(seqTxn).put(']');
     }
 
+    default void applyDeltaTableSwitch(TableWriter writer, long seqTxn) {
+        throw CairoException.critical(0)
+                .put("unsupported sequencer transaction kind for WAL apply [walId=").put(WalUtils.DELTA_TABLE_SWITCH_WAL_ID)
+                .put(", table=").put(writer.getTableToken()).put(", seqTxn=").put(seqTxn).put(']');
+    }
+
     int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn);
 
     /**
