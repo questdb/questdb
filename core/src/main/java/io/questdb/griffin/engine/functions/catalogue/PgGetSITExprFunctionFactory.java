@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.catalogue;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
@@ -36,8 +37,23 @@ import io.questdb.std.ObjList;
 public class PgGetSITExprFunctionFactory implements FunctionFactory {
 
     @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
+
+    @Override
     public String getSignature() {
         return "pg_get_expr(SIT)";
+    }
+
+    @Override
+    public boolean isArgumentIgnoring() {
+        return true;
     }
 
     @Override

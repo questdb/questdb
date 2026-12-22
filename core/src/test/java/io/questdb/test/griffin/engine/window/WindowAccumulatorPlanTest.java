@@ -28,6 +28,7 @@ import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.lv.LiveViewWindowStatePlan;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.window.WindowAccumulatorDescriptor;
 import io.questdb.griffin.engine.window.WindowAccumulatorPlan;
@@ -88,7 +89,7 @@ public class WindowAccumulatorPlanTest extends AbstractCairoTest {
             // fused window-state plan. Compiling a second owner over the same accumulators
             // would be two sources of truth for one piece of state, so the generic compiler
             // stays out of a live-view compile entirely.
-            sqlExecutionContext.setLiveViewCompile(true);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
             try {
                 assertPlans(
                         "select ts, k, sum(x) over w, avg(x) over w, count(x) over w from base "
@@ -96,7 +97,7 @@ public class WindowAccumulatorPlanTest extends AbstractCairoTest {
                         Assert::assertNull
                 );
             } finally {
-                sqlExecutionContext.setLiveViewCompile(false);
+                sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         });
     }
@@ -965,7 +966,7 @@ public class WindowAccumulatorPlanTest extends AbstractCairoTest {
                 "select ts, " + outputs + " from base " + window(),
                 plans -> generic[0] = layout(onlyPlan(plans))
         );
-        sqlExecutionContext.setLiveViewCompile(true);
+        sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
         try (SqlCompiler compiler = engine.getSqlCompiler();
              RecordCursorFactory factory = select(
                      compiler,
@@ -987,7 +988,7 @@ public class WindowAccumulatorPlanTest extends AbstractCairoTest {
             Assert.assertNotNull(outputs, plan);
             Assert.assertEquals(outputs, generic[0], liveViewLayout(plan));
         } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         }
     }
 

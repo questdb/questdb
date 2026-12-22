@@ -37,7 +37,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.engine.QueryProgress;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SCSequence;
 import io.questdb.std.FlyweightMessageContainer;
@@ -162,12 +162,12 @@ public class QueryVariablesSqlTest extends AbstractCairoTest {
                 final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
                 context.setRequestVariables("@a := 1");
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    final IQueryModel model = (IQueryModel) compiler.generateExecutionModel(
+                    final QueryModel model = (QueryModel) compiler.generateExecutionModel(
                             "SELECT x FROM long_sequence(1) WHERE simulate_crash('0')",
                             context
                     );
                     try (
-                            RecordCursorFactory factory = compiler.generateSelectWithRetries(model, null, context, true);
+                            RecordCursorFactory factory = compiler.generateSelectWithRetries(model, context, true);
                             RecordCursor cursor = factory.getCursor(context)
                     ) {
                         cursor.hasNext();
@@ -814,16 +814,25 @@ public class QueryVariablesSqlTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testUnusedSubQueryValueIsCompiled() throws Exception {
-        // As in a DECLARE block that opens the statement, a sub-query in a value compiles even
-        // when the statement does not read its variable. nope sits 29 characters into
-        // "DECLARE @q := (SELECT * FROM nope) SELECT 1 x", and 21 into the assignments.
-        assertQuery("DECLARE @q := (SELECT * FROM nope) SELECT 1 x").fails(29, "table does not exist [table=nope]");
+    public void testUnusedSubQueryValueIsNotBound() throws Exception {
+        // As in a DECLARE block that opens the statement, the planner binds a sub-query in a value
+        // where the statement reads its variable, see DeclareTest. A statement that does not read
+        // it never reaches the missing table. One that does fails at the table: nope sits 29
+        // characters into "DECLARE @q := (SELECT * FROM nope) SELECT * FROM @q", and 21 into the
+        // assignments.
+        assertQuery("DECLARE @q := (SELECT * FROM nope) SELECT 1 x").expectSize().returns("x\n1\n");
         final String sql = "SELECT 1 x";
         withVariables(
                 "@q := (SELECT * FROM nope)",
                 sql,
-                () -> assertQuery(sql).fails(SqlParser.QUERY_VARIABLES_POSITION + 21, "table does not exist [table=nope]")
+                () -> assertQuery(sql).expectSize().returns("x\n1\n")
+        );
+        assertQuery("DECLARE @q := (SELECT * FROM nope) SELECT * FROM @q").fails(29, "table does not exist [table=nope]");
+        final String read = "SELECT * FROM @q";
+        withVariables(
+                "@q := (SELECT * FROM nope)",
+                read,
+                () -> assertQuery(read).fails(SqlParser.QUERY_VARIABLES_POSITION + 21, "table does not exist [table=nope]")
         );
     }
 
@@ -995,13 +1004,16 @@ public class QueryVariablesSqlTest extends AbstractCairoTest {
                         .expectSize(isSizeKnown).supportsRandomAccess(isRandomAccess).returns(result));
             }
 
-            // A sub-query value that nothing reads still compiles, see
-            // testUnusedSubQueryValueIsCompiled. nope sits 29 characters into the DECLARE form,
-            // and 21 into the assignments.
+            // A sub-query value that nothing reads is not bound, and the root's read of one fails
+            // at the missing table, see testUnusedSubQueryValueIsNotBound. nope sits 29 characters
+            // into the DECLARE form, and 21 into the assignments.
             final String unread = "WITH c AS (SELECT 1 y) SELECT 1 x";
             final String nope = "@q := (SELECT * FROM nope)";
-            assertQuery("DECLARE " + nope + ' ' + unread).noLeakCheck().fails(29, "table does not exist [table=nope]");
-            withVariables(nope, unread, () -> assertQuery(unread).noLeakCheck()
+            assertQuery("DECLARE " + nope + ' ' + unread).noLeakCheck().expectSize().returns("x\n1\n");
+            withVariables(nope, unread, () -> assertQuery(unread).noLeakCheck().expectSize().returns("x\n1\n"));
+            final String read = "WITH c AS (SELECT 1 y) SELECT * FROM @q";
+            assertQuery("DECLARE " + nope + ' ' + read).noLeakCheck().fails(29, "table does not exist [table=nope]");
+            withVariables(nope, read, () -> assertQuery(read).noLeakCheck()
                     .fails(SqlParser.QUERY_VARIABLES_POSITION + 21, "table does not exist [table=nope]"));
 
             // the query of an INSERT reads the client's value, and the CTE its own

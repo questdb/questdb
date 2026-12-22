@@ -32,6 +32,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.RecordArray;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -119,12 +120,13 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
         // Adopted before anything below can throw, so a failed construction frees the groups
         // through this factory's own close() rather than leaving them to the compiler's catch.
         this.windowMapGroups = windowMapGroups;
+        this.base = base;
+        this.orderedFunctions = orderedFunctions;
+        this.unorderedFunctions = unorderedFunctions;
         try {
-            this.base = base;
             this.windowSymbolFunctions = windowSymbolFunctions;
             this.orderedGroupCount = sortKeys.size();
             assert orderedGroupCount == orderedFunctions.size();
-            this.orderedFunctions = orderedFunctions;
             narrowChain = new RecordArray(
                     narrowChainTypes,
                     null,
@@ -138,7 +140,7 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
             this.narrowSymbolTableResolver = createNarrowSymbolTableResolver(sourceMap, windowSymbolFunctions);
 
             // Caller guarantees every group is encoded-sort-eligible; the LIGHT factory does not
-            // accept the tree fallback (see SqlCodeGenerator's isAllGroupsEncodedEligible gate).
+            // accept the tree fallback (see OperatorPlanning.isCachedLightShape).
             sortBuffers = new ObjList<>(orderedGroupCount);
             for (int i = 0; i < orderedGroupCount; i++) {
                 sortBuffers.add(new EncodedWindowSortBuffer(configuration, chainMetadata, sortKeys.getQuick(i)));
@@ -225,12 +227,11 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
             this.forwardUnorderedFunctions = forwardTmp;
             this.backwardUnorderedFunctions = backwardTmp;
 
-            this.unorderedFunctions = unorderedFunctions;
         } catch (Throwable th) {
-            Misc.free(narrowChain);
-            Misc.freeObjList(sortBuffers);
-            Misc.free(baseRowIds);
-            close();
+            Misc.free(narrowChain, th);
+            Misc.freeObjList(sortBuffers, th);
+            Misc.free(baseRowIds, th);
+            Misc.free(this, th);
             throw th;
         }
     }
@@ -296,15 +297,9 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
     /**
      * Switches this factory into row-selecting mode: the cursor fuses the keep-flag filter, skipping
      * the per-row boolean pass2 write and emitting only the rows the sole row-selecting window
-     * function keeps. Must only be called after {@link #getSingleRowSelectingFunction()} returns
-     * non-null (verified by the caller). Idempotent.
+     * function keeps. The planner verifies that the function is the sole row-selecting keep flag. Idempotent.
      */
     public void enableRowSelecting(WindowFunction selectingFunction) {
-        // The caller (SqlCodeGenerator.tryFuseKeepFlagFilter) has already resolved and validated the
-        // sole row-selecting keep-flag function via getSingleRowSelectingFunction(); take it directly
-        // rather than recomputing behind an assert (a no-op under -da, which would leave a null
-        // selectingFunction and NPE at cursor time). Guard defensively: a null here means the caller's
-        // contract was violated, so stay on the normal boolean-materializing path.
         if (selectingFunction == null) {
             return;
         }
@@ -337,6 +332,13 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
      */
     public @Nullable CachedWindowMapGroups getWindowMapGroups() {
         return windowMapGroups;
+    }
+
+    // CachedWindowLightRecordCursor materializes window function outputs into narrowChain once;
+    // toTop() and recordAt() replay cached window columns and only re-read base columns via baseCursor.
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
     }
 
     @Override
@@ -443,7 +445,6 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
             return;
         }
         isClosed = true;
-        final ObjList<WindowFunction> allFunctions = this.allFunctions;
         this.allFunctions = null;
         final RecordCursorFactory base = this.base;
         this.base = null;
@@ -455,7 +456,10 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
         // projection over chain columns, so freeing it touches nothing a function owns - but
         // ordering it first keeps that independence obvious rather than incidental.
         failure = Misc.freeBestEffort(failure, windowMapGroups);
-        failure = Misc.freeObjListBestEffort(failure, allFunctions);
+        for (int i = 0, n = orderedFunctions.size(); i < n; i++) {
+            failure = Misc.freeObjListBestEffort(failure, orderedFunctions.getQuick(i));
+        }
+        failure = Misc.freeObjListBestEffort(failure, unorderedFunctions);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -550,6 +554,13 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
         }
 
         @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            if (baseCursor != null) {
+                baseCursor.collectFrameMemoryPools(out);
+            }
+        }
+
+        @Override
         public Record getRecord() {
             return recordA;
         }
@@ -618,6 +629,11 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
             } else {
                 positionRecordB(rowIndex);
             }
+        }
+
+        @Override
+        public long resolveBaseRowId(long rowId) {
+            return baseCursor != null ? baseCursor.resolveBaseRowId(baseRowIds.get(rowId)) : rowId;
         }
 
         @Override
@@ -910,9 +926,11 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
             recordB.of(baseCursor.getRecordB(), narrowChain.getRecordB(), -1);
             lightSpi.of(baseCursor);
             Function.init(allFunctions, this, executionContext, null);
-            final long expectedRows = baseCursor.sizeEstimate();
-            for (int i = 0; i < orderedGroupCount; i++) {
-                sortBuffers.getQuick(i).of(this, expectedRows);
+            if (orderedGroupCount > 0) {
+                final long expectedRows = baseCursor.sizeEstimate();
+                for (int i = 0; i < orderedGroupCount; i++) {
+                    sortBuffers.getQuick(i).of(this, expectedRows);
+                }
             }
         }
 
@@ -1125,7 +1143,7 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
             // computeWindow's buffering loop), so repositioning into it here would read
             // unallocated/out-of-bounds native memory. Safe to skip: projected columns resolve
             // to base columns and the sole function's boolean output is dropped by the outer
-            // projection (see getSingleRowSelectingFunction/tryFuseKeepFlagFilter).
+            // projection (see PlanToFactoryRules.isWindowKeepFlag).
             if (!rowSelecting) {
                 narrowChain.recordAtRowIndex(narrowChain.getRecord(), rowIndex);
             }

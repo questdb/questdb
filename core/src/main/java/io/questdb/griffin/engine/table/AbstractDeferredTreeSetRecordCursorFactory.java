@@ -89,11 +89,22 @@ public abstract class AbstractDeferredTreeSetRecordCursorFactory extends Abstrac
         final StaticSymbolTable symbolTable = pageFrameCursor.getSymbolTable(columnIndex);
         for (int i = 0, n = symbolFuncs.size(); i < n; i++) {
             final Function symbolFunc = symbolFuncs.getQuick(i);
-            symbolFunc.init(pageFrameCursor, executionContext);
-            final int symbolKey = symbolTable.keyOf(symbolFunc.getStrA(null), symbolKeyCache.getQuick(i));
-            symbolKeyCache.setQuick(i, symbolKey);
-            if (symbolKey != SymbolTable.VALUE_NOT_FOUND) {
-                symbolKeys.add(TableUtils.toIndexKey(symbolKey));
+            Throwable primary = null;
+            try {
+                symbolFunc.init(pageFrameCursor, executionContext);
+                final int symbolKey = symbolTable.keyOf(symbolFunc.getStrA(null), symbolKeyCache.getQuick(i));
+                symbolKeyCache.setQuick(i, symbolKey);
+                if (symbolKey != SymbolTable.VALUE_NOT_FOUND) {
+                    symbolKeys.add(TableUtils.toIndexKey(symbolKey));
+                }
+            } catch (Throwable th) {
+                primary = th;
+                throw th;
+            } finally {
+                final Throwable cleanup = Function.cursorClosedBestEffort(primary, symbolFunc);
+                if (primary == null) {
+                    CairoException.rethrowCleanupFailure(cleanup);
+                }
             }
         }
         return super.initRecordCursor(pageFrameCursor, executionContext);

@@ -121,6 +121,80 @@ public class ObjObjHashMapTest {
     }
 
     @Test
+    public void testCapacity() {
+        // A map holds fewer keys than its capacity until the put of the key that fills it, which doubles the
+        // capacity. clear() keeps the capacity, and the initial capacity is 16 at least.
+        Assert.assertEquals(16, new ObjObjHashMap<>().capacity());
+        Assert.assertEquals(16, new ObjObjHashMap<>(4).capacity());
+        Assert.assertEquals(64, new ObjObjHashMap<>(64).capacity());
+        final ObjObjHashMap<Integer, Integer> map = new ObjObjHashMap<>(16);
+        for (int i = 0; i < 15; i++) {
+            map.put(i, i);
+        }
+        Assert.assertEquals(15, map.size());
+        Assert.assertEquals(16, map.capacity());
+        map.put(15, 15);
+        Assert.assertEquals(16, map.size());
+        Assert.assertEquals(32, map.capacity());
+        map.clear();
+        Assert.assertEquals(0, map.size());
+        Assert.assertEquals(32, map.capacity());
+    }
+
+    @Test
+    public void testClearAndReuse() {
+        final ObjObjHashMap<String, String> map = new ObjObjHashMap<>();
+        for (int i = 0; i < 100; i++) {
+            map.put("k" + i, "v" + i);
+        }
+        map.clear();
+        Assert.assertEquals(0, map.size());
+        Assert.assertNull(map.get("k1"));
+        Assert.assertFalse(map.iterator().hasNext());
+
+        map.put("k1", "v1");
+        map.put("k2", "v2");
+        Assert.assertEquals(2, map.size());
+        Assert.assertTrue(map.remove("k1") > -1);
+        Assert.assertTrue(map.excludes("k1"));
+        Assert.assertEquals("v2", map.get("k2"));
+        int count = 0;
+        for (ObjObjHashMap.Entry<String, String> e : map) {
+            Assert.assertEquals("k2", e.key);
+            count++;
+        }
+        Assert.assertEquals(1, count);
+    }
+
+    @Test
+    public void testClearAndTrim() {
+        final ObjObjHashMap<String, String> map = new ObjObjHashMap<>(16);
+        Assert.assertEquals(16, map.capacity());
+        for (int i = 0; i < 1_000; i++) {
+            map.put("k" + i, "v" + i);
+        }
+        final int capacity = map.capacity();
+        Assert.assertTrue(capacity >= 1_000);
+        map.clearAndTrim(capacity);
+        Assert.assertEquals(0, map.size());
+        Assert.assertEquals(capacity, map.capacity());
+        Assert.assertNull(map.get("k5"));
+        for (int i = 0; i < 1_000; i++) {
+            map.put("k" + i, "v" + i);
+        }
+        map.clearAndTrim(capacity - 1);
+        Assert.assertEquals(0, map.size());
+        Assert.assertEquals(16, map.capacity());
+        Assert.assertNull(map.get("k5"));
+        for (int i = 0; i < 100; i++) {
+            map.put("n" + i, "w" + i);
+        }
+        Assert.assertEquals(100, map.size());
+        Assert.assertEquals("w99", map.get("n99"));
+        Assert.assertNull(map.get("k99"));
+    }
+
+    @Test
     public void testClearReleasesValues() {
         final ObjObjHashMap<Integer, Object> map = new ObjObjHashMap<>();
         // more values than the initial capacity, so that the map rehashes
@@ -149,6 +223,29 @@ public class ObjObjHashMapTest {
     }
 
     // Puts count values into the map, and returns weak references to them, so that only the map keeps them.
+    @Test
+    public void testTakePeakSize() {
+        final ObjObjHashMap<Integer, String> map = new ObjObjHashMap<>();
+        Assert.assertEquals(0, map.takePeakSize());
+        for (int i = 0; i < 10; i++) {
+            map.put(i, Integer.toString(i));
+        }
+        Assert.assertEquals(10, map.takePeakSize());
+        map.clear();
+        Assert.assertEquals(10, map.takePeakSize());
+        Assert.assertEquals(0, map.takePeakSize());
+
+        for (int i = 0; i < 9; i++) {
+            map.put(i, Integer.toString(i));
+        }
+        map.remove(3);
+        Assert.assertEquals(9, map.takePeakSize());
+        Assert.assertEquals(8, map.takePeakSize());
+        map.restoreInitialCapacity();
+        Assert.assertEquals(8, map.takePeakSize());
+        Assert.assertEquals(0, map.takePeakSize());
+    }
+
     private static ObjList<WeakReference<Object>> putValues(ObjObjHashMap<Integer, Object> map, int count) {
         final ObjList<WeakReference<Object>> values = new ObjList<>();
         for (int i = 0; i < count; i++) {

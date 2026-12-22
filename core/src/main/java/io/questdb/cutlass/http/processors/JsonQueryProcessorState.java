@@ -26,9 +26,7 @@ package io.questdb.cutlass.http.processors;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.GeoHashes;
-import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
@@ -37,12 +35,14 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.cutlass.http.HttpChunkedResponse;
 import io.questdb.cutlass.http.HttpConnectionContext;
 import io.questdb.cutlass.http.HttpKeywords;
 import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.HttpResponseArrayWriteState;
 import io.questdb.cutlass.text.Utf8Exception;
+import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
@@ -51,7 +51,6 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
 import io.questdb.mp.SCSequence;
-import io.questdb.network.NoSpaceLeftInResponseBufferException;
 import io.questdb.network.PeerDisconnectedException;
 import io.questdb.network.PeerIsSlowToReadException;
 import io.questdb.std.Decimals;
@@ -96,6 +95,8 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     static final int QUERY_CONFIRMATION = QUERY_EMPTY_QUERY + 1; // 14
     static final int QUERY_INSERT_CONFIRMATION = QUERY_CONFIRMATION + 1; // 15
     static final int QUERY_UPDATE_CONFIRMATION = QUERY_INSERT_CONFIRMATION + 1; // 16
+    static final int QUERY_ERROR_SUFFIX = QUERY_UPDATE_CONFIRMATION + 1; // 17
+    static final int QUERY_RECORD_ERROR_SUFFIX = QUERY_ERROR_SUFFIX + 1; // 18
     private static final byte DEFAULT_API_VERSION = 1;
     // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
     @SuppressWarnings("FieldMayBeFinal")
@@ -113,8 +114,9 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private final Clock nanosecondClock;
     private final StringSink query = new StringSink();
     private final QueryVariablesParameter queryVariables = new QueryVariablesParameter();
+    private final StringSink resourceGroup = new StringSink();
     private final ObjList<StateResumeAction> resumeActions = new ObjList<>();
-    private final StringSink selectCacheKeySink = new StringSink();
+    private final SelectCacheKey selectCacheKey = new SelectCacheKey();
     private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
     private byte apiVersion = DEFAULT_API_VERSION;
     private long clientWaitAccumNanos;
@@ -134,6 +136,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private int errorPosition;
     private long executeStartNanos;
     private boolean explain = false;
+    private boolean hasResourceGroup;
     private boolean noMeta = false;
     // Operation is stored here to be retried
     private Operation operation;
@@ -149,7 +152,6 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private long recordCountNanos;
     private RecordCursorFactory recordCursorFactory;
     private Rnd rnd;
-    private CharSequence selectCacheKey;
     private long skip;
     private long stop;
     private boolean timings = false;
@@ -177,6 +179,8 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         resumeActions.extendAndSet(QUERY_CONFIRMATION, (response, _) -> onResumeConfirmation(response));
         resumeActions.extendAndSet(QUERY_INSERT_CONFIRMATION, (response, _) -> onResumeInsertConfirmation(response));
         resumeActions.extendAndSet(QUERY_UPDATE_CONFIRMATION, (response, _) -> onResumeUpdateConfirmation(response));
+        resumeActions.extendAndSet(QUERY_ERROR_SUFFIX, (response, _) -> querySuffix(response));
+        resumeActions.extendAndSet(QUERY_RECORD_ERROR_SUFFIX, (response, _) -> querySuffix(response));
         this.nanosecondClock = nanosecondClock;
         this.keepAliveHeader = keepAliveHeader;
     }
@@ -203,14 +207,16 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             }
             if (recordCursorFactory != null) {
                 if (queryCacheable && ownerEndFailure == null) {
-                    assert selectCacheKey != null;
-                    httpConnectionContext.getSelectCache().put(selectCacheKey, recordCursorFactory);
+                    httpConnectionContext.getSelectCache().put(
+                            httpConnectionContext.getSelectCacheReturnKey(selectCacheKey, query, queryVariables.getText()),
+                            recordCursorFactory
+                    );
                 } else {
                     recordCursorFactory.close();
                 }
                 recordCursorFactory = null;
             }
-            selectCacheKey = null;
+            selectCacheKey.clear();
             query.clear();
             queryVariables.clear();
             columnNameSink.clear();
@@ -224,6 +230,8 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             timings = false;
             pausedQuery = false;
             quoteLargeNum = false;
+            hasResourceGroup = false;
+            resourceGroup.clear();
             queryJitCompiled = false;
             operationFuture = Misc.free(operationFuture);
             skip = 0;
@@ -349,16 +357,25 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         return queryVariables.getText();
     }
 
+    /**
+     * Returns the Resource Group the request asked to run in, or null for the login user's group.
+     * Valid after {@link #parseResourceGroup(HttpRequestHeader)}.
+     */
+    public @Nullable CharSequence getResourceGroup() {
+        return hasResourceGroup ? resourceGroup : null;
+    }
+
     public Rnd getRnd() {
         return rnd;
     }
 
     /**
-     * Prepares the lookup key. Both the query and the key sink stay intact until clear() returns the factory.
+     * Returns the select cache key of the query and its variables for the principal it runs for, which clear()
+     * returns a cached factory to, see {@link #ofCompiled(CompiledQuery)}. The query, the variables and the key stay
+     * intact until then.
      */
-    public CharSequence getSelectCacheKey(SecurityContext securityContext) {
-        selectCacheKey = httpConnectionContext.getSelectCacheKey(securityContext, query, queryVariables.getText(), selectCacheKeySink);
-        return selectCacheKey;
+    public CharSequence getSelectCacheKey(SqlExecutionContext executionContext) {
+        return httpConnectionContext.getSelectCacheKey(selectCacheKey.of(executionContext), query, queryVariables.getText());
     }
 
     public long getStatementTimeout() {
@@ -402,6 +419,14 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     public void mountSqlExecutionOwner() {
         sqlExecutionOwner.mount();
+    }
+
+    /**
+     * Qualifies the select cache key, which clear() returns the factory to, by the compiled query, see
+     * {@link SelectCacheKey#ofCompiled(CompiledQuery)}.
+     */
+    public void ofCompiled(CompiledQuery compiledQuery) {
+        selectCacheKey.ofCompiled(compiledQuery);
     }
 
     public void onResumeConfirmation(HttpChunkedResponse response) throws PeerIsSlowToReadException, PeerDisconnectedException {
@@ -455,6 +480,17 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
      */
     public void parseQueryVariables(HttpRequestHeader request) throws SqlException {
         queryVariables.of(request);
+    }
+
+    /**
+     * Decodes the resource_group parameter of the request. Returns false when it is not valid
+     * UTF-8.
+     */
+    public boolean parseResourceGroup(HttpRequestHeader request) {
+        final DirectUtf8Sequence name = request.getUrlParam(URL_PARAM_RESOURCE_GROUP);
+        hasResourceGroup = name != null;
+        resourceGroup.clear();
+        return name == null || Utf8s.utf8ToUtf16(name.lo(), name.hi(), resourceGroup);
     }
 
     public void resumeExecutionTimer() {
@@ -515,7 +551,6 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         this.rnd = rnd;
     }
 
-
     public void startExecutionTimer() {
         this.executeStartNanos = nanosecondClock.getTicks();
         clientWaitAccumNanos = 0;
@@ -536,17 +571,12 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
      * {@link QueryVariablesParameter#locateError(int)}.
      */
     public void storeError(int errorPosition, CharSequence errorMessage) {
-        this.queryState = QUERY_ERROR;
-        this.errorPosition = queryVariables.locateError(errorPosition);
-        this.errorMessage.clear();
-        this.errorMessage.put(errorMessage);
+        queryState = QUERY_ERROR;
+        setError(errorPosition, errorMessage);
     }
 
     public void storeError(CharSequence errorMessage) {
-        this.queryState = QUERY_ERROR;
-        this.errorPosition = queryVariables.locateError(Numbers.INT_NULL);
-        this.errorMessage.clear();
-        this.errorMessage.put(errorMessage);
+        storeError(Numbers.INT_NULL, errorMessage);
     }
 
     public void storeInsertConfirmation() {
@@ -1054,18 +1084,11 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             HttpChunkedResponse response,
             int columnCount
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        try {
-            do {
-                doQueryRecordPrefix(response);
-                doQueryRecord(response, columnCount);
-                doQueryRecordSuffix(response);
-            } while (doQueryNextRecord());
-        } catch (EntryUnavailableException | NoSpaceLeftInResponseBufferException e) {
-            throw e;
-        } catch (Throwable e) {
-            response.resetToBookmark();
-            throw e;
-        }
+        do {
+            doQueryRecordPrefix(response);
+            doQueryRecord(response, columnCount);
+            doQueryRecordSuffix(response);
+        } while (doQueryNextRecord());
         onResumeQuerySuffix(response, columnCount);
     }
 
@@ -1141,7 +1164,8 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             HttpChunkedResponse response,
             int columnCount
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        querySuffixWithError(response, 0, null, 0);
+        queryState = QUERY_SUFFIX;
+        querySuffix(response);
     }
 
     private void onResumeSendRecordsLoop(
@@ -1273,6 +1297,65 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         }
     }
 
+    private void querySuffix(HttpChunkedResponse response) throws PeerDisconnectedException, PeerIsSlowToReadException {
+        // we no longer need cursor when we reached query suffix
+        // closing cursor here guarantees that by the time an http client finished reading response, the table
+        // is released
+        cursor = Misc.free(cursor);
+        NetworkSqlExecutionCircuitBreaker cb = httpConnectionContext.getCircuitBreaker();
+        if (cb != null) {
+            cb.clear();
+        }
+        if (count > -1) {
+            logTimings();
+            response.bookmark();
+            if (queryState == QUERY_RECORD_ERROR_SUFFIX) {
+                // closing the failed record to make the JSON response parsable
+                response.putAscii(']');
+            }
+            // always close the dataset
+            response.putAscii(']');
+            response.putAscii(',').putAsciiQuoted("count").putAscii(':').put(count);
+            if (queryState != QUERY_SUFFIX) {
+                response.putAscii(',')
+                        .putAsciiQuoted("error").putAscii(':')
+                        .putQuote().escapeJsonStr(errorMessage).putQuote()
+                        .putAscii(", \"errorPos\"").putAscii(':').put(errorPosition);
+                queryVariables.putErrorSource(response);
+            }
+            if (timings) {
+                response.putAscii(',').putAsciiQuoted("timings").putAscii(':')
+                        .putAscii('{')
+                        .putAsciiQuoted("authentication").putAscii(':').put(httpConnectionContext.getAuthenticationNanos()).putAscii(',')
+                        .putAsciiQuoted("compiler").putAscii(':').put(compilerNanos).putAscii(',')
+                        .putAsciiQuoted("execute").putAscii(':').put(nanosecondClock.getTicks() - executeStartNanos).putAscii(',')
+                        .putAsciiQuoted("count").putAscii(':').put(recordCountNanos).putAscii(',')
+                        .putAsciiQuoted("clientWait").putAscii(':').put(clientWaitAccumNanos)
+                        .putAscii('}');
+            }
+            if (explain) {
+                response.putAscii(',').putAsciiQuoted("explain").putAscii(':')
+                        .putAscii('{')
+                        .putAsciiQuoted("jitCompiled").putAscii(':').putAscii(Boolean.toString(queryJitCompiled))
+                        .putAscii('}');
+            }
+            response.putAscii('}');
+            count = -1;
+            counter.set(-1);
+            response.sendChunk(true);
+            return;
+        }
+        response.done();
+    }
+
+    // An error in the variables the client declared reports the position in the variables parameter, see
+    // QueryVariablesParameter.locateError().
+    private void setError(int errorPosition, CharSequence errorMessage) {
+        this.errorPosition = queryVariables.locateError(errorPosition);
+        this.errorMessage.clear();
+        this.errorMessage.put(errorMessage);
+    }
+
     private void setupFirstRecord() {
         if (skip > 0) {
             final RecordCursor cursor = this.cursor;
@@ -1398,66 +1481,18 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         response.sendChunk(true);
     }
 
-    void querySuffixWithError(
-            HttpChunkedResponse response,
-            int code,
-            @Nullable CharSequence message,
-            int messagePosition
-    ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        // we no longer need cursor when we reached query suffix
-        // closing cursor here guarantees that by the time an http client finished reading response, the table
-        // is released
-        cursor = Misc.free(cursor);
-        NetworkSqlExecutionCircuitBreaker cb = httpConnectionContext.getCircuitBreaker();
-        if (cb != null) {
-            cb.clear();
-        }
-        queryState = QUERY_SUFFIX;
-        if (count > -1) {
-            logTimings();
-            response.bookmark();
-            if (code > 0) {
-                // closing the failed record to make the JSON response parsable
-                response.putAscii(']');
-            }
-            // always close the dataset
-            response.putAscii(']');
-            response.putAscii(',').putAsciiQuoted("count").putAscii(':').put(count);
-            if (code > 0) {
-                response.putAscii(',')
-                        .putAsciiQuoted("error").putAscii(':')
-                        .putQuote().escapeJsonStr(message != null ? message : "Internal server error").putQuote()
-                        .putAscii(", \"errorPos\"").putAscii(':').put(queryVariables.locateError(messagePosition));
-                queryVariables.putErrorSource(response);
-            }
-            if (timings) {
-                response.putAscii(',').putAsciiQuoted("timings").putAscii(':')
-                        .putAscii('{')
-                        .putAsciiQuoted("authentication").putAscii(':').put(httpConnectionContext.getAuthenticationNanos()).putAscii(',')
-                        .putAsciiQuoted("compiler").putAscii(':').put(compilerNanos).putAscii(',')
-                        .putAsciiQuoted("execute").putAscii(':').put(nanosecondClock.getTicks() - executeStartNanos).putAscii(',')
-                        .putAsciiQuoted("count").putAscii(':').put(recordCountNanos).putAscii(',')
-                        .putAsciiQuoted("clientWait").putAscii(':').put(clientWaitAccumNanos)
-                        .putAscii('}');
-            }
-            if (explain) {
-                response.putAscii(',').putAsciiQuoted("explain").putAscii(':')
-                        .putAscii('{')
-                        .putAsciiQuoted("jitCompiled").putAscii(':').putAscii(Boolean.toString(queryJitCompiled))
-                        .putAscii('}');
-            }
-            response.putAscii('}');
-            count = -1;
-            counter.set(-1);
-            response.sendChunk(true);
-            return;
-        }
-        response.done();
-    }
-
     void resume(HttpChunkedResponse response)
             throws PeerDisconnectedException, PeerIsSlowToReadException, SqlException {
-        resumeActions.getQuick(queryState).onResume(response, columnCount);
+        try {
+            resumeActions.getQuick(queryState).onResume(response, columnCount);
+        } catch (Throwable e) {
+            if (queryState == QUERY_RECORD || queryState == QUERY_RECORD_SUFFIX) {
+                // drops the partly written column, or the closing bracket of the record the cursor
+                // failed to move past, so the response ends inside the record the error suffix closes
+                response.resetToBookmark();
+            }
+            throw e;
+        }
     }
 
     void setQueryCacheable(boolean queryCacheable) {
@@ -1466,6 +1501,14 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     void storeBadUtf8() {
         queryState = QUERY_BAD_UTF8;
+    }
+
+    void storeQuerySuffixError(int errorPosition, CharSequence errorMessage) {
+        queryState = switch (queryState) {
+            case QUERY_RECORD, QUERY_RECORD_SUFFIX, QUERY_RECORD_ERROR_SUFFIX -> QUERY_RECORD_ERROR_SUFFIX;
+            default -> QUERY_ERROR_SUFFIX;
+        };
+        setError(errorPosition, errorMessage);
     }
 
     @FunctionalInterface

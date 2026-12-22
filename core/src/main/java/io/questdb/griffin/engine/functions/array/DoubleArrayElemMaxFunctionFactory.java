@@ -26,19 +26,47 @@ package io.questdb.griffin.engine.functions.array;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class DoubleArrayElemMaxFunctionFactory implements FunctionFactory {
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        AbstractDoubleArrayElemFunction.validateBoundArgsAndResolveType(
+                position, args, argPositions, "array_elem_max", bindContext
+        );
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.doubleArrayElementwise(argTypes);
+    }
+
+    @Override
     public String getSignature() {
         return "array_elem_max(D[]V)";
+    }
+
+    @Override
+    public boolean isArrayElementWiseScalar() {
+        return true;
     }
 
     @Override
@@ -49,15 +77,15 @@ public class DoubleArrayElemMaxFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        int resolvedDims = AbstractDoubleArrayElemFunction.validateArgsAndResolveDims(
+        final int type = AbstractDoubleArrayElemFunction.validateArgsAndResolveType(
                 position, args, argPositions, "array_elem_max"
         );
-        return new Func(configuration, new ObjList<>(args), resolvedDims, position);
+        return new Func(configuration, position, new ObjList<>(args), type);
     }
 
     private static final class Func extends AbstractDoubleArrayElemFunction {
-        Func(CairoConfiguration configuration, ObjList<Function> args, int resolvedDims, int position) {
-            super(configuration, args, resolvedDims, position);
+        Func(CairoConfiguration configuration, int position, ObjList<Function> args, int type) {
+            super(configuration, position, args, type);
         }
 
         @Override

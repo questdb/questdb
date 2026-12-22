@@ -29,27 +29,79 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.MembershipFunctionFactory;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.CharConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 
-public class InCharFunctionFactory implements FunctionFactory {
+public class InCharFunctionFactory implements MembershipFunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int n = args.size();
+        if (n == 1) {
+            return bindContext.nextConstant().ofBoolean(false, position);
+        }
+        for (int i = 1; i < n; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            final int type = arg.getDataType();
+            if (!ColumnType.isChar(type)
+                    && !ColumnType.isString(type)
+                    && !ColumnType.isVarchar(type)
+                    && !ColumnType.isNull(type)) {
+                throw SqlException.$(argPositions.getQuick(i), "CHAR constant expected");
+            }
+            if (arg instanceof ConstantExpression constant) {
+                if (ColumnType.isString(type)) {
+                    final CharSequence cs = constant.getText();
+                    if (cs != null && cs.length() > 1) {
+                        throw SqlException.$(argPositions.getQuick(i), "CHAR constant expected");
+                    }
+                } else if (ColumnType.isVarchar(type)) {
+                    final Utf8Sequence seq = constant.getVarcharValue();
+                    if (seq != null && seq.size() > 1) {
+                        throw SqlException.$(argPositions.getQuick(i), "CHAR constant expected");
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
 
     @Override
     public String getSignature() {
         return "in(Av)";
+    }
+
+    @Override
+    public boolean isMembershipTest() {
+        return true;
     }
 
     @Override

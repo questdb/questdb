@@ -121,19 +121,21 @@ public class EncodedSortRecordCursorReuseTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelGroupByEnabled(parallel);
                 try (RecordCursorFactory factory = select(query);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    final long initialEstimate = cursor.sizeEstimate();
-                    if (!parallel) {
-                        Assert.assertEquals("parallel=false before build must not scan", -1, initialEstimate);
+                    // Grouping sets factories project directly without an outer VirtualRecordCursorFactory, so getCursor()
+                    // stays lazy before build for both serial and parallel execution.
+                    Assert.assertEquals("parallel=" + parallel + " before build must not scan", -1, cursor.sizeEstimate());
+                    if (parallel) {
+                        // toTop() builds the async maps; sizeEstimate() must report the sum of all grouping sets, not just set 0.
+                        cursor.toTop();
                     }
+                    final long preIterEstimate = cursor.sizeEstimate();
                     long rows = 0;
                     while (cursor.hasNext()) {
                         rows++;
                     }
                     Assert.assertTrue(rows > 0);
                     if (parallel) {
-                        // VirtualFunctionRecordCursor.of() calls toTop(), which builds the async maps;
-                        // sizeEstimate() must report the sum of all grouping sets, not just set 0.
-                        Assert.assertEquals("parallel=true initial sizeEstimate must cover all sets", rows, initialEstimate);
+                        Assert.assertEquals("parallel=true after toTop sizeEstimate must cover all sets", rows, preIterEstimate);
                     }
                     Assert.assertEquals("parallel=" + parallel + " after build sizeEstimate", rows, cursor.sizeEstimate());
                     Assert.assertEquals("parallel=" + parallel + " after build size", rows, cursor.size());

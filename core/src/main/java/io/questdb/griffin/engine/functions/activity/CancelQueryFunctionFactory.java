@@ -26,26 +26,60 @@ package io.questdb.griffin.engine.functions.activity;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public class CancelQueryFunctionFactory implements FunctionFactory {
     private static final String NAME = "cancel_query";
     private static final String SIGNATURE = NAME + "(L)";
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(0) instanceof ConstantExpression c && c.getLong() < 0) {
+            throw SqlException.$(argPositions.getQuick(0), "non-negative integer literal expected as query id");
+        }
+        return null;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return false;
     }
 
     @Override
@@ -62,7 +96,7 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
         return new Func(sqlExecutionContext.getCairoEngine().getQueryRegistry(), args.getQuick(0), position);
     }
 
-    private static class Func extends BooleanFunction {
+    private static class Func extends BooleanFunction implements UnaryFunction {
         private final int position;
         private final Function queryIdFunc;
         private final QueryRegistry queryRegistry;
@@ -75,8 +109,8 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void close() {
-            Misc.free(queryIdFunc);
+        public Function getArg() {
+            return queryIdFunc;
         }
 
         @Override
@@ -100,9 +134,28 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            super.init(symbolTableSource, executionContext);
-            queryIdFunc.init(symbolTableSource, executionContext);
+            UnaryFunction.super.init(symbolTableSource, executionContext);
             this.executionContext = executionContext;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return false;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
         }
 
         @Override

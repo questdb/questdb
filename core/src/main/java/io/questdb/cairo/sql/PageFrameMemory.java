@@ -27,6 +27,7 @@ package io.questdb.cairo.sql;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Represents page frame as a set of per column contiguous memory.
@@ -94,6 +95,14 @@ public interface PageFrameMemory {
     int getFrameIndex();
 
     /**
+     * Returns the decoded byte size of this frame when it holds a full-projection,
+     * full-window, non-row-filtered decode, or {@code -1} otherwise.
+     */
+    default long getFullWindowDecodedBytes() {
+        return -1L;
+    }
+
+    /**
      * Returns data vector address for a column.
      */
     long getPageAddress(int columnIndex);
@@ -157,6 +166,26 @@ public interface PageFrameMemory {
      * Returns true if any column has a column top (zero address).
      */
     boolean hasColumnTops();
+
+    /**
+     * Returns true if any of the given columns has a column top (zero address), or, for a null
+     * set, if any column has one. A compiled filter reads only the columns of its expression, so
+     * checking those ignores both real column tops on unrelated columns and address-0 placeholders
+     * left for undecoded columns during Parquet late materialization.
+     */
+    default boolean hasColumnTops(@Nullable IntHashSet columnIndexes) {
+        if (columnIndexes == null) {
+            return hasColumnTops();
+        }
+        for (int i = 0, n = columnIndexes.size(); i < n; i++) {
+            final int columnIndex = columnIndexes.get(i);
+            // A VARCHAR column of short strings has a zero data vector but a non-zero aux vector.
+            if (getPageAddress(columnIndex) == 0 && getAuxPageAddress(columnIndex) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /**
      * Returns true if any column requires a lazy type cast (e.g. fixed→varchar

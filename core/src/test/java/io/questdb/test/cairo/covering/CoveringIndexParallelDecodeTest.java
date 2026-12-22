@@ -60,6 +60,7 @@ import io.questdb.mp.WorkerPool;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -70,6 +71,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.IdentityHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
 
@@ -865,6 +868,129 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                     assertFalse("unfreezeCoveredReaders must unfreeze every covered reader", r.isFrozen());
                 }
             }
+        });
+    }
+
+    @Test
+    public void testMultiChunkCoveringScanConcurrentWrites() throws Exception {
+        // End-to-end concurrent stress across all multi-frame single-key covering scan shapes
+        // on an active unsealed sparse partition: forward cheap multi-chunk, direct RIGHT JOIN
+        // LIMIT, conditional RIGHT JOIN LIMIT, descending LIMIT -N, and multi-interval scans
+        // over the same active partition while a live writer commits in a tight loop.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 512);
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.execute(
+                    pool,
+                    (engine, compiler, ctx) -> {
+                        engine.execute(
+                                "CREATE TABLE t (" +
+                                        "  ts TIMESTAMP," +
+                                        "  sym SYMBOL INDEX TYPE POSTING INCLUDE (k, val)," +
+                                        "  k INT," +
+                                        "  val INT" +
+                                        ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                                ctx
+                        );
+                        engine.execute("CREATE TABLE w (k INT)", ctx);
+                        engine.execute("INSERT INTO w VALUES (1), (2)", ctx);
+                        // Unsealed sparse partition: 'Z1'..'Z20' occupy lower symbol keys so 'A'
+                        // has slot > 0 in every sparse gen. ~4,000 rows match 'A' (~8 frames),
+                        // all within hour 00 so ts IN '2024-01-01T00;1h;15h;2' hits two intrinsic
+                        // intervals in the same active partition.
+                        engine.execute(
+                                "INSERT INTO t SELECT" +
+                                        "  dateadd('s', (x / 4)::INT, '2024-01-01T00:00:00Z'::TIMESTAMP)," +
+                                        "  CASE WHEN x <= 20 THEN 'Z' || x" +
+                                        "       WHEN x % 2 = 0 THEN 'A'" +
+                                        "       ELSE 'Z' || ((x % 20) + 1)" +
+                                        "  END," +
+                                        "  (x % 5)::INT," +
+                                        "  x::INT" +
+                                        " FROM long_sequence(8020)",
+                                ctx
+                        );
+                        // Append a second block with no 'A' rows in hour 15 so a multi-interval
+                        // scan hitting hours 00 and 15 has matches in interval 0 and zero matches
+                        // in interval 1 of the SAME active partition.
+                        engine.execute(
+                                "INSERT INTO t SELECT" +
+                                        "  dateadd('s', x::INT, '2024-01-01T15:00:00Z'::TIMESTAMP)," +
+                                        "  'Z' || ((x % 20) + 1)," +
+                                        "  1," +
+                                        "  1" +
+                                        " FROM long_sequence(200)",
+                                ctx
+                        );
+
+                        final TableToken token = engine.getTableTokenIfExists("t");
+                        assertNotNull(token);
+                        final AtomicBoolean stop = new AtomicBoolean();
+                        final AtomicReference<Throwable> writerErr = new AtomicReference<>();
+                        final Thread writerThread = new Thread(() -> {
+                            try {
+                                long ts = io.questdb.cairo.MicrosTimestampDriver.INSTANCE.parseFloor(
+                                        "2024-01-01T16:00:00.000000Z", 0, "2024-01-01T16:00:00.000000Z".length());
+                                int seq = 0;
+                                try (TableWriter w = TestUtils.getWriter(engine, token)) {
+                                    while (!stop.get()) {
+                                        TableWriter.Row r = w.newRow(ts);
+                                        ts += 1_000L;
+                                        r.putSym(1, (seq & 1) == 0 ? "A" : "Z1");
+                                        r.putInt(2, 1);
+                                        r.putInt(3, 10_000 + seq);
+                                        r.append();
+                                        w.commit();
+                                        seq++;
+                                    }
+                                }
+                            } catch (Throwable t) {
+                                writerErr.compareAndSet(null, t);
+                            } finally {
+                                Path.clearThreadLocals();
+                            }
+                        }, "covering-concurrent-writer");
+                        writerThread.start();
+                        try {
+                            ctx.getBindVariableService().clear();
+                            ctx.getBindVariableService().setInt(0, 5000);
+                            final String[] queries = {
+                                    "SELECT ts, sym, val FROM t WHERE sym = 'A' AND val > 5000",
+                                    "SELECT t.val, w.k FROM t RIGHT JOIN w ON t.k = w.k" +
+                                            " WHERE t.sym = 'A' AND t.val > 5000 LIMIT 5",
+                                    "SELECT s.val, w.k FROM (SELECT ts, sym, k, val FROM t WHERE sym = 'A') s" +
+                                            " RIGHT JOIN w ON s.k = w.k WHERE s.val >= $1 LIMIT 5",
+                                    "SELECT ts, sym, val FROM t WHERE sym = 'A' AND val > 0 LIMIT -5",
+                                    "SELECT ts, sym, val FROM t" +
+                                            " WHERE ts IN '2024-01-01T00;1h;15h;2' AND sym = 'A' AND val > 5000"
+                            };
+                            for (int iter = 0; iter < 15; iter++) {
+                                for (String sql : queries) {
+                                    try (
+                                            RecordCursorFactory factory = compiler.compile(sql, ctx)
+                                                    .getRecordCursorFactory();
+                                            RecordCursor cursor = factory.getCursor(ctx)
+                                    ) {
+                                        int rows = 0;
+                                        while (cursor.hasNext()) {
+                                            rows++;
+                                        }
+                                        assertTrue("expected non-empty result for: " + sql, rows > 0);
+                                    }
+                                }
+                            }
+                        } finally {
+                            stop.set(true);
+                            writerThread.join(10_000);
+                            assertFalse("writer thread did not stop", writerThread.isAlive());
+                        }
+                        if (writerErr.get() != null) {
+                            throw new AssertionError("writer thread failed", writerErr.get());
+                        }
+                    },
+                    configuration,
+                    LOG
+            );
         });
     }
 
@@ -1944,6 +2070,107 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                     configuration,
                     LOG
             );
+        });
+    }
+
+    @Test
+    public void testSamePartitionCommitMidListingPreservesFreezeInvariant() throws Exception {
+        // Deterministic lock for multi-frame covering listing when a concurrent commit lands on
+        // the SAME active unsealed sparse partition between Frame 0 and Frame 1+:
+        // (1) forward cheap multi-chunk (skips redundant reloadConditionally on chunk 1+),
+        // (2) descending sub-frames (prepareForFreeze re-primes after sub-frame 1+ reload),
+        // (3) multi-interval same-partition where interval 1 has zero matches after reload.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 256);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE cov (" +
+                    "  ts TIMESTAMP," +
+                    "  sym SYMBOL INDEX TYPE POSTING INCLUDE (val)," +
+                    "  val LONG" +
+                    ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            // Keep writer open (no releaseAllWriters) so partition 0 stays unsealed and sparse.
+            // 1,000 rows for 'A' (slot > 0 behind 'Z1'..'Z20') in hour 00 -> 4 frames at maxRows = 256.
+            execute("INSERT INTO cov SELECT" +
+                    "  dateadd('s', x::INT, '2024-01-01T00:00:00Z'::TIMESTAMP)," +
+                    "  CASE WHEN x <= 20 THEN 'Z' || x" +
+                    "       WHEN x % 2 = 0 THEN 'A'" +
+                    "       ELSE 'Z' || ((x % 20) + 1)" +
+                    "  END," +
+                    "  x::LONG" +
+                    " FROM long_sequence(2020)");
+            // Interval 1 in hour 15 has only 'Z*' rows (zero 'A' matches) in the same partition.
+            execute("INSERT INTO cov SELECT" +
+                    "  dateadd('s', x::INT, '2024-01-01T15:00:00Z'::TIMESTAMP)," +
+                    "  'Z' || ((x % 20) + 1)," +
+                    "  x::LONG" +
+                    " FROM long_sequence(100)");
+
+            final String fullSql = "SELECT ts, sym, val FROM cov WHERE sym = 'A'";
+            final String multiIntervalSql = "SELECT ts, sym, val FROM cov" +
+                    " WHERE ts IN '2024-01-01T00;1h;15h;2' AND sym = 'A'";
+
+            final int[] orders = {
+                    PartitionFrameCursorFactory.ORDER_ASC,
+                    PartitionFrameCursorFactory.ORDER_DESC,
+                    PartitionFrameCursorFactory.ORDER_ASC
+            };
+            final String[] sqls = {fullSql, fullSql, multiIntervalSql};
+            final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 1);
+            long commitSec = 0;
+
+            for (int c = 0; c < sqls.length; c++) {
+                final String sql = sqls[c];
+                final int order = orders[c];
+                try (RecordCursorFactory factory = engine.select(sql, ctx);
+                     PageFrameCursor pfc = factory.getPageFrameCursor(ctx, order);
+                     PageFrameAddressCache cache = new PageFrameAddressCache();
+                     PageFrameMemoryPool memPool = new PageFrameMemoryPool(configuration, 0L)) {
+                    cache.of(factory.getMetadata(), pfc);
+                    memPool.of(cache);
+
+                    // Frame 0 pins the active partition's posting reader.
+                    PageFrame frame = pfc.next(0);
+                    assertNotNull("case " + c + " must yield frame 0", frame);
+                    cache.add(0, frame);
+                    final IndexReader reader = cache.getCoveredIndexReader(0);
+                    assertTrue(reader instanceof AbstractPostingIndexReader);
+
+                    // Commit a live row into the SAME active unsealed partition before Frame 1+.
+                    commitSec++;
+                    execute("INSERT INTO cov VALUES (dateadd('s', " + commitSec
+                            + ", '2024-01-01T18:00:00Z'::TIMESTAMP), 'A', " + (100_000L + commitSec) + ")");
+
+                    int frameCount = 1;
+                    while ((frame = pfc.next(0)) != null) {
+                        cache.add(frameCount++, frame);
+                    }
+                    assertTrue("case " + c + " must span multiple frames (got " + frameCount + ")", frameCount > 1);
+
+                    // freezeCoveredReaders() must ensure the reader's genLookup & sidecar memo are
+                    // primed before freezing; then detached decode over every frame must succeed.
+                    cache.freezeCoveredReaders();
+                    try {
+                        assertTrue(reader.isFrozen());
+                        final PageFrameMemoryRecord rec = new PageFrameMemoryRecord(
+                                PageFrameMemoryRecord.RECORD_A_LETTER
+                        );
+                        long totalRows = 0;
+                        for (int fi = 0; fi < frameCount; fi++) {
+                            var mem = memPool.navigateTo(fi);
+                            rec.init(mem);
+                            final long size = cache.getFrameSize(fi);
+                            for (long r = 0; r < size; r++) {
+                                rec.setRowIndex(r);
+                                assertTrue(rec.getLong(2) > 0);
+                                totalRows++;
+                            }
+                        }
+                        final long expectedRows = c == 1 ? 1001L : 1000L;
+                        assertEquals("snapshot row count for case " + c, expectedRows, totalRows);
+                    } finally {
+                        cache.unfreezeCoveredReaders();
+                    }
+                }
+            }
         });
     }
 

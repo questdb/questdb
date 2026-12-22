@@ -44,7 +44,7 @@ import org.jetbrains.annotations.NotNull;
  * Iterates on slave factory in outer loop and on master factory in inner loop
  * and returns all row pairs matching filter plus all unmatched rows from slave factory.
  */
-public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory implements RightOuterJoinRecordSource {
     private NestedLoopRightRecordCursor cursor;
     private Function filter;
 
@@ -58,7 +58,12 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
     ) {
         super(metadata, null, masterFactory, slaveFactory);
         this.filter = filter;
-        this.cursor = new NestedLoopRightRecordCursor(columnSplit, filter, nullRecord);
+        try {
+            this.cursor = new NestedLoopRightRecordCursor(columnSplit, filter, nullRecord);
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override
@@ -80,6 +85,11 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
             Misc.free(slaveCursor);
             throw ex;
         }
+    }
+
+    @Override
+    public RightOuterJoinRecord getRightOuterJoinRecord() {
+        return (RightOuterJoinRecord) cursor.getRecord();
     }
 
     @Override
@@ -137,13 +147,21 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
 
         @Override
         public void close() {
-            super.close();
-            filter.cursorClosed();
+            try {
+                super.close();
+            } finally {
+                filter.cursorClosed();
+            }
         }
 
         @Override
         public Record getRecord() {
             return record;
+        }
+
+        @Override
+        protected boolean isMasterNullExtended() {
+            return true;
         }
 
         @Override
@@ -208,6 +226,7 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
             filter.init(filterSymbolTableSource, executionContext);
             record.of(masterCursor.getRecord(), slaveCursor.getRecord());
             isSlaveHasNextPending = true;
+            isMatch = false;
             circuitBreaker = executionContext.getCircuitBreaker();
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;

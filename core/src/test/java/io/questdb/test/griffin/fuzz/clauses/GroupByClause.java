@@ -207,6 +207,7 @@ public final class GroupByClause {
             if (rnd.nextBoolean()) {
                 sink.put(rnd.nextBoolean() ? " ASC" : " DESC");
             }
+            SimpleClause.appendNullsPlacement(sink, rnd);
         }
     }
 

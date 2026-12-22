@@ -25,24 +25,73 @@
 package io.questdb.griffin.engine.functions.regex;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.NullRejectingFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.regex.Matcher;
 
-public class MatchStrFunctionFactory implements FunctionFactory {
+public class MatchStrFunctionFactory implements NullRejectingFunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindMatchCall(position, args, argPositions, bindContext);
+    }
+
+    static @Nullable BoundExpression bindMatchCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression pattern = args.getQuick(1);
+        final int patternPosition = argPositions.getQuick(1);
+        if (pattern instanceof ConstantExpression constant) {
+            final CharSequence regex = constant.getStr();
+            if (regex == null) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            RegexUtils.createMatcher(regex, patternPosition);
+            return null;
+        }
+        if (pattern.isRuntimeConstant()) {
+            return null;
+        }
+        throw SqlException.$(patternPosition, "not implemented: dynamic pattern would be very slow to execute");
+    }
+
+    @Override
+    public PatternMatch getPatternMatch() {
+        return PatternMatch.REGEX;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
     @Override
     public String getSignature() {
         return "~(SS)";
@@ -94,8 +143,8 @@ public class MatchStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_REGEX, UnaryFunction.super.getComplexity());
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
         }
 
         @Override
@@ -114,7 +163,7 @@ public class MatchStrFunctionFactory implements FunctionFactory {
         }
     }
 
-    static class MatchStrRuntimeConstPatternFunction extends BooleanFunction implements UnaryFunction {
+    static class MatchStrRuntimeConstPatternFunction extends BooleanFunction implements BinaryFunction {
         private final Function fun;
         private final Function pattern;
         private final int patternPosition;
@@ -127,55 +176,37 @@ public class MatchStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void close() {
-            UnaryFunction.super.close();
-            Misc.free(pattern);
-        }
-
-        @Override
-        public void cursorClosed() {
-            UnaryFunction.super.cursorClosed();
-            pattern.cursorClosed();
-        }
-
-        @Override
-        public Function getArg() {
-            return fun;
-        }
-
-        @Override
         public boolean getBool(Record rec) {
             if (matcher != null) {
-                CharSequence cs = getArg().getStrA(rec);
+                CharSequence cs = fun.getStrA(rec);
                 return cs != null && matcher.reset(cs).find();
             }
             return false;
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_REGEX, UnaryFunction.super.getComplexity());
+        public Function getLeft() {
+            return fun;
+        }
+
+        @Override
+        public Function getRight() {
+            return pattern;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            UnaryFunction.super.init(symbolTableSource, executionContext);
-            pattern.init(symbolTableSource, executionContext);
+            BinaryFunction.super.init(symbolTableSource, executionContext);
             this.matcher = RegexUtils.createMatcher(pattern, patternPosition);
         }
 
         @Override
-        public boolean isConstant() {
-            return false;
-        }
-
-        @Override
         public boolean isThreadSafe() {
-            return false;
-        }
-
-        @Override
-        public boolean isRuntimeConstant() {
             return false;
         }
 

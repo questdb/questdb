@@ -171,6 +171,26 @@ public final class IntervalUtils {
             int lim,
             int position
     ) throws SqlException {
+        return compileTickExpr(timestampDriver, configuration, seq, lo, lim, position, timestampDriver.getTimestampType());
+    }
+
+    /**
+     * Compiles a tick expression with date variables as
+     * {@link #compileTickExpr(TimestampDriver, CairoConfiguration, CharSequence, int, int, int)} does, reading an epoch
+     * number among its static elements in the unit of {@code epochType}.
+     *
+     * @param epochType the type whose unit an epoch number spells: the driver's timestamp type, or DATE for
+     *                  milliseconds
+     */
+    public static CompiledTickExpression compileTickExpr(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            int epochType
+    ) throws SqlException {
         StringSink sink = tlCompileSink1.get();
         sink.clear();
         LongList tmp = tlCompileTmp.get();
@@ -302,7 +322,7 @@ public final class IntervalUtils {
         if (timeLo < timeHi) {
             timeOverrideCount = compileTimeOverrides(
                     timestampDriver, configuration, effectiveSeq,
-                    timeLo, timeHi, position, irList, parseSink, tmp
+                    timeLo, timeHi, position, irList, parseSink, tmp, epochType
             );
         }
 
@@ -312,7 +332,7 @@ public final class IntervalUtils {
                 elemListLo, elemListHi, isBareVar,
                 timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                 dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                position, irList, parseSink, tmp
+                position, irList, parseSink, tmp, epochType
         );
 
         // Phase 5: Finalize header and counts
@@ -484,10 +504,15 @@ public final class IntervalUtils {
         return MicrosTimestampDriver.INSTANCE;
     }
 
+    /**
+     * The timestamp type of the bounds of an interval of the given type. An untyped NULL reads as an interval of
+     * microsecond bounds.
+     */
     public static int getTimestampTypeByIntervalType(int intervalType) {
-        assert ColumnType.isInterval(intervalType);
+        assert ColumnType.isInterval(intervalType) || ColumnType.isNull(intervalType);
         return switch (intervalType) {
-            case ColumnType.INTERVAL_RAW, ColumnType.INTERVAL_TIMESTAMP_MICRO -> ColumnType.TIMESTAMP_MICRO;
+            case ColumnType.NULL, ColumnType.INTERVAL_RAW, ColumnType.INTERVAL_TIMESTAMP_MICRO ->
+                    ColumnType.TIMESTAMP_MICRO;
             case ColumnType.INTERVAL_TIMESTAMP_NANO -> ColumnType.TIMESTAMP_NANO;
             default -> ColumnType.UNDEFINED;
         };
@@ -780,8 +805,37 @@ public final class IntervalUtils {
             StringSink sink,
             long nowTimestamp
     ) throws SqlException {
+        parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, timestampDriver.getTimestampType());
+    }
+
+    /**
+     * Parses a TICK interval expression with a custom "now" as
+     * {@link #parseTickExpr(TimestampDriver, CairoConfiguration, CharSequence, int, int, int, LongList, StringSink, long)}
+     * does, reading every epoch number the text spells in the unit of {@code epochType}. A number reads as an epoch only
+     * when it is the whole text, as written or as a day filter, a bracket expansion or a date list rebuilds it, and
+     * neither a date nor an interval, so the inner range of a quoted token never does.
+     *
+     * @param epochType the type whose unit an epoch number spells: the driver's timestamp type, or DATE for
+     *                  milliseconds
+     */
+    public static void parseTickExpr(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            LongList out,
+            StringSink sink,
+            long nowTimestamp,
+            int epochType
+    ) throws SqlException {
         assert configuration.getSqlIntervalMaxIntervalsAfterMerge() > configuration.getSqlIntervalIncrementalMergeThreshold()
                 : "sqlIntervalMaxIntervalsAfterMerge must be greater than sqlIntervalIncrementalMergeThreshold";
+        if (hasSubPrecisionDigits(timestampDriver, seq, lo, lim)) {
+            parseSubPrecisionTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, epochType);
+            return;
+        }
         // Skip leading whitespace
         int firstNonSpace = lo;
         while (firstNonSpace < lim && Chars.isAsciiWhitespace(seq.charAt(firstNonSpace))) {
@@ -862,7 +916,7 @@ public final class IntervalUtils {
                         dateSink,
                         outSize,
                         dayFilterMask,
-                        nowTimestamp
+                        nowTimestamp, epochType
                 );
                 // Apply tick calendar filter if specified
                 if (exchangeSchedule != null) {
@@ -933,7 +987,7 @@ public final class IntervalUtils {
                         dateSink,
                         outSize,
                         dayFilterMask,
-                        nowTimestamp
+                        nowTimestamp, epochType
                 );
                 // Apply tick calendar filter if specified
                 if (exchangeSchedule != null) {
@@ -983,7 +1037,7 @@ public final class IntervalUtils {
                     expandDateList(
                             timestampDriver, configuration, wrappedSink, 0, wrappedSink.length(),
                             position, out, dateSink, outSize,
-                            dayFilterMask, nowTimestamp
+                            dayFilterMask, nowTimestamp, epochType
                     );
                     if (exchangeSchedule != null) {
                         int semicolon = findDurationSemicolon(wrappedSink, 0, wrappedSink.length());
@@ -1058,18 +1112,18 @@ public final class IntervalUtils {
                 // Parse without duration - use dateLim which excludes the duration suffix
                 if (tzMarkerPos >= 0) {
                     // Reconstruct without timezone and without duration
-                    parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, tzMarkerPos, position, out, IntervalOperation.INTERSECT);
+                    parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, tzMarkerPos, position, out, IntervalOperation.INTERSECT, epochType);
                 } else {
-                    parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, dateLim, position, out, IntervalOperation.INTERSECT);
+                    parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, dateLim, position, out, IntervalOperation.INTERSECT, epochType);
                 }
             } else if (tzMarkerPos >= 0 && semicolonPos >= 0) {
                 // Parse from reconstructed tzSink
-                parseIntervalSuffix(timestampDriver, tzSink, 0, effectiveLim, position, out, IntervalOperation.INTERSECT);
+                parseIntervalSuffix(timestampDriver, tzSink, 0, effectiveLim, position, out, IntervalOperation.INTERSECT, epochType);
             } else if (tzMarkerPos >= 0) {
                 // No semicolon, just truncate at timezone marker
-                parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, effectiveLim, position, out, IntervalOperation.INTERSECT);
+                parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, effectiveLim, position, out, IntervalOperation.INTERSECT, epochType);
             } else {
-                parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, effectiveSeqLim, position, out, IntervalOperation.INTERSECT);
+                parseIntervalSuffix(timestampDriver, effectiveSeq, effectiveSeqLo, effectiveSeqLim, position, out, IntervalOperation.INTERSECT, epochType);
             }
             applyLastEncodedInterval(timestampDriver, out);
             // Day filter applies BEFORE timezone conversion (based on local time)
@@ -1150,7 +1204,7 @@ public final class IntervalUtils {
                     effectiveSeq, // globalTzSeq - sequence with timezone
                     tzLo,         // globalTzLo
                     tzHi,         // globalTzHi
-                    pendingDayFilter
+                    pendingDayFilter, epochType
             );
             // Day filter applies BEFORE timezone conversion (based on local time)
             if (dayFilterMask != 0 && exchangeSchedule == null) {
@@ -1265,6 +1319,7 @@ public final class IntervalUtils {
         IntervalUtils.invert(intervals, divider);
         IntervalUtils.intersectInPlace(intervals, divider);
     }
+
 
     /**
      * Exposes the package-private {@link #unionBracketExpandedIntervals(LongList, int)}
@@ -1853,7 +1908,8 @@ public final class IntervalUtils {
             int position,
             LongList irList,
             StringSink parseSink,
-            LongList tmp
+            LongList tmp,
+            int epochType
     ) throws SqlException {
         // Every evaluate() emits all static intervals of the list, so the list keeps at most the cap
         // of them, as parseTickExpr() keeps a list within the cap.
@@ -1918,7 +1974,7 @@ public final class IntervalUtils {
                             durationSemicolon, durationHi, tzContentHi,
                             dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
                             maxIntervalsAfterMerge, mergeThreshold,
-                            position, staticIntervals, parseSink, tmp
+                            position, staticIntervals, parseSink, tmp, epochType
                     );
                     checkStaticIntervalCount(staticIntervals, mergeThreshold, maxIntervalsAfterMerge, position);
                 }
@@ -2002,7 +2058,8 @@ public final class IntervalUtils {
             int position,
             LongList irList,
             StringSink parseSink,
-            LongList tmp
+            LongList tmp,
+            int epochType
     ) throws SqlException {
         if (isBareVar) {
             compileBareVarElement(effectiveSeq, elemListLo, elemListHi, position, irList);
@@ -2013,7 +2070,7 @@ public final class IntervalUtils {
                 elemListLo, elemListHi,
                 timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                 dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                position, irList, parseSink, tmp
+                position, irList, parseSink, tmp, epochType
         );
     }
 
@@ -2105,7 +2162,8 @@ public final class IntervalUtils {
             int position,
             LongList staticIntervals,
             StringSink parseSink,
-            LongList tmp
+            LongList tmp,
+            int epochType
     ) throws SqlException {
         // Step 1: Parse date-only portion (with bracket expansion if needed)
         parseSink.clear();
@@ -2130,10 +2188,10 @@ public final class IntervalUtils {
                     position, tmp,
                     expansionSink, 0,
                     null, -1, -1,
-                    tlPendingDayFilter.get().of(0, false, 0)
+                    tlPendingDayFilter.get().of(0, false, 0), epochType
             );
         } else {
-            parseIntervalSuffix(timestampDriver, parseSink, 0, parseSink.length(), position, tmp, IntervalOperation.INTERSECT);
+            parseIntervalSuffix(timestampDriver, parseSink, 0, parseSink.length(), position, tmp, IntervalOperation.INTERSECT, epochType);
             applyLastEncodedInterval(timestampDriver, tmp);
         }
 
@@ -2190,7 +2248,7 @@ public final class IntervalUtils {
             }
 
             final int dayLo = staticIntervals.size();
-            parseIntervalSuffix(timestampDriver, parseSink, 0, parseSink.length(), position, staticIntervals, IntervalOperation.INTERSECT);
+            parseIntervalSuffix(timestampDriver, parseSink, 0, parseSink.length(), position, staticIntervals, IntervalOperation.INTERSECT, epochType);
             applyLastEncodedInterval(timestampDriver, staticIntervals);
             finishStaticIntervals(timestampDriver, staticIntervals, dayLo, effectiveDayMask, numericTzOffset, tzRules);
             checkStaticIntervalCount(staticIntervals, mergeThreshold, maxIntervalsAfterMerge, position);
@@ -2210,7 +2268,8 @@ public final class IntervalUtils {
             int position,
             LongList irList,
             StringSink parseSink,
-            LongList tmp
+            LongList tmp,
+            int epochType
     ) throws SqlException {
         int es = elemStart;
         int etzHi = elemEnd;
@@ -2290,7 +2349,8 @@ public final class IntervalUtils {
             int position,
             LongList staticIntervals,
             StringSink parseSink,
-            LongList tmp
+            LongList tmp,
+            int epochType
     ) throws SqlException {
         // When the date has month or year precision and a time override follows,
         // expand to individual days first so each day receives the correct time.
@@ -2301,7 +2361,7 @@ public final class IntervalUtils {
                     timestampDriver, configuration, effectiveSeq, es, ee,
                     timeLo, timeHi, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                     dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                    maxIntervalsAfterMerge, mergeThreshold, position, staticIntervals, parseSink, tmp
+                    maxIntervalsAfterMerge, mergeThreshold, position, staticIntervals, parseSink, tmp, epochType
             );
             return;
         }
@@ -2352,10 +2412,10 @@ public final class IntervalUtils {
                     position, staticIntervals,
                     expansionSink, 0,
                     null, -1, -1,
-                    pendingDayFilter
+                    pendingDayFilter, epochType
             );
         } else {
-            parseIntervalSuffix(timestampDriver, parseSink, 0, parseSink.length(), position, staticIntervals, IntervalOperation.INTERSECT);
+            parseIntervalSuffix(timestampDriver, parseSink, 0, parseSink.length(), position, staticIntervals, IntervalOperation.INTERSECT, epochType);
             applyLastEncodedInterval(timestampDriver, staticIntervals);
         }
 
@@ -2398,7 +2458,8 @@ public final class IntervalUtils {
             int position,
             LongList irList,
             StringSink parseSink,
-            LongList tmp
+            LongList tmp,
+            int epochType
     ) throws SqlException {
         int bracketEnd = -1;
         for (int i = tContentLo + 1; i < timeHi; i++) {
@@ -2418,7 +2479,7 @@ public final class IntervalUtils {
             if (c == ',') {
                 compileOneTimeOverride(
                         timestampDriver, configuration, effectiveSeq,
-                        elemStart, i, position, irList, parseSink, tmp
+                        elemStart, i, position, irList, parseSink, tmp, epochType
                 );
                 timeOverrideCount++;
                 elemStart = i + 1;
@@ -2442,7 +2503,8 @@ public final class IntervalUtils {
             int position,
             LongList irList,
             StringSink parseSink,
-            LongList tmp
+            LongList tmp,
+            int epochType
     ) throws SqlException {
         if (effectiveSeq.charAt(timeLo) != 'T') {
             throw SqlException.$(position, "Expected 'T' time override, got: ").put(effectiveSeq.charAt(timeLo));
@@ -2455,7 +2517,7 @@ public final class IntervalUtils {
         if (effectiveSeq.charAt(tContentLo) == '[') {
             return compileTimeOverrideBracketList(
                     timestampDriver, configuration, effectiveSeq,
-                    tContentLo, timeHi, position, irList, parseSink, tmp
+                    tContentLo, timeHi, position, irList, parseSink, tmp, epochType
             );
         }
 
@@ -2651,7 +2713,8 @@ public final class IntervalUtils {
             CharSequence globalTzSeq, // original sequence containing timezone (for applying global TZ)
             int globalTzLo,           // start of global timezone in globalTzSeq (-1 if none)
             int globalTzHi,           // end of global timezone in globalTzSeq (-1 if none)
-            PendingDayFilter pendingDayFilter
+            PendingDayFilter pendingDayFilter,
+            int epochType
     ) throws SqlException {
         int maxBracketDepth = configuration.getSqlIntervalMaxBracketDepth();
         if (depth > maxBracketDepth) {
@@ -2681,7 +2744,7 @@ public final class IntervalUtils {
                 boolean hasSuffixDuration = seq.charAt(pos) == ';';
                 if (hasSuffixTime || hasSuffixDuration) {
                     boolean isExpanded = expandImpreciseDateInBracket(
-                            timestampDriver, seq, pos, fullLim, errorPos, out, sink
+                            timestampDriver, seq, pos, fullLim, errorPos, out, sink, epochType
                     );
                     if (isExpanded) {
                         sink.clear(startLen);
@@ -2691,7 +2754,7 @@ public final class IntervalUtils {
             }
             // Note: sink always has content here (at minimum the expanded bracket value)
             sink.put(seq, pos, fullLim);
-            parseExpandedInterval(timestampDriver, sink, errorPos, out);
+            parseExpandedInterval(timestampDriver, sink, errorPos, out, epochType);
             sink.clear(startLen);
             return false; // No time list bracket processed
         }
@@ -2715,7 +2778,7 @@ public final class IntervalUtils {
                         timestampDriver, configuration, seq,
                         bracketStart, bracketEnd, fullLim, errorPos, out,
                         sink, startLen, afterPrefixLen,
-                        globalTzSeq, globalTzLo, globalTzHi, pendingDayFilter
+                        globalTzSeq, globalTzLo, globalTzHi, pendingDayFilter, epochType
                 );
                 sink.clear(startLen);
                 return true;
@@ -2734,7 +2797,7 @@ public final class IntervalUtils {
                     globalTzSeq,
                     globalTzLo,
                     globalTzHi,
-                    pendingDayFilter
+                    pendingDayFilter, epochType
             );
             sink.clear(startLen);
             return true; // Time list bracket was processed
@@ -2819,7 +2882,7 @@ public final class IntervalUtils {
                 if (expandBracketsRecursive(
                         timestampDriver, configuration, seq, bracketEnd + 1, dateLim, fullLim,
                         errorPos, out, sink, depth + 1,
-                        globalTzSeq, globalTzLo, globalTzHi, pendingDayFilter
+                        globalTzSeq, globalTzLo, globalTzHi, pendingDayFilter, epochType
                 )) {
                     foundTimeListBracket = true;
                 }
@@ -2905,7 +2968,8 @@ public final class IntervalUtils {
             StringSink sink,
             int outSizeBeforeExpansion,
             int dayFilterMask,
-            long nowTimestamp
+            long nowTimestamp,
+            int epochType
     ) throws SqlException {
         // lo points to '[' - find the matching ']' for the date list
         int depth = 1;
@@ -3023,7 +3087,7 @@ public final class IntervalUtils {
                                 out,
                                 sink,
                                 outSizeBeforeExpansion,
-                                pendingDayFilter
+                                pendingDayFilter, epochType
                         );
                         elementStart = i + 1;
                         continue;
@@ -3305,7 +3369,7 @@ public final class IntervalUtils {
                                 activeTzSeq,   // tzSeq - for time list TZ fallback
                                 activeTzLo,    // tzLo
                                 activeTzHi,    // tzHi
-                                pendingDayFilter
+                                pendingDayFilter, epochType
                         );
                     } finally {
                         sinks.release(expansionSink);
@@ -3319,7 +3383,7 @@ public final class IntervalUtils {
                     }
                 } else {
                     // No brackets - parse directly
-                    parseExpandedInterval(timestampDriver, sink, errorPos, out);
+                    parseExpandedInterval(timestampDriver, sink, errorPos, out, epochType);
                 }
 
                 // Day filter applies BEFORE timezone conversion (based on local time)
@@ -3405,7 +3469,8 @@ public final class IntervalUtils {
             LongList out,
             StringSink sink,
             int outSizeBeforeExpansion,
-            PendingDayFilter pendingDayFilter
+            PendingDayFilter pendingDayFilter,
+            int epochType
     ) throws SqlException {
         // Find duration semicolon in suffix (for applying duration after tick calendar filter)
         int durationSemicolon = findDurationSemicolon(seq, suffixStart, lim);
@@ -3670,7 +3735,7 @@ public final class IntervalUtils {
                             activeTzSeq,
                             activeTzLo,
                             activeTzHi,
-                            pendingDayFilter
+                            pendingDayFilter, epochType
                     );
                 } finally {
                     sinks.release(expansionSink);
@@ -3682,7 +3747,7 @@ public final class IntervalUtils {
                     activeTzLo = -1;
                 }
             } else {
-                parseExpandedInterval(timestampDriver, sink, errorPos, out);
+                parseExpandedInterval(timestampDriver, sink, errorPos, out, epochType);
             }
 
             // Day filter applies BEFORE timezone conversion (based on local time)
@@ -3747,7 +3812,8 @@ public final class IntervalUtils {
             int fullLim,
             int errorPos,
             LongList out,
-            StringSink sink
+            StringSink sink,
+            int epochType
     ) throws SqlException {
         long packed = parseMonthLevelDate(sink, 0, sink.length());
         if (packed < 0) {
@@ -3766,7 +3832,7 @@ public final class IntervalUtils {
             sink.put('-');
             appendPaddedInt(sink, d, 2);
             sink.put(seq, suffixPos, fullLim);
-            parseExpandedInterval(timestampDriver, sink, errorPos, out);
+            parseExpandedInterval(timestampDriver, sink, errorPos, out, epochType);
         }
         return true;
     }
@@ -3793,7 +3859,8 @@ public final class IntervalUtils {
             CharSequence globalTzSeq,
             int globalTzLo,
             int globalTzHi,
-            PendingDayFilter pendingDayFilter
+            PendingDayFilter pendingDayFilter,
+            int epochType
     ) throws SqlException {
         // Parse the imprecise date from sink[0..afterPrefixLen-1] (before 'T')
         int dateEnd = afterPrefixLen - 1; // Position of 'T'
@@ -3803,7 +3870,7 @@ public final class IntervalUtils {
             expandTimeListBracket(timestampDriver, configuration, seq,
                     bracketStart, bracketEnd, fullLim, errorPos, out,
                     sink, afterPrefixLen,
-                    globalTzSeq, globalTzLo, globalTzHi, pendingDayFilter);
+                    globalTzSeq, globalTzLo, globalTzHi, pendingDayFilter, epochType);
             return;
         }
         int year = (int) (packed >> 16);
@@ -3822,7 +3889,7 @@ public final class IntervalUtils {
             expandTimeListBracket(timestampDriver, configuration, seq,
                     bracketStart, bracketEnd, fullLim, errorPos, out,
                     sink, newPrefixLen,
-                    globalTzSeq, globalTzLo, globalTzHi, pendingDayFilter);
+                    globalTzSeq, globalTzLo, globalTzHi, pendingDayFilter, epochType);
         }
     }
 
@@ -3859,7 +3926,8 @@ public final class IntervalUtils {
             CharSequence globalTzSeq,
             int globalTzLo,
             int globalTzHi,
-            PendingDayFilter pendingDayFilter
+            PendingDayFilter pendingDayFilter,
+            int epochType
     ) throws SqlException {
         int i = bracketStart + 1;
 
@@ -3975,7 +4043,7 @@ public final class IntervalUtils {
                                 globalTzSeq,
                                 tzLo >= 0 ? -1 : globalTzLo,  // Skip global TZ if per-element TZ
                                 tzLo >= 0 ? -1 : globalTzHi,
-                                pendingDayFilter
+                                pendingDayFilter, epochType
                         );
                     } finally {
                         if (hasZone) {
@@ -3984,7 +4052,7 @@ public final class IntervalUtils {
                     }
                 } else {
                     // No brackets in suffix - parse directly
-                    parseExpandedInterval(timestampDriver, sink, errorPos, out);
+                    parseExpandedInterval(timestampDriver, sink, errorPos, out, epochType);
                 }
 
                 // Apply timezone: per-element takes precedence, then global fallback
@@ -4203,6 +4271,72 @@ public final class IntervalUtils {
     }
 
     /**
+     * Whether a tick expression spells a fraction finer than the driver's precision. Static parsing
+     * resolves such an expression at nanosecond precision and keeps only the values of the driver's
+     * precision inside its intervals.
+     */
+    private static boolean hasSubPrecisionDigits(TimestampDriver timestampDriver, CharSequence seq, int lo, int lim) {
+        if (!ColumnType.isTimestampMicro(timestampDriver.getTimestampType())) {
+            return false;
+        }
+        boolean hasFinerDigit = false;
+        boolean isYear = true;
+        int bracketDepth = 0;
+        int fractionDigits = -1;
+        int integerDigits = 0;
+        int yearListDepth = 0;
+        for (int i = lo; i < lim; i++) {
+            final char c = seq.charAt(i);
+            if (c >= '0' && c <= '9') {
+                if (fractionDigits < 0) {
+                    integerDigits++;
+                } else if (++fractionDigits > 6 && c != '0') {
+                    hasFinerDigit = true;
+                }
+            } else {
+                if (isYear && integerDigits >= 3 && isBeyondNanoRange(seq, lo, i - integerDigits, i)) {
+                    return false;
+                }
+                fractionDigits = c == '.' ? 0 : -1;
+                if (c == '[') {
+                    bracketDepth++;
+                    if (isYear) {
+                        yearListDepth = bracketDepth;
+                    }
+                } else if (c == ']') {
+                    yearListDepth = Math.min(yearListDepth, --bracketDepth);
+                    isYear = false;
+                } else if (c == ',') {
+                    isYear = bracketDepth <= yearListDepth;
+                } else if (c == '.' && i + 1 < lim && seq.charAt(i + 1) == '.' && bracketDepth <= yearListDepth) {
+                    isYear = true;
+                    fractionDigits = -1;
+                    i++;
+                } else if (!Chars.isAsciiWhitespace(c) && ((c != '-' && c != '+') || integerDigits > 0)) {
+                    isYear = false;
+                }
+                integerDigits = 0;
+            }
+        }
+        return hasFinerDigit;
+    }
+
+    private static boolean isBeyondNanoRange(CharSequence seq, int lo, int yearLo, int yearHi) {
+        if (yearLo > lo && (seq.charAt(yearLo - 1) == '-' || seq.charAt(yearLo - 1) == '+')) {
+            yearLo--;
+        }
+        if (yearHi - yearLo < 4) {
+            return false;
+        }
+        try {
+            return ComparedInstant.isBeyondNanoRange(Numbers.parseInt(seq, yearLo, yearHi));
+        } catch (NumericException e) {
+            return true;
+        }
+    }
+
+
+    /**
      * Checks if a date expression ends with "bd" (business days).
      * Used to determine if a range should iterate business days or calendar days.
      *
@@ -4418,12 +4552,14 @@ public final class IntervalUtils {
             TimestampDriver timestampDriver,
             CharSequence seq,
             int errorPos,
-            LongList out
+            LongList out,
+            int epochType
     ) throws SqlException {
-        parseIntervalSuffix(timestampDriver, seq, 0, seq.length(), errorPos, out, IntervalOperation.INTERSECT);
+        parseIntervalSuffix(timestampDriver, seq, 0, seq.length(), errorPos, out, IntervalOperation.INTERSECT, epochType);
         applyLastEncodedInterval(timestampDriver, out);
     }
 
+    // epochType: the type whose unit a whole text that spells a number reads in, as an epoch
     private static void parseIntervalSuffix(
             TimestampDriver timestampDriver,
             CharSequence seq,
@@ -4431,7 +4567,8 @@ public final class IntervalUtils {
             int lim,
             int position,
             LongList out,
-            short operation
+            short operation,
+            int epochType
     ) throws SqlException {
         int writeIndex = out.size();
         int pos0 = 0, pos1 = 0, pos2 = 0;
@@ -4464,13 +4601,15 @@ public final class IntervalUtils {
                     encodeInterval(timestamp, timestamp, operation, out);
                     break;
                 } catch (NumericException e) {
-                    try {
-                        final long timestamp = Numbers.parseLong(seq);
-                        encodeInterval(timestamp, timestamp, operation, out);
-                        break;
-                    } catch (NumericException e2) {
-                        throw SqlException.$(position, "Invalid date: ").put(seq, lo, lim);
+                    if (lo == 0 && lim == seq.length()) {
+                        try {
+                            final long timestamp = timestampDriver.ceilFrom(Numbers.parseLong(seq, lo, lim), epochType);
+                            encodeInterval(timestamp, timestamp, operation, out);
+                            break;
+                        } catch (NumericException ignore) {
+                        }
                     }
+                    throw SqlException.$(position, "Invalid date: ").put(seq, lo, lim);
                 }
             case 0:
                 // single semicolon, expect a period format after date
@@ -4692,6 +4831,34 @@ public final class IntervalUtils {
                 break;
         }
         throw SqlException.$(position, "Invalid day name: ").put(seq, lo, hi);
+    }
+
+    private static void parseSubPrecisionTickExpr(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            LongList out,
+            StringSink sink,
+            long nowTimestamp,
+            int epochType
+    ) throws SqlException {
+        final int outSize = out.size();
+        final TimestampDriver nanos = NanosTimestampDriver.INSTANCE;
+        parseTickExpr(nanos, configuration, seq, lo, lim, position, out, sink,
+                nanos.from(nowTimestamp, timestampDriver.getTimestampType()), epochType);
+        int write = outSize;
+        for (int read = outSize, n = out.size(); read < n; read += 2) {
+            final long ceil = timestampDriver.ceilFrom(out.getQuick(read), ColumnType.TIMESTAMP_NANO);
+            final long floor = timestampDriver.floorFrom(out.getQuick(read + 1), ColumnType.TIMESTAMP_NANO);
+            if (ceil <= floor) {
+                out.setQuick(write++, ceil);
+                out.setQuick(write++, floor);
+            }
+        }
+        out.setPos(write);
     }
 
     static int append(LongList list, int writePoint, long lo, long hi) {

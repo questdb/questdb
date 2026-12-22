@@ -49,12 +49,15 @@ import io.questdb.mp.RingQueue;
 import io.questdb.mp.SOUnboundedCountDownLatch;
 import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.FiberCancellationSignal;
+import io.questdb.mp.continuation.FiberDispatchContext;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.millitime.MillisecondClock;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -88,6 +91,12 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     private int frameCount;
     private PageFrameCursor frameCursor;
     private boolean hasTailSpun;
+    // The context that granted the helper permits of the running round, see dispatchAndAwait().
+    private @Nullable FiberDispatchContext helperPermitContext;
+    // The first frame of the running round that took a helper permit, see takesHelperPermit(). Each queued frame from it
+    // on holds one and gives it back in onQueuedFrameDone(); the frames before it hold none. It is set at most once a
+    // round, before the frame it names is published, so the thread that ends a frame reads it right for that frame.
+    private int helperPermitFrameLo = Integer.MAX_VALUE;
     private long id;
     private boolean isClosing;
     private boolean isReadyToDispatch;
@@ -137,6 +146,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         }
     }
 
+    @Override
     public void await() {
         // Nothing to do if no frames were queued.
         if (queuedCount == 0) {
@@ -146,13 +156,15 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
         final boolean isFiberSuspendable = isFiberSuspendable();
         final boolean canPark = dispatcher != null && isFiberSuspendable;
+        boolean isStealing = isStealingAllowed();
         while (true) {
             final long observedProgress = canPark ? getProgressVersion() : 0;
             if (doneLatch.done(queuedCount)) {
                 break;
             }
-            if (stealWork()) {
+            if (isStealing && stealWork()) {
                 workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
+                isStealing = isStealingAllowed();
             } else if (canPark) {
                 awaitProgress(dispatcher, observedProgress, true);
             } else {
@@ -244,6 +256,11 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             return;
         }
 
+        detachContextIfOwnerCannotPark();
+        // The frames of earlier rounds have all ended, so none holds a permit of the previous context.
+        helperPermitContext = getDispatchContext();
+        helperPermitFrameLo = Integer.MAX_VALUE;
+
         // Initialize the circuit breaker for work stealing and local reduces.
         workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
 
@@ -256,10 +273,14 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         // so that await() in close() properly drains in-flight tasks.
         final boolean isFiberSuspendable = isFiberSuspendable();
         final boolean canPark = dispatcher != null && isFiberSuspendable;
-        boolean hasPublication = dispatcher == null || dispatcher.tryAcquirePublication();
+        boolean isStealing = isStealingAllowed();
+        int publication = dispatcher != null
+                ? dispatcher.acquirePublication()
+                : PageFrameReduceDispatcher.PUBLICATION_ACQUIRED;
+        boolean hasPublication = publication == PageFrameReduceDispatcher.PUBLICATION_ACQUIRED;
         try {
             if (!hasPublication) {
-                if (dispatcher.isCurrentFiberOwned()) {
+                if (publication == PageFrameReduceDispatcher.PUBLICATION_LOCAL) {
                     for (int i = 0; i < taskCount && isActive(); i++) {
                         reduceLocally(i);
                         localCount++;
@@ -275,9 +296,10 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                             break DISPATCH;
                         }
                         if (dispatcher != null && !hasPublication) {
-                            hasPublication = dispatcher.tryAcquirePublication();
+                            publication = dispatcher.acquirePublication();
+                            hasPublication = publication == PageFrameReduceDispatcher.PUBLICATION_ACQUIRED;
                             if (!hasPublication) {
-                                if (dispatcher.isCurrentFiberOwned()) {
+                                if (publication == PageFrameReduceDispatcher.PUBLICATION_LOCAL) {
                                     reduceLocally(i);
                                     localCount++;
                                     break;
@@ -290,19 +312,36 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                         final long observedSlotProgress = canPark
                                 ? dispatcher.getRingProgressVersion(dispatcher.getUnorderedRing())
                                 : 0;
-                        final long cursor;
-                        cursor = reducePubSeq.next();
+                        // A claimed slot must be published, so the frame takes its helper permit first.
+                        final FiberDispatchContext permitContext = helperPermitContext;
+                        final boolean isPermitTaken = permitContext != null && takesHelperPermit(permitContext, i);
+                        if (isPermitTaken && !permitContext.tryAcquireHelperPermit()) {
+                            reduceLocally(i);
+                            localCount++;
+                            break;
+                        }
+                        final long cursor = reducePubSeq.next();
                         if (cursor > -1) {
                             reduceQueue.get(cursor).of(this, i);
                             reducePubSeq.done(cursor);
-                        }
-                        if (cursor > -1) {
                             queued++;
                             break;
-                        } else if (cursor == -1) {
+                        }
+                        if (isPermitTaken) {
+                            permitContext.releaseHelperPermit();
+                        }
+                        if (cursor == -1) {
                             if (dispatcher != null) {
                                 dispatcher.releasePublication();
                                 hasPublication = false;
+                            }
+                            if (!isStealing) {
+                                // The queue has no room, and the owner may not steal to make some.
+                                reduceLocally(i);
+                                localCount++;
+                                break;
+                            }
+                            if (dispatcher != null) {
                                 workStealingStrategy.onBeforeDirectSteal();
                                 if (!stealWork()) {
                                     if (!isUninterruptible
@@ -327,11 +366,13 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                                     break;
                                 }
                                 workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
+                                isStealing = isStealingAllowed();
                                 continue;
                             }
                             if (workStealingStrategy.shouldSteal(localCount)) {
                                 if (stealWork()) {
                                     workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
+                                    isStealing = isStealingAllowed();
                                 } else if (isFiberSuspendable) {
                                     yieldOrPause(true);
                                 }
@@ -368,10 +409,15 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                     && hasCircuitBreakerInterruptionBeenSuperseded(circuitBreaker, true)) {
                 break;
             }
-            workStealingStrategy.onBeforeDirectSteal();
-            if (stealWork()) {
-                workStealCircuitBreaker.init(circuitBreaker);
-            } else if (canPark) {
+            if (isStealing) {
+                workStealingStrategy.onBeforeDirectSteal();
+                if (stealWork()) {
+                    workStealCircuitBreaker.init(circuitBreaker);
+                    isStealing = isStealingAllowed();
+                    continue;
+                }
+            }
+            if (canPark) {
                 awaitProgress(dispatcher, observedProgress, false);
             } else {
                 yieldOrPause(isFiberSuspendable);
@@ -385,8 +431,9 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             if (doneLatch.done(queued)) {
                 break;
             }
-            if (stealWork()) {
+            if (isStealing && stealWork()) {
                 workStealCircuitBreaker.init(circuitBreaker);
+                isStealing = isStealingAllowed();
             } else if (canPark) {
                 awaitProgress(dispatcher, observedProgress, true);
             } else {
@@ -413,6 +460,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         return sqlExecutionContext.getCircuitBreaker();
     }
 
+    @TestOnly
     public SOUnboundedCountDownLatch getDoneLatch() {
         return doneLatch;
     }
@@ -523,11 +571,14 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             errorState.clear();
 
             atom.init(frameCursor, executionContext);
+            registerExecutionResources(executionContext);
         } catch (TableReferenceOutOfDateException e) {
+            unregisterExecutionResources();
             frameCursor = Misc.freeIfCloseable(frameCursor);
             throw e;
         } catch (Throwable th) {
             LOG.error().$("could not initialize unordered page frame sequence [error=").$(th).I$();
+            unregisterExecutionResources();
             frameCursor = Misc.free(frameCursor);
             throw th;
         }
@@ -544,8 +595,11 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     public void reset() {
         // reset() must be called only if there are no tasks in progress for this page frame sequence
         assert queuedCount == 0 || doneLatch.done(queuedCount);
+        unregisterExecutionResources();
 
         frameCount = 0;
+        helperPermitContext = null;
+        helperPermitFrameLo = Integer.MAX_VALUE;
         queuedCount = 0;
         roundReducer = null;
         roundTaskRowCounts = null;
@@ -629,6 +683,17 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             Thread.onSpinWait();
         } while (isActive() && System.nanoTime() - startNanos < tailSpinTimeoutNanos);
         return doneLatch.done(queuedCount);
+    }
+
+    // Every path that ends a queued frame, whether it reduced, failed or drained the frame, calls this once. The permit
+    // goes back before the count, which lets the owner start the next round.
+    void onQueuedFrameDone(int frameIndex) {
+        if (frameIndex >= helperPermitFrameLo) {
+            final FiberDispatchContext permitContext = helperPermitContext;
+            assert permitContext != null;
+            permitContext.releaseHelperPermit();
+        }
+        doneLatch.countDown();
     }
 
     private void buildAddressCache() {
@@ -748,5 +813,18 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                 dispatcher
         );
         return !isEmpty;
+    }
+
+    // A frame takes a helper permit once the round's work is limited, see FiberDispatchContext.isParallelWorkLimited().
+    // The frames after it take one too, even if the limit goes, which a context without a limit grants anyway.
+    private boolean takesHelperPermit(FiberDispatchContext context, int frameIndex) {
+        if (frameIndex >= helperPermitFrameLo) {
+            return true;
+        }
+        if (!context.isParallelWorkLimited()) {
+            return false;
+        }
+        helperPermitFrameLo = frameIndex;
+        return true;
     }
 }

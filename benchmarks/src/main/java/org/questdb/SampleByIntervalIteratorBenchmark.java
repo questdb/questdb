@@ -66,6 +66,7 @@ public class SampleByIntervalIteratorBenchmark {
             fixedOffsetIterator.of(
                     sampler,
                     timestampDriver.fromHours(2),
+                    0,
                     null,
                     minTs,
                     maxTs,
