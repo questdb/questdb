@@ -2921,6 +2921,20 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testParallelLatestByDefaultRequiresAtLeastTwoQueryWorkers() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("shared.query.worker.count", "1");
+        Assert.assertFalse(newPropServerConfiguration(properties).getCairoConfiguration().isSqlParallelLatestByEnabled());
+
+        properties.setProperty("cairo.sql.parallel.latest.by.enabled", "true");
+        Assert.assertTrue(newPropServerConfiguration(properties).getCairoConfiguration().isSqlParallelLatestByEnabled());
+
+        properties.clear();
+        properties.setProperty("shared.query.worker.count", "2");
+        Assert.assertTrue(newPropServerConfiguration(properties).getCairoConfiguration().isSqlParallelLatestByEnabled());
+    }
+
+    @Test
     public void testParallelHashJoinGroupByBuild() throws Exception {
         Properties properties = new Properties();
         properties.setProperty("cairo.sql.parallel.hash.join.groupby.build.parallel.min.rows", "250000");

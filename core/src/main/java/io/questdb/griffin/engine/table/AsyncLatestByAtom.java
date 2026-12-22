@@ -75,7 +75,6 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
     // The key and the filter columns, which are all a worker reads from a frame it filters.
     private final IntHashSet scanColumnIndexes;
     private final GroupByShardingContext shardingCtx;
-    private boolean isShardingAllowed = true;
     private MemoryTracker memoryTracker;
 
     public AsyncLatestByAtom(
@@ -185,6 +184,10 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
+    public void disableSharding() {
+        shardingCtx.disableSharding();
+    }
+
     public AsyncFilterContext getFilterContext() {
         return filterCtx;
     }
@@ -256,9 +259,6 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
     }
 
     public boolean maybeEnableSharding(GroupByMapFragment fragment) {
-        if (!isShardingAllowed) {
-            return false;
-        }
         shardingCtx.maybeEnableSharding(fragment, 0);
         return shardingCtx.isSharded();
     }
@@ -277,17 +277,9 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
 
     @Override
     public void reopen() {
-        isShardingAllowed = true;
         // init() runs before reopen(), so the tracker is bound to the fragments before a worker opens a map.
         shardingCtx.setMemoryTracker(memoryTracker);
         shardingCtx.reopen();
-    }
-
-    public void setShardingAllowed(boolean isShardingAllowed) {
-        this.isShardingAllowed = isShardingAllowed;
-        if (!isShardingAllowed) {
-            shardingCtx.disableSharding();
-        }
     }
 
     @Override
