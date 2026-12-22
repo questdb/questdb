@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
@@ -87,6 +88,88 @@ public class AlterTableDropPartitionTest extends AbstractCairoTest {
             assertQuery("SELECT min(ts)::varchar lo, count() c FROM p")
                     .noRandomAccess().expectSize()
                     .returns("lo\tc\n2020-01-02T06:00:00.000000Z\t2\n");
+        });
+    }
+
+    /**
+     * FORCE DROP of a table's last Parquet partition (both partial and all-partitions-removed,
+     * including on a freshly opened writer) must refresh {@code MetadataCache.hasParquetPartitions}
+     * so subsequent GROUP BY queries over type-altered columns resume using vectorized plans.
+     */
+    @Test
+    public void testForceDropLastParquetPartitionRefreshesMetadataCacheAndVectorizedGroupBy() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Partial FORCE DROP on a live writer removes the sole Parquet partition.
+            execute("CREATE TABLE p_partial (k SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO p_partial VALUES
+                        ('a', 10, '2020-01-01T01:00:00.000000Z'),
+                        ('b', 20, '2020-01-02T01:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE p_partial CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
+            execute("ALTER TABLE p_partial ALTER COLUMN v TYPE LONG");
+            drainWalQueue();
+
+            final TableToken partialToken = engine.verifyTableName("p_partial");
+            try (MetadataCacheReader ro = engine.getMetadataCache().readLock()) {
+                Assert.assertTrue(ro.getTable(partialToken).hasParquetPartitions());
+            }
+            assertQuery("SELECT k, sum(v) s FROM p_partial ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .withPlanContaining("Async Group By")
+                    .returns("k\ts\na\t10\nb\t20\n");
+
+            execute("ALTER TABLE p_partial FORCE DROP PARTITION LIST '2020-01-01'");
+            try (MetadataCacheReader ro = engine.getMetadataCache().readLock()) {
+                Assert.assertFalse(ro.getTable(partialToken).hasParquetPartitions());
+            }
+            assertQuery("SELECT k, sum(v) s FROM p_partial ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .withPlanContaining("GroupBy vectorized: true")
+                    .returns("k\ts\nb\t20\n");
+
+            // 2. Partial FORCE DROP on a freshly reopened writer stays cleared across later commits.
+            execute("CREATE TABLE p_reopen (k SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO p_reopen VALUES
+                        ('a', 1, '2020-01-01T01:00:00.000000Z'),
+                        ('b', 2, '2020-01-02T01:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE p_reopen CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
+            execute("ALTER TABLE p_reopen ALTER COLUMN v TYPE LONG");
+            drainWalQueue();
+
+            engine.releaseAllWriters();
+            execute("ALTER TABLE p_reopen FORCE DROP PARTITION LIST '2020-01-01'");
+            final TableToken reopenToken = engine.verifyTableName("p_reopen");
+            try (MetadataCacheReader ro = engine.getMetadataCache().readLock()) {
+                Assert.assertFalse(ro.getTable(reopenToken).hasParquetPartitions());
+            }
+            execute("INSERT INTO p_reopen VALUES ('b', 3, '2020-01-02T02:00:00.000000Z')");
+            drainWalQueue();
+            try (MetadataCacheReader ro = engine.getMetadataCache().readLock()) {
+                Assert.assertFalse(ro.getTable(reopenToken).hasParquetPartitions());
+            }
+            assertQuery("SELECT k, sum(v) s FROM p_reopen ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .withPlanContaining("GroupBy vectorized: true")
+                    .returns("k\ts\nb\t5\n");
+
+            // 3. Removing every partition also clears hasParquetPartitions and resets the append horizon.
+            execute("ALTER TABLE p_reopen CONVERT PARTITION TO PARQUET LIST '2020-01-02'");
+            drainWalQueue();
+            execute("ALTER TABLE p_reopen FORCE DROP PARTITION LIST '2020-01-02'");
+            try (MetadataCacheReader ro = engine.getMetadataCache().readLock()) {
+                Assert.assertFalse(ro.getTable(reopenToken).hasParquetPartitions());
+            }
+            execute("INSERT INTO p_reopen VALUES ('c', 7, '2020-01-01T03:00:00.000000Z')");
+            drainWalQueue();
+            assertQuery("SELECT k, sum(v) s FROM p_reopen ORDER BY k")
+                    .noLeakCheck().expectSize()
+                    .withPlanContaining("GroupBy vectorized: true")
+                    .returns("k\ts\nc\t7\n");
         });
     }
 

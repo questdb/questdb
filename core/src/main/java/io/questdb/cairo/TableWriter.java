@@ -5562,11 +5562,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         assert partitionIndex >= 0 && txWriter.getPartitionTimestampByIndex(partitionIndex) == partitionTimestamp;
         final boolean isLastPartition = partitionIndex == txWriter.getPartitionCount() - 1;
-        boolean topsChanged = false;
+        boolean isColumnTopsChanged = false;
         if (isParquet) {
             setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, newNameTxn);
             try {
-                topsChanged = normalizeParquetColumnTops(partitionTimestamp, rowCount, path.size(), parquetSizeOrSeqTxn, false);
+                isColumnTopsChanged = normalizeParquetColumnTops(partitionTimestamp, rowCount, path.size(), parquetSizeOrSeqTxn, false);
             } catch (Throwable th) {
                 columnVersionWriter.readUnsafe();
                 throw th;
@@ -5612,14 +5612,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         ? maxTimestamp
                         : txWriter.getMaxTimestamp();
                 txWriter.finishPartitionSizeUpdate(newMinTimestamp, newMaxTimestamp);
-                if (topsChanged) {
+                if (isColumnTopsChanged) {
                     columnVersionWriter.commit();
                     txWriter.setColumnVersion(columnVersionWriter.getVersion());
                 }
                 txWriter.bumpPartitionTableVersion();
                 commitSeqTxn(getSeqTxn());
             } catch (Throwable th) {
-                if (topsChanged) {
+                if (isColumnTopsChanged) {
                     columnVersionWriter.readUnsafe();
                 }
                 distressed = true;
