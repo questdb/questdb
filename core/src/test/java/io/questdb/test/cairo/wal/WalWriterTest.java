@@ -132,6 +132,8 @@ import org.junit.Test;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -2441,6 +2443,40 @@ public class WalWriterTest extends AbstractCairoTest {
 
                 drainWalQueue();
                 TestUtils.assertSqlCursors(compiler, sqlExecutionContext, tableCopyName, tableName, LOG);
+            }
+        });
+    }
+
+    @Test
+    public void testHeaderOfV1LogIsCutShort() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = new Path()) {
+                path.of(root).concat("v1_short");
+                final int pathLen = path.size();
+                Assert.assertEquals(0, configuration.getFilesFacade().mkdir(path.$(), configuration.getMkDirMode()));
+                try (TableTransactionLogV1 v1 = new TableTransactionLogV1(configuration, LocalDurabilityPolicy.ALWAYS_ON, () -> new long[]{0, -1})) {
+                    v1.create(path, 65_897);
+                }
+
+                final java.nio.file.Path log = Paths.get(root, "v1_short", TXNLOG_FILE_NAME);
+                final byte[] header = Arrays.copyOf(java.nio.file.Files.readAllBytes(log), (int) TableTransactionLogFile.HEADER_SIZE);
+                for (int size : new int[]{0, 10, header.length - 1}) {
+                    java.nio.file.Files.write(log, Arrays.copyOf(header, size));
+                    // Neither the open nor the close may touch the bytes that are not there.
+                    try (TableTransactionLogV1 v1 = new TableTransactionLogV1(configuration, LocalDurabilityPolicy.ALWAYS_ON, () -> new long[]{0, -1})) {
+                        v1.open(path.trimTo(pathLen));
+                        Assert.fail("size " + size);
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "transaction log is shorter than its header");
+                        TestUtils.assertContains(e.getFlyweightMessage(), ", size=" + size + ", headerSize=" + header.length + ']');
+                    }
+                }
+
+                java.nio.file.Files.write(log, header);
+                try (TableTransactionLogV1 v1 = new TableTransactionLogV1(configuration, LocalDurabilityPolicy.ALWAYS_ON, () -> new long[]{0, -1})) {
+                    v1.open(path.trimTo(pathLen));
+                    Assert.assertEquals(0, v1.lastTxn());
+                }
             }
         });
     }
