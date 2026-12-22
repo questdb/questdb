@@ -268,4 +268,52 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
             }
         });
     }
+
+    @Test
+    public void testMixedStaticDynamicMasterConjunctionPrunesSlaveScanViaStaticUpperBound() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO master VALUES
+                        ('a', '2024-01-01T12:00:00.000000Z'),
+                        ('a', '2024-01-02T12:00:00.000000Z'),
+                        ('a', '2024-01-05T12:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO slave VALUES
+                        ('a', 10.0, '2024-01-01T11:30:00.000000Z'),
+                        ('a', 20.0, '2024-01-02T11:30:00.000000Z'),
+                        ('a', 50.0, '2024-01-05T11:30:00.000000Z')
+                    """);
+
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, 1_704_067_200_000_000L); // 2024-01-01T00:00:00Z
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+                for (boolean isKeyed : new boolean[]{false, true}) {
+                    final String query = "SELECT m.ts, m.sym, sum(s.val) AS agg " +
+                            "FROM master m WINDOW JOIN slave s" + (isKeyed ? " ON (m.sym = s.sym)" : "") +
+                            " RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING " +
+                            "EXCLUDE PREVAILING " +
+                            "WHERE (m.ts IN '2024-01-01' OR m.ts IN '2024-01-05') AND m.ts >= $1 " +
+                            "ORDER BY m.ts";
+                    final String plan = isParallel
+                            ? (isKeyed ? "Async Window Fast Join" : "Async Window Join")
+                            : (isKeyed ? "Window Fast Join" : "Window Join");
+                    assertQuery(query)
+                            .withPlanContaining(plan, "Interval forward scan on: slave", "2023-12-31T23:00:00.000000Z", "2024-01-06T00:59:59.999999Z")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tsym\tagg
+                                    2024-01-01T12:00:00.000000Z\ta\t10.0
+                                    2024-01-05T12:00:00.000000Z\ta\t50.0
+                                    """);
+                }
+            }
+            bindVariableService.clear();
+        });
+    }
 }

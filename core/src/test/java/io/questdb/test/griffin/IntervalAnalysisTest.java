@@ -190,6 +190,25 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             "SELECT * FROM (SELECT dateadd('y', -1, ts) ts2, v FROM %s) WHERE ts2 BETWEEN '2023-01-01' AND '2023-06-01'",
             "SELECT * FROM (SELECT dateadd('d', 1, ts2) ts3 FROM (SELECT dateadd('h', -1, ts) ts2 FROM %s)) WHERE ts3 > '2024-01-01'",
     };
+    private static final String[] OR_TREE_DYNAMIC = {
+            "ts < $1 OR ts > '2024-01-03'",
+            "(ts < $1 OR ts > '2024-01-03') AND ts IN '2024-01-01'",
+            "(ts >= $1 AND v = 1) OR (ts IN '2024-01-01' AND v = 2)",
+            "(ts = $1 OR ts = '2024-01-01') AND (ts >= $1 OR ts <= '2024-01-03')",
+            "ts = (SELECT max(ts) FROM %s) OR ts IN '2024-01-01'",
+            "(ts >= (SELECT max(ts) FROM %s) AND sym = 'a') OR (ts IN '2024-01-01' AND sym = 'b')",
+            "ts NOT BETWEEN $1 AND '2024-01-02' OR ts = '2024-01-03'",
+            "ts IN '$now-1h..$now' OR ts = '2024-01-01'",
+            "(ts IN '$now-1h..$now' OR ts = $1) AND ts IN '2024-01-01'",
+            "(ts IN '$now-1h..$now' OR ts = $1) AND ts BETWEEN '2024-01-01' AND '2024-01-03'",
+    };
+    private static final String[] OR_TREE_STATIC = {
+            "ts < '2024-01-01' OR ts > '2024-01-03'",
+            "(ts IN '2024-01-01' OR ts IN '2024-01-03') AND ts >= '2024-01-02'",
+            "(ts IN '2024-01-01' AND v = 1) OR (ts IN '2024-01-03' AND v = 2)",
+            "dateadd('h', 1, ts) >= '2024-01-01T10:00' OR ts IN '2024-01-03'",
+            "(ts IN '2024-01-01' OR ts IN '2024-01-02') AND (ts IN '2024-01-02' OR ts IN '2024-01-03')",
+    };
     private static final int[] PARTITIONS = {PartitionBy.DAY, PartitionBy.NONE, PartitionBy.DAY, PartitionBy.NONE};
     private static final String[] STATIC = {
             "ts = '2024-01-01T10:00:00.000000Z'",
@@ -417,6 +436,16 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrAndTreeModeDynamicPredicates() throws Exception {
+        assertPredicates(OR_TREE_DYNAMIC, false);
+    }
+
+    @Test
+    public void testOrAndTreeModeStaticPredicates() throws Exception {
+        assertPredicates(OR_TREE_STATIC, true);
+    }
+
+    @Test
     public void testStaticPredicates() throws Exception {
         assertPredicates(STATIC, true);
     }
@@ -468,7 +497,18 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
                 Assert.assertEquals(sql, isStatic, analysis.isStatic());
             }
             if (!analysis.isStatic()) {
-                Assert.assertEquals(sql, PartitionBy.NONE == partitionBy, analysis.allIntervalsHitOnePartition(partitionBy));
+                final LongList upperBound = analysis.getStaticUpperBoundIntervals();
+                final boolean isOnePartition;
+                if (PartitionBy.NONE == partitionBy) {
+                    isOnePartition = true;
+                } else if (upperBound == null) {
+                    isOnePartition = false;
+                } else {
+                    final int limit = analysis.getStaticUpperBoundLimit();
+                    final TimestampDriver.TimestampFloorMethod floor = ColumnType.getTimestampDriver(timestampType).getPartitionFloorMethod(partitionBy);
+                    isOnePartition = limit == 0 || floor.floor(upperBound.getQuick(0)) == floor.floor(upperBound.getQuick(limit - 1));
+                }
+                Assert.assertEquals(sql, isOnePartition, analysis.allIntervalsHitOnePartition(partitionBy));
                 return;
             }
             final LongList intervals = analysis.getStaticIntervals();

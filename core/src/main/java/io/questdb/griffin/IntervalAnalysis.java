@@ -48,6 +48,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The timestamp intervals a scan predicate implies, computed from the bound plan without instantiating any function.
@@ -64,12 +65,15 @@ public final class IntervalAnalysis implements Mutable {
     }
 
     /**
-     * Whether the intervals read at most one partition of a table partitioned by {@code partitionBy}.
+     * Whether the intervals (or their static upper bound on mixed static+dynamic conjunctions) read at most one
+     * partition of a table partitioned by {@code partitionBy}.
      */
     public boolean allIntervalsHitOnePartition(int partitionBy) {
         final RuntimeIntervalModelBuilder intervals = extractor.getIntervals();
-        return RuntimeIntervalModel.allIntervalsHitOnePartition(ColumnType.getTimestampDriver(extractor.getTimestampType()), partitionBy,
-                intervals.getStaticIntervals(), intervals.isStatic());
+        if (!intervals.hasIntervalFilters()) {
+            return true;
+        }
+        return intervals.allIntervalsHitOnePartition(partitionBy);
     }
 
     /**
@@ -108,6 +112,18 @@ public final class IntervalAnalysis implements Mutable {
      */
     public LongList getStaticIntervals() {
         return extractor.getIntervals().getStaticIntervals();
+    }
+
+    /**
+     * Sorted, non-overlapping static upper-bound intervals in {@code [0, getStaticUpperBoundLimit())},
+     * or null when no static upper bound exists.
+     */
+    public @Nullable LongList getStaticUpperBoundIntervals() {
+        return extractor.getIntervals().getStaticUpperBoundIntervals();
+    }
+
+    public int getStaticUpperBoundLimit() {
+        return extractor.getIntervals().getStaticUpperBoundLimit();
     }
 
     /**

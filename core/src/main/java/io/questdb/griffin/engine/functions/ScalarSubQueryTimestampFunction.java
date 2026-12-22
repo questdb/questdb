@@ -76,6 +76,21 @@ public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
         cursorFunction = Misc.free(cursorFunction);
     }
 
+    @Override
+    public void cursorClosed() {
+        if (cursorFunction != null) {
+            cursorFunction.cursorClosed();
+        }
+    }
+
+    public boolean hasCursorFunction() {
+        return cursorFunction != null;
+    }
+
+    public boolean hasPublishHolder() {
+        return publishHolder != null;
+    }
+
     /**
      * Detaches the compiled sub-query and transfers ownership to the caller, leaving this wrapper
      * empty. Used when the pruning bound is declined: rather than freeing a sub-query that the

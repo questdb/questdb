@@ -12167,29 +12167,27 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         """);
     }
 
-    @Test // TODO: this should use interval scan with two ranges !
+    @Test
     public void testSelectStaticTsInterval6() throws Exception {
         assertQuery("select * from tab where (ts > '2020-03-01' and ts < '2020-03-10') or (ts > '2020-04-01' and ts < '2020-04-10') ")
                 .ddl("create table tab ( l long, ts timestamp) timestamp(ts);")
                 .assertsPlan("""
-                        Async JIT Filter workers: 1
-                          filter: ((2020-03-01T00:00:00.000000Z<ts and ts<2020-03-10T00:00:00.000000Z) or (2020-04-01T00:00:00.000000Z<ts and ts<2020-04-10T00:00:00.000000Z))
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: tab
+                        PageFrame
+                            Row forward scan
+                            Interval forward scan on: tab
+                              intervals: [("2020-03-01T00:00:00.000001Z","2020-03-09T23:59:59.999999Z"),("2020-04-01T00:00:00.000001Z","2020-04-09T23:59:59.999999Z")]
                         """);
     }
 
-    @Test // TODO: this should use interval scan with two ranges !
+    @Test
     public void testSelectStaticTsInterval7() throws Exception {
         assertQuery("select * from tab where (ts between '2020-03-01' and '2020-03-10') or (ts between '2020-04-01' and '2020-04-10') ")
                 .ddl("create table tab ( l long, ts timestamp) timestamp(ts);")
                 .assertsPlan("""
-                        Async Filter workers: 1
-                          filter: (ts between 1583020800000000 and 1583798400000000 or ts between 1585699200000000 and 1586476800000000)
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: tab
+                        PageFrame
+                            Row forward scan
+                            Interval forward scan on: tab
+                              intervals: [("2020-03-01T00:00:00.000000Z","2020-03-10T00:00:00.000000Z"),("2020-04-01T00:00:00.000000Z","2020-04-10T00:00:00.000000Z")]
                         """);
     }
 

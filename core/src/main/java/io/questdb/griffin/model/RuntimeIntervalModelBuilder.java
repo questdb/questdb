@@ -27,6 +27,7 @@ package io.questdb.griffin.model;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlException;
@@ -38,19 +39,21 @@ import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 import java.time.temporal.ChronoUnit;
 
 /**
- * Collects intervals during query parsing and records them in two phases within the shared
- * staticIntervals list:
+ * Collects intervals during query planning/codegen and records them in two phases within the shared
+ * staticIntervals list, promoting to a composable {@link IntervalExpr} tree when dynamic branches
+ * are combined via {@link #unionBuilder}, {@link #appendOrBranch}, or {@link #intersectBuilder}:
  * <p>
- * While dynamicRangeList is empty, intervals are stored as plain [lo, hi] long pairs and
- * eagerly combined in place according to the pending operation (intersected, unioned, or
- * subtracted).
+ * While dynamicRangeList is empty and intervalExpr is null, intervals are stored as plain [lo, hi]
+ * long pairs and eagerly combined in place according to the pending operation (intersected,
+ * unioned, or subtracted).
  * <p>
- * Once the first interval involving a function is added, every subsequent entry is encoded
- * as 4 longs appended to staticIntervals:
+ * Once the first interval involving a function is added on the flat path, every subsequent entry is
+ * encoded as 4 longs appended to staticIntervals:
  * 0: lo (long)
  * 1: hi (long)
  * 2: operation (short), period type (short), adjustment (short), dynamicIndicator (short)
@@ -67,10 +70,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     // bound can hide at most three days of timestamps that still satisfy the predicate. 'y' clamps
     // only Feb 29 onto Feb 28 and needs a single day, so this covers both non-injective units.
     private static final int MAX_DAY_CLAMP_STALL_DAYS = 3;
+    private static final int MAX_RETAINED_SCRATCH_CAPACITY = 1024;
     // Parse positions of cursor functions and interval text, in encounter order. Other dynamic
     // intervals do not need an error position, so keeping this list sparse avoids O(D) storage.
     private final IntList functionPositions = new IntList();
-    private final ObjList<Function> dynamicRangeList = new ObjList<>();
     private final LongList parsedIntervals = new LongList();
     // Scratch for the and_offset shift inversion, reused across source intervals and calls.
     private final Interval shiftedInterval = new Interval();
@@ -85,15 +88,101 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     private boolean betweenBoundarySet;
     private boolean betweenNegated;
     private CairoConfiguration configuration;
+    private ObjList<Function> dynamicRangeList = new ObjList<>();
     private boolean intervalApplied = false;
+    private IntervalExpr intervalExpr;
     private boolean isBetweenBoundaryFunctionConsumed;
     // Set by applyOffset when shifting a boundary wraps past the end of the timestamp range in
     // the direction the open sentinels cannot absorb. Read and reset per source interval by the
     // shift loop, which declines the whole pushdown when it sees it.
     private boolean isOffsetOutOfRange;
     private boolean isOwnershipTransferred;
+    private boolean isStaticOrDirty;
     private int partitionBy;
     private TimestampDriver timestampDriver;
+
+    /**
+     * Whether the accumulated intervals (or their static upper bound on mixed static+dynamic
+     * conjunctions) read at most one partition of a table partitioned by {@code partitionBy}.
+     */
+    public boolean allIntervalsHitOnePartition(int partitionBy) {
+        if (!PartitionBy.isPartitioned(partitionBy)) {
+            return true;
+        }
+        final LongList upperBound = getStaticUpperBoundIntervals();
+        if (upperBound == null) {
+            return false;
+        }
+        return RuntimeIntervalModel.allIntervalsHitOnePartition(timestampDriver, partitionBy, upperBound, getStaticUpperBoundLimit());
+    }
+
+    /**
+     * Appends one branch into an incremental {@code OR} union accumulator in amortized O(1) time,
+     * deferring static sort/coalesce until {@link #finishOrUnion()}. Consumes {@code other}'s
+     * functions on success.
+     */
+    public void appendOrBranch(RuntimeIntervalModelBuilder other, int position) {
+        if (other == null || other.isEmptySet()) {
+            if (other != null) {
+                other.clear();
+            }
+            if (!intervalApplied) {
+                intervalApplied = true;
+            }
+            return;
+        }
+        if (!other.intervalApplied) {
+            // Unconstrained [MIN, MAX] absorbs the union.
+            Throwable failure = freeAndClearBestEffort();
+            staticIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+            intervalApplied = true;
+            CairoException.rethrowCleanupFailure(failure);
+            return;
+        }
+        if (!intervalApplied || isEmptySet()) {
+            adoptFrom(other);
+            return;
+        }
+        if (isFullDomain()) {
+            other.freeAndClear();
+            return;
+        }
+        if (other.isFullDomain()) {
+            Throwable failure = freeAndClearBestEffort();
+            failure = other.freeAndClearBestEffort(failure);
+            staticIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+            intervalApplied = true;
+            CairoException.rethrowCleanupFailure(failure);
+            return;
+        }
+        if (isStatic() && other.isStatic()) {
+            staticIntervals.add(other.staticIntervals);
+            isStaticOrDirty = true;
+            other.clear();
+            return;
+        }
+
+        final IntervalExpr left;
+        if (isStaticOrDirty) {
+            left = new IntervalExpr.OrExpr(new LongList(staticIntervals), new ObjList<>(2), position, true);
+        } else {
+            left = snapshotAsIntervalExpr();
+        }
+        final IntervalExpr right = other.snapshotAsIntervalExpr();
+        final IntervalExpr combined = IntervalExpr.or(left, right, position, true);
+        if (combined instanceof IntervalExpr.StaticIntervalsExpr s && s.isFullDomain()) {
+            Throwable failure = freeAndClearBestEffort();
+            failure = other.freeAndClearBestEffort(failure);
+            staticIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+            intervalApplied = true;
+            CairoException.rethrowCleanupFailure(failure);
+        } else {
+            detachAll();
+            other.detachAll();
+            intervalExpr = combined;
+            intervalApplied = true;
+        }
+    }
 
     public RuntimeIntrinsicIntervalModel build() {
         // Construct the model before committing the ownership transfer: if any of the copy
@@ -111,25 +200,16 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             // build() handed the dynamic functions to a RuntimeIntervalModel, which now owns them.
             // An unpaired boundary function never reached that list, so it is still ours to free.
             isOwnershipTransferred = false;
+            isStaticOrDirty = false;
             final Throwable failure = clearBetweenParsing(null);
-            staticIntervals.clear();
-            functionPositions.clear();
-            dynamicRangeList.clear();
+            clearScratchLists();
+            intervalExpr = null;
             intervalApplied = false;
             CairoException.rethrowCleanupFailure(failure);
         } else {
             // no build(): the accumulated functions are orphaned, free them here
             freeAndClear();
         }
-    }
-
-    /**
-     * Frees Functions accumulated in dynamicRangeList before clearing. Use only on rollback paths
-     * where ownership has not been transferred to a RuntimeIntervalModel via {@link #build()};
-     * otherwise this double-frees Functions still owned by the built model.
-     */
-    public void freeAndClear() {
-        CairoException.rethrowCleanupFailure(freeAndClearBestEffort());
     }
 
     /**
@@ -155,6 +235,68 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     /**
+     * Completes an incremental {@code OR} union started with {@link #appendOrBranch}, sorting and
+     * coalescing any deferred static intervals in a single O(N log N) pass and simplifying full-domain
+     * or single-child trees.
+     */
+    public void finishOrUnion() {
+        if (isStaticOrDirty) {
+            IntervalUtils.sortAndUnionInPlace(staticIntervals, 0);
+            isStaticOrDirty = false;
+        }
+        if (intervalExpr instanceof IntervalExpr.OrExpr orExpr) {
+            final IntervalExpr finished = orExpr.finishStatic();
+            if (finished == IntervalExpr.StaticIntervalsExpr.FULL_DOMAIN) {
+                final Throwable failure = freeIntervalStateBestEffort(null);
+                staticIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+                intervalApplied = true;
+                CairoException.rethrowCleanupFailure(failure);
+            } else if (finished instanceof IntervalExpr.StaticIntervalsExpr s) {
+                detachAll();
+                staticIntervals.add(s.intervals);
+                intervalApplied = true;
+            } else {
+                intervalExpr = finished;
+            }
+        }
+    }
+
+    /**
+     * Frees Functions accumulated in dynamicRangeList or intervalExpr before clearing. Use only on
+     * rollback paths where ownership has not been transferred to a RuntimeIntervalModel via
+     * {@link #build()}; otherwise this double-frees Functions still owned by the built model.
+     */
+    public void freeAndClear() {
+        CairoException.rethrowCleanupFailure(freeAndClearBestEffort());
+    }
+
+    /**
+     * Primary-aware variant of {@link #freeAndClear()} for error paths. Detaches all interval
+     * builder state before closing functions and suppresses any close failure onto {@code primary}
+     * instead of replacing it.
+     */
+    public Throwable freeAndClearBestEffort(Throwable primary) {
+        isOwnershipTransferred = false;
+        isOffsetOutOfRange = false;
+        isStaticOrDirty = false;
+        // Detach the pending endpoint and every adopted slot before invoking user close methods.
+        Throwable failure = clearBetweenParsing(primary);
+        failure = Misc.freeObjListBestEffort(failure, dynamicRangeList);
+        clearScratchLists();
+        final IntervalExpr expr = intervalExpr;
+        intervalExpr = null;
+        if (expr != null) {
+            failure = expr.closeBestEffort(failure);
+        }
+        intervalApplied = false;
+        return failure;
+    }
+
+    public int getStaticIntervalCount() {
+        return staticIntervals.size() / 2;
+    }
+
+    /**
      * The accumulated intervals: plain [lo, hi] pairs while {@link #isStatic()}, followed by the encoded
      * dynamic entries otherwise.
      */
@@ -162,8 +304,65 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         return staticIntervals;
     }
 
+    /**
+     * Returns a sorted, non-overlapping static interval list that is a sound upper bound (superset)
+     * of every interval this builder's model can produce at runtime, or {@code null} when no static
+     * upper bound exists. Callers must read only the prefix {@code [0, getStaticUpperBoundLimit())}.
+     */
+    public @Nullable LongList getStaticUpperBoundIntervals() {
+        if (!intervalApplied) {
+            return null;
+        }
+        if (isStatic()) {
+            return isStaticOrDirty ? null : staticIntervals;
+        }
+        if (intervalExpr != null) {
+            if (intervalExpr instanceof IntervalExpr.AndExpr andExpr) {
+                return andExpr.staticIntervals;
+            }
+            if (intervalExpr instanceof IntervalExpr.StaticIntervalsExpr staticExpr) {
+                return staticExpr.intervals;
+            }
+            return null;
+        }
+        final int dynamicStart = staticIntervals.size() - dynamicRangeList.size() * IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+        if (dynamicStart <= 0) {
+            return null;
+        }
+        for (int i = dynamicStart, n = staticIntervals.size(); i < n; i += IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL) {
+            if (IntervalUtils.getEncodedOperation(staticIntervals, i) == IntervalOperation.UNION) {
+                return null;
+            }
+        }
+        return staticIntervals;
+    }
+
+    public int getStaticUpperBoundLimit() {
+        if (!intervalApplied) {
+            return 0;
+        }
+        if (isStatic()) {
+            return isStaticOrDirty ? 0 : staticIntervals.size();
+        }
+        if (intervalExpr != null) {
+            if (intervalExpr instanceof IntervalExpr.AndExpr andExpr && andExpr.staticIntervals != null) {
+                return andExpr.staticIntervals.size();
+            }
+            if (intervalExpr instanceof IntervalExpr.StaticIntervalsExpr staticExpr) {
+                return staticExpr.intervals.size();
+            }
+            return 0;
+        }
+        final int dynamicStart = staticIntervals.size() - dynamicRangeList.size() * IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+        return Math.max(0, dynamicStart);
+    }
+
     public boolean hasIntervalFilters() {
         return intervalApplied;
+    }
+
+    public boolean hasStaticUpperBound() {
+        return getStaticUpperBoundIntervals() != null;
     }
 
     public void intersect(long lo, Function hi, short adjustment, int functionPosition) {
@@ -176,6 +375,11 @@ public class RuntimeIntervalModelBuilder implements Mutable {
 
     public void intersect(long lo, long hi) {
         if (isEmptySet()) {
+            return;
+        }
+
+        if (intervalExpr != null) {
+            intersectWithExpr(IntervalExpr.StaticIntervalsExpr.ofSingle(lo, hi));
             return;
         }
 
@@ -193,6 +397,77 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     /**
+     * Intersects another builder into this builder, consuming {@code other}'s functions on success.
+     * Static-with-static stays on the zero-overhead static fast path; when either side is dynamic,
+     * promotes to a composable {@link IntervalExpr} tree with atomic ownership transfer.
+     */
+    public void intersectBuilder(RuntimeIntervalModelBuilder other) {
+        if (other == null || !other.intervalApplied) {
+            return;
+        }
+        if (isEmptySet()) {
+            other.freeAndClear();
+            return;
+        }
+        if (other.isEmptySet()) {
+            Throwable failure = freeAndClearBestEffort();
+            failure = other.freeAndClearBestEffort(failure);
+            intervalApplied = true;
+            CairoException.rethrowCleanupFailure(failure);
+            return;
+        }
+        if (!intervalApplied) {
+            adoptFrom(other);
+            return;
+        }
+        if (isStatic() && other.isStatic()) {
+            if (isStaticOrDirty) {
+                IntervalUtils.sortAndUnionInPlace(staticIntervals, 0);
+                isStaticOrDirty = false;
+            }
+            if (other.isStaticOrDirty) {
+                IntervalUtils.sortAndUnionInPlace(other.staticIntervals, 0);
+                other.isStaticOrDirty = false;
+            }
+            final int divider = staticIntervals.size();
+            staticIntervals.add(other.staticIntervals);
+            IntervalUtils.intersectInPlace(staticIntervals, divider);
+            other.clear();
+            return;
+        }
+        if (isFullDomain()) {
+            staticIntervals.clear();
+            intervalApplied = false;
+            adoptFrom(other);
+            return;
+        }
+        if (other.isFullDomain()) {
+            other.clear();
+            return;
+        }
+
+        final IntervalExpr left = snapshotAsIntervalExpr();
+        final IntervalExpr right = other.snapshotAsIntervalExpr();
+        final IntervalExpr combined = IntervalExpr.and(left, right);
+        if (combined == IntervalExpr.StaticIntervalsExpr.EMPTY) {
+            Throwable failure = freeAndClearBestEffort();
+            failure = other.freeAndClearBestEffort(failure);
+            intervalApplied = true;
+            CairoException.rethrowCleanupFailure(failure);
+        } else if (combined instanceof IntervalExpr.StaticIntervalsExpr s) {
+            detachAll();
+            other.detachAll();
+            staticIntervals.add(s.intervals);
+            intervalApplied = true;
+        } else {
+            detachAll();
+            other.detachAll();
+            intervalExpr = combined;
+            intervalApplied = true;
+        }
+    }
+
+    /**
      * Intersects the intervals a tick expression with date variables yields for each execution's "now": a
      * {@link CompiledTickExpression}, which the model evaluates without changing it, so an {@link IntervalSearch} can
      * share it, or a stand-in for one. The builder owns the function as it owns any other.
@@ -200,6 +475,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     public void intersectCompiledTickExpr(Function expr) {
         if (isEmptySet()) {
             Misc.free(expr);
+            return;
+        }
+        if (intervalExpr != null) {
+            intersectWithOwnedLeaf(expr, 0, (short) 0, IntervalOperation.INTERSECT_INTERVALS);
             return;
         }
         try {
@@ -242,6 +521,11 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
 
+        if (intervalExpr != null) {
+            intersectWithOwnedLeaf(inverter, 0, (short) 0, IntervalOperation.INTERSECT_INTERVALS);
+            return;
+        }
+
         try {
             reserveEncodedIntervals(1, 0);
             IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.INTERSECT_INTERVALS, staticIntervals);
@@ -256,6 +540,11 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         if (isEmptySet()) {
             // the model is already an empty set, but this builder owns the incoming function
             Misc.free(intervalFunction);
+            return;
+        }
+
+        if (intervalExpr != null) {
+            intersectWithOwnedLeaf(intervalFunction, functionPosition, (short) 0, IntervalOperation.INTERSECT_INTERVALS);
             return;
         }
 
@@ -285,17 +574,22 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     public boolean isEmptySet() {
-        return intervalApplied && staticIntervals.size() == 0;
+        return intervalApplied && intervalExpr == null && staticIntervals.size() == 0;
+    }
+
+    public boolean isFullDomain() {
+        return intervalApplied && isStatic() && !isStaticOrDirty && IntervalUtils.isFullDomain(staticIntervals, 0);
     }
 
     public boolean isStatic() {
-        return dynamicRangeList.size() == 0;
+        return intervalExpr == null && dynamicRangeList.size() == 0;
     }
 
     /**
-     * Narrows a WINDOW JOIN slave scan to the union of the master's intervals expanded by the
-     * window bounds. This method is best-effort: mixed timestamp precision and unsupported dynamic
-     * combinations leave the slave scan less constrained rather than risk omitting rows.
+     * Narrows a WINDOW JOIN slave scan to the union of the master's intervals (or their static
+     * upper bound) expanded by the window bounds. This method is best-effort: mixed timestamp
+     * precision and unsupported dynamic combinations leave the slave scan less constrained rather
+     * than risk omitting rows.
      *
      * @param model    the master interval model
      * @param loOffset the window lower offset, subtracted from each master lower bound;
@@ -307,11 +601,9 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         if (model == null) {
             return;
         }
-        final ObjList<Function> modelDynamicRangeList = model.getDynamicRangeList();
-        if (modelDynamicRangeList != null && modelDynamicRangeList.size() > 0) {
-            return;
-        }
-        merge(model.getTimestampDriver(), model.getStaticIntervals(), loOffset, hiOffset);
+        final LongList modelIntervals = model.getStaticUpperBoundIntervals();
+        final int modelLimit = model.getStaticUpperBoundLimit();
+        merge(model.getTimestampDriver(), modelIntervals, modelLimit, loOffset, hiOffset);
     }
 
     /**
@@ -319,60 +611,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      * dynamic intervals.
      */
     public void merge(TimestampDriver modelTimestampDriver, LongList modelIntervals, long loOffset, long hiOffset) {
-        if (isEmptySet() || modelIntervals == null || modelIntervals.size() == 0
-                || timestampDriver.getTimestampType() != modelTimestampDriver.getTimestampType()) {
-            return;
-        }
-        try {
-            parsedIntervals.clear();
-            for (int i = 0, n = modelIntervals.size(); i < n; i += 2) {
-                final long lo = offsetIntervalLo(modelIntervals.getQuick(i), loOffset, modelTimestampDriver);
-                final long hi = offsetIntervalHi(modelIntervals.getQuick(i + 1), hiOffset, modelTimestampDriver);
-                if (lo == Numbers.LONG_NULL && hi == Long.MAX_VALUE) {
-                    // One expanded master interval covers the full domain, so its union adds no
-                    // useful constraint to the slave scan.
-                    return;
-                }
-                if (lo > hi) {
-                    continue;
-                }
-
-                // Master intervals are sorted. Applying the same monotonic, saturating shifts to
-                // every pair preserves that order; coalesce overlaps the expansion introduces.
-                if (parsedIntervals.size() > 0 && lo <= parsedIntervals.getLast()) {
-                    if (hi > parsedIntervals.getLast()) {
-                        parsedIntervals.setQuick(parsedIntervals.size() - 1, hi);
-                    }
-                } else {
-                    parsedIntervals.add(lo, hi);
-                }
-            }
-
-            if (parsedIntervals.size() == 0) {
-                intersectEmpty();
-                return;
-            }
-
-            if (dynamicRangeList.size() > 0) {
-                // The encoded dynamic suffix can intersect one static interval atomically, but it
-                // cannot express an atomic intersection with a static union. Keep the existing
-                // (wider) slave scan for a multi-range union.
-                if (parsedIntervals.size() == 2) {
-                    intersect(parsedIntervals.getQuick(0), parsedIntervals.getQuick(1));
-                }
-                return;
-            }
-
-            final int divider = staticIntervals.size();
-            staticIntervals.add(parsedIntervals);
-            if (intervalApplied) {
-                IntervalUtils.intersectInPlace(staticIntervals, divider);
-            } else {
-                intervalApplied = true;
-            }
-        } finally {
-            parsedIntervals.clear();
-        }
+        merge(modelTimestampDriver, modelIntervals, modelIntervals != null ? modelIntervals.size() : 0, loOffset, hiOffset);
     }
 
     /**
@@ -427,18 +666,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return true;
         }
 
-        final LongList otherIntervals = other.staticIntervals;
-        if (otherIntervals.size() == 0) {
-            // We already passed the !other.intervalApplied guard, so a zero-length source interval list
-            // means other is an empty set (e.g. the inner predicate compared the timestamp to a NULL
-            // bound and reached intersectEmpty()). The offset shift of an empty set is still empty, so
-            // this model must intersect to empty rather than stay unconstrained - otherwise the caller
-            // consumes the predicate and the scan returns every row instead of none.
-            intersectEmpty();
-            return true;
-        }
-
-        if (other.dynamicRangeList.size() > 0) {
+        if (!other.isStatic()) {
             // The source carries runtime (dynamic) interval bounds whose values are unknown at parse
             // time, so the calendar offset cannot be baked into them here. A partial static prefix is
             // not a safe substitute either: a later runtime UNION may expand beyond it. Leave the
@@ -451,6 +679,22 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             // returns every row instead of the matching ones - see
             // testHandWrittenAndOffsetDynamicBoundStaysResidual.
             return false;
+        }
+
+        if (other.isStaticOrDirty) {
+            IntervalUtils.sortAndUnionInPlace(other.staticIntervals, 0);
+            other.isStaticOrDirty = false;
+        }
+
+        final LongList otherIntervals = other.staticIntervals;
+        if (otherIntervals.size() == 0) {
+            // We already passed the !other.intervalApplied guard, so a zero-length source interval list
+            // means other is an empty set (e.g. the inner predicate compared the timestamp to a NULL
+            // bound and reached intersectEmpty()). The offset shift of an empty set is still empty, so
+            // this model must intersect to empty rather than stay unconstrained - otherwise the caller
+            // consumes the predicate and the scan returns every row instead of none.
+            intersectEmpty();
+            return true;
         }
 
         final TimestampDriver otherDriver = other.timestampDriver;
@@ -575,6 +819,8 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             if (parsedIntervals.size() == 0) {
                 // Every shifted interval was empty, so their union is empty too.
                 intersectEmpty();
+            } else if (intervalExpr != null) {
+                intersectWithExpr(new IntervalExpr.StaticIntervalsExpr(new LongList(parsedIntervals)));
             } else if (dynamicRangeList.size() > 0) {
                 // Keep the complete existing expression in evaluation order and intersect the
                 // shifted union once at the end. In particular, a preceding runtime UNION must
@@ -745,6 +991,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             Misc.free(expr);
             return;
         }
+        if (intervalExpr != null) {
+            intersectWithOwnedLeaf(expr, 0, (short) 0, IntervalOperation.SUBTRACT_INTERVALS);
+            return;
+        }
         try {
             reserveEncodedIntervals(1, 0);
             IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.SUBTRACT_INTERVALS, staticIntervals);
@@ -761,6 +1011,14 @@ public class RuntimeIntervalModelBuilder implements Mutable {
 
     public void subtractInterval(long lo, long hi) {
         if (isEmptySet()) {
+            return;
+        }
+
+        if (intervalExpr != null) {
+            final LongList inverted = new LongList(4);
+            inverted.add(lo, hi);
+            IntervalUtils.invert(inverted, 0);
+            intersectWithExpr(new IntervalExpr.StaticIntervalsExpr(inverted));
             return;
         }
 
@@ -795,10 +1053,41 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
     }
 
+    /**
+     * Subtracts the point interval of each value in {@code points} in one O(N log N) sorted pass,
+     * leaving {@code points} unmodified.
+     */
+    public void subtractPoints(LongList points) {
+        if (isEmptySet()) {
+            return;
+        }
+        final int n = points.size();
+        if (n == 0) {
+            return;
+        }
+        try {
+            parsedIntervals.clear();
+            parsedIntervals.checkCapacity(2 * n);
+            for (int i = 0; i < n; i++) {
+                final long value = points.getQuick(i);
+                parsedIntervals.add(value, value);
+            }
+            IntervalUtils.sortAndUnionInPlace(parsedIntervals, 0);
+            subtractParsedIntervals();
+        } finally {
+            parsedIntervals.clear();
+        }
+    }
+
     public void subtractRuntimeIntervals(Function intervalFunction, int functionPosition) {
         if (isEmptySet()) {
             // the model is already an empty set, but this builder owns the incoming function
             Misc.free(intervalFunction);
+            return;
+        }
+
+        if (intervalExpr != null) {
+            intersectWithOwnedLeaf(intervalFunction, functionPosition, (short) 0, IntervalOperation.SUBTRACT_INTERVALS);
             return;
         }
 
@@ -814,6 +1103,11 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     public void union(long lo, long hi) {
+        if (intervalExpr != null) {
+            unionWithExpr(IntervalExpr.StaticIntervalsExpr.ofSingle(lo, hi), 0);
+            return;
+        }
+
         if (dynamicRangeList.size() == 0) {
             staticIntervals.add(lo, hi);
             if (intervalApplied) {
@@ -828,9 +1122,89 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     /**
+     * Unions another builder into this builder, consuming {@code other}'s functions on success.
+     * Treats empty sets as the identity element under union ({@code empty U X = X}).
+     */
+    public void unionBuilder(RuntimeIntervalModelBuilder other, int position) {
+        if (other == null || other.isEmptySet()) {
+            if (other != null) {
+                other.clear();
+            }
+            if (!intervalApplied) {
+                intervalApplied = true;
+            }
+            return;
+        }
+        if (!other.intervalApplied) {
+            // Unconstrained [MIN, MAX] absorbs the union.
+            Throwable failure = freeAndClearBestEffort();
+            staticIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+            intervalApplied = true;
+            CairoException.rethrowCleanupFailure(failure);
+            return;
+        }
+        if (!intervalApplied || isEmptySet()) {
+            adoptFrom(other);
+            return;
+        }
+        if (isStatic() && other.isStatic()) {
+            if (isStaticOrDirty || other.isStaticOrDirty) {
+                staticIntervals.add(other.staticIntervals);
+                IntervalUtils.sortAndUnionInPlace(staticIntervals, 0);
+                isStaticOrDirty = false;
+            } else {
+                final int divider = staticIntervals.size();
+                staticIntervals.add(other.staticIntervals);
+                IntervalUtils.unionInPlace(staticIntervals, divider);
+            }
+            other.clear();
+            return;
+        }
+        if (isFullDomain()) {
+            other.freeAndClear();
+            return;
+        }
+        if (other.isFullDomain()) {
+            Throwable failure = freeAndClearBestEffort();
+            failure = other.freeAndClearBestEffort(failure);
+            staticIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+            intervalApplied = true;
+            CairoException.rethrowCleanupFailure(failure);
+            return;
+        }
+
+        final IntervalExpr left = snapshotAsIntervalExpr();
+        final IntervalExpr right = other.snapshotAsIntervalExpr();
+        final IntervalExpr combined = IntervalExpr.or(left, right, position);
+        if (combined instanceof IntervalExpr.StaticIntervalsExpr s) {
+            if (s.isFullDomain()) {
+                Throwable failure = freeAndClearBestEffort();
+                failure = other.freeAndClearBestEffort(failure);
+                staticIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+                intervalApplied = true;
+                CairoException.rethrowCleanupFailure(failure);
+            } else {
+                detachAll();
+                other.detachAll();
+                staticIntervals.add(s.intervals);
+                intervalApplied = true;
+            }
+        } else {
+            detachAll();
+            other.detachAll();
+            intervalExpr = combined;
+            intervalApplied = true;
+        }
+    }
+
+    /**
      * Unions the intervals of a tick expression with date variables, see {@link #intersectCompiledTickExpr}.
      */
     public void unionCompiledTickExpr(Function expr) {
+        if (intervalExpr != null) {
+            unionWithOwnedLeaf(expr, 0, (short) 0);
+            return;
+        }
         try {
             reserveEncodedIntervals(1, 0);
             IntervalUtils.encodeInterval(0L, 0L, IntervalOperation.UNION, staticIntervals);
@@ -839,33 +1213,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         } catch (Throwable th) {
             CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, expr));
         }
-    }
-
-    /**
-     * Unions the point interval of each of {@code values}, with the result of {@link #union(long, long)} for each
-     * value in turn; a static builder merges them in one sorted pass instead of one pass per value.
-     */
-    public void unionPoints(LongList values) {
-        if (dynamicRangeList.size() > 0) {
-            for (int i = 0, n = values.size(); i < n; i++) {
-                union(values.getQuick(i), values.getQuick(i));
-            }
-            return;
-        }
-        final int n = values.size();
-        if (n == 0) {
-            return;
-        }
-        final int size = staticIntervals.size();
-        staticIntervals.checkCapacity(size + 2 * n);
-        for (int i = 0; i < n; i++) {
-            staticIntervals.add(values.getQuick(i), values.getQuick(i));
-        }
-        IntervalUtils.sortAndUnionInPlace(staticIntervals, size);
-        if (intervalApplied) {
-            IntervalUtils.unionInPlace(staticIntervals, size);
-        }
-        intervalApplied = true;
     }
 
     /**
@@ -881,7 +1228,48 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
     }
 
+    /**
+     * Unions the point interval of each of {@code values}, with the result of {@link #union(long, long)} for each
+     * value in turn; static and tree builders merge them in one sorted pass instead of one pass per value.
+     */
+    public void unionPoints(LongList values) {
+        final int n = values.size();
+        if (n == 0) {
+            return;
+        }
+        if (intervalExpr != null) {
+            final LongList pointIntervals = new LongList(2 * n);
+            for (int i = 0; i < n; i++) {
+                final long v = values.getQuick(i);
+                pointIntervals.add(v, v);
+            }
+            IntervalUtils.sortAndUnionInPlace(pointIntervals, 0);
+            unionWithExpr(new IntervalExpr.StaticIntervalsExpr(pointIntervals), 0);
+            return;
+        }
+        if (dynamicRangeList.size() > 0) {
+            for (int i = 0; i < n; i++) {
+                union(values.getQuick(i), values.getQuick(i));
+            }
+            return;
+        }
+        final int size = staticIntervals.size();
+        staticIntervals.checkCapacity(size + 2 * n);
+        for (int i = 0; i < n; i++) {
+            staticIntervals.add(values.getQuick(i), values.getQuick(i));
+        }
+        IntervalUtils.sortAndUnionInPlace(staticIntervals, size);
+        if (intervalApplied) {
+            IntervalUtils.unionInPlace(staticIntervals, size);
+        }
+        intervalApplied = true;
+    }
+
     public void unionRuntimeTimestamp(Function function, int functionPosition) {
+        if (intervalExpr != null) {
+            unionWithOwnedLeaf(function, functionPosition, IntervalDynamicIndicator.IS_LO_HI_DYNAMIC);
+            return;
+        }
         try {
             final boolean isCursor = function.getType() == ColumnType.CURSOR;
             reserveEncodedIntervals(1, isCursor ? 1 : 0);
@@ -893,6 +1281,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
     }
 
+    protected ObjList<Function> copyDynamicRangeList() {
+        return new ObjList<>(dynamicRangeList);
+    }
+
     /**
      * Returns null when no function recorded a position: null is the "no positions"
      * sentinel {@code RuntimeIntervalModel.getFunctionPosition()} already handles, so the
@@ -902,12 +1294,12 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         return functionPositions.size() > 0 ? new IntList(functionPositions) : null;
     }
 
-    protected ObjList<Function> copyDynamicRangeList() {
-        return new ObjList<>(dynamicRangeList);
-    }
-
     protected LongList copyStaticIntervals() {
         return new LongList(staticIntervals);
+    }
+
+    protected RuntimeIntrinsicIntervalModel createExprModel(IntervalExpr expr) {
+        return new RuntimeIntervalModel(timestampDriver, partitionBy, expr, configuration);
     }
 
     protected RuntimeIntrinsicIntervalModel createModel(
@@ -931,6 +1323,11 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      * and creation methods let tests fail each allocation stage deterministically.
      */
     protected RuntimeIntrinsicIntervalModel newModel() {
+        assert !isStaticOrDirty;
+        if (intervalExpr != null) {
+            assert !(intervalExpr instanceof IntervalExpr.OrExpr o && o.isStaticDirty);
+            return createExprModel(intervalExpr);
+        }
         final LongList staticIntervals = copyStaticIntervals();
         final ObjList<Function> dynamicRangeList = copyDynamicRangeList();
         final IntList functionPositions = copyFunctionPositions();
@@ -951,17 +1348,18 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         functionPositions.checkCapacity(functionPositions.size() + positionCount);
     }
 
+    /**
+     * No-op test hook that {@link #intersectWithExpr(IntervalExpr, boolean)} and
+     * {@link #unionWithExpr(IntervalExpr, int)} call before combining an incoming expression
+     * into the tree-mode {@code intervalExpr}. Subclasses may override this method to inject a
+     * deterministic allocation failure on tree-mode error paths.
+     */
+    protected void reserveTreeNode() {
+    }
+
     private static long addSaturating(long value, long offset) {
         final long result = value + offset;
         if (((value ^ result) & (offset ^ result)) < 0) {
-            return value < 0 ? Numbers.LONG_NULL : Long.MAX_VALUE;
-        }
-        return result;
-    }
-
-    private static long subtractSaturating(long value, long offset) {
-        final long result = value - offset;
-        if (((value ^ offset) & (value ^ result)) < 0) {
             return value < 0 ? Numbers.LONG_NULL : Long.MAX_VALUE;
         }
         return result;
@@ -973,6 +1371,14 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      */
     private static boolean isPositionedInterval(Function intervalFunction) {
         return !ColumnType.isInterval(intervalFunction.getType());
+    }
+
+    private static long subtractSaturating(long value, long offset) {
+        final long result = value - offset;
+        if (((value ^ offset) & (value ^ result)) < 0) {
+            return value < 0 ? Numbers.LONG_NULL : Long.MAX_VALUE;
+        }
+        return result;
     }
 
     private void addDynamicFunction(Function function, int functionPosition, boolean isPositioned) {
@@ -991,6 +1397,11 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
 
+        if (intervalExpr != null) {
+            intersectWithOwnedLeaf(function, functionPosition, lo, hi, adjustment, dynamicIndicator, operation);
+            return;
+        }
+
         try {
             final boolean isCursor = function.getType() == ColumnType.CURSOR;
             reserveEncodedIntervals(1, isCursor ? 1 : 0);
@@ -1000,6 +1411,32 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         } catch (Throwable th) {
             CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, function));
         }
+    }
+
+    private void adoptFrom(RuntimeIntervalModelBuilder other) {
+        assert !intervalApplied || isEmptySet();
+        if (other.intervalExpr != null) {
+            intervalExpr = other.intervalExpr;
+            other.detachAll();
+            intervalApplied = true;
+            return;
+        }
+        if (other.dynamicRangeList.size() == 0) {
+            staticIntervals.add(other.staticIntervals);
+            isStaticOrDirty = other.isStaticOrDirty;
+            other.clear();
+            intervalApplied = true;
+            return;
+        }
+        // Flat dynamic transfer: reserve before mutating so failure leaves other untouched.
+        staticIntervals.checkCapacity(other.staticIntervals.size());
+        dynamicRangeList.checkCapacity(other.dynamicRangeList.size());
+        functionPositions.checkCapacity(other.functionPositions.size());
+        staticIntervals.add(other.staticIntervals);
+        dynamicRangeList.addAll(other.dynamicRangeList);
+        functionPositions.addAll(other.functionPositions);
+        other.detachAll();
+        intervalApplied = true;
     }
 
     private void appendStaticIntervals() {
@@ -1088,21 +1525,99 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         return result;
     }
 
-    private Throwable freeAndClearBestEffort() {
+    private void clearScratchLists() {
+        if (dynamicRangeList.size() > MAX_RETAINED_SCRATCH_CAPACITY) {
+            dynamicRangeList = new ObjList<>();
+        } else {
+            dynamicRangeList.clear();
+        }
+        if (functionPositions.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
+            functionPositions.restoreInitialCapacity();
+        } else {
+            functionPositions.clear();
+        }
+        if (staticIntervals.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
+            staticIntervals.restoreInitialCapacity();
+        } else {
+            staticIntervals.clear();
+        }
+        if (parsedIntervals.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
+            parsedIntervals.restoreInitialCapacity();
+        } else {
+            parsedIntervals.clear();
+        }
+    }
+
+    private void detachAll() {
         isOwnershipTransferred = false;
         isOffsetOutOfRange = false;
-        // Detach the pending endpoint and every adopted slot before invoking user close methods.
-        Throwable failure = clearBetweenParsing(null);
-        failure = Misc.freeObjListBestEffort(failure, dynamicRangeList);
-        dynamicRangeList.clear();
-        functionPositions.clear();
-        staticIntervals.clear();
+        isStaticOrDirty = false;
+        resetBetweenParsingState();
+        clearScratchLists();
+        intervalExpr = null;
+        intervalApplied = false;
+    }
+
+    private Throwable freeAndClearBestEffort() {
+        return freeAndClearBestEffort(null);
+    }
+
+    private Throwable freeIntervalStateBestEffort(Throwable primary) {
+        isOwnershipTransferred = false;
+        isOffsetOutOfRange = false;
+        isStaticOrDirty = false;
+        Throwable failure = Misc.freeObjListBestEffort(primary, dynamicRangeList);
+        clearScratchLists();
+        final IntervalExpr expr = intervalExpr;
+        intervalExpr = null;
+        if (expr != null) {
+            failure = expr.closeBestEffort(failure);
+        }
         intervalApplied = false;
         return failure;
     }
 
+    private int getFunctionPosition(int positionIndex) {
+        return positionIndex < functionPositions.size()
+                ? functionPositions.getQuick(positionIndex)
+                : 0;
+    }
+
     private void intersectBetweenDynamic(Function funcValue1, int funcPosition1, Function funcValue2, int funcPosition2) {
         assert !isEmptySet();
+
+        if (intervalExpr != null) {
+            final IntervalExpr leaf;
+            if (funcValue1 == funcValue2) {
+                final short operation = betweenNegated ? IntervalOperation.SUBTRACT : IntervalOperation.INTERSECT;
+                leaf = new IntervalExpr.DynamicLeafExpr(
+                        funcValue1,
+                        funcValue1.getType() == ColumnType.CURSOR ? funcPosition1 : 0,
+                        null,
+                        0,
+                        0L,
+                        0L,
+                        (short) 0,
+                        IntervalDynamicIndicator.IS_LO_HI_DYNAMIC,
+                        operation
+                );
+            } else {
+                final short operation = betweenNegated ? IntervalOperation.SUBTRACT_BETWEEN : IntervalOperation.INTERSECT_BETWEEN;
+                leaf = new IntervalExpr.DynamicLeafExpr(
+                        funcValue1,
+                        funcValue1.getType() == ColumnType.CURSOR ? funcPosition1 : 0,
+                        funcValue2,
+                        funcValue2.getType() == ColumnType.CURSOR ? funcPosition2 : 0,
+                        0L,
+                        0L,
+                        (short) 0,
+                        IntervalDynamicIndicator.IS_LO_SEPARATE_DYNAMIC,
+                        operation
+                );
+            }
+            intersectWithExpr(leaf);
+            return;
+        }
 
         if (funcValue1 == funcValue2) {
             // Evaluate and own a shared endpoint once. Adding the same Function twice would close
@@ -1134,6 +1649,23 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         assert constCeil != Numbers.LONG_NULL;
         assert !isEmptySet();
 
+        if (intervalExpr != null) {
+            final short operation = betweenNegated ? IntervalOperation.SUBTRACT_BETWEEN : IntervalOperation.INTERSECT_BETWEEN;
+            final IntervalExpr leaf = new IntervalExpr.DynamicLeafExpr(
+                    funcValue,
+                    funcValue.getType() == ColumnType.CURSOR ? funcPosition : 0,
+                    null,
+                    0,
+                    constCeil,
+                    constFloor,
+                    (short) 0,
+                    IntervalDynamicIndicator.IS_HI_DYNAMIC,
+                    operation
+            );
+            intersectWithExpr(leaf);
+            return;
+        }
+
         // Reserve capacity for the whole operation before mutating any list or adopting the
         // function: a growth failure here leaves the function with its previous owner and the
         // lists untouched and aligned.
@@ -1150,7 +1682,13 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      * Intersects the statically parsed intervals with the dynamic model; no intervals leave nothing.
      */
     private void intersectParsedIntervals() {
-        if (dynamicRangeList.size() == 0) {
+        if (intervalExpr != null) {
+            if (parsedIntervals.size() == 0) {
+                intersectEmpty();
+            } else {
+                intersectWithExpr(new IntervalExpr.StaticIntervalsExpr(new LongList(parsedIntervals)));
+            }
+        } else if (dynamicRangeList.size() == 0) {
             final int size = staticIntervals.size();
             staticIntervals.add(parsedIntervals);
             if (intervalApplied) {
@@ -1160,6 +1698,135 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             appendStaticIntervals();
         }
         intervalApplied = true;
+    }
+
+    private void intersectWithExpr(IntervalExpr expr) {
+        intersectWithExpr(expr, false);
+    }
+
+    private void intersectWithExpr(IntervalExpr expr, boolean isOwnedExpr) {
+        assert intervalExpr != null;
+        final IntervalExpr combined;
+        try {
+            reserveTreeNode();
+            combined = IntervalExpr.and(intervalExpr, expr);
+        } catch (Throwable th) {
+            if (isOwnedExpr) {
+                expr.closeBestEffort(th);
+            }
+            throw th;
+        }
+        if (combined == IntervalExpr.StaticIntervalsExpr.EMPTY) {
+            Throwable failure = freeIntervalStateBestEffort(null);
+            failure = expr.closeBestEffort(failure);
+            intervalApplied = true;
+            CairoException.rethrowCleanupFailure(failure);
+        } else {
+            intervalExpr = combined;
+            intervalApplied = true;
+        }
+    }
+
+    private void intersectWithOwnedLeaf(
+            Function function,
+            int functionPosition,
+            short dynamicIndicator,
+            short operation
+    ) {
+        intersectWithOwnedLeaf(function, functionPosition, 0L, 0L, (short) 0, dynamicIndicator, operation);
+    }
+
+    private void intersectWithOwnedLeaf(
+            Function function,
+            int functionPosition,
+            long staticLo,
+            long staticHi,
+            short adjustment,
+            short dynamicIndicator,
+            short operation
+    ) {
+        final IntervalExpr leaf;
+        try {
+            final boolean isPositioned = (operation == IntervalOperation.INTERSECT_INTERVALS || operation == IntervalOperation.SUBTRACT_INTERVALS)
+                    ? !(function instanceof CompiledTickExpression || function instanceof TimestampMonotonicInverter || ColumnType.isInterval(function.getType()))
+                    : function.getType() == ColumnType.CURSOR;
+            leaf = new IntervalExpr.DynamicLeafExpr(
+                    function,
+                    isPositioned ? functionPosition : 0,
+                    null,
+                    0,
+                    staticLo,
+                    staticHi,
+                    adjustment,
+                    dynamicIndicator,
+                    operation
+            );
+        } catch (Throwable th) {
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, function));
+            return;
+        }
+        intersectWithExpr(leaf, true);
+    }
+
+    private void merge(TimestampDriver modelTimestampDriver, @Nullable LongList modelIntervals, int modelLimit, long loOffset, long hiOffset) {
+        if (isEmptySet() || modelIntervals == null || modelLimit == 0
+                || timestampDriver.getTimestampType() != modelTimestampDriver.getTimestampType()) {
+            return;
+        }
+        try {
+            parsedIntervals.clear();
+            for (int i = 0; i < modelLimit; i += 2) {
+                final long lo = offsetIntervalLo(modelIntervals.getQuick(i), loOffset, modelTimestampDriver);
+                final long hi = offsetIntervalHi(modelIntervals.getQuick(i + 1), hiOffset, modelTimestampDriver);
+                if (lo == Numbers.LONG_NULL && hi == Long.MAX_VALUE) {
+                    // One expanded master interval covers the full domain, so its union adds no
+                    // useful constraint to the slave scan.
+                    return;
+                }
+                if (lo > hi) {
+                    continue;
+                }
+
+                // Master intervals are sorted. Applying the same monotonic, saturating shifts to
+                // every pair preserves that order; coalesce overlaps the expansion introduces.
+                if (parsedIntervals.size() > 0 && lo <= parsedIntervals.getLast()) {
+                    if (hi > parsedIntervals.getLast()) {
+                        parsedIntervals.setQuick(parsedIntervals.size() - 1, hi);
+                    }
+                } else {
+                    parsedIntervals.add(lo, hi);
+                }
+            }
+
+            if (parsedIntervals.size() == 0) {
+                intersectEmpty();
+                return;
+            }
+
+            if (intervalExpr != null) {
+                intersectWithExpr(new IntervalExpr.StaticIntervalsExpr(new LongList(parsedIntervals)));
+                return;
+            }
+            if (dynamicRangeList.size() > 0) {
+                // The encoded dynamic suffix can intersect one static interval atomically, but it
+                // cannot express an atomic intersection with a static union. Keep the existing
+                // (wider) slave scan for a multi-range union.
+                if (parsedIntervals.size() == 2) {
+                    intersect(parsedIntervals.getQuick(0), parsedIntervals.getQuick(1));
+                }
+                return;
+            }
+
+            final int divider = staticIntervals.size();
+            staticIntervals.add(parsedIntervals);
+            if (intervalApplied) {
+                IntervalUtils.intersectInPlace(staticIntervals, divider);
+            } else {
+                intervalApplied = true;
+            }
+        } finally {
+            parsedIntervals.clear();
+        }
     }
 
     private long offsetIntervalHi(long hi, long hiOffset, TimestampDriver modelTimestampDriver) {
@@ -1200,8 +1867,103 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         betweenBoundaryFloor = Numbers.LONG_NULL;
     }
 
-    private void subtractParsedIntervals() {
+    private IntervalExpr snapshotAsIntervalExpr() {
+        if (!intervalApplied) {
+            return IntervalExpr.StaticIntervalsExpr.FULL_DOMAIN;
+        }
+        if (intervalExpr != null) {
+            return intervalExpr;
+        }
         if (dynamicRangeList.size() == 0) {
+            if (staticIntervals.size() == 0) {
+                return IntervalExpr.StaticIntervalsExpr.EMPTY;
+            }
+            if (isStaticOrDirty) {
+                IntervalUtils.sortAndUnionInPlace(staticIntervals, 0);
+                isStaticOrDirty = false;
+            }
+            return new IntervalExpr.StaticIntervalsExpr(new LongList(staticIntervals));
+        }
+
+        final int size = staticIntervals.size();
+        final int dynamicStart = size - dynamicRangeList.size() * IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+        IntervalExpr acc = null;
+        if (dynamicStart > 0) {
+            final LongList prefix = new LongList(dynamicStart);
+            prefix.add(staticIntervals, 0, dynamicStart);
+            acc = new IntervalExpr.StaticIntervalsExpr(prefix);
+        }
+
+        int positionIndex = 0;
+        int dynamicIndex = 0;
+        for (int i = dynamicStart; i < size; i += IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL) {
+            final Function func = dynamicRangeList.getQuick(dynamicIndex++);
+            final short operation = IntervalUtils.getEncodedOperation(staticIntervals, i);
+            final IntervalExpr step;
+            if (func == null) {
+                final LongList stepIntervals = new LongList();
+                if (operation == IntervalOperation.INTERSECT_INTERVALS) {
+                    final int intervalCount = IntervalUtils.decodePeriod(staticIntervals, i);
+                    assert intervalCount > 0;
+                    for (int k = 0; k < intervalCount; k++) {
+                        final int idx = i + k * IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+                        stepIntervals.add(
+                                IntervalUtils.decodeIntervalLo(staticIntervals, idx),
+                                IntervalUtils.decodeIntervalHi(staticIntervals, idx)
+                        );
+                    }
+                    i += (intervalCount - 1) * IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+                    dynamicIndex += intervalCount - 1;
+                } else {
+                    stepIntervals.add(staticIntervals, i, i + IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL);
+                    IntervalUtils.applyLastEncodedInterval(timestampDriver, stepIntervals);
+                    if (operation == IntervalOperation.SUBTRACT || operation == IntervalOperation.SUBTRACT_BETWEEN) {
+                        IntervalUtils.invert(stepIntervals, 0);
+                    }
+                }
+                step = new IntervalExpr.StaticIntervalsExpr(stepIntervals);
+            } else {
+                final long lo = IntervalUtils.decodeIntervalLo(staticIntervals, i);
+                final long hi = IntervalUtils.decodeIntervalHi(staticIntervals, i);
+                final short adjustment = IntervalUtils.getEncodedAdjustment(staticIntervals, i);
+                final short dynamicIndicator = IntervalUtils.getEncodedDynamicIndicator(staticIntervals, i);
+                final boolean isPositioned1 = (operation == IntervalOperation.INTERSECT_INTERVALS || operation == IntervalOperation.SUBTRACT_INTERVALS)
+                        ? !(func instanceof CompiledTickExpression || func instanceof TimestampMonotonicInverter || ColumnType.isInterval(func.getType()))
+                        : func.getType() == ColumnType.CURSOR;
+                final int pos1 = isPositioned1 ? getFunctionPosition(positionIndex++) : 0;
+                Function func2 = null;
+                int pos2 = 0;
+                if (dynamicIndicator == IntervalDynamicIndicator.IS_LO_SEPARATE_DYNAMIC) {
+                    i += IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+                    func2 = dynamicRangeList.getQuick(dynamicIndex++);
+                    pos2 = func2.getType() == ColumnType.CURSOR ? getFunctionPosition(positionIndex++) : 0;
+                }
+                step = new IntervalExpr.DynamicLeafExpr(func, pos1, func2, pos2, lo, hi, adjustment, dynamicIndicator, operation);
+            }
+
+            if (acc == null) {
+                acc = step;
+            } else if (operation == IntervalOperation.UNION) {
+                acc = IntervalExpr.orAppendPreserveDynamic(acc, step, 0);
+            } else {
+                acc = IntervalExpr.andAppendPreserveDynamic(acc, step);
+            }
+        }
+        if (acc instanceof IntervalExpr.OrExpr orExpr && orExpr.isStaticDirty) {
+            orExpr.sortStaticInPlace();
+        }
+        return acc != null ? acc : IntervalExpr.StaticIntervalsExpr.EMPTY;
+    }
+
+    private void subtractParsedIntervals() {
+        if (intervalExpr != null) {
+            IntervalUtils.invert(parsedIntervals, 0);
+            if (parsedIntervals.size() == 0) {
+                intersectEmpty();
+            } else {
+                intersectWithExpr(new IntervalExpr.StaticIntervalsExpr(new LongList(parsedIntervals)));
+            }
+        } else if (dynamicRangeList.size() == 0) {
             final int size = staticIntervals.size();
             staticIntervals.add(parsedIntervals);
             IntervalUtils.invert(staticIntervals, size);
@@ -1216,7 +1978,11 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     private void unionParsedIntervals() {
-        if (dynamicRangeList.size() == 0) {
+        if (intervalExpr != null) {
+            if (parsedIntervals.size() > 0) {
+                unionWithExpr(new IntervalExpr.StaticIntervalsExpr(new LongList(parsedIntervals)), 0);
+            }
+        } else if (dynamicRangeList.size() == 0) {
             final int size = staticIntervals.size();
             staticIntervals.add(parsedIntervals);
             if (intervalApplied) {
@@ -1228,4 +1994,50 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         intervalApplied = true;
     }
 
+    private void unionWithExpr(IntervalExpr expr, int position) {
+        assert intervalExpr != null;
+        final IntervalExpr combined;
+        try {
+            reserveTreeNode();
+            combined = IntervalExpr.or(intervalExpr, expr, position);
+        } catch (Throwable th) {
+            expr.closeBestEffort(th);
+            throw th;
+        }
+        if (combined instanceof IntervalExpr.StaticIntervalsExpr s && s.isFullDomain()) {
+            Throwable failure = freeIntervalStateBestEffort(null);
+            failure = expr.closeBestEffort(failure);
+            staticIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+            intervalApplied = true;
+            CairoException.rethrowCleanupFailure(failure);
+        } else {
+            intervalExpr = combined;
+            intervalApplied = true;
+        }
+    }
+
+    private void unionWithOwnedLeaf(
+            Function function,
+            int functionPosition,
+            short dynamicIndicator
+    ) {
+        final IntervalExpr leaf;
+        try {
+            leaf = new IntervalExpr.DynamicLeafExpr(
+                    function,
+                    function.getType() == ColumnType.CURSOR ? functionPosition : 0,
+                    null,
+                    0,
+                    0L,
+                    0L,
+                    (short) 0,
+                    dynamicIndicator,
+                    IntervalOperation.UNION
+            );
+        } catch (Throwable th) {
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, function));
+            return;
+        }
+        unionWithExpr(leaf, functionPosition);
+    }
 }
