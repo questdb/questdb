@@ -131,7 +131,7 @@ public class TableSequencerAPI implements QuietCloseable {
         final long deadlineNanos = System.nanoTime() + configuration.getWriterAsyncCommandMaxTimeout() * 1_000_000L;
         while (true) {
             boolean waitForDeltaPublication = false;
-            try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
+            try (TableSequencerImpl sequencer = openSequencerForDrop(tableToken)) {
                 try {
                     sequencer.checkDropped();
                     if (sequencer.isDeltaPublicationPending()) {
@@ -946,6 +946,17 @@ public class TableSequencerAPI implements QuietCloseable {
     private boolean isDeltaTable(TableToken tableToken) {
         final TableToken current = engine.getUpdatedTableToken(tableToken);
         return current != null && current.isDelta();
+    }
+
+    // An unreadable log has no publication to wait for: release the name, as the DROP of a WAL table does, and
+    // report the damage. Otherwise the table could neither be dropped nor created again.
+    private TableSequencerImpl openSequencerForDrop(TableToken tableToken) {
+        try {
+            return openSequencerLocked(tableToken, SequencerLockType.WRITE);
+        } catch (CairoException e) {
+            engine.notifyDropped(tableToken, 0);
+            throw e;
+        }
     }
 
     private TableSequencerImpl openSequencerInstance(CharSequence tableDir, Object tableToken) {

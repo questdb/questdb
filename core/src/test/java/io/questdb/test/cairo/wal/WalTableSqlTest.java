@@ -76,6 +76,8 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Comparator;
@@ -85,14 +87,53 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.PropertyKey.CAIRO_WAL_TXN_NOTIFICATION_QUEUE_CAPACITY;
 import static io.questdb.cairo.TableUtils.COLUMN_VERSION_FILE_NAME;
+import static io.questdb.cairo.TableUtils.META_FILE_NAME;
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
 import static io.questdb.cairo.wal.WalUtils.SEQ_DIR;
+import static io.questdb.cairo.wal.WalUtils.TXNLOG_FILE_NAME;
 
 @SuppressWarnings({"SameParameterValue", "resource"})
 public class WalTableSqlTest extends AbstractCairoTest {
     private static final boolean[] LARGE_VARCHAR_MERGE_APPEND = {false, false, true};
     private static final String[] LARGE_VARCHAR_MODES = {"BYPASS WAL", "WAL", "WAL"};
     private static final int LARGE_VARCHAR_16M = 1 << 24;
+
+    /**
+     * Drops a table after each kind of damage to its sequencer files. The first DROP may report the damage, but it
+     * has to release the name: otherwise the table can neither be dropped nor created again.
+     */
+    public static void assertDropReleasesDamagedTable(String writeMode) throws Exception {
+        final String[] damages = {
+                "missing table directory",
+                "missing txn_seq",
+                "missing txn_seq/_meta",
+                "missing txn_seq/_txnlog",
+                "truncated txn_seq/_txnlog",
+                "unknown txn_seq/_txnlog version",
+                "zeroed txn_seq/_meta"
+        };
+        final String ddl = "CREATE TABLE damaged (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY " + writeMode;
+        for (String damage : damages) {
+            execute(ddl);
+            final TableToken token = engine.verifyTableName("damaged");
+            // The next use has to open the damaged files.
+            engine.clear();
+            engine.getTableSequencerAPI().releaseAll();
+            damageSequencer(token, damage);
+            try {
+                execute("DROP TABLE damaged");
+            } catch (CairoException e) {
+                LOG.info().$("DROP reported the damage [damage=").$(damage).$(", error=").$safe(e.getFlyweightMessage()).I$();
+            }
+            Assert.assertNull(damage, engine.getTableTokenIfExists("damaged"));
+
+            execute(ddl);
+            Assert.assertNotEquals(damage, token, engine.verifyTableName("damaged"));
+            execute("DROP TABLE damaged");
+            drainWalQueue();
+            drainPurgeJob();
+        }
+    }
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
@@ -1173,6 +1214,11 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             checkTableFilesExist(sysTableName1, "2022-02-24", "sym.d", false);
         });
+    }
+
+    @Test
+    public void testDropDamagedTableReleasesName() throws Exception {
+        assertMemoryLeak(() -> assertDropReleasesDamagedTable("WAL"));
     }
 
     @Test
@@ -2677,6 +2723,37 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
     // drainWalQueue() with a bound: a writer that never reaches the sequencer txn re-queues its table on every
     // apply pass, so an unbounded drain would never return.
+    private static void damageSequencer(TableToken token, String damage) throws IOException {
+        final FilesFacade ff = configuration.getFilesFacade();
+        try (Path path = new Path()) {
+            path.of(configuration.getDbRoot()).concat(token);
+            switch (damage) {
+                case "missing table directory" -> Assert.assertTrue(ff.rmdir(path.slash()));
+                case "missing txn_seq" -> Assert.assertTrue(ff.rmdir(path.concat(SEQ_DIR).slash()));
+                case "missing txn_seq/_meta" ->
+                        Assert.assertTrue(ff.removeQuiet(path.concat(SEQ_DIR).concat(META_FILE_NAME).$()));
+                case "missing txn_seq/_txnlog" ->
+                        Assert.assertTrue(ff.removeQuiet(path.concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).$()));
+                case "truncated txn_seq/_txnlog" -> {
+                    try (RandomAccessFile file = new RandomAccessFile(path.concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).toString(), "rw")) {
+                        file.setLength(0);
+                    }
+                }
+                case "unknown txn_seq/_txnlog version" -> {
+                    try (RandomAccessFile file = new RandomAccessFile(path.concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).toString(), "rw")) {
+                        file.writeInt(-77);
+                    }
+                }
+                case "zeroed txn_seq/_meta" -> {
+                    try (RandomAccessFile file = new RandomAccessFile(path.concat(SEQ_DIR).concat(META_FILE_NAME).toString(), "rw")) {
+                        file.write(new byte[(int) file.length()]);
+                    }
+                }
+                default -> throw new IllegalArgumentException(damage);
+            }
+        }
+    }
+
     private static void drainWalQueueBounded() {
         final CheckWalTransactionsJob checkJob = new CheckWalTransactionsJob(engine);
         try (ApplyWal2TableJob applyJob = createWalApplyJob()) {

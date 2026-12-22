@@ -57,6 +57,7 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.wal.WalTableSqlTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -120,6 +121,11 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             Assert.assertFalse(engine.getCheckpointStatus().isInProgress());
             assertMeta(token, TableUtils.META_FORMAT_VERSION_DELTA, TableWriteMode.DELTA_RUNS);
         });
+    }
+
+    @Test
+    public void testDropDamagedTableReleasesName() throws Exception {
+        assertMemoryLeak(() -> WalTableSqlTest.assertDropReleasesDamagedTable("DELTA"));
     }
 
     @Test

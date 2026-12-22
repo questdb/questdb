@@ -2362,8 +2362,21 @@ public class CairoEngine implements Closeable, WriterSource {
     public void dropTableOrViewOrMatView(@Transient Path path, TableToken tableToken) {
         tableToken = verifyTableToken(tableToken);
         if (tableToken.isWal()) {
-            if (tableSequencerAPI.dropTableWithNotification(tableToken)) {
+            // The DROP of a Delta table has to wait for a pending publication before it releases the name.
+            final boolean isDelta = tableToken.isDelta();
+            if (isDelta ? tableSequencerAPI.dropTableWithNotification(tableToken) : notifyDropped(tableToken)) {
                 durableAckRegistry.onTableDropped(tableToken);
+                if (!isDelta) {
+                    // Both-trees pre-externalization fire-point: fire the role-switch mint observer here,
+                    // immediately before tableSequencerAPI.dropTable mints the replicated drop. A WAL DROP
+                    // does not route through OperationDispatcher (it runs as a GenericDropOperation executed
+                    // directly), so this is the single externalization site for DROP TABLE/VIEW/MATERIALIZED
+                    // VIEW/ALL TABLES across pg-wire, HTTP /exec and the QWP egress channel. Firing here lets
+                    // a demote-race witness arm one seam that trips on both the fenced and the unfenced tree.
+                    // A strict no-op in production (the observer field is null).
+                    fireRoleSwitchMintObserver();
+                    tableSequencerAPI.dropTable(tableToken, false);
+                }
                 notifyViewStoresAboutDrop(tableToken);
                 matViewStateStore.removeViewState(tableToken);
                 dependentViewGraph.removeView(tableToken);
