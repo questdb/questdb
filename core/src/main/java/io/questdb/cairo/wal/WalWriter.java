@@ -3773,14 +3773,14 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 SecurityContext securityContext
         ) {
             validateNewColumnName(columnName);
-            validateNewColumnType(columnType);
+            AlterOperation.validateNewColumnType(columnType);
             structureVersion++;
         }
 
         @Override
         public void changeColumnType(CharSequence columnName, int newType, int symbolCapacity, boolean symbolCacheFlag, byte indexType, int indexValueBlockCapacity, boolean isSequential, SecurityContext securityContext) {
             int columnIndex = validateExistingColumnName(columnName, "cannot change type");
-            validateNewColumnType(newType);
+            AlterOperation.validateNewColumnType(newType);
             int existingType = metadata.getColumnType(columnIndex);
             if (existingType == newType) {
                 throw CairoException.nonCritical().put("column '").put(columnName)
@@ -3876,12 +3876,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             }
             if (metadata.getColumnIndexQuiet(columnName) > -1) {
                 throw CairoException.duplicateColumn(columnName);
-            }
-        }
-
-        private void validateNewColumnType(int columnType) {
-            if (columnType <= 0) {
-                throw CairoException.nonCritical().put("invalid column type: ").put(columnType);
             }
         }
     }

@@ -191,6 +191,25 @@ public class WalTableSqlTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAddColumnRefusesTypeWithoutStorage() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // ILP derives the type of a new column from the value: a null array has element type NULL.
+            for (int type : new int[]{ColumnType.UNDEFINED, ColumnType.NULL, ColumnType.INTERVAL}) {
+                try (WalWriter writer = engine.getWalWriter(engine.verifyTableName("t"))) {
+                    writer.addColumn("c", type, AllowAllSecurityContext.INSTANCE);
+                    Assert.fail("expected a refusal [type=" + type + ']');
+                } catch (CairoException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "invalid column type");
+                }
+            }
+            execute("INSERT INTO t VALUES (1, '2020-01-01')");
+            drainWalQueue();
+            assertQuery("SELECT * FROM t").timestamp("ts").expectSize().returns("x\tts\n1\t2020-01-01T00:00:00.000000Z\n");
+        });
+    }
+
+    @Test
     public void testAddColumnWalRollsWalSegment() throws Exception {
         assertMemoryLeak(() -> {
             String tableName = testName.getMethodName();
@@ -383,6 +402,33 @@ public class WalTableSqlTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .returns("count\n" + (n + 1) + "\n");
+        });
+    }
+
+    @Test
+    public void testAlterRefusesIndexCapacityBelowMinimum() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (String sql : new String[]{
+                    "ALTER TABLE t ADD COLUMN c SYMBOL INDEX CAPACITY ",
+                    "ALTER TABLE t ALTER COLUMN s ADD INDEX CAPACITY "
+            }) {
+                // Accepted, these would suspend the table when the WAL applies them.
+                assertExceptionNoLeakCheck(sql + 0, sql.length(), sql.contains("ADD INDEX")
+                        ? "positive integer literal expected as index capacity" : "min index block capacity is 2");
+                assertExceptionNoLeakCheck(sql + 1, sql.length(), "min index block capacity is 2");
+                execute(sql + 2);
+            }
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("t")));
+            assertQuery("SELECT \"column\", indexed, indexBlockCapacity FROM table_columns('t')")
+                    .noRandomAccess()
+                    .returns("""
+                            column\tindexed\tindexBlockCapacity
+                            s\ttrue\t2
+                            ts\tfalse\t0
+                            c\ttrue\t2
+                            """);
         });
     }
 

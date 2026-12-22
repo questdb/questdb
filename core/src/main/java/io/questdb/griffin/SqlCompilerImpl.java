@@ -1535,6 +1535,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     // returns number of copied rows
+    // Accepted, a smaller capacity would suspend the table when the WAL applies it. There is no upper check: ALTER
+    // has always stored capacities above CREATE TABLE's maximum.
+    private static void checkMinIndexCapacity(int position, int capacity) throws SqlException {
+        if (capacity < TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE) {
+            throw SqlException.$(position, "min index block capacity is ").put(TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE);
+        }
+    }
+
     private static void commitCopyBatch(CairoEngine engine, TableWriterAPI writer, long o3MaxLag, @Nullable Runnable onIntermediateCommit) {
         if (writer.supportsMultipleWriters()) {
             // WAL and Delta commits do not retain an O3 lag buffer.
@@ -2306,6 +2314,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 } catch (NumericException e) {
                     throw SqlException.$(lexer.lastTokenPosition(), "numeric capacity expected");
                 }
+                checkMinIndexCapacity(lexer.lastTokenPosition(), indexValueBlockCapacity);
                 SqlUtil.fetchNext(lexer);
             } else {
                 indexValueBlockCapacity = configuration.getIndexValueBlockSize();
@@ -4060,6 +4069,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             } catch (NumericException e) {
                                 throw SqlException.$(lexer.lastTokenPosition(), "index capacity value must be numeric");
                             }
+                            checkMinIndexCapacity(lexer.lastTokenPosition(), indexValueBlockSize);
                         }
                     }
 
@@ -4564,6 +4574,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 } catch (NumericException e) {
                                     throw SqlException.$(lexer.lastTokenPosition(), "positive integer literal expected as index capacity");
                                 }
+                                checkMinIndexCapacity(lexer.lastTokenPosition(), indexValueCapacity);
                             }
                         }
 
