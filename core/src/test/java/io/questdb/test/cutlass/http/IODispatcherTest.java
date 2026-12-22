@@ -3231,6 +3231,27 @@ public class IODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testJsonQueryBadUtf8InResourceGroup() throws Exception {
+        testJsonQuery(20, """
+                GET /query?query=select+1&resource_group=%C3%28 HTTP/1.1\r
+                Host: localhost:9001\r
+                \r
+                """, """
+                HTTP/1.1 400 Bad request\r
+                Server: questDB/1.0\r
+                Date: Thu, 1 Jan 1970 00:00:00 GMT\r
+                Transfer-Encoding: chunked\r
+                Content-Type: application/json; charset=utf-8\r
+                Keep-Alive: timeout=5, max=10000\r
+                \r
+                40\r
+                {"query":"select 1","error":"resource_group is not valid UTF-8"}\r
+                00\r
+                \r
+                """);
+    }
+
+    @Test
     public void testJsonQueryBottomLimit() throws Exception {
         testJsonQuery(20, """
                 GET /query?query=x&limit=10,25 HTTP/1.1\r

@@ -68,6 +68,7 @@ import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
@@ -113,6 +114,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private final Clock nanosecondClock;
     private final StringSink query = new StringSink();
     private final QueryVariablesParameter queryVariables = new QueryVariablesParameter();
+    private final StringSink resourceGroup = new StringSink();
     private final ObjList<StateResumeAction> resumeActions = new ObjList<>();
     private final SelectCacheKey selectCacheKey = new SelectCacheKey();
     private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
@@ -134,6 +136,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private int errorPosition;
     private long executeStartNanos;
     private boolean explain = false;
+    private boolean hasResourceGroup;
     private boolean noMeta = false;
     // Operation is stored here to be retried
     private Operation operation;
@@ -227,6 +230,8 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             timings = false;
             pausedQuery = false;
             quoteLargeNum = false;
+            hasResourceGroup = false;
+            resourceGroup.clear();
             queryJitCompiled = false;
             operationFuture = Misc.free(operationFuture);
             skip = 0;
@@ -352,6 +357,14 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         return queryVariables.getText();
     }
 
+    /**
+     * Returns the Resource Group the request asked to run in, or null for the login user's group.
+     * Valid after {@link #parseResourceGroup(HttpRequestHeader)}.
+     */
+    public @Nullable CharSequence getResourceGroup() {
+        return hasResourceGroup ? resourceGroup : null;
+    }
+
     public Rnd getRnd() {
         return rnd;
     }
@@ -467,6 +480,17 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
      */
     public void parseQueryVariables(HttpRequestHeader request) throws SqlException {
         queryVariables.of(request);
+    }
+
+    /**
+     * Decodes the resource_group parameter of the request. Returns false when it is not valid
+     * UTF-8.
+     */
+    public boolean parseResourceGroup(HttpRequestHeader request) {
+        final DirectUtf8Sequence name = request.getUrlParam(URL_PARAM_RESOURCE_GROUP);
+        hasResourceGroup = name != null;
+        resourceGroup.clear();
+        return name == null || Utf8s.utf8ToUtf16(name.lo(), name.hi(), resourceGroup);
     }
 
     public void resumeExecutionTimer() {
