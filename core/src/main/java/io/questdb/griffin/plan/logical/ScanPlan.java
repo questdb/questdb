@@ -129,7 +129,7 @@ public final class ScanPlan extends LeafPlan {
         authorizedColumns.clear();
         authorizedOrigins.clear();
         if (inAllColumnIndexes.size() > 0) {
-            inAllColumnIndexes.clear();
+            inAllColumnIndexes.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
             if (inAllColumnSet.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
                 inAllColumnSet.resetCapacity();
             } else {

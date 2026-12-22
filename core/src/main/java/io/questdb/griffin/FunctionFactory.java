@@ -167,6 +167,15 @@ public interface FunctionFactory {
     }
 
     /**
+     * Returns true when {@link #bindCall} explicitly manages {@link ConstantExpression#isInAllFolded()} on any new
+     * constant it returns, rather than having the binder propagate {@code IN ALL} status whenever any argument contains
+     * an {@code IN ALL}-folded constant.
+     */
+    default boolean managesInAllFolded() {
+        return false;
+    }
+
+    /**
      * Resolves the result type of a call from its bound arguments (types and constant values)
      * without constructing a {@link Function}. The default extracts argument types into
      * {@code bindContext.getScratchArgTypes()} and delegates to {@link #getResultType(IntList)}.

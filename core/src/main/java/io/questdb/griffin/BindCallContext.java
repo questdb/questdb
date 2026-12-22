@@ -57,6 +57,14 @@ public interface BindCallContext {
     boolean isSymbolTableStatic(BoundExpression expression);
 
     /**
+     * Marks that a simplification returned from {@link FunctionFactory#bindCall} (when returning one of the existing
+     * arguments) depended on an {@code IN ALL}-folded value or dropped an {@code IN ALL}-folded neutral constant
+     * carrying folded column dependencies, so the binder must preserve those dropped sibling column dependencies.
+     */
+    default void markInAllFoldedDecision() {
+    }
+
+    /**
      * Returns a pooled {@link ConstantExpression} for a simplified or folded result.
      */
     ConstantExpression nextConstant();

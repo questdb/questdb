@@ -79,6 +79,11 @@ public class InAllFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean managesInAllFolded() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

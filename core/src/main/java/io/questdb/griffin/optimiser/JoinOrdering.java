@@ -368,7 +368,8 @@ final class JoinOrdering implements OptimiserPass {
                     && constant.isInAllFolded()
                     && constant.getLongValue() != 0
                     && constant.getAdministrativeFact() == null
-                    && !constant.hasFoldedSubqueries()) {
+                    && !constant.hasFoldedSubqueries()
+                    && !constant.hasInAllFoldedColumns()) {
                 input.setOnResidual(null);
             }
             final BoundExpression predicate = placed.getQuick(i);

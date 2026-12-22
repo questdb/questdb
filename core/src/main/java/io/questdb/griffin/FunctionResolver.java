@@ -1547,9 +1547,15 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         }
 
         if (arg0 instanceof ConstantExpression constant && constant.isNull() && ColumnType.isSymbolOrStringOrVarchar(castToType)) {
-            return planNodes.constants.next().ofNullOfType(castToType, position)
+            final ConstantExpression cast = planNodes.constants.next().ofNullOfType(castToType, position)
                     .markLiteral(null)
                     .withAdministrativeFact(constant.getAdministrativeFact());
+            if (constant.isInAllFolded()) {
+                cast.markInAllFolded();
+            }
+            cast.copyFoldedSubqueriesFrom(constant);
+            cast.copyInAllFoldedColumnsFrom(constant);
+            return cast;
         }
 
         if (literal != null && ColumnType.isDecimal(castToType) && (fromType == ColumnType.DOUBLE || fromType == ColumnType.FLOAT)) {
@@ -1933,6 +1939,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         if (original.isInAllFolded()) {
             target.markInAllFolded();
         }
+        target.copyInAllFoldedColumnsFrom(original);
         target.withAdministrativeFact(original.getAdministrativeFact());
         return original.isLiteral() ? target.markLiteral(original.getSource()) : target.withSource(original.getSource());
     }

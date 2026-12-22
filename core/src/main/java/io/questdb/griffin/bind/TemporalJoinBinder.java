@@ -1050,7 +1050,8 @@ final class TemporalJoinBinder implements Mutable {
             if (predicate instanceof ConstantExpression constant
                     && constant.getLongValue() == 0
                     && constant.getAdministrativeFact() == null
-                    && !constant.hasFoldedSubqueries()) {
+                    && !constant.hasFoldedSubqueries()
+                    && !constant.hasInAllFoldedColumns()) {
                 isEmpty = true;
             } else {
                 predicate = ctx.combineConjunction(

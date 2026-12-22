@@ -69,12 +69,19 @@ public class OrFunctionFactory implements FunctionFactory {
                         ? right
                         : bindContext.nextConstant().ofBoolean(false, position).markInAllFolded();
             }
+            if (leftConst.hasInAllFoldedColumns()
+                    && !(right instanceof ConstantExpression rightConst && rightConst.getBooleanValue() && !rightConst.isInAllFolded())) {
+                bindContext.markInAllFoldedDecision();
+            }
             return right;
         }
         if (right instanceof ConstantExpression rightConst) {
             if (rightConst.getBooleanValue()) {
                 final ConstantExpression result = bindContext.nextConstant().ofBoolean(true, position);
                 return rightConst.isInAllFolded() ? result.markInAllFolded() : result;
+            }
+            if (rightConst.hasInAllFoldedColumns()) {
+                bindContext.markInAllFoldedDecision();
             }
             return left;
         }
@@ -97,6 +104,11 @@ public class OrFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "or(TT)";
+    }
+
+    @Override
+    public boolean managesInAllFolded() {
+        return true;
     }
 
     @Override

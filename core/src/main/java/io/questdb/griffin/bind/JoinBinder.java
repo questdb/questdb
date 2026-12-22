@@ -877,11 +877,11 @@ final class JoinBinder implements Mutable {
                     throw spliceResidualError(unsupported, join);
                 }
             } else if (joinType == JoinKind.ASOF || joinType == JoinKind.LT) {
-                if (hasPrecedingMasterNullingJoin(join, slave)) {
-                    throw SqlException.$(slave.getPosition(), "left side of time series join has no timestamp");
-                }
                 final ExpressionNode remaining = filterInAllTrueJoinConjuncts(null, onFilter, join, source, executionContext);
                 if (remaining != null) {
+                    if (hasPrecedingMasterNullingJoin(join, slave)) {
+                        throw SqlException.$(slave.getPosition(), "left side of time series join has no timestamp");
+                    }
                     final ExpressionNode unsupported = appendNonOuterKeys(null, remaining, join, slave);
                     if (unsupported != null) {
                         throw SqlException.$(unsupported.position, "unsupported ").put(joinType == JoinKind.ASOF ? "ASOF" : "LT")
@@ -938,7 +938,8 @@ final class JoinBinder implements Mutable {
                         && constant.isInAllFolded()
                         && constant.getLongValue() != 0
                         && constant.getAdministrativeFact() == null
-                        && !constant.hasFoldedSubqueries())) {
+                        && !constant.hasFoldedSubqueries()
+                        && !constant.hasInAllFoldedColumns())) {
                     graph.addConstantFilter(conjunct, origin);
                 }
             }
@@ -1177,7 +1178,7 @@ final class JoinBinder implements Mutable {
         for (int i = origin + 1, n = join.getInputs().size(); i < n; i++) {
             if (join.getInputs().getQuick(i).getJoinType().isMasterNulling()) {
                 if (i <= last || join.getInputs().getQuick(last).getJoinType().isBarrier()) {
-                    throw forwardJoinReference(findForwardJoinReference(expression, join, origin));
+                    throw forwardJoinReference(findForwardJoinReference(expression, join, origin, false));
                 }
                 target = last;
                 break;
@@ -1312,7 +1313,13 @@ final class JoinBinder implements Mutable {
             if (slave.getJoinType() == JoinKind.SPLICE) {
                 validateSpliceOn(onCriteria, join, slave);
             }
-            final ExpressionNode forwardReference = findForwardJoinReference(onCriteria, join, i);
+            final boolean isStrictBarrier = isBarrier && slave.getJoinType() != JoinKind.LEFT_OUTER;
+            final ExpressionNode forwardReference = findForwardJoinReference(
+                    onCriteria,
+                    join,
+                    i,
+                    !ctx.isViewDefinitionCompile && !isStrictBarrier
+            );
             final boolean hasForwardReference = forwardReference != null;
             final boolean isDeferred = !isBarrier && hasForwardReference;
             final boolean isNonEquiNullingJoin = nonEquiNullingJoinInputs.contains(i);
@@ -1492,8 +1499,8 @@ final class JoinBinder implements Mutable {
         return joinFilterInput(conjunction, join, lastInput) == filterInput ? 1 : 0;
     }
 
-    private ExpressionNode findForwardJoinReference(ExpressionNode expression, JoinPlan join, int origin) {
-        if (expression == null || !ctx.isViewDefinitionCompile && isInAllCall(expression)) {
+    private ExpressionNode findForwardJoinReference(ExpressionNode expression, JoinPlan join, int origin, boolean skipInAll) {
+        if (expression == null || skipInAll && isInAllCall(expression)) {
             return null;
         }
         if (expression.type == ExpressionNode.LITERAL) {
@@ -1501,7 +1508,7 @@ final class JoinBinder implements Mutable {
         }
         ExpressionNode reference = null;
         for (int i = 0, n = expression.operandCount(); reference == null && i < n; i++) {
-            reference = findForwardJoinReference(expression.operandAt(i), join, origin);
+            reference = findForwardJoinReference(expression.operandAt(i), join, origin, skipInAll);
         }
         return reference;
     }
@@ -1980,12 +1987,12 @@ final class JoinBinder implements Mutable {
             prefix = filterInAllTrueJoinConjuncts(prefix, expression.lhs, join, source, executionContext);
             return filterInAllTrueJoinConjuncts(prefix, expression.rhs, join, source, executionContext);
         }
-        if (!ctx.isViewDefinitionCompile && containsInAll(expression)) {
+        if ((!ctx.isViewDefinitionCompile || ctx.valueSubqueryDepth > 0) && containsInAll(expression)) {
             final BoundExpression bound = ctx.functionBinder.bind(expression, join.getOutput(), sourceAlias(source), executionContext);
             if (bound instanceof ConstantExpression constant
                     && constant.isInAllFolded()
                     && constant.getLongValue() != 0
-                    && constant.getAdministrativeFact() == null) {
+                    && (!executionContext.isViewMetadataSubquery() || constant.getAdministrativeFact() == null)) {
                 return prefix;
             }
         }

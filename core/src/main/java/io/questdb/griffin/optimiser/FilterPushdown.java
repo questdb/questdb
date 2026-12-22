@@ -1133,6 +1133,7 @@ final class FilterPushdown implements OptimiserPass {
                     && constant.getLongValue() != 0
                     && constant.getAdministrativeFact() == null
                     && !constant.hasFoldedSubqueries()
+                    && !constant.hasInAllFoldedColumns()
                     ? null : infallible;
             step.setPostJoinFilter(rewriter.combineConjunction(effectiveInfallible, step.getPostJoinFilter(), step.getPosition()));
             step.setOnResidual(rewriter.retainConjuncts(onResidual, FALLIBLE_CONJUNCTS));

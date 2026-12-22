@@ -25,9 +25,19 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.model.ExecutionModel;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Sinkable;
@@ -484,6 +494,37 @@ public class InAllTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM t SPLICE JOIN b ON b.y IN ALL AND b.y > 10")
                     .noLeakCheck()
                     .fails(52, "unsupported SPLICE join expression [expr='b.y > 10']");
+            // Right-hand plain absorbing constants (`OR true`, `NOT (... AND false)`) clear isInAllFolded and are
+            // rejected by ASOF/LT/SPLICE ON validation.
+            assertQuery("SELECT * FROM t ASOF JOIN b ON t.s = b.s AND ((b.y > 0 AND b.y IN ALL) OR true)")
+                    .noLeakCheck()
+                    .fails(71, "unsupported ASOF join expression [expr='b.y > 0 and b.y in all or true']");
+            assertQuery("SELECT * FROM t LT JOIN b ON t.s = b.s AND NOT ((b.y > 0 AND b.y IN ALL) AND false)")
+                    .noLeakCheck()
+                    .fails(43, "unsupported LT join expression [expr='not(b.y > 0 and b.y in all and false)']");
+            assertQuery("SELECT * FROM t SPLICE JOIN b ON t.s = b.s AND ((b.y > 0 AND b.y IN ALL) OR true)")
+                    .noLeakCheck()
+                    .fails(73, "unsupported SPLICE join expression [expr='b.y > 0 and b.y in all or true']");
+            assertQuery("SELECT * FROM t SPLICE JOIN b ON t.s = b.s AND NOT ((b.y > 0 AND b.y IN ALL) AND false)")
+                    .noLeakCheck()
+                    .fails(47, "unsupported SPLICE join expression [expr='not(b.y > 0 and b.y in all and false)']");
+
+            // ASOF/LT joins with an IN ALL-only ON residual after a non-equi RIGHT/FULL join strip the IN ALL
+            // conjunct before rejecting on a master-nulling join; a non-IN ALL residual still rejects.
+            assertFoldsTo(
+                    "SELECT * FROM t a RIGHT JOIN b ON a.s != b.s ASOF JOIN t c",
+                    "SELECT * FROM t a RIGHT JOIN b ON a.s != b.s ASOF JOIN t c ON c.x IN ALL"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM t a FULL JOIN b ON a.s != b.s LT JOIN t c",
+                    "DECLARE @v := ALL SELECT * FROM t a FULL JOIN b ON a.s != b.s LT JOIN t c ON c.x IN @v"
+            );
+            assertQuery("SELECT * FROM t a RIGHT JOIN b ON a.s != b.s ASOF JOIN t c ON c.x IN ALL AND c.x > 0")
+                    .noLeakCheck()
+                    .fails(45, "left side of time series join has no timestamp");
+            assertQuery("SELECT * FROM t a FULL JOIN b ON a.s != b.s LT JOIN t c ON c.x IN ALL AND c.x > 0")
+                    .noLeakCheck()
+                    .fails(44, "left side of time series join has no timestamp");
 
             // IN ALL in inner/outer join ON clauses does not emit spurious ordering constraints or block Outer Cross Join lifting.
             assertFoldsTo(
@@ -547,6 +588,167 @@ public class InAllTest extends AbstractCairoTest {
                     "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON true WHERE substring(t.s, 1, t.x) = 'a') WHERE y > 10",
                     "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON b.y IN ALL WHERE substring(t.s, 1, t.x) = 'a') WHERE y > 10"
             );
+            // Reduced outer joins with NOT IN ALL / NOT IN @v (unkeyed and keyed) plan identically to ON false.
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON false) WHERE y > 10",
+                    "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON b.y NOT IN ALL) WHERE y > 10"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON false) WHERE y > 10",
+                    "DECLARE @v := ALL SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON b.y NOT IN @v) WHERE y > 10"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t RIGHT JOIN b ON false) WHERE x > 1",
+                    "SELECT * FROM (SELECT t.x, b.y FROM t RIGHT JOIN b ON t.x NOT IN ALL) WHERE x > 1"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t RIGHT JOIN b ON false) WHERE x > 1",
+                    "DECLARE @v := ALL SELECT * FROM (SELECT t.x, b.y FROM t RIGHT JOIN b ON t.x NOT IN @v) WHERE x > 1"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t FULL JOIN b ON false) WHERE x > 1 AND y > 10",
+                    "SELECT * FROM (SELECT t.x, b.y FROM t FULL JOIN b ON b.y NOT IN ALL) WHERE x > 1 AND y > 10"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t FULL JOIN b ON false) WHERE x > 1 AND y > 10",
+                    "DECLARE @v := ALL SELECT * FROM (SELECT t.x, b.y FROM t FULL JOIN b ON b.y NOT IN @v) WHERE x > 1 AND y > 10"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON t.s = b.s AND false) WHERE y > 10",
+                    "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON t.s = b.s AND b.y NOT IN ALL) WHERE y > 10"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t RIGHT JOIN b ON t.s = b.s AND false) WHERE x > 1",
+                    "DECLARE @v := ALL SELECT * FROM (SELECT t.x, b.y FROM t RIGHT JOIN b ON t.s = b.s AND t.x NOT IN @v) WHERE x > 1"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t FULL JOIN b ON t.s = b.s AND false) WHERE x > 1 AND y > 10",
+                    "DECLARE @v := ALL SELECT * FROM (SELECT t.x, b.y FROM t FULL JOIN b ON t.s = b.s AND b.y NOT IN @v) WHERE x > 1 AND y > 10"
+            );
+        });
+    }
+
+    @Test
+    public void testInAllForwardJoinReferencesRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            createT();
+            createB();
+            // Forward IN ALL / NOT IN ALL references on INNER or LATERAL INNER before RIGHT/FULL/SPLICE must throw
+            // SqlException (never NPE in collectForwardConditions).
+            final String[] barrierJoins = {
+                    "RIGHT JOIN t c ON a.s = c.s",
+                    "FULL JOIN t c ON a.s = c.s",
+                    "SPLICE JOIN t c ON a.s = c.s"
+            };
+            final String[] innerPredicates = {
+                    "c.x IN ALL",
+                    "c.x NOT IN ALL",
+                    "c.x IN @v",
+                    "c.x NOT IN @v"
+            };
+            for (String barrier : barrierJoins) {
+                for (String pred : innerPredicates) {
+                    final String prefix = pred.contains("@v") ? "DECLARE @v := ALL " : "";
+                    assertQuery(prefix + "SELECT a.x, b.y, c.x FROM t a JOIN b ON " + pred + " " + barrier)
+                            .noLeakCheck()
+                            .failsWith("join condition references a table joined later [column=c.x]");
+                    assertQuery(prefix + "SELECT a.x, l.y, c.x FROM t a JOIN LATERAL (SELECT b.y FROM b WHERE b.s = a.s) l ON " + pred + " " + barrier)
+                            .noLeakCheck()
+                            .failsWith("join condition references a table joined later [column=c.x]");
+                }
+            }
+            // Strict barrier joins (RIGHT, FULL, ASOF, LT, SPLICE) always reject forward references even inside IN ALL.
+            final String[] strictBarrierQueries = {
+                    "SELECT a.x, b.y, c.x FROM t a RIGHT JOIN b ON a.s = b.s AND c.x IN ALL JOIN t c ON a.s = c.s",
+                    "SELECT a.x, b.y, c.x FROM t a RIGHT JOIN b ON a.s = b.s AND c.x NOT IN ALL JOIN t c ON a.s = c.s",
+                    "DECLARE @v := ALL SELECT a.x, b.y, c.x FROM t a RIGHT JOIN b ON a.s = b.s AND c.x IN @v JOIN t c ON a.s = c.s",
+                    "SELECT a.x, b.y, c.x FROM t a FULL JOIN b ON a.s = b.s AND c.x IN ALL JOIN t c ON a.s = c.s",
+                    "SELECT a.x, b.y, c.x FROM t a FULL JOIN b ON a.s = b.s AND c.x NOT IN ALL JOIN t c ON a.s = c.s",
+                    "DECLARE @v := ALL SELECT a.x, b.y, c.x FROM t a FULL JOIN b ON a.s = b.s AND c.x IN @v JOIN t c ON a.s = c.s",
+                    "SELECT a.x, b.y, c.x FROM t a ASOF JOIN b ON a.s = b.s AND c.x IN ALL JOIN t c ON a.s = c.s",
+                    "SELECT a.x, b.y, c.x FROM t a ASOF JOIN b ON a.s = b.s AND c.x NOT IN ALL JOIN t c ON a.s = c.s",
+                    "SELECT a.x, b.y, c.x FROM t a LT JOIN b ON a.s = b.s AND c.x IN ALL JOIN t c ON a.s = c.s",
+                    "SELECT a.x, b.y, c.x FROM t a SPLICE JOIN b ON a.s = b.s AND c.x IN ALL JOIN t c ON a.s = c.s"
+            };
+            for (String sql : strictBarrierQueries) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .failsWith("join condition references a table joined later [column=c.x]");
+            }
+        });
+    }
+
+    @Test
+    public void testInAllInTemporalJoinWithAdministrativeFunction() throws Exception {
+        assertMemoryLeak(() -> {
+            createT();
+            createB();
+            execute("CREATE TABLE data (cat VARCHAR, val INT)");
+            execute("INSERT INTO data VALUES ('a', 42)");
+            final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
+            descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+                @Override
+                public Constness getConstness() {
+                    return Constness.CONSTANT;
+                }
+
+                @Override
+                public int getExecutionRequirements() {
+                    return SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
+                }
+
+                @Override
+                public int getResultType(IntList argTypes) {
+                    return ColumnType.STRING;
+                }
+
+                @Override
+                public String getSignature() {
+                    return "admin_in_all_test()";
+                }
+
+                @Override
+                public Function newInstance(
+                        int position,
+                        ObjList<Function> args,
+                        IntList argPositions,
+                        CairoConfiguration configuration,
+                        SqlExecutionContext executionContext
+                ) {
+                    return StrConstant.newInstance("a");
+                }
+            }));
+            final var factories = engine.getFunctionFactoryCache().getFactories();
+            Assert.assertNull(factories.get("admin_in_all_test"));
+            factories.put("admin_in_all_test", descriptors);
+            try {
+                // Ad-hoc ASOF/LT/SPLICE joins with an administrative function inside IN ALL succeed.
+                assertFoldsTo(
+                        "SELECT * FROM t ASOF JOIN b ON t.s = b.s",
+                        "SELECT * FROM t ASOF JOIN b ON t.s = b.s AND admin_in_all_test() IN ALL"
+                );
+                assertFoldsTo(
+                        "SELECT * FROM t LT JOIN b ON t.s = b.s",
+                        "SELECT * FROM t LT JOIN b ON t.s = b.s AND admin_in_all_test() IN ALL"
+                );
+                assertFoldsTo(
+                        "SELECT * FROM t SPLICE JOIN b ON t.s = b.s",
+                        "SELECT * FROM t SPLICE JOIN b ON t.s = b.s AND admin_in_all_test() IN ALL"
+                );
+                // Materialized view compile reports the administrative function error instead of an ASOF syntax error.
+                assertQuery("CREATE MATERIALIZED VIEW mv_admin_in_all WITH BASE t AS ("
+                        + "SELECT t.ts, count() AS cnt FROM t ASOF JOIN b ON t.s = b.s AND admin_in_all_test() IN ALL SAMPLE BY 1h)")
+                        .noLeakCheck()
+                        .failsWith("administrative function cannot be used in materialized view: admin_in_all_test");
+                // View PIVOT IN subquery still rejects administrative functions inside IN ALL.
+                assertQuery("CREATE VIEW v_admin_pivot_in_all AS ("
+                        + "SELECT * FROM data PIVOT (SUM(val) FOR cat IN ("
+                        + "SELECT t.s FROM t ASOF JOIN b ON t.s = b.s AND admin_in_all_test() IN ALL)))")
+                        .noLeakCheck()
+                        .failsWith("administrative function cannot be used in view PIVOT IN subquery: admin_in_all_test");
+            } finally {
+                factories.remove("admin_in_all_test");
+            }
         });
     }
 

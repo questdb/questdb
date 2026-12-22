@@ -78,6 +78,11 @@ public class NotFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean managesInAllFolded() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function arg = args.getQuick(0);
         if (arg instanceof ComparisonFunction comparison) {

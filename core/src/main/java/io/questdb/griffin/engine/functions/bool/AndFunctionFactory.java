@@ -91,6 +91,10 @@ public class AndFunctionFactory implements FunctionFactory {
                             ? bindContext.nextConstant().ofBoolean(true, position).markInAllFolded()
                             : right;
                 }
+                if (leftConst.hasInAllFoldedColumns()
+                        && !(right instanceof ConstantExpression rightConst && !rightConst.getBooleanValue() && !rightConst.isInAllFolded())) {
+                    bindContext.markInAllFoldedDecision();
+                }
                 return right;
             }
             if (right instanceof ConstantExpression rightConst && !rightConst.getBooleanValue() && !rightConst.isInAllFolded()) {
@@ -101,6 +105,9 @@ public class AndFunctionFactory implements FunctionFactory {
         }
         if (right instanceof ConstantExpression rightConst) {
             if (rightConst.getBooleanValue()) {
+                if (rightConst.hasInAllFoldedColumns()) {
+                    bindContext.markInAllFoldedDecision();
+                }
                 return left;
             }
             final ConstantExpression result = bindContext.nextConstant().ofBoolean(false, position);
@@ -112,6 +119,11 @@ public class AndFunctionFactory implements FunctionFactory {
     @Override
     public int getResultType(IntList argTypes) {
         return ResultTypes.booleanConnective(argTypes.getQuick(0), argTypes.getQuick(1));
+    }
+
+    @Override
+    public boolean managesInAllFolded() {
+        return true;
     }
 
     /**

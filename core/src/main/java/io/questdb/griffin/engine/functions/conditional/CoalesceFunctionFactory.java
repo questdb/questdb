@@ -59,6 +59,7 @@ import io.questdb.griffin.engine.functions.decimal.Decimal32Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal64Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal8Function;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -96,7 +97,13 @@ public class CoalesceFunctionFactory implements FunctionFactory {
         return switch (tagOf(returnType)) {
             case BOOLEAN, SHORT, BYTE, CHAR -> {
                 final BoundExpression first = args.getQuick(0);
-                yield isNull(first.getDataType()) ? bindContext.nullConstant(returnType, position) : first;
+                if (isNull(first.getDataType())) {
+                    final ConstantExpression nullConst = bindContext.nullConstant(returnType, position);
+                    yield first instanceof ConstantExpression firstConst && firstConst.isInAllFolded()
+                            ? nullConst.markInAllFolded()
+                            : nullConst;
+                }
+                yield first;
             }
             default -> null;
         };
@@ -132,6 +139,11 @@ public class CoalesceFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "coalesce(V)";
+    }
+
+    @Override
+    public boolean managesInAllFolded() {
+        return true;
     }
 
     @Override

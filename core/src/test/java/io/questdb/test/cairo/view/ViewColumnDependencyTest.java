@@ -1053,6 +1053,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
 
             // Absorbing plain constants (`AND false`, `OR true`) clear isInAllFolded and must not lend dead sibling k.
             final String[] readsB = {"SELECT * FROM v", "DECLARE @b := (2,) SELECT * FROM v"};
+            final String[] readsK = {"SELECT * FROM v", "DECLARE @k := ('other',) SELECT * FROM v"};
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE (b IN @b AND false) AND k = 'k1'", "{x=[a, b]}", readsB);
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE (b NOT IN @b AND false) AND k = 'k1'", "{x=[a, b]}", readsB);
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE ((b IN @b AND false) OR false) AND k = 'k1'", "{x=[a, b]}", readsB);
@@ -1060,7 +1061,41 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE NOT (b NOT IN @b OR true) AND k = 'k1'", "{x=[a, b]}", readsB);
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE NOT (b IN @b OR true) AND k = 'k1'", "{x=[a, b]}", readsB);
 
-            // A UNION ALL view with an OVERRIDABLE expression must not lend x(b) from the dead join branch.
+            // Right-hand plain absorbing constants (`OR true`, `NOT (... AND false)`) must not lend dead sibling k.
+            assertReads(false, "SELECT a FROM x WHERE k = 'k1' OR true", "{x=[a]}", "SELECT * FROM v");
+            assertReads(false, "SELECT a FROM x WHERE NOT (k = 'k1' AND false)", "{x=[a]}", "SELECT * FROM v");
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE k = 'k1' OR (b IN @b OR true)", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE NOT (k = 'k1' AND (b IN @b AND false))", "{x=[a, b]}", readsB);
+
+            // Reversed/left-associative dead conjuncts, OR true, dead joins, and layered subqueries must not lend
+            // speculative sibling columns once an enclosing plain constant absorbs the branch.
+            assertReads(false, "DECLARE OVERRIDABLE @k := ALL SELECT a FROM x WHERE b > 0 AND k NOT IN @k AND false", "{x=[a, k]}", readsK);
+            assertReads(false, "DECLARE OVERRIDABLE @k := ALL SELECT a FROM x WHERE (b > 0 AND k NOT IN @k) AND false", "{x=[a, k]}", readsK);
+            assertReads(false, "DECLARE OVERRIDABLE @k := ALL SELECT a FROM x WHERE (k IN @k OR b > 0) OR true", "{x=[a, k]}", readsK);
+            assertReads(false, "DECLARE OVERRIDABLE @k := ALL SELECT a FROM x WHERE true OR (k IN @k OR b > 0)", "{x=[a, k]}", readsK);
+            assertReads(false, "DECLARE OVERRIDABLE @k := ALL SELECT a FROM (SELECT a FROM x WHERE k IN @k OR b > 0) WHERE false", "{x=[a, k]}", readsK);
+            assertReads(false, "DECLARE OVERRIDABLE @k := ALL SELECT a FROM (SELECT a, b, k FROM x WHERE b > 0 AND k NOT IN @k) WHERE false", "{x=[a, k]}", readsK);
+            assertReads(false, "DECLARE OVERRIDABLE @k := ALL SELECT a FROM (SELECT a, b, k FROM (SELECT a, b, k FROM x WHERE b > 0) WHERE k NOT IN @k) WHERE false", "{x=[a, k]}", readsK);
+            final String reversedDeadJoinSql = """
+                    DECLARE OVERRIDABLE @d := ALL
+                    SELECT x.k FROM x
+                    JOIN y ON x.k = y.k AND false
+                    WHERE x.b + y.c > 0 AND y.d NOT IN @d""";
+            assertReads(false, reversedDeadJoinSql, "{x=[k], y=[d, k]}", "SELECT * FROM v", "DECLARE @d := (6,) SELECT * FROM v");
+            final String deadJoinTrueInAllSql = """
+                    DECLARE OVERRIDABLE @d := ALL
+                    SELECT x.k FROM x
+                    JOIN y ON x.k = y.k AND false
+                    WHERE y.d IN @d OR x.b + y.c > 0""";
+            assertReads(false, deadJoinTrueInAllSql, "{x=[k], y=[d, k]}", "SELECT * FROM v", "DECLARE @d := (6,) SELECT * FROM v");
+            final String liveJoinTrueInAllSql = """
+                    DECLARE OVERRIDABLE @d := ALL
+                    SELECT x.k FROM x
+                    JOIN y ON x.k = y.k AND x.a > 0
+                    WHERE y.d IN @d OR x.b + y.c > 0""";
+            assertReads(false, liveJoinTrueInAllSql, "{x=[a, b, k], y=[c, d, k]}", "SELECT * FROM v", "DECLARE @d := (6,) SELECT * FROM v");
+
+            // A UNION ALL view with an OVERRIDABLE expression must not lend x(b) from dead branches regardless of order.
             final String unionSql = """
                     DECLARE OVERRIDABLE @d := ALL, OVERRIDABLE @out := 0L
                     SELECT a, @out AS val FROM x
@@ -1081,6 +1116,42 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                         .noLeakCheck()
                         .failsWith("permission denied [table=x, columns=b]");
             }
+            execute("""
+                    CREATE VIEW v_dead_where AS (
+                        DECLARE OVERRIDABLE @k := ALL, OVERRIDABLE @out := 0L
+                        SELECT a, @out AS val FROM x WHERE b > 0 AND k NOT IN @k AND false
+                    )""");
+            drainWalAndViewQueues();
+            TestUtils.assertEquals("{x=[a, k]}", dependenciesOf("v_dead_where"));
+            try (SqlExecutionContext reader = denyBaseTableSelectContext()) {
+                assertQuery("DECLARE @out := b SELECT * FROM v_dead_where")
+                        .withContext(reader)
+                        .noLeakCheck()
+                        .failsWith("permission denied [table=x, columns=b]");
+            }
+        });
+    }
+
+    @Test
+    public void testOverridableAllDoesNotLendDeadBranchesOfCoalesceOrReplace() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String[] readsB = {"SELECT * FROM v", "DECLARE @b := (2,) SELECT * FROM v"};
+            // BOOLEAN COALESCE always evaluates and returns its first argument regardless of IN ALL, so trailing
+            // arguments are unconditionally dead and must not be lent.
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE COALESCE(b IN @b, k = 'k1')", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE COALESCE(a > 0, b IN @b, k = 'k1')", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE COALESCE(true, b IN @b) OR k = 'k1'", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE COALESCE(NULL::BOOLEAN, b IN @b, k = 'k1')", "{x=[a, b]}", readsB);
+            // Unconditional replace/substring short-circuits triggered by plain constants must not lend dead siblings.
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace('', CASE WHEN b IN @b THEN 'a' ELSE 'b' END, cast(k AS STRING)) AS s FROM x", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace(cast(a AS STRING), '', CASE WHEN b IN @b THEN cast(k AS STRING) ELSE 'z' END) AS s FROM x", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace(cast(a AS VARCHAR), ''::VARCHAR, CASE WHEN b IN @b THEN cast(k AS VARCHAR) ELSE 'z'::VARCHAR END) AS s FROM x", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, substring(NULL::STRING, 1, CASE WHEN b IN @b THEN 0 ELSE 1 END) AS s FROM x", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, substring(cast(k AS STRING), 1, 0) AS s FROM x WHERE b IN @b", "{x=[a, b]}", readsB);
+            // When the triggering empty/NULL argument of replace() IS IN ALL-folded, the dropped sibling IS lent.
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace(cast(a AS VARCHAR), CASE WHEN b IN @b THEN ''::VARCHAR ELSE '1'::VARCHAR END, cast(k AS VARCHAR)) AS s FROM x", "{x=[a, b, k]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace(cast(a AS VARCHAR), cast(k AS VARCHAR), CASE WHEN b IN @b THEN NULL::VARCHAR ELSE 'x'::VARCHAR END) AS s FROM x", "{x=[a, b, k]}", readsB);
         });
     }
 
@@ -1198,6 +1269,31 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "{x=[a, b, k, ts]}",
                     readsB
             );
+            // Cross-type casts of IN ALL-folded text NULL constants preserve isInAllFolded provenance.
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE CAST(CASE WHEN b IN @b THEN NULL::STRING ELSE 'x' END AS VARCHAR) IS NULL OR k = 'k1'",
+                    "{x=[a, b, k, ts]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE CAST(CASE WHEN b IN @b THEN NULL::VARCHAR ELSE 'x'::VARCHAR END AS STRING) IS NULL OR k = 'k1'",
+                    "{x=[a, b, k, ts]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE CAST(CASE WHEN b IN @b THEN NULL::VARCHAR ELSE 'x'::VARCHAR END AS SYMBOL) IS NULL OR k = 'k1'",
+                    "{x=[a, b, k, ts]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT ts, a, replace(cast(a AS VARCHAR), cast(k AS VARCHAR), CAST(CASE WHEN b IN @b THEN NULL::STRING ELSE 'x' END AS VARCHAR)) AS s FROM x",
+                    "{x=[a, b, k, ts]}",
+                    readsB
+            );
             assertReads(
                     false,
                     "DECLARE OVERRIDABLE @b := ALL SELECT ts, a + (CASE WHEN b IN @b THEN NULL ELSE 1 END) AS s FROM x",
@@ -1296,6 +1392,91 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "DECLARE OVERRIDABLE @b := ALL SELECT o.ts, o.a, l.c FROM x o JOIN y y0 ON o.k = y0.k AND o.b IN @b CROSS JOIN LATERAL (SELECT c FROM y u WHERE u.c > o.a + y0.c) l",
                     "{x=[a, b, k, ts], y=[c, k]}",
                     readsB
+            );
+        });
+    }
+
+    @Test
+    public void testOverridableAllJoinForwardReferencesInView() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE z (ts TIMESTAMP, k SYMBOL, e LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO z VALUES ('1970-01-01T00:00:00.000000Z', 'k1', 10)");
+            drainWalQueue();
+            // View definitions must reject forward and cyclic join references even inside IN @v (defaulting to ALL),
+            // so overriding @v at read time cannot fail with a join-order error.
+            final String[] rejectedViewQueries = {
+                    "DECLARE OVERRIDABLE @v := ALL SELECT a.a, b.c, c.e FROM x a RIGHT JOIN y b ON a.k = b.k AND c.e IN @v JOIN z c ON a.k = c.k",
+                    "DECLARE OVERRIDABLE @v := ALL SELECT a.a, b.c, c.e FROM x a FULL JOIN y b ON a.k = b.k AND c.e IN @v JOIN z c ON a.k = c.k",
+                    "DECLARE OVERRIDABLE @v := ALL SELECT a.a, b.c, c.e FROM x a ASOF JOIN y b ON a.k = b.k AND c.e IN @v JOIN z c ON a.k = c.k",
+                    "DECLARE OVERRIDABLE @v := ALL SELECT a.a, b.c, c.e FROM x a LT JOIN y b ON a.k = b.k AND c.e IN @v JOIN z c ON a.k = c.k",
+                    "DECLARE OVERRIDABLE @v := ALL SELECT a.a, b.c, c.e FROM x a SPLICE JOIN y b ON a.k = b.k AND c.e IN @v JOIN z c ON a.k = c.k",
+                    "DECLARE OVERRIDABLE @v := ALL SELECT a.a, b.c, c.e FROM x a JOIN y b ON a.k = b.k AND c.e IN @v RIGHT JOIN z c ON a.k = c.k",
+                    "DECLARE OVERRIDABLE @v := ALL SELECT a.a, b.c, c.e FROM x a LEFT JOIN y b ON a.k = b.k AND c.e IN @v LEFT JOIN z c ON b.k = c.k"
+            };
+            for (String query : rejectedViewQueries) {
+                assertQuery("CREATE VIEW v_bad_fwd AS (" + query + ")")
+                        .noLeakCheck()
+                        .failsWith("join condition references a table joined later [column=c.e]");
+            }
+        });
+    }
+
+    @Test
+    public void testOverridableAllWithFoldedScalarSubqueries() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE z (ts TIMESTAMP, k SYMBOL, e LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO z VALUES ('1970-01-01T00:00:00.000000Z', 'k1', 10)");
+            drainWalQueue();
+            final String[] readsD = {"SELECT * FROM v", "DECLARE @d := (99,) SELECT * FROM v"};
+            final String[] readsB = {"SELECT * FROM v", "DECLARE @b := (2,) SELECT * FROM v"};
+            // Folded scalar subquery alongside IN ALL in a JOIN WHERE clause lends both the subquery's table/column
+            // and the folded sibling column.
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT x.k FROM x JOIN y ON x.k = y.k WHERE y.d IN @d OR x.a < (SELECT max(u.e) FROM z u)",
+                    "{x=[a, k], y=[d, k], z=[e]}",
+                    readsD
+            );
+            // Joined derived table with NOT IN @d + scalar subquery + outer WHERE lends all folded columns and subquery.
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @d := ALL
+                            SELECT k FROM (
+                                SELECT x.k, x.b, y.c
+                                FROM x JOIN y ON x.k = y.k
+                                WHERE y.d NOT IN @d AND x.a < (SELECT max(u.e) FROM z u)
+                            )
+                            WHERE b + c > 0""",
+                    "{x=[a, b, k], y=[c, d, k], z=[e]}",
+                    readsD
+            );
+            // Merged derived tables with scalar subquery + NOT IN @b + outer WHERE.
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL
+                            SELECT a FROM (
+                                SELECT a, k FROM x WHERE b NOT IN @b AND a < (SELECT max(u.e) FROM z u)
+                            )
+                            WHERE k = 'k1'""",
+                    "{x=[a, b, k], z=[e]}",
+                    readsB
+            );
+            // LATERAL body folding an outer column alongside NOT IN @d lends the outer column and drops dead branches.
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT o.a FROM x o CROSS JOIN LATERAL (SELECT y.c FROM y WHERE y.c = o.b AND y.d NOT IN @d) l",
+                    "{x=[a, b], y=[c, d]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT o.a FROM x o CROSS JOIN LATERAL (SELECT y.c FROM y WHERE y.c = o.b AND y.d NOT IN @d AND false) l",
+                    "{x=[a], y=[d]}",
+                    readsD
             );
         });
     }

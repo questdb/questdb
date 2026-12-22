@@ -35,6 +35,7 @@ import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.PlanTables;
@@ -49,7 +50,9 @@ import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
+import io.questdb.std.RetainedRoom;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Walks the optimised plan of a query level of the SELECT a view or live view definition records, which the statement
@@ -80,7 +83,9 @@ import io.questdb.std.str.StringSink;
  */
 final class ViewDefinitionReads {
     private final IntHashSet authorizedColumnSet = new IntHashSet();
+    private final RetainedRoom authorizedColumnSetRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
     private final IntList authorizedColumns = new IntList();
+    private final RetainedRoom authorizedColumnsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
     // the columns of a table the view a scan reads through lends to every read
     private final LowerCaseCharSequenceHashSet lentColumns = new LowerCaseCharSequenceHashSet();
     // the marked name of a column, to look up
@@ -361,6 +366,21 @@ final class ViewDefinitionReads {
             authorizedColumnSet.clear();
             scans.clear();
         }
+    }
+
+    void clear() {
+        authorizedColumnsRoom.clearAndTrim(authorizedColumns);
+        authorizedColumnSetRoom.clearAndTrim(authorizedColumnSet);
+    }
+
+    @TestOnly
+    int getAuthorizedColumnSetCapacity() {
+        return authorizedColumnSet.capacity();
+    }
+
+    @TestOnly
+    int getAuthorizedColumnsCapacity() {
+        return authorizedColumns.capacity();
     }
 
     /**

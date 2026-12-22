@@ -928,6 +928,7 @@ public final class ConstantExpression extends BoundExpression {
                 && hh == 0
                 && hl == 0
                 && intervalSearch == null
+                && !isInAllFolded
                 && !isLiteral
                 && lh == 0
                 && long256.equals(Long256Impl.ZERO_LONG256)

@@ -921,6 +921,10 @@ final class Decorrelation implements OptimiserPass {
                 if (residual != null) {
                     input.setOnResidual(context.getRewriter().substituteColumnChecked(residual, columnId, input == step ? value : lifted));
                 }
+                final BoundExpression postJoinFilter = input.getPostJoinFilter();
+                if (postJoinFilter != null && context.getRewriter().isPreservingViewSubqueries()) {
+                    input.setPostJoinFilter(context.getRewriter().substituteColumnChecked(postJoinFilter, columnId, input == step ? value : lifted));
+                }
             }
             compensation.addCompensation(columnId, output.getColumnName(index), lifted);
             project.getExpressions().remove(index);

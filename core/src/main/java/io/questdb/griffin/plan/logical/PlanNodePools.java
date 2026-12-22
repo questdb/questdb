@@ -347,6 +347,9 @@ public final class PlanNodePools implements Mutable {
         if (expr.hasFoldedSubqueries()) {
             throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + typeName + ".foldedSubqueries");
         }
+        if (expr.hasInAllFoldedColumns()) {
+            throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + typeName + ".inAllFoldedColumns");
+        }
     }
 
     /**

@@ -25,6 +25,7 @@
 package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -121,6 +122,9 @@ public abstract sealed class BoundExpression implements Mutable
     // Lazily created only on that path; clear() empties the list for pooled reuse.
     private @Nullable ObjList<Subquery> foldedSubqueries;
     private int functionFlags;
+    // Column ids dropped by folding an IN ALL-dependent expression into this expression during a view definition
+    // compile. Discarded automatically if an enclosing plain constant absorbs this expression.
+    private @Nullable IntList inAllFoldedColumns;
     private int position = -1;
 
     /**
@@ -154,6 +158,13 @@ public abstract sealed class BoundExpression implements Mutable
         }
     }
 
+    public void addInAllFoldedColumn(int columnId) {
+        if (inAllFoldedColumns == null) {
+            inAllFoldedColumns = new IntList(2);
+        }
+        inAllFoldedColumns.add(columnId);
+    }
+
     @Override
     public void clear() {
         dataType = ColumnType.UNDEFINED;
@@ -161,7 +172,14 @@ public abstract sealed class BoundExpression implements Mutable
             foldedSubqueries.clear();
         }
         functionFlags = 0;
+        clearInAllFoldedColumns();
         position = -1;
+    }
+
+    public void clearInAllFoldedColumns() {
+        if (inAllFoldedColumns != null) {
+            inAllFoldedColumns.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        }
     }
 
     public void copyFoldedSubqueriesFrom(BoundExpression other) {
@@ -170,6 +188,16 @@ public abstract sealed class BoundExpression implements Mutable
             for (int i = 0, n = source.size(); i < n; i++) {
                 addFoldedSubquery(source.getQuick(i));
             }
+        }
+    }
+
+    public void copyInAllFoldedColumnsFrom(BoundExpression other) {
+        final IntList source = other.inAllFoldedColumns;
+        if (source != null && source.size() > 0) {
+            if (inAllFoldedColumns == null) {
+                inAllFoldedColumns = new IntList(source.size());
+            }
+            inAllFoldedColumns.addAll(source);
         }
     }
 
@@ -193,8 +221,16 @@ public abstract sealed class BoundExpression implements Mutable
         return functionFlags;
     }
 
+    public @Nullable IntList getInAllFoldedColumns() {
+        return inAllFoldedColumns;
+    }
+
     public boolean hasFoldedSubqueries() {
         return foldedSubqueries != null && foldedSubqueries.size() > 0;
+    }
+
+    public boolean hasInAllFoldedColumns() {
+        return inAllFoldedColumns != null && inAllFoldedColumns.size() > 0;
     }
 
     public int getPosition() {

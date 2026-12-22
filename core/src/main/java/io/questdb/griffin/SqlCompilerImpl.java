@@ -1160,6 +1160,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return planner.getRewriterInAllFoldedColumnIdsCapacity();
     }
 
+    @TestOnly
+    public int getViewDefinitionReadsAuthorizedColumnSetCapacity() {
+        return planner.getViewDefinitionReadsAuthorizedColumnSetCapacity();
+    }
+
+    @TestOnly
+    public int getViewDefinitionReadsAuthorizedColumnsCapacity() {
+        return planner.getViewDefinitionReadsAuthorizedColumnsCapacity();
+    }
+
     /**
      * Returns the largest room, in entries, that the map of the binder's select overrides or a list or set of a
      * pooled override keeps.

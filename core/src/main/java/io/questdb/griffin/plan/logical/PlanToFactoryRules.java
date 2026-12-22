@@ -935,10 +935,12 @@ public final class PlanToFactoryRules {
 
     /**
      * Whether the generator folds the constant filter the join step applies to its joined rows: any constant after
-     * UNNEST, only a literal after another join.
+     * UNNEST, a literal or an {@code IN ALL}-folded constant after another join.
      */
     public static boolean isPostJoinFilterFolded(JoinInput step, BoundExpression filter) {
-        return step.getJoinType() == JoinKind.UNNEST || filter instanceof ConstantExpression constant && constant.isLiteral();
+        return step.getJoinType() == JoinKind.UNNEST
+                || filter instanceof ConstantExpression constant
+                && (constant.isLiteral() || constant.isInAllFolded());
     }
 
     /**

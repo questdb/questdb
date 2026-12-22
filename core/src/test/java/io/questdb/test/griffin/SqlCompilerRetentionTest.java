@@ -1065,17 +1065,27 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                     var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()
             ) {
                 final int floor = compiler.getRewriterInAllFoldedColumnIdsCapacity();
+                final int authColsFloor = compiler.getViewDefinitionReadsAuthorizedColumnsCapacity();
+                final int authSetFloor = compiler.getViewDefinitionReadsAuthorizedColumnSetCapacity();
                 compiler.execute(op, sqlExecutionContext);
                 final int peak = compiler.getRewriterInAllFoldedColumnIdsCapacity();
+                final int authColsPeak = compiler.getViewDefinitionReadsAuthorizedColumnsCapacity();
+                final int authSetPeak = compiler.getViewDefinitionReadsAuthorizedColumnSetCapacity();
                 Assert.assertTrue("expected peak > MAX_RETAINED_CAPACITY, got " + peak, peak > OutputSchema.MAX_RETAINED_CAPACITY);
+                Assert.assertTrue("expected authColsPeak > MAX_RETAINED_CAPACITY, got " + authColsPeak, authColsPeak > OutputSchema.MAX_RETAINED_CAPACITY);
+                Assert.assertTrue("expected authSetPeak > MAX_RETAINED_CAPACITY, got " + authSetPeak, authSetPeak > OutputSchema.MAX_RETAINED_CAPACITY);
                 for (int i = 0; i < RetainedCapacity.WINDOW_USES - 1; i++) {
                     compileAndClose(compiler, "SELECT 1");
                 }
                 Assert.assertEquals(peak, compiler.getRewriterInAllFoldedColumnIdsCapacity());
+                Assert.assertEquals(authColsPeak, compiler.getViewDefinitionReadsAuthorizedColumnsCapacity());
+                Assert.assertEquals(authSetPeak, compiler.getViewDefinitionReadsAuthorizedColumnSetCapacity());
                 for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
                     compileAndClose(compiler, "SELECT 1");
                 }
                 Assert.assertEquals(floor, compiler.getRewriterInAllFoldedColumnIdsCapacity());
+                Assert.assertEquals(authColsFloor, compiler.getViewDefinitionReadsAuthorizedColumnsCapacity());
+                Assert.assertEquals(authSetFloor, compiler.getViewDefinitionReadsAuthorizedColumnSetCapacity());
             }
         });
     }

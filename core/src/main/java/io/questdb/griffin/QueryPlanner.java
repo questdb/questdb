@@ -220,6 +220,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         Throwable failure = clearPlan(null, true);
         expressionScope.clearAndTrim();
         nonDeterministicCalls.clear();
+        viewDefinitionReads.clear();
         failure = Misc.clearBestEffort(failure, scopes);
         failure = clearBinding(failure);
         failure = Misc.clearBestEffort(failure, optimiser);
@@ -544,6 +545,16 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @TestOnly
     int getRewriterInAllFoldedColumnIdsCapacity() {
         return expressionRewriter.getInAllFoldedColumnIdsCapacity();
+    }
+
+    @TestOnly
+    int getViewDefinitionReadsAuthorizedColumnSetCapacity() {
+        return viewDefinitionReads.getAuthorizedColumnSetCapacity();
+    }
+
+    @TestOnly
+    int getViewDefinitionReadsAuthorizedColumnsCapacity() {
+        return viewDefinitionReads.getAuthorizedColumnsCapacity();
     }
 
     @TestOnly

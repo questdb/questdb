@@ -58,28 +58,34 @@ public class ReplaceStrFunctionFactory implements FallibleFunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) {
-        if (args.getQuick(2) instanceof ConstantExpression withWhat && withWhat.getStr() == null) {
-            return bindContext.nullConstant(ColumnType.STRING, position);
+        final BoundExpression arg0 = args.getQuick(0);
+        final BoundExpression arg1 = args.getQuick(1);
+        final BoundExpression arg2 = args.getQuick(2);
+        final boolean null2 = arg2 instanceof ConstantExpression c && c.getStr() == null;
+        final boolean null1 = arg1 instanceof ConstantExpression c && c.getStr() == null;
+        final boolean null0 = arg0 instanceof ConstantExpression c && c.getStr() == null;
+        if (null2 || null1 || null0) {
+            final boolean isPlainNull = null2 && !((ConstantExpression) arg2).isInAllFolded()
+                    || null1 && !((ConstantExpression) arg1).isInAllFolded()
+                    || null0 && !((ConstantExpression) arg0).isInAllFolded();
+            final ConstantExpression result = bindContext.nullConstant(ColumnType.STRING, position);
+            return isPlainNull ? result : result.markInAllFolded();
         }
-        if (args.getQuick(1) instanceof ConstantExpression term) {
-            final CharSequence termText = term.getStr();
-            if (termText == null) {
-                return bindContext.nullConstant(ColumnType.STRING, position);
+        if (arg1 instanceof ConstantExpression term && term.getStr().isEmpty()) {
+            if (term.isInAllFolded() || term.hasInAllFoldedColumns()) {
+                bindContext.markInAllFoldedDecision();
             }
-            if (termText.isEmpty()) {
-                return args.getQuick(0);
-            }
+            return arg0;
         }
-        if (args.getQuick(0) instanceof ConstantExpression value) {
-            final CharSequence valText = value.getStr();
-            if (valText == null) {
-                return bindContext.nullConstant(ColumnType.STRING, position);
+        if (arg0 instanceof ConstantExpression value && value.getStr().isEmpty()) {
+            if (ColumnType.tagOf(value.getDataType()) == ColumnType.STRING) {
+                if (value.isInAllFolded() || value.hasInAllFoldedColumns()) {
+                    bindContext.markInAllFoldedDecision();
+                }
+                return value;
             }
-            if (valText.isEmpty()) {
-                return ColumnType.tagOf(value.getDataType()) == ColumnType.STRING
-                        ? value
-                        : bindContext.nextConstant().ofString("", position);
-            }
+            final ConstantExpression empty = bindContext.nextConstant().ofString("", position);
+            return value.isInAllFolded() ? empty.markInAllFolded() : empty;
         }
         return null;
     }
@@ -103,6 +109,11 @@ public class ReplaceStrFunctionFactory implements FallibleFunctionFactory {
     @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean managesInAllFolded() {
+        return true;
     }
 
     @Override
