@@ -49,7 +49,6 @@ import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.jit.CompiledFilter;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Misc;
@@ -216,7 +215,6 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
         final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
         final PageFrameAddressCache addressCache = frameSequence.getPageFrameAddressCache();
         final DirectLongList rows = filterCtx.getFilteredRows(slotId);
-        rows.clear();
         // navigateTo() decodes the frame and can throw, so it must sit inside the try that releases the slot:
         // the locks have no reset and the atom outlives the query, so a leaked slot starves the pool.
         try {
@@ -235,27 +233,7 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             final long frameRowCount = frameMemory.getRowCount();
             record.init(frameMemory);
 
-            final CompiledFilter compiledFilter = filterCtx.getCompiledFilter();
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
-                // Use the Java filter when there is no compiled filter, or the frame has column tops or casts.
-                AsyncFilterUtils.applyFilter(filterCtx.getFilter(slotId), rows, record, frameRowCount);
-            } else {
-                AsyncFilterUtils.applyCompiledFilter(
-                        compiledFilter,
-                        filterCtx.getBindVarMemory(),
-                        filterCtx.getBindVarFunctions(),
-                        frameMemory,
-                        addressCache,
-                        filterCtx.getDataAddresses(slotId),
-                        filterCtx.getAuxAddresses(slotId),
-                        rows,
-                        frameRowCount
-                );
-            }
-            if (isParquetFrame) {
-                filterCtx.getSelectivityStats(slotId).update(rows.size(), frameRowCount);
-            }
-            if (rows.size() == 0) {
+            if (filterCtx.filterFrame(slotId, frameMemory, record, addressCache, frameRowCount) == 0) {
                 return;
             }
             if (isLateMaterialization

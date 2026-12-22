@@ -856,27 +856,12 @@ final class FilterFactoryGenerator implements Mutable {
      */
     void prepareParallel(GenerationFrame frame, PreparedFilter target, RecordCursorFactory leaf, SqlExecutionContext executionContext)
             throws SqlException {
-        prepareParallel(frame, target, leaf.getMetadata(), true, executionContext);
-    }
-
-    /**
-     * Fills the prepared filter's column set, its JIT filter where the prepared filter allows one (without partial JIT
-     * splitting when {@code isPartialAllowed} is false), with the bind variable memory the consumer reads them from,
-     * and its per-worker clones in the shape of its filter.
-     */
-    void prepareParallel(
-            GenerationFrame frame,
-            PreparedFilter target,
-            RecordMetadata metadata,
-            boolean isPartialAllowed,
-            SqlExecutionContext executionContext
-    ) throws SqlException {
         final BoundExpression predicate = target.getPredicate();
         final OutputSchema input = target.getInput();
         final IntHashSet columns = new IntHashSet();
         collectColumnIndexes(predicate, input, columns);
         target.setColumns(columns);
-        if (target.isJitAllowed() && tryCompileJit(frame, target, false, predicate, input, metadata, isPartialAllowed, executionContext)) {
+        if (target.isJitAllowed() && tryCompileJit(frame, target, false, predicate, input, leaf.getMetadata(), true, executionContext)) {
             target.setBindVarMemory(Vm.getCARWInstance(
                     configuration.getSqlJitBindVarsMemoryPageSize(),
                     configuration.getSqlJitBindVarsMemoryMaxPages(),
@@ -885,9 +870,9 @@ final class FilterFactoryGenerator implements Mutable {
         }
         final FunctionExpression pattern = target.getPattern();
         target.setWorkers(pattern == null
-                ? ParallelWorkers.cloneFunction(functionInstantiator, predicate, input, metadata, target.getFilter(),
+                ? ParallelWorkers.cloneFunction(functionInstantiator, predicate, input, leaf.getMetadata(), target.getFilter(),
                 ParallelWorkers.count(executionContext), executionContext)
-                : instantiatePatternWorkers(frame, pattern, target.getPatternResidual(), input, metadata,
+                : instantiatePatternWorkers(frame, pattern, target.getPatternResidual(), input, leaf.getMetadata(),
                 target.getFilter(), executionContext));
         shareResidual(target);
     }

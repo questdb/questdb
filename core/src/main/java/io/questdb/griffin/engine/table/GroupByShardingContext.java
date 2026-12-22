@@ -545,15 +545,19 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
         }
         if (nonEmptyCount == 1) {
             final Map soleMap = single.getMap();
-            final long soleSize = soleMap.size();
-            if (configuration.isGroupByPresizeEnabled()) {
-                final long heapSize = soleMap.getUsedHeapSize() != -1 ? soleMap.getHeapSize() : -1;
-                lastOwnerStats.update(soleSize, heapSize, soleSize, heapSize);
-            }
-            shardedHint = soleSize > configuration.getGroupByShardingThreshold();
+            recordSingleMapStats(soleMap);
             return soleMap;
         }
         return mergeOwnerMap(getFunctionUpdater(-1));
+    }
+
+    void recordSingleMapStats(Map soleMap) {
+        final long soleSize = soleMap.size();
+        if (configuration.isGroupByPresizeEnabled()) {
+            final long heapSize = soleMap.getUsedHeapSize() != -1 ? soleMap.getHeapSize() : -1;
+            lastOwnerStats.update(soleSize, heapSize, soleSize, heapSize);
+        }
+        shardedHint = soleSize > configuration.getGroupByShardingThreshold();
     }
 
     void resetShardedHint() {

@@ -1248,26 +1248,6 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
         });
     }
 
-    // Nests `depth` LATEST ON levels over the LONG key l, each filtering by a thread-unsafe regex and
-    // a scalar sub-query carrying a unique close-counter tag. Every level returns all ten rows (1..10).
-    private static String buildNestedLatestByChain(int depth) {
-        final StringBuilder sql = new StringBuilder();
-        sql.append("SELECT id FROM t WHERE s ~ 'a' AND id <= (");
-        for (int i = 0; i < depth - 1; i++) {
-            final String tag = "lb" + i;
-            sql.append("SELECT max(id + length(test_close_counter('").append(tag).append("')) - ").append(tag.length())
-                    .append(") FROM (SELECT id FROM t WHERE s ~ 'a' AND id <= (");
-        }
-        final String leafTag = "lb" + (depth - 1);
-        sql.append("SELECT max(id + length(test_close_counter('").append(leafTag).append("')) - ").append(leafTag.length())
-                .append(") FROM t WHERE s ~ 'a' LATEST ON ts PARTITION BY l");
-        for (int i = 0; i < depth - 1; i++) {
-            sql.append(") LATEST ON ts PARTITION BY l)");
-        }
-        sql.append(") LATEST ON ts PARTITION BY l");
-        return sql.toString();
-    }
-
     private static String buildNestedGroupByQuery(int depth, boolean withCloseCounter) {
         final StringBuilder sb = new StringBuilder();
         for (int i = 0; i < depth; i++) {
@@ -1288,6 +1268,26 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             sb.append(')');
         }
         return sb.toString();
+    }
+
+    // Nests `depth` LATEST ON levels over the LONG key l, each filtering by a thread-unsafe regex and
+    // a scalar sub-query carrying a unique close-counter tag. Every level returns all ten rows (1..10).
+    private static String buildNestedLatestByChain(int depth) {
+        final StringBuilder sql = new StringBuilder();
+        sql.append("SELECT id FROM t WHERE s ~ 'a' AND id <= (");
+        for (int i = 0; i < depth - 1; i++) {
+            final String tag = "lb" + i;
+            sql.append("SELECT max(id + length(test_close_counter('").append(tag).append("')) - ").append(tag.length())
+                    .append(") FROM (SELECT id FROM t WHERE s ~ 'a' AND id <= (");
+        }
+        final String leafTag = "lb" + (depth - 1);
+        sql.append("SELECT max(id + length(test_close_counter('").append(leafTag).append("')) - ").append(leafTag.length())
+                .append(") FROM t WHERE s ~ 'a' LATEST ON ts PARTITION BY l");
+        for (int i = 0; i < depth - 1; i++) {
+            sql.append(") LATEST ON ts PARTITION BY l)");
+        }
+        sql.append(") LATEST ON ts PARTITION BY l");
+        return sql.toString();
     }
 
     private static String buildNestedMultiPercentileCastSql(String funcName, int depth, boolean withCloseCounter) {
@@ -1423,11 +1423,6 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                         "FROM long_sequence(" + rows + ")",
                 ctx
         );
-    }
-
-    private static String liveSubQuery(int level) {
-        final String tag = "live" + level;
-        return "SELECT max(id + length(test_close_counter('" + tag + "')) - " + tag.length() + ") FROM t WHERE id <= 10";
     }
 
     private static String planToString(RecordCursorFactory factory, SqlExecutionContext ctx) {

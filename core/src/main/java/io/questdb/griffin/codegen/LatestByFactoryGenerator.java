@@ -209,7 +209,7 @@ final class LatestByFactoryGenerator {
                 // popPreparedFilter frees it exactly once if filter preparation fails.
                 frame.untrack(mark, filter);
                 prepared.of(scan.getResidual(), scan.getOutput(), filter, scan.isResidualJitEligible());
-                filterGenerator.prepareParallel(frame, prepared, metadata, false, executionContext);
+                filterGenerator.prepareParallel(frame, prepared, base, executionContext);
                 filterResources = prepared.adopt();
             } catch (Throwable th) {
                 primary = th;
