@@ -3146,9 +3146,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
      * the wire, and the highest wire seqTxns already reported for the name on the primary and
      * additive LOCAL durable-ack streams. {@code highestWireSeqTxn} is the highest wire value
      * recorded for it -- for a retired incarnation, the pending value it is still owed an ack for.
-     * The last-reported watermarks belong to the table name for the connection's lifetime and are
-     * preserved across directory transitions in {@link #of}; only {@link #clear()} resets them on
-     * disconnect.
+     * The last-reported watermarks belong to the table name for the connection's lifetime:
+     * {@link #of} preserves them across directory transitions, and only {@link #clear()} resets
+     * them on disconnect.
      */
     private static final class TableIncarnation {
         String dirName;
