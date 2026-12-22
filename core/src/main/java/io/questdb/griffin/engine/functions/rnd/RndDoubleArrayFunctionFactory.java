@@ -34,7 +34,6 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -296,7 +295,10 @@ public class RndDoubleArrayFunctionFactory implements RndFunctionFactory {
         throw SqlException.$(argPosition, "constant expected");
     }
 
-    private static int validateArgValue(long valueLong, int argPosition, String argName) throws SqlException {
+    /**
+     * The value of the argument {@code argName}, which is no negative INT.
+     */
+    public static int validateArgValue(long valueLong, int argPosition, String argName) throws SqlException {
         if (valueLong < 0 || valueLong > Integer.MAX_VALUE) {
             throw SqlException.$(argPosition, "invalid ").put(argName).put(" [").put(argName)
                     .put('=').put(valueLong).put(']');

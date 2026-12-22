@@ -240,7 +240,7 @@ final class BatchCompiledFilter implements QuietCloseable {
     }
 
     boolean supports(BatchView input) {
-        // a filter reads only batches whose columns hold their values, see BatchExpression#bind
+        // a filter reads only batches whose columns hold their values
         assert input.deferredProjection == null;
         if (!active) {
             return false;

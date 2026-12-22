@@ -129,18 +129,18 @@ final class HashProbeDescriptor extends OperatorDescriptor<BatchHashProbe> {
 
     private BatchHashProbe newProbe(ExecutionScope scope, FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
         final HashBuild hashBuild = scope.get(build);
-        BatchExpression residualKernel = null;
-        BatchExpression masterCheck = null;
-        BatchExpression slaveCheck = null;
+        BatchPredicate residualKernel = null;
+        NativePredicate masterCheck = null;
+        NativePredicate slaveCheck = null;
         try {
             if (residual != null) {
-                residualKernel = BatchExpression.compilePredicate(residual, residualInput, metadata, instantiator, context);
+                residualKernel = BatchPredicate.of(residual, residualInput, metadata, instantiator, context);
             }
             if (masterNullKeyCheck != null) {
-                masterCheck = BatchExpression.compilePredicate(masterNullKeyCheck, masterOutput, masterMetadata, instantiator, context);
+                masterCheck = NativePredicate.of(masterNullKeyCheck, masterOutput, instantiator, context);
             }
             if (slaveNullKeyCheck != null) {
-                slaveCheck = BatchExpression.compilePredicate(slaveNullKeyCheck, slaveOutput, slaveMetadata, instantiator, context);
+                slaveCheck = NativePredicate.of(slaveNullKeyCheck, slaveOutput, instantiator, context);
             }
             return new BatchHashProbe(hashBuild, isCounting, metadata, residualKernel, markColumn, masterCheck, slaveCheck,
                     JoinKeys.newMasterSink(keys), JoinKeys.newSlaveSink(keys));

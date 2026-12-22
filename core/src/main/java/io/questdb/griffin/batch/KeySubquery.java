@@ -23,6 +23,7 @@
  ******************************************************************************/
 package io.questdb.griffin.batch;
 
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionInstantiator;
@@ -32,6 +33,7 @@ import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -44,7 +46,8 @@ final class KeySubquery implements QuietCloseable {
     private final RecordCursorFactory factory;
     // the sub-query's open can wait for WAL progress, which its reader then reads in a step that can suspend
     private final boolean isOpenWaiting;
-    private final TextOperands.Column column;
+    private final StringSink sink = new StringSink();
+    private final Record.CharSequenceFunction text;
     private RecordCursor cursor;
     private ResultBatch result;
     private CharSequence value;
@@ -52,7 +55,7 @@ final class KeySubquery implements QuietCloseable {
     private KeySubquery(RecordCursorFactory factory, boolean isOpenWaiting) {
         this.factory = factory;
         this.isOpenWaiting = isOpenWaiting;
-        column = TextOperands.keyColumn(factory.getMetadata().getColumnType(0));
+        this.text = SubqueryRows.textGetter(factory.getMetadata().getColumnType(0));
     }
 
     /**
@@ -84,7 +87,7 @@ final class KeySubquery implements QuietCloseable {
         } finally {
             TaskWait.enter(previous);
         }
-        value = result.nextText(column);
+        value = text.get(result.nextRow(), 0, sink);
         return true;
     }
 
@@ -99,7 +102,6 @@ final class KeySubquery implements QuietCloseable {
 
     void release() {
         result = null;
-        column.release();
         value = null;
         cursor = Misc.free(cursor);
     }

@@ -423,6 +423,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             optimiser.planAccessPaths(root, codeGenerator.getGenerationDepth(), executionContext.isTimestampRequired(), executionContext);
             liveViewPlanShape.reject(root, planTables, selectPosition, executionContext);
             if (executionContext.getQueryEngine() == QueryEngine.BATCH) {
+                host.beforeGeneration(root, executionContext);
                 final BatchPlanGenerator generator = batchGenerator(0);
                 if (executionContext.isLiveViewCompile()) {
                     factory = liveViewDefinitions.bind(root, executionContext, generator);
@@ -630,6 +631,10 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @TestOnly
     int getSelectOverridePoolSize() {
         return binder.getSelectOverridePoolSize();
+    }
+
+    FunctionInstantiator getFunctionInstantiator() {
+        return functionInstantiator;
     }
 
     /**

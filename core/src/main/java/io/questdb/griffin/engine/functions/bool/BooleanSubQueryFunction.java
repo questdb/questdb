@@ -35,7 +35,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
-import io.questdb.griffin.engine.functions.DeferredScalarBooleanFunction;
+import io.questdb.griffin.engine.functions.ScalarCursorPredicate;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import org.jetbrains.annotations.Nullable;
@@ -55,7 +55,7 @@ import org.jetbrains.annotations.Nullable;
  *     sub-query never re-executes per worker.</li>
  * </ul>
  */
-public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFunction, DeferredScalarBooleanFunction.Scalar {
+public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFunction, ScalarCursorPredicate {
     private final Function cursorFunc;
     private final RecordCursorFactory factory;
     private final int position;
@@ -115,11 +115,11 @@ public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFun
 
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-        DeferredScalarBooleanFunction.Scalar.super.init(symbolTableSource, executionContext);
+        ScalarCursorPredicate.super.init(symbolTableSource, executionContext);
     }
 
     @Override
-    public @Nullable RecordCursor openScalar(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+    public @Nullable RecordCursor openScalar(int index, SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         UnaryFunction.super.init(symbolTableSource, executionContext);
         if (stateInherited) {
             return null;
@@ -129,12 +129,12 @@ public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFun
     }
 
     @Override
-    public int getScalarPosition() {
+    public int getScalarPosition(int index) {
         return position;
     }
 
     @Override
-    public void readScalarValue(@Nullable Record record) {
+    public void readScalarValue(int index, @Nullable Record record) {
         value = record != null && record.getBool(0);
     }
 

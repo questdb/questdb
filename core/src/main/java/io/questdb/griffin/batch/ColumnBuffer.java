@@ -37,7 +37,6 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.MemoryCARWImpl;
-import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.engine.functions.cast.CastStrToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
@@ -433,16 +432,6 @@ public final class ColumnBuffer implements QuietCloseable {
         data.putBool(value);
     }
 
-    void appendDecimal(Decimal256 value) {
-        DecimalUtil.store(value, data, type);
-    }
-
-    /** Appends the value of {@code row} of {@code value}, which loads into this buffer's own decimal. */
-    void appendDecimal(int row, DecimalKernel value) {
-        value.load(row, decimal256);
-        DecimalUtil.store(decimal256, data, type);
-    }
-
     public void appendDouble(double value) {
         assert tag == ColumnType.DOUBLE;
         data.putDouble(value);
@@ -460,19 +449,26 @@ public final class ColumnBuffer implements QuietCloseable {
     }
 
     /**
-     * Appends row {@code row}, whose value {@code failure} interrupted, as the error of its cell when the failure is
-     * an error of the value, as legacy raises it where a consumer reads the value; rethrows any other failure, which
-     * ends the batch at the row. The cell keeps the instance, so only the types that each failure builds anew are errors
+     * Whether {@code failure} is an error of the value whose evaluation it interrupted, as legacy raises it where a
+     * consumer reads the value: it is then the error of a cell. The cell keeps the instance, so only the types that each failure builds anew are errors
      * of a value: a function's {@link CairoException} or {@link ImplicitCastException}, and the oversized value of a
      * JSON UNNEST. The subclasses of {@link CairoException} report the query's environment, a busy pool or a structure's
      * limit, and some, such as {@code EntryLockedException} and {@code LimitOverflowException}, are flyweights that the
      * next failure on their fiber rewrites. A failed wait ({@link CairoException#isWaitFailure()}), such as for the WAL
      * of a suspended table, is not the value's either.
      */
-    void appendFailedValue(int row, RuntimeException failure) {
+    static boolean isValueError(RuntimeException failure) {
         final Class<?> type = failure.getClass();
-        if (!(type == CairoException.class && !((CairoException) failure).isWaitFailure()) && type != ImplicitCastException.class
-                && type != JsonUnnestSource.ValueTooLargeException.class) {
+        return type == CairoException.class && !((CairoException) failure).isWaitFailure() || type == ImplicitCastException.class
+                || type == JsonUnnestSource.ValueTooLargeException.class;
+    }
+
+    /**
+     * Appends row {@code row}, whose value {@code failure} interrupted, as the error of its cell when the failure is
+     * an error of the value, see {@link #isValueError}; rethrows any other failure, which ends the batch at the row.
+     */
+    void appendFailedValue(int row, RuntimeException failure) {
+        if (!isValueError(failure)) {
             throw failure;
         }
         BatchOperator.checkRowError(failure);
@@ -556,7 +552,7 @@ public final class ColumnBuffer implements QuietCloseable {
 
     public void publish(ColumnView view, @Nullable SymbolTable symbolTable) {
         if (tag == ColumnType.RECORD) {
-            view.ofRecords(recordFields, recordCopier, data.getPageAddress(0));
+            view.ofRecords(recordFields, recordCopier, data.getPageAddress(0), data.getAppendOffset());
         } else if (aux == null) {
             view.of(layout, data.getPageAddress(0), data.getAppendOffset(), 0, 0,
                     ownedSymbols != null ? ownedSymbols : keptSymbols != null ? keptSymbols : symbolTable);

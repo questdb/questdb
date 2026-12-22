@@ -267,8 +267,9 @@ public final class BatchSampleByBucket implements BatchOperator {
 
         @Override
         public void open(SqlExecutionContext context) throws SqlException {
-            BatchOpen.openInPlace(pipeline, context);
+            // an open that fails leaves the stages it opened to the release
             isOpen = true;
+            BatchOpen.openInPlace(pipeline, context);
         }
 
         @Override

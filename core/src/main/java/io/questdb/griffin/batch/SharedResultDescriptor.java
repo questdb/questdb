@@ -135,7 +135,7 @@ final class SharedResultDescriptor {
         }
 
         @Override
-        public void close() {
+        void freeOwned() {
             if (!isClosed) {
                 isClosed = true;
                 CairoException.rethrowCleanupFailure(release(null));

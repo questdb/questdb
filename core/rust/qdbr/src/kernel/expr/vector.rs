@@ -27,6 +27,9 @@
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::arena::Arena;
+use crate::kernel::expr::symbols::Symbols;
+use crate::kernel::expr::view::View;
 use std::mem::{align_of, size_of};
 use std::slice;
 
@@ -54,8 +57,10 @@ unsafe impl Value for f64 {}
 unsafe impl Value for [u64; 2] {}
 unsafe impl Value for [u64; 4] {}
 
-/// The fixed-width values of one instruction: either one value for every
-/// row of the batch (dense), or one value that every row shares (scalar).
+/// The values of one instruction: either one value for every row of the batch
+/// (dense), or one value that every row shares (scalar). A value of a type
+/// whose values vary in size is a [`View`], and the vector's arena holds what
+/// its instruction computes for the views to point at.
 ///
 /// A vector reads either its own storage or memory it borrows for the
 /// duration of one evaluation, such as a column of the batch that needs no
@@ -70,6 +75,11 @@ pub struct Vector {
     rows: usize,
     ptr: *const u8,
     owned: AcVec<u64>,
+    /// What the vector's views point at, when its instruction computed it,
+    /// see [`crate::kernel::expr::arena`].
+    arena: Arena,
+    /// The dictionary of SYMBOL keys, when the batch has one.
+    symbols: Option<Symbols>,
 }
 
 impl Vector {
@@ -79,7 +89,9 @@ impl Vector {
             is_scalar: false,
             rows: 0,
             ptr: std::ptr::null(),
-            owned: AcVec::new_in(allocator),
+            owned: AcVec::new_in(allocator.clone()),
+            arena: Arena::new(allocator),
+            symbols: None,
         }
     }
 
@@ -89,6 +101,17 @@ impl Vector {
 
     pub fn is_scalar(&self) -> bool {
         self.is_scalar
+    }
+
+    /// The dictionary of the keys, for a vector of SYMBOL values; none when
+    /// the batch brought none, as for a column it does not have.
+    pub fn symbols(&self) -> Option<&Symbols> {
+        self.symbols.as_ref()
+    }
+
+    /// Sets the dictionary of the keys the vector holds.
+    pub fn set_symbols(&mut self, symbols: Option<Symbols>) {
+        self.symbols = symbols;
     }
 
     /// The number of values: the rows of the batch for a dense vector, one
@@ -123,6 +146,22 @@ impl Vector {
             .ok_or_else(|| KernelError::invalid("an empty vector has no value"))
     }
 
+    /// The values as a kernel that computes row by row reads them, in a
+    /// batch of `rows` rows.
+    pub fn per_row<T: Value>(&self, rows: usize) -> KernelResult<PerRow<'_, T>> {
+        if self.is_scalar {
+            return Ok(PerRow::Shared(self.first::<T>()?));
+        }
+        let values = self.values::<T>()?;
+        if values.len() != rows {
+            return Err(KernelError::invalid(format!(
+                "an operand of {} rows in a batch of {rows}",
+                values.len()
+            )));
+        }
+        Ok(PerRow::Each(values))
+    }
+
     /// The raw bytes of the values.
     pub fn bytes(&self) -> &[u8] {
         if self.rows == 0 || self.ptr.is_null() {
@@ -154,6 +193,76 @@ impl Vector {
         self.rows = rows;
         self.is_scalar = false;
         Ok(self.storage_mut(rows))
+    }
+
+    /// Makes the vector dense over `rows` rows of views, and returns them with
+    /// the arena for the values they point at.
+    pub fn views(&mut self, rows: usize) -> KernelResult<(&mut [View], &mut Arena)> {
+        self.dense::<View>(rows)?;
+        // SAFETY: `dense` made the storage hold `rows` views; the arena is
+        // another field.
+        let views =
+            unsafe { slice::from_raw_parts_mut(self.owned.as_mut_ptr() as *mut View, rows) };
+        Ok((views, &mut self.arena))
+    }
+
+    /// Empties the arena, which ends the values that views point at, and forgets
+    /// memory the vector borrowed or lent: only a state that starts an
+    /// evaluation, or a piece of a batch, calls it.
+    pub fn begin(&mut self) {
+        self.arena.clear();
+        if !self.is_owned() {
+            self.ptr = std::ptr::null();
+            self.rows = 0;
+            self.is_scalar = false;
+            self.symbols = None;
+        }
+    }
+
+    /// The views the vector holds, with the arena it keeps texts in.
+    pub fn texts(&mut self) -> KernelResult<(&[View], &mut Arena)> {
+        self.check::<View>()?;
+        let views = if self.rows == 0 {
+            &[]
+        } else {
+            // SAFETY: as for `values`; the arena is another field.
+            unsafe { slice::from_raw_parts(self.ptr as *const View, self.rows) }
+        };
+        Ok((views, &mut self.arena))
+    }
+
+    /// Exchanges the arena for `other`. The values of both stay where they are.
+    pub fn exchange_arena(&mut self, other: &mut Arena) {
+        std::mem::swap(&mut self.arena, other);
+    }
+
+    /// Exchanges the vector's own storage for `other`. The values of both stay
+    /// where they are.
+    pub fn exchange_storage(&mut self, other: &mut AcVec<u64>) {
+        std::mem::swap(&mut self.owned, other);
+    }
+
+    /// Copies values the vector borrows into its own storage.
+    pub fn own(&mut self) -> KernelResult<()> {
+        if self.is_owned() {
+            return Ok(());
+        }
+        let is_scalar = std::mem::replace(&mut self.is_scalar, false);
+        self.materialize(self.rows)?;
+        self.is_scalar = is_scalar;
+        Ok(())
+    }
+
+    /// Makes a dense vector of one row the scalar of its value.
+    pub fn share_first(&mut self) -> KernelResult<()> {
+        if self.rows != 1 {
+            return Err(KernelError::invalid(format!(
+                "{} values cannot be one every row shares",
+                self.rows
+            )));
+        }
+        self.is_scalar = true;
+        Ok(())
     }
 
     /// Makes the vector a scalar holding `value`.
@@ -190,8 +299,8 @@ impl Vector {
     ///
     /// # Safety
     /// `ptr` points at `rows * width` readable bytes, aligned to the width's
-    /// natural alignment (up to 8), that stay valid and unchanged until
-    /// [`Vector::release`].
+    /// natural alignment (up to 8), that stay valid and unchanged for the
+    /// evaluation.
     pub unsafe fn borrow(&mut self, ptr: *const u8, rows: usize, is_scalar: bool) {
         self.ptr = ptr;
         self.rows = rows;
@@ -244,13 +353,14 @@ impl Vector {
         unsafe { slice::from_raw_parts_mut(self.owned.as_mut_ptr() as *mut u8, bytes) }
     }
 
-    /// Forgets memory the vector borrowed.
-    pub fn release(&mut self) {
-        if !self.is_owned() {
-            self.ptr = std::ptr::null();
-            self.rows = 0;
-            self.is_scalar = false;
-        }
+    /// The bytes the arena allocated.
+    pub fn allocated(&self) -> usize {
+        self.arena.allocated()
+    }
+
+    /// The bytes the values of the last batch take in the arena.
+    pub fn arena_bytes(&self) -> usize {
+        self.arena.taken()
     }
 
     fn reserve(&mut self, rows: usize) -> KernelResult<()> {
@@ -295,6 +405,27 @@ impl Vector {
     }
 }
 
+/// The values of an operand of a kernel that computes row by row.
+#[derive(Copy, Clone)]
+pub enum PerRow<'a, T> {
+    /// One value every row shares.
+    Shared(T),
+    /// One value per row.
+    Each(&'a [T]),
+}
+
+impl<T: Value> PerRow<'_, T> {
+    /// The value of `row`; a row past the batch, which no selection holds,
+    /// reads the default.
+    #[inline(always)]
+    pub fn at(&self, row: usize) -> T {
+        match self {
+            PerRow::Shared(value) => *value,
+            PerRow::Each(values) => values.get(row).copied().unwrap_or_default(),
+        }
+    }
+}
+
 /// The rows of a batch an instruction evaluates: all of them, or a list of
 /// ascending row indexes.
 #[derive(Copy, Clone)]
@@ -313,6 +444,15 @@ impl Sel<'_> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// The selected row at `index`, which is less than [`Sel::len`].
+    #[inline(always)]
+    pub fn row(&self, index: usize) -> usize {
+        match self {
+            Sel::All(_) => index,
+            Sel::Rows(rows) => rows[index] as usize,
+        }
     }
 
     /// Calls `f` with each selected row, in ascending order.

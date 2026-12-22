@@ -30,19 +30,14 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchExpressionCompiler;
-import io.questdb.griffin.batch.BatchKernelFactory;
-import io.questdb.griffin.batch.FixedWidthKernel;
+import io.questdb.griffin.batch.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.BooleanFunction;
-import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
-import io.questdb.std.ReadOnlyObjList;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
-public class TestLatchedCounterFunctionFactory implements BatchKernelFactory<FixedWidthKernel> {
+public class TestLatchedCounterFunctionFactory implements HostFunctionFactory {
 
     public static final String SIGNATURE = "test_latched_counter()";
     private static final AtomicInteger COUNTER = new AtomicInteger();
@@ -55,12 +50,6 @@ public class TestLatchedCounterFunctionFactory implements BatchKernelFactory<Fix
     public static void reset(Callback callback) {
         CALLBACK = callback;
         COUNTER.set(0);
-    }
-
-    @Override
-    public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments,
-                                         boolean negated) {
-        return compiler.function((function, record) -> ((TestLatchFunction) function).observe(record) ? 1 : 0);
     }
 
     @Override

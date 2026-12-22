@@ -28,9 +28,12 @@
 //! that checks Java's arguments and returns a [`KernelResult`], so the checks
 //! run under Rust unit tests without a JVM.
 
-use crate::allocator::QdbAllocator;
+use crate::allocator::{with_reclaim, QdbAllocator, Reclaim};
 use crate::kernel::error::{KernelError, KernelResult};
+use jni::objects::{JObject, JValue};
+use jni::sys::jlong;
 use jni::JNIEnv;
+use std::cell::RefCell;
 use std::mem::align_of;
 use std::slice;
 
@@ -49,6 +52,62 @@ pub fn or_throw<T: Default>(env: &mut JNIEnv, context: &str, result: KernelResul
             .with_context(context)
             .into_cairo_exception()
             .throw(env),
+    }
+}
+
+/// The environment of the thread, for the calls of Java from within a kernel.
+pub struct Calls<'e, 'o>(RefCell<&'e mut JNIEnv<'o>>);
+
+impl<'e, 'o> Calls<'e, 'o> {
+    pub fn new(env: &'e mut JNIEnv<'o>) -> Self {
+        Self(RefCell::new(env))
+    }
+
+    /// Calls the method `name` of `object`, which takes a long, returns nothing
+    /// and does not throw.
+    pub fn call(&self, object: &JObject, name: &str, argument: jlong) -> KernelResult<()> {
+        let mut env = self
+            .0
+            .try_borrow_mut()
+            .map_err(|_| KernelError::invalid("a call of Java within another"))?;
+        let result = env.call_method(object, name, "(J)V", &[JValue::Long(argument)]);
+        if let Err(error) = result {
+            // the caller throws an exception of its own
+            let _ = env.exception_clear();
+            return Err(KernelError::invalid(format!(
+                "Java does not answer {name}: {error}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The Java `MemoryTracker` of the allocations of a call.
+struct Tracker<'a, 'e, 'o> {
+    calls: &'a Calls<'e, 'o>,
+    object: JObject<'o>,
+}
+
+impl Reclaim for Tracker<'_, '_, '_> {
+    fn reclaim(&self, bytes: usize) {
+        // an allocation that finds no memory fails either way
+        let _ = self.calls.call(&self.object, "reclaim", bytes as jlong);
+    }
+}
+
+/// Runs `run`, whose allocations ask `tracker`, the `MemoryTracker` of their
+/// allocators or null, to free memory before one that would pass a limit fails.
+/// Every entry point that allocates runs so: the query may hold memory that it
+/// can do without.
+pub fn with_tracker<'o, R>(
+    calls: &Calls<'_, 'o>,
+    tracker: JObject<'o>,
+    run: impl FnOnce() -> R,
+) -> R {
+    if tracker.is_null() {
+        run()
+    } else {
+        with_reclaim(&Tracker { calls, object: tracker }, run)
     }
 }
 

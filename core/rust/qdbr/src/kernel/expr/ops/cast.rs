@@ -22,8 +22,12 @@
  *
  ******************************************************************************/
 
-//! The conversions between fixed-width primitives: Java's
-//! `BatchConversions` for a fixed-width source, and `BatchPrimitiveCast`.
+//! The conversions between fixed-width primitives.
+//!
+//! CAST is the cast the query wrote. READ is no operation of the query: it is
+//! the value of an expression as a reader of another type reads it, such as an
+//! aggregate that sums an INT as LONG, or a table writer that wants the text of
+//! a cast to SYMBOL.
 //!
 //! A conversion instruction carries the type it converts from and its
 //! [`Mode`] as its immediates. One kernel serves every pair of types; it
@@ -31,11 +35,11 @@
 
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
-use crate::kernel::expr::errors::ErrorKind;
-use crate::kernel::expr::ops::convert_arg;
+use crate::kernel::expr::errors::{ErrorKind, RowError};
 use crate::kernel::expr::ops::kernels::{
-    boolean, is_true, map1, per_lane1, splat, try_map1, Lane, RowError, V,
+    boolean, is_true, map1, per_lane1, splat, try_map1, Lane, V,
 };
+use crate::kernel::expr::ops::{self, convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op};
 use crate::kernel::expr::types::{null_bytes, nulls, tag, SqlType};
@@ -55,36 +59,42 @@ const MILLI_NANOS: i64 = 1_000_000;
 const MAX_NANOS_DATE: i64 = i64::MAX / MILLI_NANOS;
 
 /// A conversion whose rows cannot fail.
-const CONVERT: Kernel = Kernel { name: "CONVERT", run: convert, can_fail: false };
+const CONVERT: Kernel = Kernel::new("CONVERT", convert, false).light();
 
 /// A conversion whose rows can fail: a CHAR that is no digit, a DATE or a
 /// timestamp beyond the range of nanoseconds.
-const CONVERT_FALLIBLE: Kernel = Kernel { name: "CONVERT", run: convert, can_fail: true };
+const CONVERT_FALLIBLE: Kernel = Kernel::new("CONVERT", convert, true).light();
 
 /// The value NULL of the instruction's type, whatever its operand.
-const NULL_OF: Kernel = Kernel { name: "NULL_OF", run: null_of, can_fail: false };
+const NULL_OF: Kernel = Kernel::new("NULL_OF", null_of, false).light();
 
-pub fn resolve(
+pub(super) const FAMILY: Family = Family::new(resolve).with_conversions(conversion);
+
+fn resolve(
     raw: &RawInstr,
     cx: &Context,
     conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<Option<Op>> {
-    if raw.name != "CAST" || raw.args.len() != 1 {
+    let mode = match raw.name {
+        "CAST" => Mode::Cast,
+        "READ" => Mode::Implicit,
+        _ => return Ok(None),
+    };
+    if raw.args.len() != 1 {
         return Ok(None);
     }
     let source = cx.arg_type(raw, 0)?;
-    if source != raw.ty
-        && conversion(source, Conversion { target: raw.ty, mode: Mode::Cast }).is_none()
-    {
+    // the conversions of every family, not of this one alone
+    if source != raw.ty && ops::conversion(source, Conversion { target: raw.ty, mode }).is_none() {
         return Ok(None);
     }
-    convert_arg(raw, cx, 0, raw.ty, Mode::Cast, conversions)?;
+    convert_arg(raw, cx, 0, raw.ty, mode, conversions)?;
     Ok(Some(Op::Forward))
 }
 
 /// The operation that converts a value of `source` as `conversion` asks, or
 /// `None` when this family has no such conversion.
-pub fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
+fn conversion(source: SqlType, conversion: Conversion) -> Option<Op> {
     if source.tag() == tag::NULL {
         return Some(Op::Kernel(NULL_OF));
     }
@@ -106,8 +116,7 @@ fn plan(source: SqlType, target: SqlType, mode: Mode) -> Option<bool> {
     match mode {
         Mode::Cast => {
             if to == tag::IPV4 {
-                return plan(source, SqlType::INT, Mode::Implicit)
-                    .or((from == tag::INT).then_some(false));
+                return (from == tag::INT).then_some(false);
             }
             if from == tag::IPV4 {
                 return (to == tag::INT).then_some(false);
@@ -137,6 +146,9 @@ fn plan(source: SqlType, target: SqlType, mode: Mode) -> Option<bool> {
             _ if is_widening(from, to) => Some(primitive_can_fail(source, target)),
             _ => None,
         },
+        // only decimals are candidates, see `ops/decimal`, and only instants
+        // convert once, see `ops/time/intervals`
+        Mode::Candidate | Mode::CompareOnce => None,
     }
 }
 
@@ -152,7 +164,7 @@ fn number_can_fail(source: SqlType) -> Option<bool> {
     }
 }
 
-/// `BatchPrimitiveCast.isWidening`: whether the getter of `to` reads a
+/// Whether the getter of `to` reads a
 /// value of `from`.
 fn is_widening(from: u8, to: u8) -> bool {
     use tag::*;
@@ -171,7 +183,7 @@ fn is_widening(from: u8, to: u8) -> bool {
     }
 }
 
-/// `BatchPrimitiveCast.isIntegralWidening`.
+/// Whether an integer type holds every value of another.
 fn is_integral_widening(from: u8, to: u8) -> bool {
     use tag::*;
     match to {
@@ -182,8 +194,7 @@ fn is_integral_widening(from: u8, to: u8) -> bool {
     }
 }
 
-/// Whether a row of [`primitive`] from `source` to `target` can fail, as
-/// `BatchPrimitiveCast.compile` wraps its kernel in `owner.fallible`.
+/// Whether a row of [`primitive`] from `source` to `target` can fail.
 fn primitive_can_fail(source: SqlType, target: SqlType) -> bool {
     let (from, to) = (source.tag(), target.tag());
     match (from, to) {
@@ -193,14 +204,14 @@ fn primitive_can_fail(source: SqlType, target: SqlType) -> bool {
         (tag::DATE, tag::TIMESTAMP) => target.is_timestamp_nano(),
         (tag::TIMESTAMP, tag::DATE) => false,
         // a CHAR reads as a digit, or as a BOOLEAN letter, which it may not be
-        (tag::CHAR, _) => source != target && !is_generated(from, to),
+        (tag::CHAR, _) => source != target && !is_direct(from, to),
         _ => false,
     }
 }
 
-/// Whether `ColumnKernels.conversion(from, to)` has a generated kernel,
-/// which [`primitive`] runs before its other conversions.
-fn is_generated(from: u8, to: u8) -> bool {
+/// Whether a conversion takes one instruction, which [`primitive`] tries before
+/// its other conversions.
+fn is_direct(from: u8, to: u8) -> bool {
     use tag::*;
     matches!(
         (from, to),
@@ -219,11 +230,7 @@ fn null_of(cx: &mut Cx, _args: &Args, out: &mut Vector) -> KernelResult<()> {
 }
 
 fn convert(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
-    let source = cx
-        .imms
-        .first()
-        .map(|&code| SqlType::of(code as i32))
-        .ok_or_else(|| KernelError::invalid("a conversion without its source type"))?;
+    let source = cx.source_type()?;
     let mode = cx
         .imms
         .get(1)
@@ -235,19 +242,9 @@ fn convert(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     match mode {
         Mode::Cast => {
             if to == tag::IPV4 {
-                if from == tag::INT {
-                    return map1(cx, a, out, |v: V<i32>| {
-                        v.simd_eq(splat(INT_NULL)).select(splat(IPV4_NULL), v)
-                    });
-                }
-                // read as INT first, then map NULL; only a BYTE or a SHORT
-                // reads as an INT without failing or changing its bits
-                return match from {
-                    tag::BYTE => map1(cx, a, out, |v: V<i8>| v.cast::<i32>()),
-                    tag::SHORT => map1(cx, a, out, |v: V<i16>| v.cast::<i32>()),
-                    tag::CHAR => from_char::<i32>(cx, a, out, SqlType::INT),
-                    _ => Err(unconverted(source, target, mode)),
-                };
+                return map1(cx, a, out, |v: V<i32>| {
+                    v.simd_eq(splat(INT_NULL)).select(splat(IPV4_NULL), v)
+                });
             }
             if from == tag::IPV4 && to == tag::INT {
                 return map1(cx, a, out, |v: V<i32>| {
@@ -283,6 +280,7 @@ fn convert(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
             _ if is_widening(from, to) => primitive(cx, a, out, source, target),
             _ => Err(unconverted(source, target, mode)),
         },
+        Mode::Candidate | Mode::CompareOnce => Err(unconverted(source, target, mode)),
     }
 }
 
@@ -305,28 +303,24 @@ fn unconverted(source: SqlType, target: SqlType, mode: Mode) -> KernelError {
 }
 
 #[cold]
-fn inconvertible_char(c: u16, target: SqlType) -> RowError {
-    RowError {
-        kind: ErrorKind::InconvertibleChar,
-        a: c as i64,
-        b: SqlType::CHAR.code() as i64,
-        c: target.code() as i64,
-    }
+pub(super) fn inconvertible_char(c: u16, target: SqlType) -> RowError {
+    RowError::new(
+        ErrorKind::InconvertibleChar,
+        [c as i64, SqlType::CHAR.code() as i64, target.code() as i64],
+    )
 }
 
 #[cold]
 fn inconvertible_long(value: i64, source: SqlType, target: SqlType) -> RowError {
-    RowError {
-        kind: ErrorKind::InconvertibleLong,
-        a: value,
-        b: source.code() as i64,
-        c: target.code() as i64,
-    }
+    RowError::new(
+        ErrorKind::InconvertibleLong,
+        [value, source.code() as i64, target.code() as i64],
+    )
 }
 
 /// `Numbers.intToLong` of each lane.
 #[inline(always)]
-fn int_to_long(v: V<i32>) -> V<i64> {
+pub(super) fn int_to_long(v: V<i32>) -> V<i64> {
     v.simd_eq(splat(INT_NULL))
         .cast::<i64>()
         .select(splat(LONG_NULL), v.cast::<i64>())
@@ -345,6 +339,20 @@ fn int_to_double(v: V<i32>) -> V<f64> {
     v.simd_eq(splat(INT_NULL))
         .cast::<i64>()
         .select(splat(f64::NAN), v.cast::<f64>())
+}
+
+/// The BOOLEAN of each lane of a LONG: false for 0 and NULL.
+#[inline(always)]
+pub(super) fn long_to_boolean(v: V<i64>) -> V<u8> {
+    boolean(v.simd_ne(splat(LONG_NULL)) & v.simd_ne(splat(0)))
+}
+
+/// `Numbers.longToInt` of each lane, which keeps the low bits.
+#[inline(always)]
+pub(super) fn long_to_int(v: V<i64>) -> V<i32> {
+    v.simd_eq(splat(LONG_NULL))
+        .cast::<i32>()
+        .select(splat(INT_NULL), v.cast::<i32>())
 }
 
 /// `Numbers.longToFloat` of each lane.
@@ -382,7 +390,7 @@ fn long_div(v: V<i64>, unit: i64) -> V<i64> {
     per_lane1(v, |v| if v == LONG_NULL { LONG_NULL } else { v / unit })
 }
 
-/// `BatchPrimitiveCast.compile`: converts a primitive `source` to a
+/// Converts a primitive `source` to a
 /// primitive `target`.
 fn primitive(
     cx: &mut Cx,
@@ -461,8 +469,8 @@ fn primitive(
             _ => same::<i64>(cx, a, out),
         };
     }
-    // the generated conversions of ColumnKernels; a BYTE or a SHORT is
-    // never the INT NULL
+    // the conversions of `is_direct`; a BYTE or a SHORT is never the INT
+    // NULL
     match (from, to) {
         (SHORT, CHAR) => return map1(cx, a, out, |v: V<i16>| v.cast::<u16>()),
         (INT, LONG) => return map1(cx, a, out, int_to_long),
@@ -539,19 +547,11 @@ fn narrow<T: Lane>(
 ) -> KernelResult<()> {
     use tag::*;
     match to {
-        BOOLEAN => map1(cx, a, out, move |v: V<T>| {
-            let x = read(v);
-            boolean(x.simd_ne(splat(LONG_NULL)) & x.simd_ne(splat(0)))
-        }),
+        BOOLEAN => map1(cx, a, out, move |v: V<T>| long_to_boolean(read(v))),
         BYTE => map1(cx, a, out, move |v: V<T>| read(v).cast::<i8>()),
         SHORT => map1(cx, a, out, move |v: V<T>| read(v).cast::<i16>()),
         CHAR => map1(cx, a, out, move |v: V<T>| read(v).cast::<u16>()),
-        INT => map1(cx, a, out, move |v: V<T>| {
-            let x = read(v);
-            x.simd_eq(splat(LONG_NULL))
-                .cast::<i32>()
-                .select(splat(INT_NULL), x.cast::<i32>())
-        }),
+        INT => map1(cx, a, out, move |v: V<T>| long_to_int(read(v))),
         FLOAT => map1(cx, a, out, move |v: V<T>| long_to_float(read(v))),
         DOUBLE => map1(cx, a, out, move |v: V<T>| long_to_double(read(v))),
         LONG | DATE | TIMESTAMP => map1(cx, a, out, read),
@@ -582,7 +582,7 @@ fn from_char<R: Lane>(
     )
 }
 
-/// `BatchPrimitiveCast.fromFloating`: a FLOAT or a DOUBLE, which `read`
+/// A FLOAT or a DOUBLE, which `read`
 /// widens to a DOUBLE, narrowed to `to`.
 fn from_floating<T: Lane>(
     cx: &mut Cx,

@@ -133,7 +133,7 @@ final class AggregateRowUpdate implements QuietCloseable {
                     final BoundExpression argument = calls.getQuick(i).argumentAt(j);
                     final int type = AggregateArguments.valueType(kernel.argumentType(j), argument);
                     buffers.add(new ColumnBuffer(type, null, 0));
-                    functions.add(BatchExpression.recordFunction(argument, schema, input, instantiator, context, saved));
+                    functions.add(instantiator.instantiateBatchExpression(argument, schema, input, context, saved));
                 }
                 if (count > 1 || kernel.readsOrder()) {
                     tableOffsets.add((int) scratchSize);
@@ -149,7 +149,7 @@ final class AggregateRowUpdate implements QuietCloseable {
                     int at = call.getArgumentCount();
                     filterStarts.add(functions.size());
                     while (overload.getImplementation() instanceof FilteredAggregateFactory filter) {
-                        functions.add(BatchExpression.recordFunction(call.argumentAt(--at), schema, input, instantiator, context, saved));
+                        functions.add(instantiator.instantiateBatchExpression(call.argumentAt(--at), schema, input, context, saved));
                         overload = filter.getBase();
                     }
                 }

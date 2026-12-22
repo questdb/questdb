@@ -26,93 +26,429 @@ package io.questdb.griffin.batch;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.batch.kernel.NativeDateLocales;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
+import io.questdb.griffin.engine.functions.PolicyTextFunctionFactory;
+import io.questdb.griffin.engine.functions.conditional.CaseCommon;
+import io.questdb.griffin.engine.functions.str.ConcatFunctionFactory;
+import io.questdb.griffin.engine.functions.rnd.RndFunctionFactory;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.TypeExpression;
-import io.questdb.std.ObjList;
+import io.questdb.std.Long256;
+import io.questdb.std.datetime.DateLocaleFactory;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.datetime.millitime.DateFormatUtils;
+import io.questdb.std.datetime.nanotime.NanosFormatUtils;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Lowers a bound expression into a program of the Rust expression engine, see {@link NativeProgramWriter}: a column of
- * the input into the column's index in the input, a constant into its bits, a bind variable into a slot whose value
+ * the input into the column's index in the input, a constant into its value, a bind variable into a slot whose value
  * the execution sets when it opens, and a call into the operation its overload lowers to, with its arguments in the
  * order of the operation. A CAST's type argument is the type of the call, so the program does not carry it.
  * <p>
  * The lowering decides nothing: Rust resolves each operation for the types of its arguments, or rejects a program it
- * cannot run when the execution creates it.
+ * cannot run when the execution creates it. The calls that need more than their arguments have a lowering of their own:
+ * {@link NativeTimeLowering} those over time, {@link NativeSetLowering} those that look a value up in a set, {@link NativeExecutionLowering} those that read the
+ * execution or the server, and {@link NativeRandomLowering} the random functions.
  */
 public final class NativeExpressionLowering {
+    private static final String CAST_REGCLASS = "CAST_REGCLASS";
+    private static final String POLICY_TEXT = "POLICY_TEXT";
 
     private NativeExpressionLowering() {
     }
 
-    /**
-     * Writes {@code expression} over the columns of {@code input} and returns its instruction. {@code binds} collects
-     * the bind variables in the order of their slots.
-     */
-    public static int lower(BoundExpression expression, OutputSchema input, NativeProgramWriter writer, ObjList<BoundExpression> binds)
-            throws SqlException {
+    /** Writes {@code expression}, one of the program of {@code scope}, and returns its instruction. */
+    public static int lower(BoundExpression expression, NativeLoweringScope scope) throws SqlException {
+        final NativeProgramWriter writer = scope.writer();
+        final int previous = writer.at(expression.getPosition());
+        final int instruction = lowerAt(expression, scope);
+        writer.at(previous);
+        return instruction;
+    }
+
+    private static int lowerAt(BoundExpression expression, NativeLoweringScope scope) throws SqlException {
+        final NativeProgramWriter writer = scope.writer();
         final int type = expression.getDataType();
-        final int flags = expression.getFunctionFlags() & NativeExpressions.FLAG_MASK;
+        final int flags = flags(expression);
         if (expression instanceof ColumnExpression column) {
-            final int index = input.getColumnIndexById(column.getColumnId());
+            final int local = scope.bindings().getLocal(column);
+            if (local >= 0) {
+                return writer.ref(local);
+            }
+            final int index = scope.input().getColumnIndexById(column.getColumnId());
             if (index < 0) {
                 throw SqlException.$(expression.getPosition(), "the batch has no such column");
             }
             return writer.column(index, type);
         }
         if (expression instanceof ConstantExpression constant) {
-            final int width = NativeProgramWriter.width(type);
-            if (width < 1 || width > 8 || ColumnType.isSymbol(type)) {
-                throw unsupported(expression);
-            }
-            return writer.constant(type, constant.getLongValue(), flags);
+            return lowerConstant(constant, type, flags, writer);
         }
-        if (expression instanceof BindVariableExpression) {
-            int slot = binds.indexOf(expression);
-            if (slot < 0) {
-                slot = binds.size();
-                binds.add(expression);
-            }
-            return writer.bind(slot, type, flags);
+        if (expression instanceof BindVariableExpression || expression instanceof CursorExpression && type != ColumnType.CURSOR) {
+            return lowerValue(expression, writer, scope.bindings());
         }
         if (expression instanceof FunctionExpression call) {
+            NativeDateLocales.register();
+            if (ColumnType.isDecimal(type)) {
+                checkDecimalConstants(call, scope);
+            }
+            final int special = lowerSpecial(call, call.getFunctionFlags() & NativeExpressions.FLAG_MASK, scope);
+            if (special >= 0) {
+                return special;
+            }
             final FunctionFactoryDescriptor overload = call.getOverload();
             final ScalarLowering.Operation operation = overload.getScalarLowering();
-            if (operation == null) {
-                throw unsupported(expression);
+            if (operation == ScalarLowering.Operation.DATE_TRUNC && !ColumnType.isTimestamp(type)) {
+                // a unit no longer than the precision of the value, which stays as it is
+                return scope.lower(call.argumentAt(1));
             }
+            if (operation == ScalarLowering.Operation.LENGTH_STR) {
+                return lowerLength(call.argumentAt(0), scope);
+            }
+            final String name = operationName(call, overload, operation);
             final int n = call.getArgumentCount();
             final boolean isSwapped = overload.isSwapped() && n == 2;
             int count = 0;
             for (int i = 0; i < n; i++) {
-                final int at = isSwapped ? 1 - i : i;
+                final int at = isSwapped ? 1 - i : operation == ScalarLowering.Operation.DATEADD_WITH_TIMEZONE && i < 3 ? 2 - i : i;
                 final BoundExpression argument = call.argumentAt(at);
                 if (argument instanceof TypeExpression) {
                     continue;
                 }
-                writer.argument(lower(argument, input, writer, binds), declaredType(overload, at));
+                final int declared = declaredType(overload, at);
+                if (operation == ScalarLowering.Operation.CAST && type == ColumnType.IPv4) {
+                    // an address reads a CHAR as the text its overload declares, and a narrower integer as an INT
+                    writer.argument(writer.read(scope.lower(argument), declared), declared);
+                } else {
+                    scope.argument(argument, declared);
+                }
                 count++;
             }
-            return writer.call(operation.name(), flags | (overload.isNegated() ? NativeExpressions.FLAG_NEGATED : 0), type, count);
+            if (operation == ScalarLowering.Operation.CAST && !ColumnType.isDecimal(call.argumentAt(0).getDataType())) {
+                // the errors of a cast show its operand, but for those of a decimal
+                writer.at(call.getArgumentPosition(0));
+            }
+            if (operation != null) {
+                writeImmediates(call, operation, isSwapped, scope);
+            }
+            return writer.call(name, flags, type, count);
         }
         throw unsupported(expression);
     }
 
+    /** The flags of the instruction of {@code expression}. */
+    static int flags(BoundExpression expression) {
+        final int flags = expression.getFunctionFlags() & NativeExpressions.FLAG_MASK;
+        return expression instanceof FunctionExpression call && call.getOverload().isNegated() ? flags | NativeExpressions.FLAG_NEGATED : flags;
+    }
+
+    /**
+     * Writes the value of {@code expression}, which no row changes: a slot the execution fills as it opens. A SYMBOL
+     * takes the text of the value.
+     */
+    static int lowerValue(BoundExpression expression, NativeProgramWriter writer, NativeBindings bindings) {
+        final int slot = bindings.value(expression);
+        final int type = bindings.getSlots().getQuick(slot).getType();
+        final int value = writer.bind(slot, type, BoundExpression.RUNTIME_CONSTANT);
+        return ColumnType.isSymbol(expression.getDataType()) ? toSymbol(value, BoundExpression.RUNTIME_CONSTANT, writer) : value;
+    }
+
+    static SqlException unsupported(BoundExpression expression) {
+        return SqlException.$(Math.max(expression.getPosition(), 0), "the native expression engine cannot evaluate ")
+                .put(expression.getClass().getSimpleName());
+    }
+
+    private static void checkPattern(FunctionExpression call, String message) throws SqlException {
+        final ConstantExpression pattern = constantArgument(call, 1);
+        if (FunctionInstantiator.constantFunction(pattern).getStrA(null) == null) {
+            throw SqlException.$(pattern.getPosition(), message);
+        }
+    }
+
     /** The type the overload declares for argument {@code index}; the last declared type repeats for a variadic tail. */
-    private static int declaredType(FunctionFactoryDescriptor overload, int index) {
+    static int declaredType(FunctionFactoryDescriptor overload, int index) {
         final int count = overload.getSigArgCount();
         return count == 0 ? ColumnType.UNDEFINED : overload.getArgType(Math.min(index, count - 1));
     }
 
-    private static SqlException unsupported(BoundExpression expression) {
-        return SqlException.$(Math.max(expression.getPosition(), 0), "the native expression engine cannot evaluate ")
-                .put(expression.getClass().getSimpleName());
+    /**
+     * The type of the values a program computes for one of {@code type}: a text for an array of texts, and an INT for a
+     * record and a regclass, which stands for a value no reader of a column reads.
+     */
+    static int valueType(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.ARRAY_STRING -> ColumnType.STRING;
+            case ColumnType.RECORD, ColumnType.REGCLASS, ColumnType.REGPROCEDURE -> ColumnType.INT;
+            default -> type;
+        };
+    }
+
+    /** The year a pattern of {@code type} adds to one of two digits, which each precision takes from the clock when it loads. */
+    private static int firstYearOfCentury(int type) {
+        return type == ColumnType.DATE ? DateFormatUtils.adjustYear(0)
+                : ColumnType.isTimestampNano(type) ? NanosFormatUtils.adjustYear(0) : MicrosFormatUtils.adjustYear(0);
+    }
+
+    private static int lowerConstant(ConstantExpression constant, int type, int flags, NativeProgramWriter writer) throws SqlException {
+        switch (ColumnType.tagOf(type)) {
+            case ColumnType.STRING -> {
+                return writer.string(constant.getStrValue(), flags);
+            }
+            case ColumnType.ARRAY_STRING -> {
+                return writer.string(constant.getStringArrayValue().text(), flags);
+            }
+            case ColumnType.SYMBOL -> {
+                return toSymbol(writer.string(constant.getStrValue(), flags), flags, writer);
+            }
+            case ColumnType.VARCHAR -> {
+                return writer.varchar(constant.getVarcharValue(), flags);
+            }
+            case ColumnType.ARRAY, ColumnType.BINARY -> {
+                // the only constant of these types is NULL
+                return writer.nullOf(type, flags);
+            }
+            case ColumnType.UUID, ColumnType.LONG128 -> {
+                return writer.constant(type, 0, 0, constant.getLong128Lo(), constant.getLong128Hi(), flags);
+            }
+            case ColumnType.INTERVAL -> {
+                return writer.constant(type, 0, 0, constant.getLongValue(), constant.getIntervalHi(), flags);
+            }
+            case ColumnType.LONG256 -> {
+                final Long256 value = constant.getLong256Value();
+                return writer.constant(type, value.getLong0(), value.getLong1(), value.getLong2(), value.getLong3(), flags);
+            }
+            case ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {
+                return writer.constant(type, constant.getDecimalHh(), constant.getDecimalHl(), constant.getDecimalLh(), constant.getLongValue(), flags);
+            }
+            default -> {
+                final int width = NativeProgramWriter.width(type);
+                if (width < 1 || width > 8) {
+                    throw unsupported(constant);
+                }
+                return writer.constant(type, constant.getLongValue(), flags);
+            }
+        }
+    }
+
+    /**
+     * Fails the compile for a constant that a CASE, a SWITCH or a COALESCE returns and the decimal type of {@code call}
+     * cannot hold, whether or not a row chooses it, as the functions of the call do.
+     */
+    private static void checkDecimalConstants(FunctionExpression call, NativeLoweringScope scope) throws SqlException {
+        final ScalarLowering.Operation operation = call.getOverload().getScalarLowering();
+        final boolean isCase = operation == ScalarLowering.Operation.CASE;
+        final boolean isSwitch = operation == ScalarLowering.Operation.SWITCH;
+        if (!isCase && !isSwitch && operation != ScalarLowering.Operation.COALESCE) {
+            return;
+        }
+        final int type = call.getDataType();
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            // the values of a CASE follow their conditions, those of a SWITCH its key and theirs, and the ELSE is last
+            final boolean isValue = i == n - 1 || !isCase && !isSwitch || i > 0 && i % 2 == (isCase ? 1 : 0);
+            if (isValue && call.argumentAt(i) instanceof ConstantExpression constant && constant.getDataType() != type) {
+                CaseCommon.getCastFunction(FunctionInstantiator.constantFunction(constant), constant.getPosition(), type,
+                        scope.requireConfiguration(call), scope.requireContext(call)).close();
+            }
+        }
+    }
+
+    /** The name of the operation {@code call} lowers to: that of {@code operation}, but for the calls Rust tells apart. */
+    private static String operationName(FunctionExpression call, FunctionFactoryDescriptor overload, ScalarLowering.@Nullable Operation operation)
+            throws SqlException {
+        if (overload.getImplementation() instanceof PolicyTextFunctionFactory) {
+            return POLICY_TEXT;
+        }
+        if (operation == null) {
+            throw SqlException.$(call.getPosition(), "function declares no batch route: ").put(overload.getFactory().getSignature());
+        }
+        if (operation == ScalarLowering.Operation.CAST
+                && FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(1)) == ColumnType.REGCLASS) {
+            // the type of the call is INT, which a text casts to as well
+            return CAST_REGCLASS;
+        }
+        if (operation == ScalarLowering.Operation.CONCAT) {
+            if (call.getArgumentCount() == 0) {
+                throw SqlException.$(call.getPosition(), "no arguments provided");
+            }
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                final BoundExpression argument = call.argumentAt(i);
+                if (!ConcatFunctionFactory.isSupported(argument.getDataType())) {
+                    throw ConcatFunctionFactory.unsupportedType(argument.getDataType(), argument.getPosition());
+                }
+            }
+        }
+        return operation.name();
+    }
+
+    /** The number of the locale the names of the dates of {@code call} have, the default one of the server. */
+    private static int localeOf(FunctionExpression call, NativeLoweringScope scope) throws SqlException {
+        return NativeDateLocales.idOf(scope.requireConfiguration(call).getDefaultDateLocale());
+    }
+
+    /**
+     * Writes the number of characters of {@code text}, -1 for NULL. Java computes that of a slice, of a padded text and
+     * of the dump of a BINARY from the lengths of their operands, without the text and the errors only the text has.
+     */
+    private static int lowerLength(BoundExpression text, NativeLoweringScope scope) throws SqlException {
+        final NativeProgramWriter writer = scope.writer();
+        final int flags = flags(text);
+        if (text instanceof FunctionExpression call && call.getDataType() == ColumnType.STRING && call.getOverload().getScalarLowering() != null) {
+            final int n = call.getArgumentCount();
+            final BoundExpression first = n > 0 ? call.argumentAt(0) : null;
+            switch (call.getOverload().getScalarLowering()) {
+                case LPAD, RPAD -> {
+                    // the length of a padding reads the texts it pads and fills with
+                    lengthOf(first, scope);
+                    scope.argument(call.argumentAt(1), ColumnType.INT);
+                    if (n > 2) {
+                        lengthOf(call.argumentAt(2), scope);
+                    }
+                    return writer.call("PAD_LENGTH", flags, ColumnType.INT, n);
+                }
+                case SUBSTRING -> {
+                    // a slice to the end of the text never fails, so its text has the length to return
+                    if (n == 3) {
+                        scope.argument(lowerLength(first, scope));
+                        scope.argument(call.argumentAt(1), ColumnType.INT);
+                        scope.argument(call.argumentAt(2), ColumnType.INT);
+                        return writer.call("SUBSTRING_LENGTH", flags, ColumnType.INT, n);
+                    }
+                }
+                case TO_CHAR_BINARY -> {
+                    scope.argument(first, ColumnType.BINARY);
+                    scope.argument(writer.call(ScalarLowering.Operation.LENGTH_BINARY.name(), flags, ColumnType.INT, 1));
+                    return writer.call("TO_CHAR_BINARY_LENGTH", flags, ColumnType.INT, 1);
+                }
+                default -> {
+                }
+            }
+        }
+        scope.argument(text, ColumnType.STRING);
+        return writer.call(ScalarLowering.Operation.LENGTH_STR.name(), flags, ColumnType.INT, 1);
+    }
+
+    /** Adds the length of the computed {@code text} as an argument. */
+    private static void lengthOf(BoundExpression text, NativeLoweringScope scope) throws SqlException {
+        scope.argument(text, ColumnType.STRING);
+        scope.argument(scope.writer().call(ScalarLowering.Operation.LENGTH_STR.name(), flags(text), ColumnType.INT, 1));
+    }
+
+    /**
+     * Writes a call that needs more than its arguments, or returns -1 for one that does not. {@code flags} are those of
+     * the call without the negation its overload declares, see {@link NativeLoweringScope#flagsOf}.
+     */
+    private static int lowerSpecial(FunctionExpression call, int flags, NativeLoweringScope scope) throws SqlException {
+        if (call.getOverload().getImplementation() instanceof RndFunctionFactory) {
+            return NativeRandomLowering.lower(call, flags, scope);
+        }
+        int special = NativeTimeLowering.lower(call, scope);
+        if (special < 0) {
+            special = NativeSetLowering.lower(call, flags, scope);
+        }
+        if (special < 0) {
+            special = NativeExecutionLowering.lower(call, flags, scope);
+        }
+        return special >= 0 ? special : NativeArrayLowering.lower(call, scope);
+    }
+
+    /** The symbol whose text is {@code text}. */
+    static int toSymbol(int text, int flags, NativeProgramWriter writer) {
+        writer.argument(text, writer.typeOf(text));
+        return writer.call(ScalarLowering.Operation.CAST.name(), flags, ColumnType.SYMBOL, 1);
+    }
+
+    /**
+     * Writes what an operation needs beside its arguments: the limit of its result, the positions its errors show, and
+     * the names and years of dates.
+     */
+    private static void writeImmediates(FunctionExpression call, ScalarLowering.Operation operation, boolean isSwapped, NativeLoweringScope scope)
+            throws SqlException {
+        final NativeProgramWriter writer = scope.writer();
+        switch (operation) {
+            case BASE64 -> {
+                writer.immediate(scope.requireConfiguration(call).getBinaryEncodingMaxLength());
+                writer.immediate(call.argumentAt(1).getPosition());
+            }
+            case BAR -> {
+                // a character of a bar takes three bytes
+                writer.immediate(scope.requireConfiguration(call).getStrFunctionMaxBufferLength() / 3);
+                writer.immediate(call.argumentAt(3).getPosition());
+            }
+            // their errors name an argument by its position: a coordinate out of range, a text that is no network, a
+            // geohash that is no prefix
+            case GEO_DISTANCE_METERS, GEO_WITHIN_RADIUS_LATLON, IPV4_CONTAINED_BY, IPV4_CONTAINED_BY_OR_EQUAL, IPV4_CONTAINS,
+                 IPV4_CONTAINS_OR_EQUAL, WITHIN_GEOHASH -> {
+                for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                    writer.immediate(call.getArgumentPosition(isSwapped ? 1 - i : i));
+                }
+            }
+            case DATEADD -> writer.immediate(call.argumentAt(1).getPosition());
+            case DATEADD_WITH_TIMEZONE -> {
+                writer.immediate(NativeDateLocales.idOf(DateLocaleFactory.EN_LOCALE));
+                writer.immediate(call.argumentAt(1).getPosition());
+                writer.immediate(call.argumentAt(0).getPosition());
+                writer.immediate(call.argumentAt(3).getPosition());
+            }
+            case TIMESTAMP_FLOOR_OFFSET, TIMESTAMP_FLOOR_OFFSET_UTC -> {
+                writer.immediate(NativeDateLocales.idOf(DateLocaleFactory.EN_LOCALE));
+                writer.immediate(call.argumentAt(3).getPosition());
+                writer.immediate(call.argumentAt(4).getPosition());
+            }
+            case TO_DATE, TO_TIMESTAMP -> {
+                if (call.getArgumentCount() == 2) {
+                    checkPattern(call, "pattern is required");
+                    writer.immediate(localeOf(call, scope));
+                    writer.immediate(firstYearOfCentury(call.getDataType()));
+                    writer.immediate(DateFormatUtils.adjustYearMillennium(0));
+                }
+            }
+            case TO_PG_DATE -> {
+                writer.immediate(NativeDateLocales.idOf(DateLocaleFactory.EN_LOCALE));
+                writer.immediate(firstYearOfCentury(ColumnType.DATE));
+            }
+            case TO_STR -> {
+                checkPattern(call, "format must not be null");
+                writer.immediate(localeOf(call, scope));
+            }
+            case TO_TIMEZONE, TO_UTC -> {
+                writer.immediate(NativeDateLocales.idOf(DateLocaleFactory.EN_LOCALE));
+                writer.immediate(call.argumentAt(1).getPosition());
+            }
+            case JSON_EXTRACT -> {
+                NativeExpressions.linkJson();
+                writer.immediate(scope.requireConfiguration(call).getStrFunctionMaxBufferLength());
+            }
+            case MATCH, NOT_MATCH -> writer.immediate(call.getArgumentPosition(1));
+            case REGEXP_REPLACE -> {
+                writer.immediate(scope.requireConfiguration(call).getStrFunctionMaxBufferLength());
+                writer.immediate(call.getPosition());
+                writer.immediate(call.getArgumentPosition(1));
+                writer.immediate(call.getArgumentPosition(2));
+            }
+            case LPAD, REPLACE, RPAD -> writer.immediate(scope.requireConfiguration(call).getStrFunctionMaxBufferLength());
+            case SPLIT_PART -> writer.immediate(call.argumentAt(2).getPosition());
+            default -> {
+            }
+        }
+    }
+
+    /**
+     * The argument at {@code index} of {@code call}, which the overload's signature requires to be a constant: binding
+     * folds it into a {@link ConstantExpression}.
+     */
+    static ConstantExpression constantArgument(FunctionExpression call, int index) {
+        final FunctionFactoryDescriptor overload = call.getOverload();
+        assert FunctionFactoryDescriptor.isConstant(overload.getArgTypeWithFlags(Math.min(index, overload.getSigArgCount() - 1))) : call.getSignature();
+        return (ConstantExpression) call.argumentAt(index);
     }
 }

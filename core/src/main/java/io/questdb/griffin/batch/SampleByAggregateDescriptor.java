@@ -169,14 +169,14 @@ final class SampleByAggregateDescriptor extends OperatorDescriptor<BatchAggregat
     }
 
     /**
-     * The partial state of a driver of a SAMPLE BY of {@code plan} over rows of {@code base}, whose buckets a
+     * The partial state of a driver of a SAMPLE BY of {@code plan} over {@code rows}, whose buckets a
      * {@link SampleByBucketDescriptor} appends, which the caller owns: it passes the rows of its new groups on, for the
      * merge to keep the buckets in the order of their first rows.
      */
-    static BatchPartialAggregate newPartial(CairoConfiguration configuration, SampleByPlan plan, RecordMetadata base, ExecutionScope scope)
+    static BatchPartialAggregate newPartial(CairoConfiguration configuration, SampleByPlan plan, AggregateRows rows, ExecutionScope scope)
             throws SqlException {
-        final GenericRecordMetadata bucketed = bucketed(base, base.getColumnType(timestampIndex(plan, base)));
-        final AggregateAssembly assembly = AggregateAssembly.of(configuration, plan, base, true, true, false, null, scope);
+        final GenericRecordMetadata bucketed = bucketed(rows.metadata, rows.metadata.getColumnType(timestampIndex(plan, rows.metadata)));
+        final AggregateAssembly assembly = AggregateAssembly.of(configuration, plan, rows, true, true, false, false, scope);
         try {
             // the partial state keeps its groups in an ordered map, as the merge does, whose groups take their values from it
             final AggregateState state = assembly.newBucketState(scope, bucketed, false);
@@ -234,7 +234,7 @@ final class SampleByAggregateDescriptor extends OperatorDescriptor<BatchAggregat
         GroupFinalizer finalizer = null;
         try {
             // a merge of partial states computes no argument
-            assembly = AggregateAssembly.of(configuration, plan, base, partials == null, false, false, null, scope);
+            assembly = AggregateAssembly.of(configuration, plan, AggregateRows.ofInput(plan, base), partials == null, false, false, false, scope);
             readBuckets(assembly.columns, assembly.valueTypes.getColumnCount() + assembly.keyTypes.getColumnCount());
             assert assembly.isComputedAs(metadata, plan, getKeyCount()) : "sample by built other aggregates than it declares";
             final AggregateState state = assembly.newBucketState(scope, bucketed, partials == null || streamsPartialStates);

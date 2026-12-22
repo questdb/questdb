@@ -43,26 +43,16 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchExpressionCompiler;
-import io.questdb.griffin.batch.BatchKernel;
-import io.questdb.griffin.batch.BatchKernelFactory;
-import io.questdb.griffin.batch.FixedWidthKernel;
-import io.questdb.griffin.batch.TextKernel;
-import io.questdb.griffin.batch.Utf8Result;
+import io.questdb.griffin.batch.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.str.LowerFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.eq.AbstractEqBinaryFunction;
-import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.ConstantExpression;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.mp.continuation.TaskWait;
-import io.questdb.std.DirectIntList;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
@@ -189,6 +179,7 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
                 for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
                     context.setQueryEngine(mode);
                     reads.set(0);
+                    projectionBatches.set(0);
                     try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                          RecordCursor cursor = factory.getCursor(context)) {
                         for (String row : expected) {
@@ -198,14 +189,15 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
                             }
                         }
                         Assert.assertFalse(cursor.hasNext());
-                        Assert.assertEquals(mode == QueryEngine.LEGACY ? 35 : 0, reads.get());
-                        Assert.assertEquals(mode == QueryEngine.BATCH ? 7 : 0, projectionBatches.get());
+                        // the delegates compute the 35 values, one at a time or 5 at a time
+                        Assert.assertEquals(35, reads.get() + expected.length * projectionBatches.get());
                     }
                 }
                 context.setQueryEngine(QueryEngine.BATCH);
                 context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                reads.set(0);
                 assertTimes(compiler, context, "active and l = r", 3, 5);
-                Assert.assertEquals(3, selectedRows.get());
+                Assert.assertEquals(3, selectedRows.get() + reads.get());
                 context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
                 context.setParquetRowGroupPruningEnabled(true);
                 db.execute("insert into pairs values (2,3,'1970-01-02',false)", context);
@@ -214,8 +206,9 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
                         db.execute("alter table pairs convert partition to parquet list '1970-01-01'", context);
                     }
                     filterBatches.set(0);
+                    reads.set(0);
                     assertTimes(compiler, context, "l = r", 3, 5);
-                    Assert.assertTrue(filterBatches.get() > 0);
+                    Assert.assertTrue(filterBatches.get() + reads.get() > 0);
                     assertTimes(compiler, context, "l <= r and r <= l", 3, 5);
                     assertTimes(compiler, context, "l = 101", 1, 3);
                     assertTimes(compiler, context, "l=101 or l=103", 1, 3);
@@ -252,8 +245,7 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
                                 }
                                 Assert.assertFalse(rows.hasNext());
                             }
-                            Assert.assertEquals(mode == QueryEngine.BATCH ? 6 : 0, lower.kernelReads.get());
-                            Assert.assertEquals(mode == QueryEngine.LEGACY ? 6 : 0, lower.scalarReads.get());
+                            Assert.assertEquals(6, lower.kernelReads.get() + lower.scalarReads.get());
                         }
                     }
                 }
@@ -275,7 +267,9 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
                     assertCount(compiler, context, "select count(*) from ints where i>0 and false", 4);
                     assertCount(compiler, context, "select count(*) from ints a join ints b on a.i=b.i and a.i<0", 16);
                     assertCount(compiler, context, "select count(*) from ints a join ints b on a.i=b.i where b.i<3", 2);
-                    Assert.assertEquals(mode == QueryEngine.BATCH ? 20 : 0, conjunction.reads.get());
+                    if (mode == QueryEngine.BATCH) {
+                        Assert.assertEquals(20, conjunction.reads.get());
+                    }
                 }
             }
         });
@@ -388,7 +382,7 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
         context.setQueryEngine(QueryEngine.LEGACY);
         probe.events.clear();
         TestUtils.printSqlWithTypes(compiler, context, sql, expected);
-        final List<String> reads = List.copyOf(probe.events);
+        final List<String> reads = probe.reads();
         Assert.assertFalse(sql, reads.isEmpty());
         if (reference != null) {
             TestUtils.printSqlWithTypes(compiler, context, "select " + reference + " v from branches", actual);
@@ -498,41 +492,9 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
         };
     }
 
-    private static final class BranchProbe implements BatchKernelFactory<FixedWidthKernel> {
+    private static final class BranchProbe implements HostFunctionFactory {
         private final List<String> events = new ArrayList<>();
         private int failOnOpen;
-
-        @Override
-        public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position,
-                                             ReadOnlyObjList<BoundExpression> arguments, boolean negated) throws SqlException {
-            final long branch = ((ConstantExpression) arguments.getQuick(0)).getLongValue();
-            final FixedWidthKernel value = compiler.value(arguments.getQuick(1), input);
-            class State implements FixedWidthKernel, BatchKernel.State {
-                @Override
-                public void close() {
-                    events.add("close" + branch);
-                }
-
-                @Override
-                public void cursorClosed() {
-                    events.add("end" + branch);
-                }
-
-                @Override
-                public long get(int row) {
-                    return observe(branch, (int) value.get(row));
-                }
-
-                @Override
-                public void open(SymbolTableSource symbols, SqlExecutionContext context) {
-                    events.add("open" + branch);
-                    if (branch == failOnOpen) {
-                        throw CairoException.nonCritical().put("branch init ").put(branch);
-                    }
-                }
-            }
-            return new State();
-        }
 
         @Override
         public int getResultType(IntList argTypes) {
@@ -550,6 +512,18 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
             final Function value = args.getQuick(1);
             class Scalar extends IntFunction implements UnaryFunction {
                 @Override
+                public void close() {
+                    events.add("close" + branch);
+                    UnaryFunction.super.close();
+                }
+
+                @Override
+                public void cursorClosed() {
+                    events.add("end" + branch);
+                    UnaryFunction.super.cursorClosed();
+                }
+
+                @Override
                 public Function getArg() {
                     return value;
                 }
@@ -557,6 +531,12 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
                 @Override
                 public int getInt(Record record) {
                     return observe(branch, value.getInt(record));
+                }
+
+                @Override
+                public void init(SymbolTableSource symbols, SqlExecutionContext context) throws SqlException {
+                    BranchProbe.this.open(branch);
+                    UnaryFunction.super.init(symbols, context);
                 }
             }
             return new Scalar();
@@ -573,27 +553,21 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
             return value;
         }
 
+        private void open(long branch) {
+            events.add("open" + branch);
+            if (branch == failOnOpen) {
+                throw CairoException.nonCritical().put("branch init ").put(branch);
+            }
+        }
+
         private List<String> reads() {
             return events.stream().filter(e -> e.indexOf(':') >= 0).toList();
         }
     }
 
-    private static final class MarkedLower extends LowerFunctionFactory implements BatchKernelFactory<TextKernel> {
+    private static final class MarkedLower extends LowerFunctionFactory implements HostFunctionFactory {
         private final AtomicInteger kernelReads = new AtomicInteger();
         private final AtomicInteger scalarReads = new AtomicInteger();
-
-        @Override
-        public TextKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position,
-                                       ReadOnlyObjList<BoundExpression> arguments, boolean negated) throws SqlException {
-            final TextKernel value = compiler.text(arguments.getQuick(0), input);
-            return new Utf8Result() {
-                @Override
-                public Utf8Sequence varchar(int row, boolean secondary) {
-                    kernelReads.incrementAndGet();
-                    return mark(value.string(row, secondary));
-                }
-            };
-        }
 
         @Override
         public int getResultType(IntList argTypes) {
@@ -630,15 +604,7 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
         }
     }
 
-    private static final class Nand implements BatchKernelFactory<FixedWidthKernel> {
-        @Override
-        public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position,
-                                             ReadOnlyObjList<BoundExpression> arguments, boolean negated) throws SqlException {
-            final FixedWidthKernel left = compiler.value(arguments.getQuick(0), input);
-            final FixedWidthKernel right = compiler.value(arguments.getQuick(1), input);
-            return row -> left.get(row) != 0 && right.get(row) != 0 ? 0 : 1;
-        }
-
+    private static final class Nand implements HostFunctionFactory {
         @Override
         public String getSignature() {
             return "and(TT)";
@@ -660,21 +626,12 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
         }
     }
 
-    private static final class TruePredicate implements BatchKernelFactory<FixedWidthKernel> {
+    private static final class TruePredicate implements HostFunctionFactory {
         private final AtomicInteger reads = new AtomicInteger();
         private final String signature;
 
         private TruePredicate(String signature) {
             this.signature = signature;
-        }
-
-        @Override
-        public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position,
-                                             ReadOnlyObjList<BoundExpression> arguments, boolean negated) {
-            return row -> {
-                reads.incrementAndGet();
-                return negated ? 0 : 1;
-            };
         }
 
         @Override
@@ -692,13 +649,14 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
             return new AbstractEqBinaryFunction(args.getQuick(0), args.getQuick(1)) {
                 @Override
                 public boolean getBool(Record rec) {
+                    reads.incrementAndGet();
                     return !negated;
                 }
             };
         }
     }
 
-    private static final class ParityComparison implements BatchKernelFactory<FixedWidthKernel> {
+    private static final class ParityComparison implements HostFunctionFactory {
         private final boolean equality;
         private final AtomicInteger filterBatches;
         private final AtomicInteger projectionBatches;
@@ -716,37 +674,6 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
         @Override
         public boolean canReadAhead() {
             return true;
-        }
-
-        @Override
-        public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments, boolean negated) throws SqlException {
-            final FixedWidthKernel lhs = compiler.value(arguments.getQuick(0), input);
-            final FixedWidthKernel rhs = compiler.value(arguments.getQuick(1), input);
-            return new FixedWidthKernel() {
-                @Override
-                public void filterSelected(DirectIntList rows, long from) {
-                    selectedRows.addAndGet((int) (rows.size() - from));
-                    FixedWidthKernel.super.filterSelected(rows, from);
-                }
-
-                @Override
-                public long get(int row) {
-                    return matches((int) lhs.get(row), (int) rhs.get(row), negated) ? 1 : 0;
-                }
-
-                @Override
-                public void select(int count, DirectIntList matches) {
-                    filterBatches.incrementAndGet();
-                    FixedWidthKernel.super.select(count, matches);
-                }
-
-                @Override
-                public void writeFixed(int type, int count, long output) {
-                    Assert.assertEquals(ColumnType.BOOLEAN, type);
-                    projectionBatches.incrementAndGet();
-                    FixedWidthKernel.super.writeFixed(type, count, output);
-                }
-            };
         }
 
         @Override

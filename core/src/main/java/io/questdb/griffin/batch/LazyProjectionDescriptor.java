@@ -150,7 +150,7 @@ final class LazyProjectionDescriptor extends OperatorDescriptor<BatchLazyProject
                     functions.add(FunctionResolver.createColumn(expression.getPosition(), slotCount + index, row));
                     continue;
                 }
-                final Function function = BatchExpression.recordFunction(expression, schema, row, instantiator, context, memoizers);
+                final Function function = instantiator.instantiateBatchExpression(expression, schema, row, context, memoizers);
                 functions.add(function);
                 assert PlanMetadata.hasFieldsOf(layout.metadata, i, function) : "lazy projection built other columns than it declares";
             }
@@ -198,7 +198,7 @@ final class LazyProjectionDescriptor extends OperatorDescriptor<BatchLazyProject
                     columns = layout.metadata;
                 } else {
                     final FilterPlan filter = (FilterPlan) step;
-                    predicates.add(BatchExpression.recordFunction(filter.getPredicate(), filter.getChild().getOutput(), columns, instantiator, context, memoizers));
+                    predicates.add(instantiator.instantiateBatchExpression(filter.getPredicate(), filter.getChild().getOutput(), columns, context, memoizers));
                     predicateLevels.add(built.size() - 1);
                 }
             }

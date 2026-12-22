@@ -315,20 +315,28 @@ final class BatchOperatorLowering {
     }
 
     /**
-     * Lowers the projection over rows of {@code metadata} to the descriptor of the operator that computes it and returns
+     * Lowers the projection over rows of {@code metadata} to the descriptors of the operators that compute it and returns
      * its metadata.
      */
     RecordMetadata project(ProjectPlan project, RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators) throws SqlException {
+        if (isReferencing(project) && !hasWalWait(project) && firstUnstable(project.getExpressions()) == null) {
+            return ProjectionDescriptor.addStages(project, metadata, isTableResult(project), state.scope(), operators);
+        }
+        return projectAtOnce(project, metadata, operators);
+    }
+
+    /** As {@link #project}, by one operator. */
+    private RecordMetadata projectAtOnce(ProjectPlan project, RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators) throws SqlException {
+        // a projection that waits for WAL progress computes the values its consumer reads, row by row, as it waits only at a
+        // row that reads what it waits for
         final boolean waitsForWal = hasWalWait(project);
         if (isReferencing(project) || waitsForWal) {
             // a column that reads an earlier column computes from its value in the row, as a level computes it
             final ObjList<LogicalPlan> steps = new ObjList<>(1);
             steps.add(project);
-            return lazyProjection(steps, metadata, waitsForWal, waitsForWal, false, null, operators)
-                    .getMetadata();
+            return lazyProjection(steps, metadata, waitsForWal, waitsForWal, false, null, operators).getMetadata();
         }
-        final ProjectionDescriptor projection = ProjectionDescriptor.of(project, metadata, generator.isTableWriterResult && generator.feedsResult(project),
-                state.scope());
+        final ProjectionDescriptor projection = ProjectionDescriptor.of(project, metadata, isTableResult(project), state.scope());
         operators.add(projection);
         return projection.getMetadata();
     }
@@ -451,6 +459,11 @@ final class BatchOperatorLowering {
      */
     static boolean isScanResidual(FilterPlan filter, @Nullable ScanPlan scan) {
         return scan != null && PlanRules.predicateScan(filter) == scan;
+    }
+
+    /** Whether a table writer reads the rows of the projection. */
+    private boolean isTableResult(ProjectPlan project) {
+        return generator.isTableWriterResult && generator.feedsResult(project);
     }
 
     /**
@@ -656,7 +669,7 @@ final class BatchOperatorLowering {
         final RecordMetadata projected;
         if (payloadPlan != null) {
             final ObjList<OperatorDescriptor<?>> described = new ObjList<>(1);
-            projected = project(payloadPlan, metadata, described);
+            projected = projectAtOnce(payloadPlan, metadata, described);
             payload = described.getQuick(0);
         } else {
             projected = metadata;

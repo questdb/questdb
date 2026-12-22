@@ -28,6 +28,7 @@ import io.questdb.std.ConcurrentIntHashMap;
 import io.questdb.std.LongList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
+import io.questdb.std.bytes.DirectByteSink;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -130,6 +131,17 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         }
 
         transitionsL2Cache = ruleCount > 0 ? new ConcurrentIntHashMap<>() : null;
+    }
+
+    /** As {@link #toSink}, for a zone that never changes its offset. */
+    public static void fixedToSink(long offsetSeconds, DirectByteSink sink) {
+        sink.putInt(1);
+        sink.putInt((int) offsetSeconds);
+        sink.putInt((int) offsetSeconds);
+        // no transitions, no local transitions, no offsets and no rules
+        for (int i = 0; i < 4; i++) {
+            sink.putInt(0);
+        }
     }
 
     @Override
@@ -314,6 +326,35 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         return standardOffset != Long.MIN_VALUE;
     }
 
+    /**
+     * Writes the rules in seconds, for the Rust expression engine, which computes the offsets itself: whether the offset
+     * is fixed, that offset, the standard offset, the transitions, the local times before and after each, the offsets
+     * between them, and the rules of the years after the last one. Each list starts with its size.
+     */
+    public void toSink(DirectByteSink sink) {
+        sink.putInt(standardOffset != Long.MIN_VALUE ? 1 : 0);
+        sink.putInt(standardOffset != Long.MIN_VALUE ? (int) (standardOffset / multiplier) : 0);
+        sink.putInt((int) (baseStandardOffset / multiplier));
+        putSeconds(historicTransitions, sink);
+        putSeconds(localHistoricTransitions, sink);
+        sink.putInt(wallOffsets.length);
+        for (int offset : wallOffsets) {
+            sink.putInt(offset);
+        }
+        sink.putInt(rules.length);
+        for (TransitionRule rule : rules) {
+            sink.putInt(rule.offsetBefore);
+            sink.putInt(rule.offsetAfter);
+            sink.putInt(rule.standardOffset);
+            sink.putInt(rule.dow);
+            sink.putInt(rule.dom);
+            sink.putInt(rule.month);
+            sink.putInt(rule.midnightEOD ? 1 : 0);
+            sink.putInt((rule.hour * 60 + rule.minute) * 60 + rule.second);
+            sink.putInt(rule.timeDef);
+        }
+    }
+
     private static long gcd(long a, long b) {
         a = Math.abs(a);
         b = Math.abs(b);
@@ -338,6 +379,13 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     private static long skippedOffset(long localShift, long offsetBefore, long offsetAfter, long localTime, long day) {
         final long skipped = Math.floorMod(localTime - localShift, day);
         return skipped < offsetAfter - offsetBefore ? offsetBefore + skipped : offsetBefore;
+    }
+
+    private void putSeconds(LongList values, DirectByteSink sink) {
+        sink.putInt(values.size());
+        for (int i = 0, n = values.size(); i < n; i++) {
+            sink.putLong(values.getQuick(i) / multiplier);
+        }
     }
 
     private Transition[] computeTransitions(int year) {

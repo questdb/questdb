@@ -26,6 +26,7 @@ package io.questdb.griffin.batch;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -35,6 +36,7 @@ import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.ProjectPlan;
@@ -150,7 +152,7 @@ final class PlanRules {
     }
 
     /**
-     * Whether {@code call} reads the one value of each sub-query it takes as a cursor, see {@link BatchScalarCursor}: a
+     * Whether {@code call} reads the one value of each sub-query it takes as a cursor: a
      * comparison with a scalar sub-query, or a BETWEEN, whose bounds can be scalar sub-queries.
      */
     static boolean comparesScalars(FunctionExpression call) {
@@ -176,7 +178,8 @@ final class PlanRules {
      */
     private static boolean readsScalarsInParallel(BoundExpression expression) {
         if (expression instanceof CursorExpression operand) {
-            return isScalarValue(operand);
+            // the drivers do not share a DECIMAL that waits for WAL, which its function reads as it opens
+            return isScalarValue(operand) && (operand.getDataType() == ColumnType.BOOLEAN || !SqlExecutionRequirements.requiresLiveWalProgress(operand));
         }
         if ((expression.getFunctionFlags() & BoundExpression.NO_PARALLELISM) != 0) {
             return false;
@@ -304,5 +307,25 @@ final class PlanRules {
             case LATEST_BY_VALUE, LATEST_BY_VALUES, LATEST_BY_SUBQUERY, LATEST_BY_ALL_INDEXED -> scan.getIndexRead() != ScanPlan.IndexRead.NONE;
             default -> false;
         };
+    }
+
+    /** Whether no row changes the value of {@code expression}, which reads no column. */
+    static boolean hasNoInputRow(BoundExpression expression) {
+        if (expression instanceof FunctionExpression call) {
+            if ((call.getFunctionFlags() & BoundExpression.CONSTANT) != 0) {
+                return true;
+            }
+            final int count = call.getArgumentCount();
+            if (count == 0) {
+                return (call.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0;
+            }
+            for (int i = 0; i < count; i++) {
+                if (!hasNoInputRow(call.argumentAt(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return !(expression instanceof ColumnExpression) && !(expression instanceof OuterColumnExpression);
     }
 }

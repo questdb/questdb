@@ -1,0 +1,302 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! The loops of the kernels over views: a formula maps the views of
+//! [`LANES`] rows to a vector of results, or the operands of one row to a
+//! view.
+//!
+//! Unlike the loops over fixed-width values, these compute the selected rows
+//! alone, whether the selection is sparse or not: a formula may follow the
+//! addresses of the views it receives, and only the views of selected rows
+//! have one that is valid.
+//!
+//! A formula is a closure marked `#[inline(always)]`. Without the mark it may
+//! compile to a function of its own, which on x86-64 lacks the instructions of
+//! the tier that calls it.
+
+use std::marker::PhantomData;
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::{simd_swizzle, Mask};
+
+use crate::kernel::error::KernelResult;
+use crate::kernel::expr::arena::Arena;
+use crate::kernel::expr::errors::Fault;
+use crate::kernel::expr::ops::kernels::{lanes, scatter, splat, Lane, LANES, V};
+use crate::kernel::expr::registry::Cx;
+use crate::kernel::expr::vector::{PerRow, Sel, Value, Vector};
+use crate::kernel::expr::view::{View, ASCII_FLAG, KEY_MASK, LEN_MASK, NULL_HEAD};
+use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
+
+/// The views of [`LANES`] rows. A lane without a row holds the empty text.
+pub type Views = [View; LANES];
+
+/// The heads of `views`.
+#[inline(always)]
+pub fn heads(views: &Views) -> V<u64> {
+    let (low, high) = View::words(views).as_flattened().split_at(LANES);
+    simd_swizzle!(
+        V::from_slice(low),
+        V::from_slice(high),
+        [0, 2, 4, 6, 8, 10, 12, 14]
+    )
+}
+
+/// The lanes whose heads are NULL.
+#[inline(always)]
+pub fn is_null(heads: V<u64>) -> Mask<i64, LANES> {
+    (heads & splat(NULL_HEAD)).simd_ne(splat(0))
+}
+
+/// The lanes whose texts are ASCII for certain.
+#[inline(always)]
+pub fn is_ascii(heads: V<u64>) -> Mask<i64, LANES> {
+    (heads & splat(ASCII_FLAG)).simd_ne(splat(0))
+}
+
+/// The lengths of the texts, 0 for NULL.
+#[inline(always)]
+pub fn lengths(heads: V<u64>) -> V<u64> {
+    heads & splat(LEN_MASK)
+}
+
+/// The lengths of BINARY values, 0 for NULL.
+#[inline(always)]
+pub fn binary_lengths(heads: V<u64>) -> V<u64> {
+    heads & splat(LEN_MASK) | (heads >> splat(32)) << splat(LEN_MASK.trailing_ones() as u64)
+}
+
+/// The part of the heads two equal texts share.
+#[inline(always)]
+pub fn keys(heads: V<u64>) -> V<u64> {
+    heads & splat(KEY_MASK)
+}
+
+/// The lanes whose texts are longer than `units`.
+#[inline(always)]
+pub fn longer_than(heads: V<u64>, units: usize) -> Mask<i64, LANES> {
+    lengths(heads).simd_gt(splat(units as u64))
+}
+
+/// Clears each bit of `open` whose lane `keep` drops from `bits`.
+#[inline(always)]
+pub fn settle(mut bits: u64, mut open: u64, keep: impl Fn(usize) -> bool) -> u64 {
+    while open != 0 {
+        let lane = open.trailing_zeros() as usize % LANES;
+        open &= open - 1;
+        if !keep(lane) {
+            bits &= !(1 << lane);
+        }
+    }
+    bits
+}
+
+/// An operand of [`map1`] and [`map2`]: views, or the values an operation
+/// takes beside a text.
+enum Operand<'a, T> {
+    Shared([T; LANES]),
+    Each(&'a [T]),
+}
+
+impl<'a, T: Value> Operand<'a, T> {
+    fn of(cx: &Cx, vector: &'a Vector) -> KernelResult<Self> {
+        Ok(match vector.per_row::<T>(cx.rows)? {
+            PerRow::Shared(value) => Self::Shared([value; LANES]),
+            PerRow::Each(values) => Self::Each(values),
+        })
+    }
+
+    /// The values of the whole chunk `chunk` of the batch.
+    #[inline(always)]
+    fn chunk(&self, chunk: usize) -> Option<&[T; LANES]> {
+        match self {
+            Self::Shared(values) => Some(values),
+            Self::Each(values) => values.as_chunks::<LANES>().0.get(chunk),
+        }
+    }
+
+    /// The values of at most [`LANES`] `rows`.
+    #[inline(always)]
+    fn pick(&self, rows: impl Iterator<Item = usize>) -> [T; LANES] {
+        match self {
+            Self::Shared(values) => *values,
+            Self::Each(values) => {
+                let mut out = [T::default(); LANES];
+                for (out, row) in out.iter_mut().zip(rows) {
+                    *out = values.get(row).copied().unwrap_or_default();
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Applies `f`, which cannot fail, to the views of the selected rows.
+pub fn map1<R: Lane, F: Fn(&Views) -> V<R> + Copy>(
+    cx: &Cx,
+    a: &Vector,
+    out: &mut Vector,
+    f: F,
+) -> KernelResult<()> {
+    map2(
+        cx,
+        a,
+        a,
+        out,
+        #[inline(always)]
+        |a, _: &Views| f(a),
+    )
+}
+
+/// Applies `f`, which cannot fail, to the views, or other values, of the
+/// selected rows.
+pub fn map2<A, B, R, F>(cx: &Cx, a: &Vector, b: &Vector, out: &mut Vector, f: F) -> KernelResult<()>
+where
+    A: Value,
+    B: Value,
+    R: Lane,
+    F: Fn(&[A; LANES], &[B; LANES]) -> V<R> + Copy,
+{
+    let (a, b) = (Operand::of(cx, a)?, Operand::of(cx, b)?);
+    if let (Operand::Shared(a), Operand::Shared(b)) = (&a, &b) {
+        return out.set_scalar(f(a, b).as_array()[0]);
+    }
+    dispatch(
+        cx.tier,
+        Map { cx, out, a: &a, b: &b, f, result: PhantomData },
+    )
+}
+
+struct Map<'a, 'c, A, B, R, F> {
+    cx: &'a Cx<'c>,
+    out: &'a mut Vector,
+    a: &'a Operand<'a, A>,
+    b: &'a Operand<'a, B>,
+    f: F,
+    result: PhantomData<R>,
+}
+
+impl<A, B, R, F> SimdTask for Map<'_, '_, A, B, R, F>
+where
+    A: Value,
+    B: Value,
+    R: Lane,
+    F: Fn(&[A; LANES], &[B; LANES]) -> V<R> + Copy,
+{
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
+        let Self { cx, out, a, b, f, .. } = self;
+        let ys = out.dense::<R>(cx.rows)?;
+        match cx.sel {
+            Sel::All(rows) => {
+                let (chunks, tail) = ys.as_chunks_mut::<LANES>();
+                for (chunk, y) in chunks.iter_mut().enumerate() {
+                    if let (Some(a), Some(b)) = (a.chunk(chunk), b.chunk(chunk)) {
+                        *y = f(a, b).to_array();
+                    }
+                }
+                if !tail.is_empty() {
+                    let from = rows - tail.len();
+                    let y = f(&a.pick(from..rows), &b.pick(from..rows));
+                    y.store_select(tail, Mask::splat(true));
+                }
+            }
+            Sel::Rows(selected) => {
+                for chunk in selected.chunks(LANES) {
+                    let rows = chunk.iter().map(|&row| row as usize);
+                    let y = f(&a.pick(rows.clone()), &b.pick(rows));
+                    let (rows, enable) = lanes(chunk);
+                    scatter(y, ys, rows, enable);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Computes a view for each selected row that has not failed: `f` computes it
+/// from the row's operands, into memory of the arena when it does not point
+/// into one of them. With `is_shared`, every operand has one value for all
+/// rows, and so does the result.
+pub fn compute<F>(cx: &mut Cx, is_shared: bool, out: &mut Vector, f: F) -> KernelResult<()>
+where
+    F: FnMut(usize, &mut Arena) -> Result<View, Fault>,
+{
+    let tier = cx.tier;
+    dispatch(tier, Compute { cx, is_shared, out, f })
+}
+
+struct Compute<'a, 'c, F> {
+    cx: &'a mut Cx<'c>,
+    is_shared: bool,
+    out: &'a mut Vector,
+    f: F,
+}
+
+impl<F: FnMut(usize, &mut Arena) -> Result<View, Fault>> SimdTask for Compute<'_, '_, F> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
+        let Self { cx, is_shared, out, mut f } = self;
+        let failures = &mut *cx.failures;
+        let (rows, sel) = if is_shared {
+            (1, Sel::All(1))
+        } else {
+            (cx.rows, cx.sel)
+        };
+        // the failure of every row, when they share their operands
+        let mut shared = None;
+        let (views, arena) = out.views(rows)?;
+        for index in 0..sel.len() {
+            let row = sel.row(index);
+            let Some(out) = views.get_mut(row) else {
+                continue;
+            };
+            // a row that fails, or did, still has readers
+            *out = View::NULL;
+            if !is_shared && failures.is_failed(row) {
+                continue;
+            }
+            match f(row, arena) {
+                Ok(view) => *out = view,
+                Err(Fault::Value(error)) if is_shared => shared = Some(error),
+                Err(Fault::Value(error)) => failures.fail(row, error)?,
+                Err(Fault::Kernel(error)) => return Err(error),
+            }
+        }
+        if !is_shared {
+            return Ok(());
+        }
+        let Some(error) = shared else {
+            return out.share_first();
+        };
+        let (views, _) = out.views(cx.rows)?;
+        cx.sel.try_for_each(|row| {
+            views[row] = View::NULL;
+            failures.fail(row, error)
+        })
+    }
+}

@@ -318,7 +318,7 @@ public final class BatchWindowCompiler {
         final int type = argumentType(call, 0);
         return !value.isVolatile() && (value.getFunctionFlags() & BoundExpression.RANDOM) == 0
                 && !SqlExecutionRequirements.requiresLiveWalProgress(value) && isInfallibleWindowInput(plan.getChild(), value)
-                && (type == value.getDataType() || BatchConversions.convertsWithoutFailure(value.getDataType()));
+                && (type == value.getDataType() || BatchFallibility.convertsWithoutFailure(value.getDataType()));
     }
 
     private static boolean recordsSingleWholeKeys(WindowPlan plan) {
@@ -381,7 +381,7 @@ public final class BatchWindowCompiler {
                 final BoundExpression value = call.argumentAt(a);
                 final int type = argumentType(call, a);
                 if (!isInfallibleWindowInput(input, value) || type != ColumnType.UNDEFINED && type != value.getDataType()
-                        && !BatchConversions.convertsWithoutFailure(value.getDataType())) {
+                        && !BatchFallibility.convertsWithoutFailure(value.getDataType())) {
                     return false;
                 }
             }
@@ -436,12 +436,12 @@ public final class BatchWindowCompiler {
                     && ColumnType.getDecimalPrecision(to) - ColumnType.getDecimalScale(to) >= integralDigits)
                     && isInfallibleWindowInput(input, source);
         }
-        if (BatchScalarCompiler.canFail(call) || !BatchConversions.convertsWithoutFailure(call.getDataType())) {
+        if (BatchFallibility.canCallFail(call) || !BatchFallibility.convertsWithoutFailure(call.getDataType())) {
             return false;
         }
         for (int a = 0; a < call.getArgumentCount(); a++) {
             final BoundExpression argument = call.argumentAt(a);
-            if (!BatchConversions.convertsWithoutFailure(argument.getDataType()) || !isInfallibleWindowInput(input, argument)) {
+            if (!BatchFallibility.convertsWithoutFailure(argument.getDataType()) || !isInfallibleWindowInput(input, argument)) {
                 return false;
             }
         }
@@ -609,7 +609,7 @@ public final class BatchWindowCompiler {
         boolean waits = false;
         for (int a = 0; a < operands; a++) {
             final BoundExpression value = call.argumentAt(argumentPosition(call, a));
-            if (value.getDataType() != argumentType(call, a) && !BatchConversions.convertsWithoutFailure(value.getDataType())) {
+            if (value.getDataType() != argumentType(call, a) && !BatchFallibility.convertsWithoutFailure(value.getDataType())) {
                 return false;
             }
             if (SqlExecutionRequirements.requiresLiveWalProgress(value)) {
@@ -1062,7 +1062,7 @@ public final class BatchWindowCompiler {
 
     private static Function constantFunction(FunctionExpression call, int index, OutputSchema schema, RecordMetadata base, ExecutionScope scope)
             throws SqlException {
-        return BatchExpression.recordFunction(call.argumentAt(index), schema, base, scope.getFunctionInstantiator(), scope.getExecutionContext(), null);
+        return scope.getFunctionInstantiator().instantiateBatchExpression(call.argumentAt(index), schema, base, scope.getExecutionContext(), null);
     }
 
     /**

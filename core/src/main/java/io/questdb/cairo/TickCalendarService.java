@@ -25,6 +25,7 @@
 package io.questdb.cairo;
 
 import io.questdb.std.LongList;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -35,6 +36,18 @@ import org.jetbrains.annotations.Nullable;
  * {@link io.questdb.griffin.model.IntervalUtils#intersectInPlace}.
  */
 public interface TickCalendarService {
+
+    /**
+     * Returns the identifiers of all exchanges that {@link #getSchedule} knows. The native expression engine reads the
+     * exchange that the text of a row names without calling Java, and so takes the schedules of all of them up front.
+     *
+     * @return the identifiers, or null when the service cannot name them, and then no native expression can read tick
+     * expressions from rows
+     */
+    @Nullable
+    default ObjList<String> getExchanges() {
+        return null;
+    }
 
     /**
      * Returns the trading schedule for the specified exchange.

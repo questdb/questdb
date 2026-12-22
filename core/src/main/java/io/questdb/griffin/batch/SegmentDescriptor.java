@@ -119,10 +119,8 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
         if (preparation != null) {
             readPath.require(ReadPathPolicy.Reason.SAMPLE_ANCHOR);
         }
-        // a filter whose predicate waits evaluates no row its consumer does not read, and a late read evaluates the rows
-        // of a window whole
         readPath.readBySegment(scan.getMetadata(), stages.size() > 0 && stages.getQuick(0) instanceof FilterDescriptor filter
-                && !filter.waitsForWal() ? filter.getLateColumns() : null);
+                ? filter.getLateColumns() : null);
     }
 
     /**
@@ -160,9 +158,10 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         Throwable failure = Misc.freeObjListBestEffort(null, stages);
         failure = Misc.freeObjListBestEffort(failure, preparation);
+        failure = Misc.freeBestEffort(failure, predicate);
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, scan));
     }
 

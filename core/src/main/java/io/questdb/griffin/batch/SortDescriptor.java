@@ -90,7 +90,7 @@ final class SortDescriptor extends OperatorDescriptor<BatchSort> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         Misc.free(payload);
     }
 

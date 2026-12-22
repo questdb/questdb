@@ -138,7 +138,8 @@ public class BatchSymbolInTest extends AbstractCairoTest {
     @Test
     public void testOperandTextSymbolConstantTranslatesOncePerDictionary() throws Exception {
         // a SYMBOL column equal to a constant looks the constant up once for each dictionary its batches bring, not
-        // once per batch: six batches bring one dictionary, a seventh appends a value to it
+        // once per batch: six batches bring one dictionary, a seventh appends a value to it. An engine that looks nothing
+        // up compares each value of the dictionary with the constant, once
         assertMemoryLeak(() -> {
             final DictionaryStep same = dictionary -> dictionary.values = new String[]{"first", "late"};
             final DictionaryStep[] steps = {same, same, same, same, same, same, dictionary -> dictionary.values = new String[]{"first", "late", "third"}};
@@ -149,8 +150,13 @@ public class BatchSymbolInTest extends AbstractCairoTest {
             final Dictionary dictionary = new Dictionary();
             withChangingSymbols(dictionary, steps, () -> {
                 dictionary.lookups = 0;
+                dictionary.reads = 0;
                 assertBools("select sym = 'late' from changing_symbols()", expected);
-                Assert.assertEquals(2, dictionary.lookups);
+                if (dictionary.lookups > 0) {
+                    Assert.assertEquals(2, dictionary.lookups);
+                } else {
+                    Assert.assertEquals(3, dictionary.reads);
+                }
             });
             // a bind variable's value changes between two executions of one factory, whose dictionary does not change
             withChangingSymbols(dictionary, new DictionaryStep[]{same, same}, () -> {
@@ -304,6 +310,7 @@ public class BatchSymbolInTest extends AbstractCairoTest {
     private static class Dictionary implements StaticSymbolTable {
         private long generation;
         private int lookups;
+        private int reads;
         private String[] values = {"first"};
 
         @Override
@@ -339,6 +346,7 @@ public class BatchSymbolInTest extends AbstractCairoTest {
 
         @Override
         public CharSequence valueOf(int key) {
+            reads++;
             return values[key];
         }
     }

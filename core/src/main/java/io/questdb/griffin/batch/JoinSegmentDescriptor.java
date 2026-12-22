@@ -162,7 +162,7 @@ final class JoinSegmentDescriptor extends SourceDescriptor<BatchSource> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         Throwable failure = null;
         for (int i = 0, n = chains.size(); i < n; i++) {
             failure = Misc.freeObjListBestEffort(failure, chains.getQuick(i));

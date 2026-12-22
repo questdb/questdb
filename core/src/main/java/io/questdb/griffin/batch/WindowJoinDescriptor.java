@@ -132,7 +132,7 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         Misc.free(slave);
     }
 
@@ -186,13 +186,13 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
         try {
             windows = functions == null ? newKernelWindows(scope, saved) : functions.build(scope, saved);
             if (!isEmpty && step.getFilter() != null) {
-                filter = BatchExpression.recordFunction(step.getFilter(), step.getScope(), joined, instantiator, context, saved);
+                filter = instantiator.instantiateBatchExpression(step.getFilter(), step.getScope(), joined, context, saved);
             }
             if (step.getLoExpression() != null) {
-                lo = BatchExpression.recordFunction(step.getLoExpression(), step.getMasterScope(), master, instantiator, context, saved);
+                lo = instantiator.instantiateBatchExpression(step.getLoExpression(), step.getMasterScope(), master, context, saved);
             }
             if (step.getHiExpression() != null) {
-                hi = BatchExpression.recordFunction(step.getHiExpression(), step.getMasterScope(), master, instantiator, context, saved);
+                hi = instantiator.instantiateBatchExpression(step.getHiExpression(), step.getMasterScope(), master, context, saved);
             }
             final boolean isKeyed = keyMasterColumn >= 0;
             return new BatchWindowJoin(configuration, master, input, slaveMetadata, windows, filter, step, lo, hi, isEmpty,
@@ -240,7 +240,7 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
         final int first = master.getColumnCount();
         for (int i = 0, n = symbolColumns.size(); i < n; i++) {
             if (symbolColumns.getQuick(i) < 0 && ColumnType.isSymbol(metadata.getColumnType(first + i))
-                    && ((SymbolFunction) kernels.getResultSymbols(i)).isSymbolTableStatic() != metadata.isSymbolTableStatic(first + i)) {
+                    && (kernels.getResultSymbols(i) instanceof SymbolFunction symbols && symbols.isSymbolTableStatic()) != metadata.isSymbolTableStatic(first + i)) {
                 return false;
             }
         }

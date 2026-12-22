@@ -40,16 +40,18 @@
 
 use std::marker::PhantomData;
 use std::simd::cmp::SimdPartialEq;
-use std::simd::num::SimdFloat;
+use std::simd::num::{SimdFloat, SimdUint};
 use std::simd::{Mask, Select};
 
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::ops::blocks::{equal, padded, Cell};
 use crate::kernel::expr::ops::kernels::{
-    boolean, gather, is_true, lanes, scatter as scatter_lanes, splat, Lane, Operand, LANES, V,
+    boolean, gather, is_true, lanes, scatter as scatter_lanes, splat, Lane, Operand, ALL_LANES,
+    LANES, V,
 };
-use crate::kernel::expr::types::{tag, SqlType};
-use crate::kernel::expr::vector::{Sel, Vector};
+use crate::kernel::expr::types::{null_bytes, nulls, tag, SqlType};
+use crate::kernel::expr::vector::{Sel, Value, Vector, MAX_WIDTH};
 use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask, Tier};
 
 /// The test of a BOOLEAN condition: Java reads a BOOLEAN as `byte == 1`.
@@ -60,7 +62,7 @@ pub fn holds(value: V<u8>) -> u64 {
 
 /// Appends to `hit` the rows of `sel` whose value in `value` passes `test`,
 /// and to `miss`, when given, the others, both in ascending order.
-pub fn split<T: Lane, F: Fn(V<T>) -> u64 + Copy>(
+pub fn split<T: Cell, F: Fn(T::Lanes) -> u64 + Copy>(
     tier: Tier,
     value: &Vector,
     sel: Sel,
@@ -70,7 +72,14 @@ pub fn split<T: Lane, F: Fn(V<T>) -> u64 + Copy>(
 ) -> KernelResult<()> {
     dispatch(
         tier,
-        Split { value, sel, test, hit, miss, types: PhantomData },
+        Split {
+            value,
+            sel,
+            test,
+            hit,
+            miss,
+            types: PhantomData::<T>,
+        },
     )
 }
 
@@ -91,6 +100,19 @@ struct Output<'a> {
 }
 
 impl Output<'_> {
+    /// Appends the rows from `base` whose bits are set in `lanes`, of a whole
+    /// block. An output holds no more rows than it was offered, so that it has
+    /// room for a block, unless it takes none at all.
+    #[inline(always)]
+    fn put_block(&mut self, base: usize, lanes: u64) {
+        let lanes = lanes & ALL_LANES;
+        if let Some(slots) = self.rows.get_mut(self.count..self.count + LANES) {
+            let offsets = V::<u8>::from_array(SET_LANES[lanes as usize]).cast::<u32>();
+            (splat(base as u32) + offsets).copy_to_slice(slots);
+        }
+        self.count += lanes.count_ones() as usize;
+    }
+
     /// Writes `row` to the next slot, and moves past it when `keep` is 1.
     #[inline(always)]
     fn put(&mut self, row: usize, keep: usize) {
@@ -101,112 +123,231 @@ impl Output<'_> {
     }
 }
 
-impl<T: Lane, F: Fn(V<T>) -> u64 + Copy> SimdTask for Split<'_, T, F> {
-    type Output = KernelResult<()>;
-
-    #[inline(always)]
-    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
-        let Self { value, sel, test, hit, mut miss, .. } = self;
-        let n = sel.len();
-        if value.is_scalar() {
-            // every row passes or none does
-            let target = if (test)(splat(value.first::<T>()?)) & 1 != 0 {
-                Some(hit)
-            } else {
-                miss
-            };
-            if let Some(target) = target {
-                target.reserve(n)?;
-                sel.try_for_each(|row| Ok(target.push(row as u32)?))?;
+/// The lanes set in each mask of a block, in order, then zeros.
+static SET_LANES: [[u8; LANES]; 1 << LANES] = {
+    let mut table = [[0; LANES]; 1 << LANES];
+    let mut mask = 0;
+    while mask < table.len() {
+        let (mut lane, mut count) = (0, 0);
+        while lane < LANES {
+            if mask >> lane & 1 != 0 {
+                table[mask][count] = lane as u8;
+                count += 1;
             }
-            return Ok(());
+            lane += 1;
         }
-        let values = value.values::<T>()?;
-        let hit_start = hit.len();
-        hit.resize(hit_start + n, 0)?;
-        let miss_start = miss.as_ref().map_or(0, |miss| miss.len());
-        if let Some(miss) = miss.as_deref_mut() {
-            miss.resize(miss_start + n, 0)?;
-        }
-        let mut kept = Output {
+        mask += 1;
+    }
+    table
+};
+
+/// The rows a test keeps, and the others.
+struct Routes<'a> {
+    kept: Output<'a>,
+    dropped: Output<'a>,
+}
+
+impl Routes<'_> {
+    /// Sends the rows from `base`, a whole block, to the kept rows where their
+    /// bits are set in `keep`, to the others elsewhere.
+    #[inline(always)]
+    fn put_block(&mut self, base: usize, keep: u64) {
+        self.kept.put_block(base, keep);
+        self.dropped.put_block(base, !keep);
+    }
+
+    /// Sends `row` to the kept rows when `keep` is 1, to the others when 0.
+    #[inline(always)]
+    fn put(&mut self, row: usize, keep: usize) {
+        self.kept.put(row, keep);
+        self.dropped.put(row, keep ^ 1);
+    }
+}
+
+/// Appends to `hit` the rows that `route` keeps, and to `miss`, when given, the
+/// others; `route` routes at most `n` rows.
+#[inline(always)]
+fn append_routed(
+    n: usize,
+    hit: &mut AcVec<u32>,
+    mut miss: Option<&mut AcVec<u32>>,
+    route: impl FnOnce(&mut Routes) -> KernelResult<()>,
+) -> KernelResult<()> {
+    let hit_start = hit.len();
+    hit.resize(hit_start + n, 0)?;
+    let miss_start = miss.as_ref().map_or(0, |miss| miss.len());
+    if let Some(miss) = miss.as_deref_mut() {
+        miss.resize(miss_start + n, 0)?;
+    }
+    let mut routes = Routes {
+        kept: Output {
             rows: hit.get_mut(hit_start..).unwrap_or_default(),
             count: 0,
-        };
-        let mut dropped = Output {
+        },
+        dropped: Output {
             rows: match miss.as_deref_mut() {
                 Some(miss) => miss.get_mut(miss_start..).unwrap_or_default(),
                 None => &mut [],
             },
             count: 0,
-        };
-        let mut route = |row: usize, bits: u64, lane: usize| {
-            let keep = ((bits >> lane) & 1) as usize;
-            kept.put(row, keep);
-            dropped.put(row, keep ^ 1);
-        };
-        match sel {
-            Sel::All(rows) => {
-                let values = values.get(..rows).ok_or_else(|| {
-                    KernelError::invalid("a condition of fewer rows than the batch")
-                })?;
-                let (chunks, tail) = values.as_chunks::<LANES>();
-                for (chunk, x) in chunks.iter().enumerate() {
-                    let bits = test(V::from_array(*x));
-                    let base = chunk * LANES;
-                    for lane in 0..LANES {
-                        route(base + lane, bits, lane);
-                    }
-                }
-                let base = rows - tail.len();
-                let bits = test(V::load_or_default(tail));
-                for lane in 0..tail.len() {
-                    route(base + lane, bits, lane);
-                }
+        },
+    };
+    route(&mut routes)?;
+    let (kept, dropped) = (routes.kept.count, routes.dropped.count);
+    hit.truncate(hit_start + kept);
+    if let Some(miss) = miss {
+        miss.truncate(miss_start + dropped);
+    }
+    Ok(())
+}
+
+/// Appends all rows of `sel` to `hit` when `is_kept`, else to `miss`, when
+/// given.
+#[inline(always)]
+fn append_all(
+    is_kept: bool,
+    sel: Sel,
+    hit: &mut AcVec<u32>,
+    miss: Option<&mut AcVec<u32>>,
+) -> KernelResult<()> {
+    let target = if is_kept { Some(hit) } else { miss };
+    if let Some(target) = target {
+        target.reserve(sel.len())?;
+        sel.try_for_each(|row| Ok(target.push(row as u32)?))?;
+    }
+    Ok(())
+}
+
+impl<T: Cell, F: Fn(T::Lanes) -> u64 + Copy> SimdTask for Split<'_, T, F> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
+        let Self { value, sel, test, hit, miss, .. } = self;
+        if value.is_scalar() {
+            // every row passes or none does
+            let is_kept = test(T::load(&[value.first::<T>()?; LANES])) & 1 != 0;
+            return append_all(is_kept, sel, hit, miss);
+        }
+        let values = value.values::<T>()?;
+        append_routed(
+            sel.len(),
+            hit,
+            miss,
+            #[inline(always)]
+            |routes| route_rows(values, sel, test, routes),
+        )
+    }
+}
+
+/// Sends each row of `sel` to the route `test` chooses for its value.
+#[inline(always)]
+fn route_rows<T: Cell>(
+    values: &[T],
+    sel: Sel,
+    test: impl Fn(T::Lanes) -> u64,
+    routes: &mut Routes,
+) -> KernelResult<()> {
+    match sel {
+        Sel::All(rows) => {
+            let values = values
+                .get(..rows)
+                .ok_or_else(|| KernelError::invalid("a condition of fewer rows than the batch"))?;
+            let (chunks, tail) = values.as_chunks::<LANES>();
+            for (chunk, x) in chunks.iter().enumerate() {
+                routes.put_block(chunk * LANES, test(T::load(x)));
             }
-            Sel::Rows(selected) => {
-                for chunk in selected.chunks(LANES) {
-                    let (rows, enable) = lanes(chunk);
-                    let bits = test(gather(values, rows, enable));
-                    for (lane, &row) in chunk.iter().enumerate() {
-                        route(row as usize, bits, lane);
-                    }
+            let base = rows - tail.len();
+            let bits = test(T::load(&padded(tail)));
+            for lane in 0..tail.len() {
+                routes.put(base + lane, (bits >> lane & 1) as usize);
+            }
+        }
+        Sel::Rows(selected) => {
+            for chunk in selected.chunks(LANES) {
+                let bits = test(T::pick(values, chunk));
+                for (lane, &row) in chunk.iter().enumerate() {
+                    routes.put(row as usize, (bits >> lane & 1) as usize);
                 }
             }
         }
-        let (kept, dropped) = (kept.count, dropped.count);
-        hit.truncate(hit_start + kept);
-        if let Some(miss) = miss {
-            miss.truncate(miss_start + dropped);
+    }
+    Ok(())
+}
+
+/// Writes the rows of a batch where the BOOLEAN `value` is true to the start of
+/// `target`, which has room for each row of the batch, in ascending order, and
+/// returns how many there are.
+pub fn select(tier: Tier, value: &Vector, target: &mut [u32]) -> KernelResult<usize> {
+    dispatch(tier, TrueRows { value, target })
+}
+
+struct TrueRows<'a> {
+    value: &'a Vector,
+    target: &'a mut [u32],
+}
+
+impl SimdTask for TrueRows<'_> {
+    type Output = KernelResult<usize>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _: S) -> KernelResult<usize> {
+        let Self { value, target } = self;
+        let rows = target.len();
+        if value.is_scalar() {
+            if holds(splat(value.first::<u8>()?)) & 1 == 0 {
+                return Ok(0);
+            }
+            for (row, slot) in target.iter_mut().enumerate() {
+                *slot = row as u32;
+            }
+            return Ok(rows);
         }
-        Ok(())
+        let mut routes = Routes {
+            kept: Output { rows: target, count: 0 },
+            dropped: Output { rows: &mut [], count: 0 },
+        };
+        route_rows(value.values::<u8>()?, Sel::All(rows), holds, &mut routes)?;
+        Ok(routes.kept.count)
     }
 }
 
 /// The test of the values COALESCE reads as present: a FLOAT or DOUBLE that
 /// is finite, any other value that is not the NULL of its type, `null`.
-/// Appends the rows of `sel` where `value` is present to `hit`, the others
-/// to `miss`.
+/// Appends the rows of `sel` where `value` is present to `hit`, and the others
+/// to `miss`, when given.
 pub fn split_present(
     tier: Tier,
     value: &Vector,
     ty: SqlType,
-    null: &[u8; 32],
+    null: &[u8; MAX_WIDTH],
     sel: Sel,
     hit: &mut AcVec<u32>,
-    miss: &mut AcVec<u32>,
+    miss: Option<&mut AcVec<u32>>,
 ) -> KernelResult<()> {
     macro_rules! by_null {
-        ($t:ty, $n:literal) => {{
-            let mut bytes = [0u8; $n];
-            bytes.copy_from_slice(&null[..$n]);
-            let null = <$t>::from_le_bytes(bytes);
+        ($t:ty) => {{
+            let null = splat(null_value::<$t>(null));
             split::<$t, _>(
                 tier,
                 value,
                 sel,
-                move |x: V<$t>| x.simd_ne(splat(null)).to_bitmask(),
+                #[inline(always)]
+                move |x: V<$t>| x.simd_ne(null).to_bitmask(),
                 hit,
-                Some(miss),
+                miss,
+            )
+        }};
+        (words $n:literal) => {{
+            let null = null_value::<[u64; $n]>(null).map(splat);
+            split::<[u64; $n], _>(
+                tier,
+                value,
+                sel,
+                #[inline(always)]
+                move |words| !equal(words, null).to_bitmask(),
+                hit,
+                miss,
             )
         }};
     }
@@ -217,7 +358,7 @@ pub fn split_present(
             sel,
             |x: V<f32>| x.is_finite().to_bitmask(),
             hit,
-            Some(miss),
+            miss,
         ),
         tag::DOUBLE => split::<f64, _>(
             tier,
@@ -225,16 +366,72 @@ pub fn split_present(
             sel,
             |x: V<f64>| x.is_finite().to_bitmask(),
             hit,
-            Some(miss),
+            miss,
         ),
-        _ => match ty.fixed_width() {
-            Some(1) => by_null!(u8, 1),
-            Some(2) => by_null!(u16, 2),
-            Some(4) => by_null!(u32, 4),
-            Some(8) => by_null!(u64, 8),
+        // Java tests the start of an INTERVAL alone
+        tag::INTERVAL => split::<[u64; 2], _>(
+            tier,
+            value,
+            sel,
+            #[inline(always)]
+            |[start, _]| start.simd_ne(splat(nulls::LONG as u64)).to_bitmask(),
+            hit,
+            miss,
+        ),
+        _ => match ty.vector_width() {
+            Some(1) => by_null!(u8),
+            Some(2) => by_null!(u16),
+            Some(4) => by_null!(u32),
+            Some(8) => by_null!(u64),
+            // the NULL views are all the same
+            Some(16) => by_null!(words 2),
+            Some(32) => by_null!(words 4),
             _ => Err(KernelError::invalid(format!("no presence of {ty}"))),
         },
     }
+}
+
+/// The [`GuardFn`](crate::kernel::expr::registry::GuardFn) of an operation
+/// that reads its other operands only where its first, of the type with the
+/// code `TYPE`, is present, see [`split_present`]. The type must have a NULL.
+pub fn keep_present<const TYPE: i32>(
+    tier: Tier,
+    value: &Vector,
+    sel: Sel,
+    kept: &mut AcVec<u32>,
+) -> KernelResult<()> {
+    let ty = const {
+        let ty = SqlType::of(TYPE);
+        assert!(!matches!(ty.tag(), tag::BOOLEAN | tag::BYTE | tag::SHORT));
+        ty
+    };
+    let null = null_bytes(ty).ok_or_else(|| KernelError::invalid(format!("{ty} has no NULL")))?;
+    split_present(tier, value, ty, &null, sel, kept, None)
+}
+
+/// The [`GuardFn`](crate::kernel::expr::registry::GuardFn) of an operation
+/// that reads its other operands only where its first, a LONG, is NULL.
+pub fn keep_null_long(
+    tier: Tier,
+    value: &Vector,
+    sel: Sel,
+    kept: &mut AcVec<u32>,
+) -> KernelResult<()> {
+    split::<i64, _>(
+        tier,
+        value,
+        sel,
+        |x: V<i64>| x.simd_eq(splat(nulls::LONG)).to_bitmask(),
+        kept,
+        None,
+    )
+}
+
+/// The value whose bytes are the first of `null`, the NULL of its type.
+pub fn null_value<T: Value>(null: &[u8; MAX_WIDTH]) -> T {
+    const { assert!(size_of::<T>() <= MAX_WIDTH) };
+    // SAFETY: `null` holds the bytes of a `T`, which any bytes are.
+    unsafe { (null.as_ptr() as *const T).read_unaligned() }
 }
 
 /// Writes the BOOLEAN AND, or OR, of `left` and `right` for every row.
@@ -363,11 +560,7 @@ impl<T: Lane> SimdTask for Scatter<'_, T> {
 }
 
 /// [`scatter`] of values wider than a vector lane, row by row.
-fn wide<T: crate::kernel::expr::vector::Value>(
-    out: &mut Vector,
-    source: &Vector,
-    sel: Sel,
-) -> KernelResult<()> {
+fn wide<T: Value>(out: &mut Vector, source: &Vector, sel: Sel) -> KernelResult<()> {
     let rows = out.rows();
     let values = source.values::<T>()?;
     let is_scalar = source.is_scalar();
@@ -524,5 +717,130 @@ pub fn fill(
                 Ok(())
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::registry::GuardFn;
+    use crate::kernel::expr::view::View;
+
+    /// The rows `guard` keeps of `values`, in vectors of every form: dense
+    /// under the whole batch and under a selection, and one value for all.
+    fn check<T: Value + PartialEq>(guard: GuardFn, values: &[T], is_present: impl Fn(&T) -> bool) {
+        let tas = TestAllocatorState::new();
+        let tier = Tier::detect();
+        // no multiple of the lanes
+        let rows = 3 * LANES + 5;
+        let mut vector = Vector::new(size_of::<T>(), tas.allocator());
+        for (slot, value) in vector
+            .dense::<T>(rows)
+            .unwrap()
+            .iter_mut()
+            .zip(values.iter().cycle())
+        {
+            *slot = *value;
+        }
+        let odd: Vec<u32> = (0..rows as u32).filter(|row| row % 2 == 1).collect();
+        for sel in [Sel::All(rows), Sel::Rows(&odd), Sel::Rows(&[])] {
+            let mut kept = AcVec::new_in(tas.allocator());
+            guard(tier, &vector, sel, &mut kept).unwrap();
+            let expected: Vec<u32> = (0..sel.len())
+                .map(|index| sel.row(index) as u32)
+                .filter(|&row| is_present(&values[row as usize % values.len()]))
+                .collect();
+            assert_eq!(kept.as_slice(), expected);
+        }
+        for value in values {
+            vector.set_scalar(*value).unwrap();
+            let mut kept = AcVec::new_in(tas.allocator());
+            guard(tier, &vector, Sel::Rows(&odd), &mut kept).unwrap();
+            let expected: &[u32] = if is_present(value) { &odd } else { &[] };
+            assert_eq!(kept.as_slice(), expected);
+        }
+    }
+
+    #[test]
+    fn keep_present_drops_the_null_of_every_width() {
+        const HIGH: u64 = 1 << 63;
+        macro_rules! of {
+            ($tag:ident) => {
+                keep_present::<{ tag::$tag as i32 }>
+            };
+        }
+        check(of!(DECIMAL8), &[i8::MIN, -1, 0, 1, i8::MAX], |&v| {
+            v != i8::MIN
+        });
+        check(of!(DECIMAL16), &[0, i16::MIN, i16::MIN + 1], |&v| {
+            v != i16::MIN
+        });
+        check(of!(INT), &[i32::MIN, i32::MIN + 1, 0], |&v| v != i32::MIN);
+        check(of!(DECIMAL32), &[5, i32::MIN, 0, i32::MAX], |&v| {
+            v != i32::MIN
+        });
+        check(of!(LONG), &[i64::MIN, 0, i64::MAX], |&v| v != i64::MIN);
+        check(of!(DECIMAL64), &[i64::MIN + 1, i64::MIN], |&v| {
+            v != i64::MIN
+        });
+        // a value that shares a word with NULL is none
+        check(
+            of!(DECIMAL128),
+            &[[HIGH, 0], [HIGH, 1], [0, 0], [0, HIGH]],
+            |&v| v != [HIGH, 0],
+        );
+        check(
+            of!(DECIMAL256),
+            &[
+                [HIGH, 0, 0, 0],
+                [HIGH, 0, 0, 1],
+                [0; 4],
+                [0, HIGH, 0, 0],
+                [HIGH, 1, 0, 0],
+            ],
+            |&v| v != [HIGH, 0, 0, 0],
+        );
+        check(
+            of!(LONG256),
+            &[
+                [HIGH; 4],
+                [HIGH, HIGH, HIGH, 0],
+                [0; 4],
+                [0, HIGH, HIGH, HIGH],
+            ],
+            |&v| v != [HIGH; 4],
+        );
+        check(of!(UUID), &[[HIGH, HIGH], [HIGH, 0], [0, HIGH]], |&v| {
+            v != [HIGH, HIGH]
+        });
+        // the start of an interval alone tells
+        check(
+            of!(INTERVAL),
+            &[[HIGH, 5], [HIGH, HIGH], [0, HIGH], [5, 0]],
+            |&v| v[0] != HIGH,
+        );
+        check(of!(IPV4), &[0, 1, -1, i32::MIN], |&v| v != 0);
+        check(of!(GEOBYTE), &[-1i8, 0, i8::MAX], |&v| v != -1);
+        check(of!(GEOLONG), &[-1i64, 0, i64::MAX], |&v| v != -1);
+        // COALESCE and the roundings read an infinite DOUBLE as absent too
+        check(
+            of!(DOUBLE),
+            &[f64::NAN, 0.0, f64::INFINITY, -1.5, f64::NEG_INFINITY],
+            |v| v.is_finite(),
+        );
+        // an empty text is no NULL
+        let empty = View::text::<crate::kernel::expr::view::Utf16>(&[], true).unwrap();
+        check(of!(STRING), &[View::NULL, empty], |v| !v.is_null());
+    }
+
+    #[test]
+    fn keep_present_needs_a_type_with_a_null() {
+        let tas = TestAllocatorState::new();
+        let mut vector = Vector::new(1, tas.allocator());
+        vector.set_scalar(0u8).unwrap();
+        let mut kept = AcVec::new_in(tas.allocator());
+        let guard = keep_present::<{ tag::UNDEFINED as i32 }>;
+        assert!(guard(Tier::detect(), &vector, Sel::All(1), &mut kept).is_err());
     }
 }

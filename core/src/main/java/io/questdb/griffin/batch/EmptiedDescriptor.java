@@ -46,7 +46,7 @@ final class EmptiedDescriptor extends SourceDescriptor<EmptyScan> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         Misc.free(input);
     }
 

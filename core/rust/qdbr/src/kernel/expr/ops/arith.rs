@@ -22,9 +22,8 @@
  *
  ******************************************************************************/
 
-//! The generated arithmetic, comparison and logic of `BatchArithmetic`,
-//! whose formulas `ColumnKernelGenerator` defines for Java's
-//! `kernel/ColumnKernels`.
+//! The arithmetic, the comparisons and the mathematical functions of numbers,
+//! each a formula over vectors.
 //!
 //! An operation reads each operand through the getter of the type its
 //! kernel declares, so the resolution converts an operand of another type
@@ -33,11 +32,10 @@
 
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
-use crate::kernel::expr::ops::convert_arg;
-use crate::kernel::expr::ops::kernels::{
-    boolean, is_true, kernel1, kernel2, per_lane1, per_lane2, splat, LANES, V,
-};
+use crate::kernel::expr::ops::division::{div_int, div_long, rem_double, rem_int, rem_long};
+use crate::kernel::expr::ops::kernels::{boolean, is_true, kernel1, kernel2, splat, LANES, V};
 use crate::kernel::expr::ops::vmath;
+use crate::kernel::expr::ops::{convert_arg, Family};
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
 use std::simd::{Mask, Select, StdFloat};
@@ -52,6 +50,8 @@ use crate::kernel::simd::Tier;
 const INT_NULL: i32 = nulls::INT;
 const LONG_NULL: i64 = nulls::LONG;
 const IPV4_NULL: i32 = nulls::IPV4;
+/// The double past the largest long, which the largest long rounds to.
+pub const LONG_END: f64 = (1u64 << 63) as f64;
 
 /// `Numbers.DOUBLE_TOLERANCE`, the distance within which two doubles equal.
 pub const DOUBLE_TOLERANCE: f64 = 0.000_000_000_1;
@@ -95,6 +95,7 @@ pub fn ipv4_to_long(value: i32) -> i64 {
 
 /// `Math.round(double)`: the closest long, ties toward positive infinity;
 /// NaN is 0 and values beyond the long range saturate.
+#[cfg(test)]
 pub fn java_round(a: f64) -> i64 {
     const SIGNIFICAND_WIDTH: i64 = 53;
     const EXP_BIAS: i64 = 1023;
@@ -114,10 +115,23 @@ pub fn java_round(a: f64) -> i64 {
     }
 }
 
+/// The double of [`java_round`] of each finite lane.
+#[inline(always)]
+fn v_java_round(a: V<f64>) -> V<f64> {
+    // the difference is exact but for a magnitude below a half, where it
+    // stays on its side of the half
+    let floor = a.floor();
+    let rounded = (a - floor)
+        .simd_ge(splat(0.5))
+        .select(floor + splat(1.0), floor);
+    // a long has no negative zero, and ends at 2^63
+    rounded.simd_clamp(splat(-LONG_END), splat(LONG_END)) + splat(0.0)
+}
+
 /// `Math.toDegrees`: JDK 9 and later multiply by the constant.
 const RADIANS_TO_DEGREES: f64 = 57.295_779_513_082_32;
 /// `Math.toRadians`.
-const DEGREES_TO_RADIANS: f64 = 0.017_453_292_519_943_295;
+pub const DEGREES_TO_RADIANS: f64 = 0.017_453_292_519_943_295;
 
 /// The lanes where `a` or `b` is the INT NULL.
 #[inline(always)]
@@ -177,24 +191,28 @@ fn v_finite_float(value: V<f32>) -> V<f32> {
 }
 
 macro_rules! integral {
-    ($add:ident, $sub:ident, $mul:ident, $div:ident, $t:ty, $nulls:ident, $null:expr) => {
+    (
+        $add:ident, $sub:ident, $mul:ident, $div:ident, $rem:ident, $t:ty,
+        $nulls:ident, $null:expr, $quotient:ident, $remainder:ident
+    ) => {
         // vector arithmetic on integers wraps, as Java's does
         kernel2!($add: $t, $t => $t, |a, b| $nulls(a, b).select(splat($null), a + b));
         kernel2!($sub: $t, $t => $t, |a, b| $nulls(a, b).select(splat($null), a - b));
         kernel2!($mul: $t, $t => $t, |a, b| $nulls(a, b).select(splat($null), a * b));
-        // no instruction set divides integer vectors
-        kernel2!($div: $t, $t => $t, |a, b| per_lane2(a, b, |a, b| {
-            if a == $null || b == $null || b == 0 {
-                $null
-            } else {
-                a.wrapping_div(b)
-            }
-        }));
+        kernel2!($div: $t, $t => $t, |a, b| {
+            $quotient(a, b, $nulls(a, b) | b.simd_eq(splat(0)), $null)
+        });
+        kernel2!($rem: $t, $t => $t, |a, b| {
+            $remainder(a, b, $nulls(a, b) | b.simd_eq(splat(0)), $null)
+        });
     };
 }
 
-integral!(ADD_INT, SUB_INT, MUL_INT, DIV_INT, i32, int_nulls, INT_NULL);
-integral!(ADD_LONG, SUB_LONG, MUL_LONG, DIV_LONG, i64, long_nulls, LONG_NULL);
+integral!(ADD_INT, SUB_INT, MUL_INT, DIV_INT, REM_INT, i32, int_nulls, INT_NULL, div_int, rem_int);
+integral!(
+    ADD_LONG, SUB_LONG, MUL_LONG, DIV_LONG, REM_LONG, i64, long_nulls, LONG_NULL, div_long,
+    rem_long
+);
 
 kernel2!(ADD_FLOAT: f32, f32 => f32, |a, b| a + b);
 kernel2!(SUB_FLOAT: f32, f32 => f32, |a, b| a - b);
@@ -230,22 +248,9 @@ kernel1!(SIGN_DOUBLE: f64 => f64, |a| a.simd_eq(splat(0.0)).select(
     a.is_nan().select(a, splat(1.0f64).copysign(a))
 ));
 
-kernel2!(REM_INT: i32, i32 => i32, |a, b| per_lane2(a, b, |a, b| {
-    if a == INT_NULL || b == INT_NULL || b == 0 {
-        INT_NULL
-    } else {
-        a.wrapping_rem(b)
-    }
-}));
-kernel2!(REM_LONG: i64, i64 => i64, |a, b| per_lane2(a, b, |a, b| {
-    if a == LONG_NULL || b == LONG_NULL || b == 0 {
-        LONG_NULL
-    } else {
-        a.wrapping_rem(b)
-    }
-}));
-kernel2!(REM_FLOAT: f32, f32 => f32, |a, b| per_lane2(a, b, |a, b| a % b));
-kernel2!(REM_DOUBLE: f64, f64 => f64, |a, b| per_lane2(a, b, |a, b| a % b));
+// a float holds the exact remainder of floats
+kernel2!(REM_FLOAT: f32, f32 => f32, |a, b| rem_double(a.cast(), b.cast()).cast());
+kernel2!(REM_DOUBLE: f64, f64 => f64, |a, b| rem_double(a, b));
 
 kernel1!(BITWISE_NOT_INT: i32 => i32, |a| a.simd_eq(splat(INT_NULL)).select(a, !a));
 kernel1!(BITWISE_NOT_LONG: i64 => i64, |a| a.simd_eq(splat(LONG_NULL)).select(a, !a));
@@ -262,30 +267,25 @@ kernel1!(CEIL_DOUBLE: f64 => f64, |a| a.ceil());
 kernel1!(FLOOR_DOUBLE: f64 => f64, |a| a.floor());
 
 kernel1!(SQRT: f64 => f64, |a| a.sqrt());
-// Java's kernels call StrictMath for these, and Math, which may differ from
+// Java's functions call StrictMath for these, and Math, which may differ from
 // StrictMath by an ulp, for EXP, LN, LOG, COT, ATAN2 and POWER: the engine
 // computes all of them as StrictMath does, in vector code
-kernel1!(SIN: f64 => f64, |a| vmath::sin(a));
-kernel1!(COS: f64 => f64, |a| vmath::cos(a));
-kernel1!(TAN: f64 => f64, |a| vmath::tan(a));
-kernel1!(ASIN: f64 => f64, |a| vmath::asin(a));
-kernel1!(ACOS: f64 => f64, |a| vmath::acos(a));
-kernel1!(ATAN: f64 => f64, |a| vmath::atan(a));
-kernel1!(COT: f64 => f64, |a| v_finite(splat(1.0) / vmath::tan(a)));
-kernel1!(EXP: f64 => f64, |a| vmath::exp(a));
-kernel1!(LN: f64 => f64, |a| vmath::log(a));
-kernel1!(LOG: f64 => f64, |a| vmath::log10(a));
-kernel2!(ATAN2: f64, f64 => f64, |a, b| vmath::atan2(a, b));
-kernel2!(POWER: f64, f64 => f64, |a, b| vmath::pow(a, b));
+kernel1!(slow SIN: f64 => f64, |a| vmath::sin(a));
+kernel1!(slow COS: f64 => f64, |a| vmath::cos(a));
+kernel1!(slow TAN: f64 => f64, |a| vmath::tan(a));
+kernel1!(slow ASIN: f64 => f64, |a| vmath::asin(a));
+kernel1!(slow ACOS: f64 => f64, |a| vmath::acos(a));
+kernel1!(slow ATAN: f64 => f64, |a| vmath::atan(a));
+kernel1!(slow COT: f64 => f64, |a| v_finite(splat(1.0) / vmath::tan(a)));
+kernel1!(slow EXP: f64 => f64, |a| vmath::exp(a));
+kernel1!(slow LN: f64 => f64, |a| vmath::log(a));
+kernel1!(slow LOG: f64 => f64, |a| vmath::log10(a));
+kernel2!(slow ATAN2: f64, f64 => f64, |a, b| vmath::atan2(a, b));
+kernel2!(slow POWER: f64, f64 => f64, |a, b| vmath::pow(a, b));
 kernel1!(DEGREES: f64 => f64, |a| a * splat(RADIANS_TO_DEGREES));
 kernel1!(RADIANS: f64 => f64, |a| a * splat(DEGREES_TO_RADIANS));
-kernel1!(ROUND_DOUBLE_ZERO_SCALE: f64 => f64, |a| per_lane1(a, |a| {
-    if is_finite(a) {
-        java_round(a) as f64
-    } else {
-        f64::NAN
-    }
-}));
+kernel1!(ROUND_DOUBLE_ZERO_SCALE: f64 => f64, |a| a.is_finite()
+    .select(v_java_round(a), splat(f64::NAN)));
 
 kernel2!(BITWISE_AND_IPV4: i32, i32 => i32, |a, b| ipv4_nulls(a, b).select(splat(IPV4_NULL), a & b));
 kernel2!(BITWISE_OR_IPV4: i32, i32 => i32, |a, b| ipv4_nulls(a, b).select(splat(IPV4_NULL), a | b));
@@ -427,24 +427,6 @@ fn binary(name: &str, negated: bool) -> Option<(Kernel, SqlType, SqlType)> {
     })
 }
 
-/// The rows of the selection whose first operand, an INT, is not NULL:
-/// `RemInt` reads its divisor only there.
-fn int_not_null(
-    tier: Tier,
-    first: &Vector,
-    sel: Sel<'_>,
-    rows: &mut AcVec<u32>,
-) -> KernelResult<()> {
-    rows::split::<i32, _>(
-        tier,
-        first,
-        sel,
-        |a: V<i32>| a.simd_ne(splat(INT_NULL)).to_bitmask(),
-        rows,
-        None,
-    )
-}
-
 /// The rows of the selection whose divisor, a LONG read first, is neither
 /// zero nor NULL: `RemLong` reads its dividend only there.
 fn long_divisor(
@@ -463,7 +445,9 @@ fn long_divisor(
     )
 }
 
-pub fn resolve(
+pub(super) const FAMILY: Family = Family::new(resolve);
+
+fn resolve(
     raw: &RawInstr,
     cx: &Context,
     conversions: &mut AcVec<Option<Conversion>>,
@@ -481,7 +465,8 @@ pub fn resolve(
             return Ok(Some(Op::Guarded {
                 kernel: REM_INT,
                 first: 0,
-                guard: int_not_null,
+                // `RemInt` reads its divisor only there
+                guard: rows::keep_present::<{ SqlType::INT.code() }>,
             }));
         }
         "REM_LONG" => {
@@ -617,6 +602,24 @@ mod tests {
                     a[lane],
                     b[lane]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn vector_rounding_matches_java() {
+        let mut values = DOUBLES.to_vec();
+        for value in [0.5, 1.5, 2.5, 4_503_599_627_370_495.5, 9.2e18, 1e19] {
+            for bits in f64::to_bits(value) - 1..=f64::to_bits(value) + 1 {
+                values.extend([f64::from_bits(bits), -f64::from_bits(bits)]);
+            }
+        }
+        values.retain(|value| value.is_finite());
+        for (a, _) in pairs(&values) {
+            let lanes = v_java_round(a).to_array();
+            for lane in 0..LANES {
+                let expected = java_round(a[lane]) as f64;
+                assert_eq!(lanes[lane].to_bits(), expected.to_bits(), "{:e}", a[lane]);
             }
         }
     }

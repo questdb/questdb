@@ -38,6 +38,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.codegen.PushdownFilterConditionBuilder;
 import io.questdb.griffin.codegen.ScanFactoryGenerator;
+import io.questdb.griffin.engine.functions.regex.MatchSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
@@ -298,7 +299,7 @@ final class ScanDescriptor extends TableScanDescriptor {
                     functions.add(SymbolKeyExtractor.instantiateValue(values.getQuick(i), output, metadata, instantiator, context));
                 }
                 if (pattern != null) {
-                    match = BatchSymbolPattern.prepare(pattern, output, metadata, instantiator, configuration, context);
+                    match = newPattern(pattern, output, metadata, instantiator, configuration, context);
                     assert match instanceof SymbolKeySetProvider;
                 }
                 return new IndexScan(keyColumnIndex, isCoveringForced, coveringMapping, kind, functions, match, isNegated, keys, isKeyOrder,
@@ -308,6 +309,25 @@ final class ScanDescriptor extends TableScanDescriptor {
                 Misc.free(match, th);
                 throw th;
             }
+        }
+    }
+
+    /** The function of {@code pattern}, a LIKE or a match of a SYMBOL column, which finds the keys of the values that match. */
+    static Function newPattern(FunctionExpression pattern, OutputSchema input, RecordMetadata metadata, FunctionInstantiator instantiator,
+                            CairoConfiguration configuration, SqlExecutionContext context) throws SqlException {
+        final FunctionExpression positive = pattern.getArgumentCount() == 1 ? (FunctionExpression) pattern.argumentAt(0) : pattern;
+        final ObjList<Function> arguments = new ObjList<>(2);
+        final IntList positions = new IntList(2);
+        try {
+            for (int i = 0; i < 2; i++) {
+                arguments.add(instantiator.instantiateBatchExpression(positive.argumentAt(i), input, metadata, context, null));
+                positions.add(positive.getArgumentPosition(i));
+            }
+            return MatchSymbolFunctionFactory.positivePatternFactory(pattern).newInstance(positive.getPosition(), arguments, positions,
+                    configuration, context);
+        } catch (Throwable th) {
+            Misc.freeObjList(arguments, th);
+            throw th;
         }
     }
 }

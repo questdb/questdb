@@ -377,10 +377,8 @@ final class BatchSetPlanner {
         final FanOutSegmentDescriptor segment;
         try {
             stages.add(directory.lane(aggregate == null));
-            if (aggregate != null) {
-                aggregate.addPartial(generator.aggregates, metadata, stages, partials, false, false);
-            }
-            segment = new FanOutSegmentDescriptor(generator.configuration, source, metadata, null, stages, metadata, BatchDelivery.LOCAL_SINKS, true, 0);
+            final RecordMetadata output = aggregate != null ? aggregate.addPartial(generator.aggregates, metadata, stages, partials, false, false) : metadata;
+            segment = new FanOutSegmentDescriptor(generator.configuration, source, metadata, null, stages, output, BatchDelivery.LOCAL_SINKS, true, 0);
         } catch (Throwable th) {
             Misc.freeObjList(stages, th);
             Misc.free(source, th);
@@ -457,9 +455,9 @@ final class BatchSetPlanner {
         /**
          * Adds the lane of a driver over rows of {@code metadata} to {@code operators}: with {@code building}, it adds
          * the tuples of its rows to the directory, and otherwise passes the rows the operation keeps on to its partial
-         * state.
+         * state. Returns the metadata of the rows the lane passes on.
          */
-        void addLane(RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators, boolean building) throws SqlException {
+        RecordMetadata addLane(RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators, boolean building) throws SqlException {
             if (kind != SetOperationKind.UNION_ALL) {
                 if (directory == null) {
                     directory = new BatchSetDirectory.Descriptor(BatchSetFilter.layout(generator.mapConfiguration, generator.asm, metadata, kind),
@@ -467,11 +465,12 @@ final class BatchSetPlanner {
                 }
                 operators.add(directory.lane(building));
             }
-            if (!building) {
-                // the lanes pass first occurrences on where the groups' layout is read, and deliver to local sinks otherwise
-                aggregate.addPartial(generator.aggregates, metadata, operators, partials,
-                        kind == SetOperationKind.UNION_ALL && generator.deliveries.of(aggregate.plan().getChild()).mode() == BatchDelivery.Mode.ORDERED, true);
+            if (building) {
+                return metadata;
             }
+            // the lanes pass first occurrences on where the groups' layout is read, and deliver to local sinks otherwise
+            return aggregate.addPartial(generator.aggregates, metadata, operators, partials,
+                    kind == SetOperationKind.UNION_ALL && generator.deliveries.of(aggregate.plan().getChild()).mode() == BatchDelivery.Mode.ORDERED, true);
         }
 
         /**

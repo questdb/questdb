@@ -265,13 +265,14 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
      */
     final @Nullable BatchView runStages(int stage, @Nullable BatchView input, ObjList<BatchView> stageOutputs, int stageCount,
                                         @Nullable TaskWait.Sink waitSink) {
+        // an operator's demand follows from the operators after it, which change it only as they run themselves
+        tellDemand(stage, stageCount);
         while (stage < stageCount) {
             final BatchOperator operator = operators.getQuick(stage);
             final BatchView output = stageOutputs.getQuick(stage);
             final BatchOperator.Progress progress;
             try {
                 ProgressWait.injectPending(pendingInjection, this, waitSink, stage);
-                tellDemand(stage, stageCount);
                 progress = input != null ? operator.execute(input, output) : operator.finish(output);
             } catch (QueryPendingException pending) {
                 if (input != null) {

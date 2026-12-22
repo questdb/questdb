@@ -779,6 +779,7 @@ public final class BuiltinFunctionLowerings {
         SCALAR.put(io.questdb.griffin.engine.functions.str.TrimVarcharFunctionFactory.class, ScalarLowering.Operation.TRIM);
         SCALAR.put(io.questdb.griffin.engine.functions.str.UpperFunctionFactory.class, ScalarLowering.Operation.UPPER);
         SCALAR.put(io.questdb.griffin.engine.functions.str.UpperVarcharFunctionFactory.class, ScalarLowering.Operation.UPPER);
+        SCALAR.put(io.questdb.griffin.engine.functions.test.TestConstructionCounterFunctionFactory.class, ScalarLowering.Operation.CAST);
         SCALAR.put(io.questdb.griffin.engine.functions.uuid.LongsToUuidFunctionFactory.class, ScalarLowering.Operation.TO_UUID);
     }
 

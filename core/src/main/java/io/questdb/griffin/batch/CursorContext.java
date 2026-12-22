@@ -594,6 +594,11 @@ final class CursorContext implements SqlExecutionContext {
     }
 
     @Override
+    public boolean isSystemClock() {
+        return consumer.isSystemClock();
+    }
+
+    @Override
     public boolean isTableFunctionVisible(TableToken tableToken, TableFunctionView view) {
         return consumer.isTableFunctionVisible(tableToken, view);
     }

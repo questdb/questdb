@@ -89,6 +89,7 @@ public abstract class BufferOwner {
                 throw new IllegalStateException("batch storage has been released");
             }
             if (references.compareAndSet(current, current + 1)) {
+                onRetain();
                 return;
             }
         }
@@ -103,6 +104,13 @@ public abstract class BufferOwner {
      * The tracker the storage is charged to, or null.
      */
     protected abstract @Nullable MemoryTracker getMemoryTracker();
+
+    /**
+     * A reader took a reference: an owner whose values point into the storage of other owners keeps those from now on
+     * until it frees its own.
+     */
+    protected void onRetain() {
+    }
 
     private static final class Pin implements QuietCloseable {
         private final @Nullable MemoryTracker tracker;

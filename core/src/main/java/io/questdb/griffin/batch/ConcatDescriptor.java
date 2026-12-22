@@ -65,7 +65,7 @@ final class ConcatDescriptor extends SourceDescriptor<BatchUnionAllSource> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         final Throwable failure = Misc.freeObjListBestEffort(null, branches);
         branches.clear();
         CairoException.rethrowCleanupFailure(failure);

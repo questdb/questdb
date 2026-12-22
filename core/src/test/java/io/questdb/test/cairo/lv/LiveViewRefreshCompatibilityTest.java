@@ -3650,7 +3650,9 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
                         Assert.assertEquals(expectedRows, actualRows);
                     }
                     Assert.assertEquals(evaluations, TestLatchedCounterFunctionFactory.getCount());
-                    Assert.assertEquals(selected + " scalar reads", selected == QueryEngine.LEGACY ? evaluations : 0, scalarReads.get());
+                    // BATCH may compute the argument without its function, which it otherwise calls once for each evaluation
+                    Assert.assertTrue(selected + " scalar reads: " + scalarReads.get(),
+                            scalarReads.get() == evaluations || selected == QueryEngine.BATCH && scalarReads.get() == 0);
                     beforeClose = closed.get();
                 }
                 // BATCH owns the native argument and the scalar expression retained solely for EXPLAIN.
@@ -3722,7 +3724,9 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
                         Assert.assertEquals("1970-01-01T00:00:00.000001Z\t1\n1970-01-01T00:00:00.000002Z\t1\n"
                                 + "1970-01-01T00:00:00.000003Z\t2\n1970-01-01T00:00:00.000005Z\t2\n", folding.fold(1, 5));
                         Assert.assertEquals(4, TestLatchedCounterFunctionFactory.getCount());
-                        Assert.assertEquals(selected + " scalar key reads", selected == QueryEngine.LEGACY ? 4 : 0, scalarReads.get());
+                        // BATCH may compute the key without its function, which it otherwise calls once for each row
+                        Assert.assertTrue(selected + " scalar key reads: " + scalarReads.get(),
+                                scalarReads.get() == 4 || selected == QueryEngine.BATCH && scalarReads.get() == 0);
                     }
                 } finally {
                     TestLatchedCounterFunctionFactory.reset(null);
@@ -4121,11 +4125,13 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
                         legacyFirst.fold(1, 1_000_000_000L);
                         assertSameCheckpointState(legacyFirst, batch);
                     }
-                    // the 5_000 partitions of the next rows outgrow a limit just above what an opening of a partition
-                    // the state has takes
-                    tracker.setLimit(batch.usedWhileFolding(1_000_000_000L, 1_000_000_000L) + 2_048);
+                    // the 5_000 partitions of the next rows outgrow a limit just above what an opening of as many rows
+                    // over partitions the state has takes
+                    tracker.setLimit(batch.usedWhileFolding(1, 1_000_000_000L) + 2_048);
                     try {
-                        batch.fold(1_000_000_001L, 6_000_000_000L);
+                        for (long lo = 1_000_000_001L; lo < 6_000_000_000L; lo += 1_000_000_000L) {
+                            batch.fold(lo, lo + 999_999_999L);
+                        }
                         Assert.fail("the fold must outgrow the limit");
                     } catch (CairoException e) {
                         TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");

@@ -42,6 +42,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
+import io.questdb.std.Long256;
 import io.questdb.std.Long256HashSet;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Misc;
@@ -162,19 +163,26 @@ public final class InLong256FunctionFactory implements MembershipFunctionFactory
     }
 
     public static void addToSet(Function func, int position, Long256HashSet set, Long256Impl parsed) throws SqlException {
-        switch (ColumnType.tagOf(func.getType())) {
+        set.add(parseElement(func, position, parsed));
+    }
+
+    /**
+     * The value of an element of the list, which {@code parsed} holds when it is a text.
+     */
+    public static Long256 parseElement(Function func, int position, Long256Impl parsed) throws SqlException {
+        return switch (ColumnType.tagOf(func.getType())) {
             case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> {
                 final CharSequence text = func.getStrA(null);
                 if (text == null) {
-                    set.add(Long256Impl.NULL_LONG256);
-                } else if (Numbers.extractLong256(text, parsed)) {
-                    set.add(parsed);
-                } else {
-                    throw SqlException.$(position, "invalid LONG256 value [").put(text).put(']');
+                    yield Long256Impl.NULL_LONG256;
                 }
+                if (Numbers.extractLong256(text, parsed)) {
+                    yield parsed;
+                }
+                throw SqlException.$(position, "invalid LONG256 value [").put(text).put(']');
             }
-            default -> set.add(func.getLong256A(null));
-        }
+            default -> func.getLong256A(null);
+        };
     }
 
     private static class InLong256ConstFunction extends BooleanFunction implements UnaryFunction {

@@ -747,6 +747,10 @@ public class Decimal128 implements Sinkable, Decimal {
         if (delta > 0) {
             // raise dividend to 10^delta
             multiplyByPowerOf10InPlace(delta);
+        } else if (delta == -MAX_SCALE && divisorHigh == 0 && divisorLow == 1) {
+            // a rounding of every digit divides by 10^38, which is one more than the largest Decimal128
+            divisorHigh = TEN_POWERS_TABLE_HIGH[MAX_SCALE - 20];
+            divisorLow = TEN_POWERS_TABLE_LOW[MAX_SCALE];
         } else if (delta < 0) {
             // raise divisor to 10^(-delta), as we cannot modify the divisor, we use dividend to do it.
             long dividendHigh = this.high;
@@ -1610,73 +1614,24 @@ public class Decimal128 implements Sinkable, Decimal {
      * Multiply this unsigned 128-bit value by an unsigned 64-bit value in place
      */
     private void multiplyBy64Bit(long multiplier) {
-        // Perform 128-bit × 64-bit multiplication
-        // Result is at most 192 bits, but we keep only the lower 128 bits
-
-        // Split multiplier into two 32-bit parts
-        long m1 = multiplier >>> 32;
-        long m0 = multiplier & 0xFFFFFFFFL;
-
-        // Split this into four 32-bit parts
-        long a3 = high >>> 32;
-        long a2 = high & 0xFFFFFFFFL;
-        long a1 = low >>> 32;
-        long a0 = low & 0xFFFFFFFFL;
-
-        // Compute partial products
-        long p0 = a0 * m0;
-        long p1 = a0 * m1 + a1 * m0;
-        long p2 = a1 * m1 + a2 * m0;
-        long p3 = a2 * m1 + a3 * m0;
-        long p4 = a3 * m1;
-
-        // Accumulate results
-        long r0 = p0 & 0xFFFFFFFFL;
-        long r1 = (p0 >>> 32) + (p1 & 0xFFFFFFFFL);
-        long r2 = (r1 >>> 32) + (p1 >>> 32) + (p2 & 0xFFFFFFFFL);
-        long r3 = (r2 >>> 32) + (p2 >>> 32) + (p3 & 0xFFFFFFFFL);
-        long r4 = (r3 >>> 32) + (p3 >>> 32) + p4;
-
-        // Check for overflow: if r4 has significant bits, the result exceeds 128 bits
-        if (r4 != 0 || (r3 >> 31) != 0) {
+        final long high = this.high;
+        final long low = this.low;
+        multiplyBy64BitUnchecked(multiplier);
+        // the product exceeds the capacity when the high word overflows, by itself or with the carry of the low one, or
+        // reaches the sign bit
+        if (Math.unsignedMultiplyHigh(high, multiplier) != 0
+                || Long.compareUnsigned(this.high, Math.unsignedMultiplyHigh(low, multiplier)) < 0
+                || this.high < 0) {
             throw NumericException.instance().put("Overflow in multiplication (128-bit × 64-bit): product exceeds 128-bit capacity");
         }
-
-        this.low = (r0 & 0xFFFFFFFFL) | ((r1 & 0xFFFFFFFFL) << 32);
-        this.high = (r2 & 0xFFFFFFFFL) | ((r3 & 0xFFFFFFFFL) << 32);
     }
 
     /**
      * Multiply this unsigned 128-bit value by an unsigned 64-bit value in place without checking for overflow
      */
     private void multiplyBy64BitUnchecked(long multiplier) {
-        // Perform 128-bit × 64-bit multiplication
-        // Result is at most 192 bits, but we keep only the lower 128 bits
-
-        // Split multiplier into two 32-bit parts
-        long m1 = multiplier >>> 32;
-        long m0 = multiplier & 0xFFFFFFFFL;
-
-        // Split this into four 32-bit parts
-        long a3 = high >>> 32;
-        long a2 = high & 0xFFFFFFFFL;
-        long a1 = low >>> 32;
-        long a0 = low & 0xFFFFFFFFL;
-
-        // Compute partial products
-        long p0 = a0 * m0;
-        long p1 = a0 * m1 + a1 * m0;
-        long p2 = a1 * m1 + a2 * m0;
-        long p3 = a2 * m1 + a3 * m0;
-
-        // Accumulate results
-        long r0 = p0 & 0xFFFFFFFFL;
-        long r1 = (p0 >>> 32) + (p1 & 0xFFFFFFFFL);
-        long r2 = (r1 >>> 32) + (p1 >>> 32) + (p2 & 0xFFFFFFFFL);
-        long r3 = (r2 >>> 32) + (p2 >>> 32) + (p3 & 0xFFFFFFFFL);
-
-        this.low = (r0 & 0xFFFFFFFFL) | ((r1 & 0xFFFFFFFFL) << 32);
-        this.high = (r2 & 0xFFFFFFFFL) | ((r3 & 0xFFFFFFFFL) << 32);
+        this.high = high * multiplier + Math.unsignedMultiplyHigh(low, multiplier);
+        this.low = low * multiplier;
     }
 
     /**

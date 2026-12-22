@@ -25,132 +25,143 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.std.IntList;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * What a node's expressions read as they lower, besides the plan nodes themselves: the facts the planner decided for
- * them, the calls lowering resolves for an implicit conversion, the cast of an argument or the equality of a CASE key
- * with a value, and the scalar results the drivers of one stage share, see {@link ScalarCopies}. A build lowers its
- * expressions inside the scope it enters the data with, see {@link ExecutionScope#enter}.
- * <p>
- * The planner decides the facts of an expression as it constructs the node, see {@link ExecutionScope#planColumn}, and
- * every build follows them: none changes after the node exists.
- * <p>
- * The resolved calls are a cache of the node, by the argument and type each is resolved for: whichever build lowers an
- * expression first resolves its call, and every later build, of any execution on any thread, reads the same call, so
- * the object graphs of all executions agree, and an execution after the first resolves no overload. A miss resolves
- * the call that a hit would have returned, so the cache never changes what a build produces.
+ * What the builds of a plan node share besides the plan itself: the programs of the Rust expression engine that evaluate
+ * the node's expressions, see {@link NativeExpression}, and the calls that evaluate an aggregate with a FILTER, see
+ * {@link AggregateFilters#masked}. A build lowers its expressions inside the scope it enters the data with, see
+ * {@link ExecutionScope#enter}. Whoever needs a program or a call first creates it, the planner as it constructs the node
+ * or a build of any execution on any thread, and every later build reads the same one. The node frees its programs as the
+ * plan closes.
  */
-public final class ExpressionPlanData {
-    static final int CAST = 0;
-    static final int EQUALITY = 1;
-    // null before the first resolution: most nodes resolve none
-    private @Nullable ObjObjHashMap<BoundExpression, Resolved> calls;
-    // null for a node whose planner reads no fact of its expressions
-    private @Nullable ObjObjHashMap<BoundExpression, BatchExpression.Facts> facts;
+public final class ExpressionPlanData implements QuietCloseable {
+    // null before the first aggregate with a FILTER: most nodes have none
+    private @Nullable ObjObjHashMap<FunctionExpression, FunctionExpression> maskedCalls;
+    // null before the first program; a node has few
+    private @Nullable ObjList<NativeExpression> programs;
 
-    /** Records {@code decided}, the facts of {@code expression}, one of the node the planner constructs, for its builds. */
-    void decide(BoundExpression expression, BatchExpression.Facts decided) {
-        if (facts == null) {
-            facts = new ObjObjHashMap<>();
-        }
-        facts.put(expression, decided);
-    }
-
-    /** The facts the planner decided for {@code expression}, or null where the node reads none. */
-    @Nullable BatchExpression.Facts factsOf(BoundExpression expression) {
-        return facts != null ? facts.get(expression) : null;
+    @Override
+    public synchronized void close() {
+        Misc.freeObjListAndClear(programs);
     }
 
     /**
-     * The call resolved for {@code argument} at {@code type}, of {@code kind}: the one an earlier build resolved, or the
-     * one {@code resolution} resolves now, which the node keeps for later builds. Builds on several threads may resolve
-     * the same call at once; they all return the call the first of them kept.
+     * The call that evaluates {@code call}, an aggregate with a FILTER over {@code base}, the call without it, see
+     * {@link AggregateFilters#masked}.
      */
-    FunctionExpression resolve(BoundExpression argument, int type, int kind, Resolution resolution, @Nullable Runnable onResolve)
-            throws SqlException {
-        final FunctionExpression known = find(argument, type, kind);
+    synchronized FunctionExpression maskedCall(FunctionExpression call, FunctionExpression base) {
+        if (maskedCalls == null) {
+            maskedCalls = new ObjObjHashMap<>();
+        }
+        FunctionExpression masked = maskedCalls.get(call);
+        if (masked == null) {
+            masked = AggregateFilters.masked(call, base);
+            maskedCalls.put(call, masked);
+        }
+        return masked;
+    }
+
+    /**
+     * The program of {@code expressions} over rows of {@code input} as values of {@code types}, see
+     * {@link NativeExpression#of}: a program the node has that computes them, see {@link NativeExpression#computes}, or a
+     * new one, which the node keeps and owns. Builds on several threads may create the same program at once; they all
+     * return the one the first of them kept.
+     */
+    NativeExpression program(ObjList<BoundExpression> expressions, @Nullable IntList types, OutputSchema input,
+                             FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
+        final NativeExpression known = findProgram(expressions, types, input);
         if (known != null) {
             return known;
         }
-        if (onResolve != null) {
-            onResolve.run();
+        final BatchTestHooks.CompileObserver observer = context.getCairoEngine().getBatchTestHooks().getCompileObserver();
+        if (observer != null) {
+            observer.onNativeProgram();
         }
-        return keep(argument, type, kind, resolution.resolve());
+        final NativeExpression created = NativeExpression.of(expressions, types, input, instantiator, context);
+        final NativeExpression kept = keepProgram(expressions, types, input, created);
+        if (kept != created) {
+            Misc.free(created);
+        }
+        return kept;
     }
 
-    private synchronized @Nullable FunctionExpression find(BoundExpression argument, int type, int kind) {
-        for (Resolved resolved = calls != null ? calls.get(argument) : null; resolved != null; resolved = resolved.next) {
-            if (resolved.type == type && resolved.kind == kind) {
-                return resolved.call;
+    private synchronized @Nullable NativeExpression findProgram(ObjList<BoundExpression> expressions, @Nullable IntList types, OutputSchema input) {
+        for (int i = 0, n = programs != null ? programs.size() : 0; i < n; i++) {
+            if (programs.getQuick(i).computes(expressions, types, input)) {
+                return programs.getQuick(i);
             }
         }
         return null;
     }
 
-    private synchronized FunctionExpression keep(BoundExpression argument, int type, int kind, FunctionExpression call) {
-        final FunctionExpression known = find(argument, type, kind);
+    private synchronized NativeExpression keepProgram(ObjList<BoundExpression> expressions, @Nullable IntList types, OutputSchema input,
+                                                      NativeExpression program) {
+        final NativeExpression known = findProgram(expressions, types, input);
         if (known != null) {
             return known;
         }
-        if (calls == null) {
-            calls = new ObjObjHashMap<>();
+        if (programs == null) {
+            programs = new ObjList<>(1);
         }
-        calls.put(argument, new Resolved(type, kind, call, calls.get(argument)));
-        return call;
+        programs.add(program);
+        return program;
     }
 
     /**
-     * Resolves the call of an implicit conversion, as the binder resolves an overload.
+     * What the drivers of one stage of an execution share, so that the stage computes it once: the values of the slots of
+     * their programs, such as those of scalar sub-queries, and the sub-queries that their functions read.
      */
-    @FunctionalInterface
-    interface Resolution {
-        FunctionExpression resolve() throws SqlException;
-    }
+    public static final class ScalarResults {
+        // by the expression of the predicate that reads the sub-queries
+        private final ObjObjHashMap<BoundExpression, DeferredScalarPredicate.SharedRead> reads = new ObjObjHashMap<>();
+        // by the sub-query
+        private final ObjObjHashMap<CursorExpression, ResumableSubquery.Rows> rows = new ObjObjHashMap<>();
+        // by the bindings of the program
+        private final ObjObjHashMap<NativeBindings, NativeSlotValues> values = new ObjObjHashMap<>();
 
-    /**
-     * A call resolved for an argument, and the one resolved for it before at another type or kind, or null.
-     */
-    private record Resolved(int type, int kind, FunctionExpression call, @Nullable Resolved next) {
-    }
-
-    /**
-     * The scalar sub-query results of one stage of an execution as the build of one of its drivers shares them, see
-     * {@link ScalarResults}.
-     */
-    public static final class ScalarCopies {
-        private final int driver;
-        private final ScalarResults results;
-
-        ScalarCopies(ScalarResults results, int driver) {
-            this.results = results;
-            this.driver = driver;
+        /** The rows of {@code subquery} for the functions of the drivers, null before the build of the first of them. */
+        public @Nullable ResumableSubquery.Rows findRows(CursorExpression subquery) {
+            return rows.get(subquery);
         }
 
-        /** The read of the sub-query of {@code operand} that {@code cursor}, the driver's cursor of the operand, shares. */
-        BatchScalarCursor.Shared share(BoundExpression operand, BatchScalarCursor cursor) {
-            BatchScalarCursor.Shared shared = results.reads.get(operand);
+        public void keepRows(CursorExpression subquery, ResumableSubquery.Rows read) {
+            rows.put(subquery, read);
+        }
+
+        /**
+         * The values of the slots of the program of {@code bindings}: those the build of an earlier driver created, or new
+         * ones over functions {@code instantiator} builds.
+         */
+        NativeSlotValues share(NativeBindings bindings, FunctionInstantiator instantiator, OutputSchema input, SqlExecutionContext context) throws SqlException {
+            NativeSlotValues shared = values.get(bindings);
             if (shared == null) {
-                shared = new BatchScalarCursor.Shared();
-                results.reads.put(operand, shared);
-            }
-            if (driver == 0) {
-                shared.readBy(cursor);
+                shared = new NativeSlotValues(bindings.getSlots(), instantiator, input, context);
+                values.put(bindings, shared);
             }
             return shared;
         }
-    }
 
-    /**
-     * The reads of the scalar sub-queries the drivers of one stage of an execution share, keyed by the operand each
-     * driver compiles: the cursor of the first driver, which every execution opens, reads each, whatever the order the
-     * execution builds the drivers in.
-     */
-    public static final class ScalarResults {
-        private final ObjObjHashMap<BoundExpression, BatchScalarCursor.Shared> reads = new ObjObjHashMap<>();
+        /** The read of the sub-queries of {@code predicate}, the one the build of an earlier driver created, or a new one. */
+        DeferredScalarPredicate.SharedRead shareRead(BoundExpression predicate) {
+            DeferredScalarPredicate.SharedRead read = reads.get(predicate);
+            if (read == null) {
+                read = new DeferredScalarPredicate.SharedRead();
+                reads.put(predicate, read);
+            }
+            return read;
+        }
     }
 }

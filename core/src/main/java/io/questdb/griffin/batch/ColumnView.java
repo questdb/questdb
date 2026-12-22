@@ -30,7 +30,9 @@ import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.arr.BorrowedArray;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.IntList;
 import io.questdb.std.IntObjHashMap;
 import io.questdb.std.LongList;
 import io.questdb.std.QuietCloseable;
@@ -170,13 +172,6 @@ public final class ColumnView {
         return layout;
     }
 
-    /**
-     * The owner of the row mapping, or null for an unmapped column or a mapping that outlives the execution's batches.
-     */
-    public @Nullable BufferOwner getMappingOwner() {
-        return mappingOwner;
-    }
-
     public SymbolTable getSymbolTable() {
         return symbolTable;
     }
@@ -311,6 +306,26 @@ public final class ColumnView {
         this.symbolOwner = null;
     }
 
+    /**
+     * Reads the values of an output of the Rust engine, which describes it at {@code address}, see
+     * {@link NativeExpressions}, for {@code rowCount} rows.
+     */
+    void ofOutput(long address, int rowCount, @Nullable SymbolTable symbolTable) {
+        of(
+                Unsafe.getInt(address + NativeExpressions.OUTPUT_DESC_LAYOUT_OFFSET),
+                Unsafe.getLong(address + NativeExpressions.OUTPUT_DESC_DATA_OFFSET),
+                Unsafe.getLong(address + NativeExpressions.OUTPUT_DESC_DATA_SIZE_OFFSET),
+                Unsafe.getLong(address + NativeExpressions.OUTPUT_DESC_AUX_OFFSET),
+                Unsafe.getLong(address + NativeExpressions.OUTPUT_DESC_AUX_SIZE_OFFSET),
+                symbolTable
+        );
+        if (rowCount != 1 && Unsafe.getInt(address + NativeExpressions.OUTPUT_DESC_ROWS_OFFSET) == 1) {
+            mapConstant();
+        } else {
+            mapIdentity(0);
+        }
+    }
+
     BatchCopier getRecordCopier() {
         return recordCopier;
     }
@@ -319,8 +334,8 @@ public final class ColumnView {
         return recordFields;
     }
 
-    void ofRecords(BatchView fields, BatchCopier copier, long rowIndexes) {
-        of(LAYOUT_FIXED, rowIndexes, 0, 0, 0, null);
+    void ofRecords(BatchView fields, BatchCopier copier, long rowIndexes, long rowIndexesSize) {
+        of(LAYOUT_FIXED, rowIndexes, rowIndexesSize, 0, 0, null);
         recordFields = fields;
         recordCopier = copier;
         mapIdentity(0);
@@ -345,6 +360,14 @@ public final class ColumnView {
     public void ofAbsent() {
         of(LAYOUT_ABSENT, 0, 0, 0, 0, null);
         mapIdentity(0);
+    }
+
+    /**
+     * The address of the value of {@code row} in a column of values of {@code 1 << shift} bytes, or 0 for an absent
+     * column, whose values are NULL.
+     */
+    long fixedAddress(int row, int shift) {
+        return layout == LAYOUT_ABSENT ? 0 : dataAddress + (physicalRow(row) << shift);
     }
 
     int recordIndex(int row) {
@@ -372,6 +395,47 @@ public final class ColumnView {
      */
     long mappedRow(int row) {
         return indexAddress == 0 ? identityStart + (long) identityStep * row : Unsafe.getInt(indexAddress + ((long) row << 2));
+    }
+
+    /**
+     * The error of the cell at {@code physicalRow} of the column's storage, or null.
+     */
+    @Nullable RuntimeException physicalRowError(int physicalRow) {
+        return errors != null ? errors.get(physicalRow) : null;
+    }
+
+    /**
+     * Adds to {@code rows} the physical rows whose cells hold an error, in no order.
+     */
+    void readErrorRows(IntList rows) {
+        if (errors != null) {
+            final int[] keys = errors.getKeys();
+            final int none = errors.getNoEntryKey();
+            for (int key : keys) {
+                if (key != none) {
+                    rows.add(key);
+                }
+            }
+        }
+    }
+
+    /**
+     * Writes the descriptor of the column, whose values are of {@code type}, at {@code address}, see
+     * {@link NativeExpressions}: its storage and its row mapping, which the Rust engine reads in place, and no error.
+     */
+    void describe(long address, int type) {
+        Unsafe.putInt(address + NativeExpressions.COLUMN_DESC_LAYOUT_OFFSET, layout);
+        Unsafe.putInt(address + NativeExpressions.COLUMN_DESC_TYPE_OFFSET, type);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_DATA_OFFSET, dataAddress);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_DATA_SIZE_OFFSET, dataSize);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_AUX_OFFSET, auxAddress);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_AUX_SIZE_OFFSET, auxSize);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_INDEX_OFFSET, indexAddress);
+        Unsafe.putInt(address + NativeExpressions.COLUMN_DESC_IDENTITY_START_OFFSET, identityStart);
+        Unsafe.putInt(address + NativeExpressions.COLUMN_DESC_IDENTITY_STEP_OFFSET, identityStep);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_ERRORS_OFFSET, 0);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_ERROR_COUNT_OFFSET, 0);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, 0);
     }
 
     /**

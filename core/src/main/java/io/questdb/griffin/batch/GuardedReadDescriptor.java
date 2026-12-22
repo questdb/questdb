@@ -54,7 +54,7 @@ final class GuardedReadDescriptor extends SourceDescriptor<BatchSource> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         final Throwable failure = Misc.freeBestEffort(null, filtered);
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, open));
     }

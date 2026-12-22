@@ -1154,4 +1154,49 @@ Java_io_questdb_std_json_SimdJsonParser_queryAndExtractArray0__JJJJZJJJJJJJ(
     return element_count;
 }
 
+// The parser for native code that does not link this library: `libquestdbr` calls it through the table whose address
+// `getNativeApi` returns. The entries are the functions Java calls, so both sides compute the same values. The
+// functions read neither the JNI environment nor the class, and a native caller passes null for both.
+//
+// The layout must match `JsonApi` in kernel/expr/ops/json/api.rs. Raise the version with every change of the layout or
+// of a signature.
+struct json_native_api_t {
+    int64_t version;
+    int64_t padding;  // the readable bytes a document needs after its end
+    decltype(&Java_io_questdb_std_json_SimdJsonParser_create) create;
+    decltype(&Java_io_questdb_std_json_SimdJsonParser_destroy) destroy;
+    decltype(&Java_io_questdb_std_json_SimdJsonParser_convertJsonPathToPointer) convert_path;
+    decltype(&Java_io_questdb_std_json_SimdJsonParser_queryPointerBoolean0__JJJJJJJ) query_boolean;
+    decltype(&Java_io_questdb_std_json_SimdJsonParser_queryPointerShort0__JJJJJJJ) query_short;
+    decltype(&Java_io_questdb_std_json_SimdJsonParser_queryPointerInt0__JJJJJJJ) query_int;
+    decltype(&Java_io_questdb_std_json_SimdJsonParser_queryPointerLong0__JJJJJJJ) query_long;
+    decltype(&Java_io_questdb_std_json_SimdJsonParser_queryPointerDouble0__JJJJJJJ) query_double;
+    decltype(&Java_io_questdb_std_json_SimdJsonParser_queryPointerUtf80__JJJJZJJJJJ) query_utf8;
+    decltype(&Java_io_questdb_std_json_SimdJsonParser_queryPointerValue0__JJJJJJJJJ) query_value;
+};
+
+static_assert(sizeof(json_native_api_t) == 12 * 8, "the table must hold 12 words");
+
+JNIEXPORT jlong JNICALL
+Java_io_questdb_std_json_SimdJsonParser_getNativeApi(
+        JNIEnv * /*env*/,
+        jclass /*cl*/
+) {
+    static const json_native_api_t api = {
+            1,
+            simdjson::SIMDJSON_PADDING,
+            &Java_io_questdb_std_json_SimdJsonParser_create,
+            &Java_io_questdb_std_json_SimdJsonParser_destroy,
+            &Java_io_questdb_std_json_SimdJsonParser_convertJsonPathToPointer,
+            &Java_io_questdb_std_json_SimdJsonParser_queryPointerBoolean0__JJJJJJJ,
+            &Java_io_questdb_std_json_SimdJsonParser_queryPointerShort0__JJJJJJJ,
+            &Java_io_questdb_std_json_SimdJsonParser_queryPointerInt0__JJJJJJJ,
+            &Java_io_questdb_std_json_SimdJsonParser_queryPointerLong0__JJJJJJJ,
+            &Java_io_questdb_std_json_SimdJsonParser_queryPointerDouble0__JJJJJJJ,
+            &Java_io_questdb_std_json_SimdJsonParser_queryPointerUtf80__JJJJZJJJJJ,
+            &Java_io_questdb_std_json_SimdJsonParser_queryPointerValue0__JJJJJJJJJ,
+    };
+    return reinterpret_cast<jlong>(&api);
+}
+
 } // extern "C"

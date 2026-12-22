@@ -644,7 +644,8 @@ abstract class GroupStore implements QuietCloseable {
         private final int keyOffset;
         private final Map map;
         private final RecordSink sink;
-        private final @Nullable Function timestampKey;
+        // the input column of a TIMESTAMP key, alone or after an INT key of timestampIntColumn, or -1
+        private final int timestampColumn;
         private final int timestampIntColumn;
         private final boolean tracksIntCountRange;
         // the row of the batch whose key or input failed the latest update that failed, see getFailedRow
@@ -669,13 +670,13 @@ abstract class GroupStore implements QuietCloseable {
                     ? new TimestampKeySink(keyColumns.getColumnIndexFactored(0))
                     : RecordSinkFactory.getInstance(configuration, asm, inputMetadata, keyColumns, keyFunctions, null);
             final int columns = keyColumns.getColumnCount();
-            this.timestampIntColumn = kernels != null && columns == 1 && keyFunctions.size() == 1
+            this.timestampIntColumn = kernels != null && columns == 2 && keyFunctions.size() == 0
                     && keyColumns.getColumnIndex(0) > 0 && keyTypes.getColumnType(0) == ColumnType.INT
                     && inputMetadata.getColumnType(keyColumns.getColumnIndexFactored(0)) == ColumnType.INT
                     && ColumnType.isTimestamp(keyTypes.getColumnType(1)) ? keyColumns.getColumnIndexFactored(0) : -1;
-            this.timestampKey = kernels != null && keyFunctions.size() == 1
-                    && (timestampIntColumn >= 0 || columns == 0 && ColumnType.isTimestamp(keyTypes.getColumnType(0)))
-                    ? keyFunctions.getQuick(0) : null;
+            this.timestampColumn = kernels != null && keyFunctions.size() == 0
+                    && (timestampIntColumn >= 0 || columns == 1 && ColumnType.isTimestamp(keyTypes.getColumnType(0)))
+                    ? keyColumns.getColumnIndexFactored(columns - 1) : -1;
             final int column = sink.getDirectColumnIndex();
             final int keyType = column >= 0 && keyTypes.getColumnType(0) == inputMetadata.getColumnType(column)
                     ? keyTypes.getColumnType(0) : ColumnType.UNDEFINED;
@@ -1090,7 +1091,7 @@ abstract class GroupStore implements QuietCloseable {
             final BatchRecord record = state.getRecord();
             RuntimeException keyFailure = null;
             int row = resolvedRows;
-            final BatchExpression timestampExpression = timestampKey instanceof BatchFunctionArgument.TimestampArg arg ? arg.inScope(record) : null;
+            final long timestamps = timestampColumn >= 0 ? input.getColumn(timestampColumn).contiguousAddress(3) : 0;
             try {
                 if (partial == null && row == 0 && rowCount >= KEY_CACHE_ROWS) {
                     final long base = probeCountBatch(input);
@@ -1121,15 +1122,14 @@ abstract class GroupStore implements QuietCloseable {
                 }
                 if (timestampIntColumn >= 0 && row == 0 && rowCount >= KEY_CACHE_ROWS) {
                     final long ints = input.getColumn(timestampIntColumn).contiguousAddress(2);
-                    if (ints != 0) {
+                    if (ints != 0 && timestamps != 0) {
                         final long cache = kernels.borrowEmptyFirstRows(KEY_CACHE_ROWS);
                         final DirectLongList states = kernels.rowStates();
                         int runStart = 0;
                         long previousTimestamp = 0;
                         for (; row < rowCount; row++) {
-                            record.setRow(row);
                             final int number = Unsafe.getInt(ints + ((long) row << 2));
-                            final long timestamp = timestampExpression == null ? timestampKey.getTimestamp(record) : timestampExpression.get(0);
+                            final long timestamp = Unsafe.getLong(timestamps + ((long) row << 3));
                             if (timestamp != previousTimestamp) {
                                 runStart = row;
                                 previousTimestamp = timestamp;
@@ -1156,7 +1156,7 @@ abstract class GroupStore implements QuietCloseable {
                         }
                     }
                 }
-                if (timestampKey == null || timestampIntColumn >= 0) {
+                if (timestampColumn < 0 || timestampIntColumn >= 0) {
                     for (; row < rowCount; row++) {
                         record.setRow(row);
                         kernels.setGroup(row, partial == null ? group(0, record) : shardGroup(partial, record));
@@ -1167,7 +1167,7 @@ abstract class GroupStore implements QuietCloseable {
                     long previousState = 0;
                     for (; row < rowCount; row++) {
                         record.setRow(row);
-                        final long timestamp = timestampExpression == null ? timestampKey.getTimestamp(record) : timestampExpression.get(0);
+                        final long timestamp = timestamps != 0 ? Unsafe.getLong(timestamps + ((long) row << 3)) : record.getTimestamp(timestampColumn);
                         // Adjacent equal keys use the same state. Only a different key can grow the map and move it.
                         if (row > first && timestamp == previousTimestamp) {
                             kernels.setSlot(row, previousState, false);

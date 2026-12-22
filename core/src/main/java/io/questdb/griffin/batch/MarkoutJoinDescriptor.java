@@ -62,7 +62,7 @@ final class MarkoutJoinDescriptor extends OperatorDescriptor<BatchMarkoutJoin> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         Misc.free(slave);
     }
 

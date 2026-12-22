@@ -66,7 +66,8 @@
 //!    once, each probe with its own cursor, done bitmap and outputs.
 //! 6. `destroy` after the last probe returned.
 //!
-//! Java passes every argument by value or by native address; Rust keeps no
+//! Java passes every argument by value or by native address, but for the
+//! `MemoryTracker` of the allocator, see [`with_tracker`]; Rust keeps no
 //! reference to a key batch or output buffer past the call.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -74,7 +75,7 @@
 use crate::allocator::QdbAllocator;
 use crate::kernel::boundary::{
     check_aligned, free_handle, into_handle, live, live_mut, non_negative, or_throw, slice_at,
-    slice_at_mut, Handle,
+    slice_at_mut, with_tracker, Calls, Handle,
 };
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::keys::{KeyBatch, Keys};
@@ -82,7 +83,7 @@ use crate::kernel::simd::Isa;
 use crate::kernel::unchained::{
     self, CompareOp, Content, KeyKind, KeySet, KeyShape, Lane, ProbeMode, RowCursor, SummarySpec,
 };
-use jni::objects::JClass;
+use jni::objects::{JClass, JObject};
 use jni::sys::{jboolean, jint, jlong};
 use jni::JNIEnv;
 use std::mem::size_of;
@@ -311,17 +312,18 @@ fn max_build_bytes(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_create(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_create<'o>(
+    mut env: JNIEnv<'o>,
+    _class: JClass<'o>,
     allocator: *const QdbAllocator,
     key_width: jint,
     key_kind: jint,
     estimated_keys: jlong,
     lane_count: jint,
+    tracker: JObject<'o>,
 ) -> *mut KeySet {
     // SAFETY: Java passes the address of a QdbAllocator that outlives the set.
-    let result = unsafe {
+    let result = with_tracker(&Calls::new(&mut env), tracker, || unsafe {
         create(
             allocator,
             Content::Keys,
@@ -330,22 +332,23 @@ pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_create(
             estimated_keys,
             lane_count,
         )
-    };
+    });
     or_throw(&mut env, KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_createRows(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_createRows<'o>(
+    mut env: JNIEnv<'o>,
+    _class: JClass<'o>,
     allocator: *const QdbAllocator,
     key_width: jint,
     key_kind: jint,
     estimated_rows: jlong,
     lane_count: jint,
+    tracker: JObject<'o>,
 ) -> *mut KeySet {
     // SAFETY: Java passes the address of a QdbAllocator that outlives the set.
-    let result = unsafe {
+    let result = with_tracker(&Calls::new(&mut env), tracker, || unsafe {
         create(
             allocator,
             Content::Rows,
@@ -354,15 +357,15 @@ pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_createR
             estimated_rows,
             lane_count,
         )
-    };
+    });
     or_throw(&mut env, KEY_SET_CONTEXT, result)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_createSummary(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_createSummary<'o>(
+    mut env: JNIEnv<'o>,
+    _class: JClass<'o>,
     allocator: *const QdbAllocator,
     key_width: jint,
     key_kind: jint,
@@ -371,17 +374,20 @@ pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_createS
     op: jint,
     value_width: jint,
     value_has_null: jboolean,
+    tracker: JObject<'o>,
 ) -> *mut KeySet {
     // SAFETY: Java passes the address of a QdbAllocator that outlives the set.
-    let result = summary_content(op, value_width, value_has_null).and_then(|content| unsafe {
-        create(
-            allocator,
-            content,
-            key_width,
-            key_kind,
-            estimated_keys,
-            lane_count,
-        )
+    let result = summary_content(op, value_width, value_has_null).and_then(|content| {
+        with_tracker(&Calls::new(&mut env), tracker, || unsafe {
+            create(
+                allocator,
+                content,
+                key_width,
+                key_kind,
+                estimated_keys,
+                lane_count,
+            )
+        })
     });
     or_throw(&mut env, KEY_SET_CONTEXT, result)
 }
@@ -397,13 +403,16 @@ pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_destroy
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_createLane(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_createLane<'o>(
+    mut env: JNIEnv<'o>,
+    _class: JClass<'o>,
     set: *const KeySet,
+    tracker: JObject<'o>,
 ) -> *mut Lane {
     // SAFETY: Java passes a live set.
-    let result = unsafe { create_lane(set) };
+    let result = with_tracker(&Calls::new(&mut env), tracker, || unsafe {
+        create_lane(set)
+    });
     or_throw(&mut env, KEY_SET_CONTEXT, result)
 }
 
@@ -419,44 +428,53 @@ pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_destroy
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_collect(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_collect<'o>(
+    mut env: JNIEnv<'o>,
+    _class: JClass<'o>,
     lane: *mut Lane,
     batch: *const KeyBatch,
+    tracker: JObject<'o>,
 ) {
     // SAFETY: one Java thread at a time uses a lane, and Java leaves the
     // batch and its buffers alone until the call returns.
-    let result = unsafe { collect(lane, batch) };
+    let result = with_tracker(&Calls::new(&mut env), tracker, || unsafe {
+        collect(lane, batch)
+    });
     or_throw(&mut env, KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_collectPayload(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_collectPayload<'o>(
+    mut env: JNIEnv<'o>,
+    _class: JClass<'o>,
     lane: *mut Lane,
     batch: *const KeyBatch,
     payload: *const KeyBatch,
+    tracker: JObject<'o>,
 ) {
     // SAFETY: one Java thread at a time uses a lane, and Java leaves the
     // batches and their buffers alone until the call returns.
-    let result = unsafe { collect_payload(lane, batch, payload) };
+    let result = with_tracker(&Calls::new(&mut env), tracker, || unsafe {
+        collect_payload(lane, batch, payload)
+    });
     or_throw(&mut env, KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_finalizePartition(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_finalizePartition<'o>(
+    mut env: JNIEnv<'o>,
+    _class: JClass<'o>,
     set: *const KeySet,
     partition: jint,
     lanes: *const *const Lane,
     lane_count: jint,
+    tracker: JObject<'o>,
 ) {
     // SAFETY: Java passes a live set and the addresses of its live lanes,
     // which no thread collects into while finalize runs.
-    let result = unsafe { finalize_partition(set, partition, lanes, lane_count) };
+    let result = with_tracker(&Calls::new(&mut env), tracker, || unsafe {
+        finalize_partition(set, partition, lanes, lane_count)
+    });
     or_throw(&mut env, KEY_SET_CONTEXT, result)
 }
 

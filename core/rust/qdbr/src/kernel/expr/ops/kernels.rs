@@ -49,7 +49,7 @@ use std::simd::num::SimdUint;
 use std::simd::{Mask, MaskElement, Select, Simd, SimdCast, SimdElement};
 
 use crate::kernel::error::{KernelError, KernelResult};
-use crate::kernel::expr::errors::ErrorKind;
+use crate::kernel::expr::errors::{Failures, RowError};
 use crate::kernel::expr::registry::Cx;
 use crate::kernel::expr::vector::{Sel, Value, Vector};
 use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
@@ -59,7 +59,7 @@ use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
 pub const LANES: usize = 8;
 
 /// The lanes of a vector, as the bits of a mask.
-const ALL_LANES: u64 = (1 << LANES) - 1;
+pub const ALL_LANES: u64 = (1 << LANES) - 1;
 
 /// [`LANES`] values of a kernel.
 pub type V<T> = Simd<T, LANES>;
@@ -328,8 +328,18 @@ impl<A: Lane, B: Lane, R: Lane, F: Fn(V<A>, V<B>) -> V<R> + Copy> SimdTask
         }
         // one loop of its own for each shape of the operands
         match (x, y) {
-            (Operand::Dense(xs), Operand::Scalar(y)) => map_dense(xs, zs, |x: V<A>| f(x, y)),
-            (Operand::Scalar(x), Operand::Dense(ys)) => map_dense(ys, zs, |y: V<B>| f(x, y)),
+            (Operand::Dense(xs), Operand::Scalar(y)) => map_dense(
+                xs,
+                zs,
+                #[inline(always)]
+                |x: V<A>| f(x, y),
+            ),
+            (Operand::Scalar(x), Operand::Dense(ys)) => map_dense(
+                ys,
+                zs,
+                #[inline(always)]
+                |y: V<B>| f(x, y),
+            ),
             (Operand::Dense(xs), Operand::Dense(ys)) => {
                 let (x_chunks, x_tail) = xs.as_chunks::<LANES>();
                 let (y_chunks, y_tail) = ys.as_chunks::<LANES>();
@@ -345,16 +355,6 @@ impl<A: Lane, B: Lane, R: Lane, F: Fn(V<A>, V<B>) -> V<R> + Copy> SimdTask
         }
         Ok(())
     }
-}
-
-/// The failure of one row of a kernel: the kind of error and its
-/// arguments, see [`crate::kernel::expr::errors::CellError`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct RowError {
-    pub kind: ErrorKind,
-    pub a: i64,
-    pub b: i64,
-    pub c: i64,
 }
 
 /// Applies `f`, which can fail, to the operand of each selected row, and
@@ -414,12 +414,7 @@ where
             // every selected row fails, and reads NULL at the root
             out.dense::<R>(rows)?;
             let failure = error(x);
-            return sel.try_for_each(|row| {
-                if failures.is_failed(row) {
-                    return Ok(());
-                }
-                failures.fail(row, failure.kind, failure.a, failure.b, failure.c)
-            });
+            return sel.try_for_each(|row| failures.fail(row, failure));
         }
         let xs = dense_values::<A>(cx, a)?;
         let ys = out.dense::<R>(rows)?;
@@ -482,7 +477,7 @@ where
 #[cold]
 #[inline(never)]
 fn fail_lanes<A: Lane>(
-    failures: &mut crate::kernel::expr::errors::Failures,
+    failures: &mut Failures,
     x: &[A; LANES],
     mut bad: u64,
     row_of: impl Fn(usize) -> usize,
@@ -491,29 +486,80 @@ fn fail_lanes<A: Lane>(
     while bad != 0 {
         let lane = bad.trailing_zeros() as usize;
         bad &= bad - 1;
-        let row = row_of(lane);
-        if failures.is_failed(row) {
-            continue;
-        }
         let value = x
             .get(lane)
             .copied()
             .ok_or_else(|| KernelError::invalid("no lane"))?;
-        let failure = error(value);
-        failures.fail(row, failure.kind, failure.a, failure.b, failure.c)?;
+        failures.fail(row_of(lane), error(value))?;
+    }
+    Ok(())
+}
+
+/// Computes the value of each selected row with `f`, which returns it as `out`
+/// stores it, or why the row fails. Operands that are the same on every row,
+/// `is_scalar`, compute one value for the batch.
+#[inline(always)]
+pub fn rows<S: Value>(
+    cx: &mut Cx,
+    out: &mut Vector,
+    is_scalar: bool,
+    f: impl Fn(usize) -> Result<S, RowError>,
+) -> KernelResult<()> {
+    let failures = &mut *cx.failures;
+    if is_scalar {
+        return match f(0) {
+            Ok(value) => out.set_scalar(value),
+            Err(error) => {
+                // every selected row fails, and reads NULL at the root
+                out.dense::<S>(cx.rows)?;
+                cx.sel.try_for_each(|row| failures.fail(row, error))
+            }
+        };
+    }
+    let values = out.dense::<S>(cx.rows)?;
+    match cx.sel {
+        Sel::All(_) => {
+            for (row, slot) in values.iter_mut().enumerate() {
+                match f(row) {
+                    Ok(value) => *slot = value,
+                    Err(error) => failures.fail(row, error)?,
+                }
+            }
+        }
+        Sel::Rows(selected) => {
+            for &row in selected {
+                let row = row as usize;
+                match (f(row), values.get_mut(row)) {
+                    (Ok(value), Some(slot)) => *slot = value,
+                    (Err(error), _) => failures.fail(row, error)?,
+                    (_, None) => {
+                        return Err(KernelError::invalid(format!("row {row} outside the batch")))
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
 
 /// Declares a [`Kernel`](crate::kernel::expr::registry::Kernel) of one
 /// operand that cannot fail, whose formula maps a vector of [`LANES`]
-/// operands, `$x: V<$a>`, to a vector of results.
+/// operands, `$x: V<$a>`, to a vector of results. `slow` before the name
+/// marks a formula that takes more than a few vector instructions, see
+/// [`Kernel::is_light`](crate::kernel::expr::registry::Kernel::is_light).
 macro_rules! kernel1 {
-    ($name:ident: $a:ty => $r:ty, |$x:ident| $body:expr) => {
+    ($name:ident: $($formula:tt)*) => {
+        $crate::kernel::expr::ops::kernels::kernel1!(@declare true, $name: $($formula)*);
+    };
+    (slow $name:ident: $($formula:tt)*) => {
+        $crate::kernel::expr::ops::kernels::kernel1!(@declare false, $name: $($formula)*);
+    };
+    (@declare $is_light:literal, $name:ident: $a:ty => $r:ty, |$x:ident| $body:expr) => {
         pub const $name: $crate::kernel::expr::registry::Kernel =
             $crate::kernel::expr::registry::Kernel {
                 name: stringify!($name),
                 can_fail: false,
+                is_light: $is_light,
                 run: {
                     #[inline(always)]
                     fn formula(
@@ -541,13 +587,21 @@ macro_rules! kernel1 {
 
 /// Declares a [`Kernel`](crate::kernel::expr::registry::Kernel) of two
 /// operands that cannot fail, whose formula maps vectors of [`LANES`]
-/// operands, `$x: V<$a>` and `$y: V<$b>`, to a vector of results.
+/// operands, `$x: V<$a>` and `$y: V<$b>`, to a vector of results. `slow`
+/// marks it as in [`kernel1`].
 macro_rules! kernel2 {
-    ($name:ident: $a:ty, $b:ty => $r:ty, |$x:ident, $y:ident| $body:expr) => {
+    ($name:ident: $($formula:tt)*) => {
+        $crate::kernel::expr::ops::kernels::kernel2!(@declare true, $name: $($formula)*);
+    };
+    (slow $name:ident: $($formula:tt)*) => {
+        $crate::kernel::expr::ops::kernels::kernel2!(@declare false, $name: $($formula)*);
+    };
+    (@declare $is_light:literal, $name:ident: $a:ty, $b:ty => $r:ty, |$x:ident, $y:ident| $body:expr) => {
         pub const $name: $crate::kernel::expr::registry::Kernel =
             $crate::kernel::expr::registry::Kernel {
                 name: stringify!($name),
                 can_fail: false,
+                is_light: $is_light,
                 run: {
                     #[inline(always)]
                     fn formula(

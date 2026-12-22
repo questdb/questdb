@@ -205,7 +205,7 @@ final class PreEvaluation extends OperatorDescriptor<BatchLazyProjection> {
             }
             for (int i = 0, n = expressions.size(); i < n; i++) {
                 final BoundExpression expression = expressions.getQuick(i);
-                final Function function = BatchExpression.recordFunction(expression, input, base, instantiator, context, memoizers);
+                final Function function = instantiator.instantiateBatchExpression(expression, input, base, context, memoizers);
                 functions.add(function);
                 inputIndexes.add(-1);
                 // the value of a computed expression has no fields of its own

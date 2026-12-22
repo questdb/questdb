@@ -39,8 +39,8 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
-import io.questdb.griffin.engine.functions.DeferredScalarBooleanFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
+import io.questdb.griffin.engine.functions.ScalarCursorPredicate;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -163,7 +163,7 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class TimestampCursorFunc extends NegatableBooleanFunction implements BinaryFunction, DeferredScalarBooleanFunction.Scalar {
+    private static class TimestampCursorFunc extends NegatableBooleanFunction implements BinaryFunction, ScalarCursorPredicate {
         protected final TimestampDriver driver;
         protected final Function leftFunc;
         private final RecordCursorFactory factory;
@@ -199,16 +199,16 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            DeferredScalarBooleanFunction.Scalar.super.init(symbolTableSource, executionContext);
+            ScalarCursorPredicate.super.init(symbolTableSource, executionContext);
         }
 
         @Override
-        public int getScalarPosition() {
+        public int getScalarPosition(int index) {
             return rightPos;
         }
 
         @Override
-        public @Nullable RecordCursor openScalar(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+        public @Nullable RecordCursor openScalar(int index, SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             BinaryFunction.super.init(symbolTableSource, executionContext);
             if (stateInherited) {
                 return null;
@@ -218,7 +218,7 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void readScalarValue(@Nullable Record record) throws SqlException {
+        public void readScalarValue(int index, @Nullable Record record) throws SqlException {
             epoch = record == null ? Numbers.LONG_NULL
                     : driver.from(record.getTimestamp(0), ColumnType.getTimestampType(factory.getMetadata().getColumnType(0)));
         }
@@ -274,7 +274,7 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void readScalarValue(@Nullable Record record) throws SqlException {
+        public void readScalarValue(int index, @Nullable Record record) throws SqlException {
             if (record == null) {
                 epoch = Numbers.LONG_NULL;
                 isEpochExact = true;
@@ -287,7 +287,7 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
                     epoch = instant.getCeil(driver);
                     isEpochExact = epoch == instant.getFloor(driver);
                 } catch (NumericException e) {
-                    throw SqlException.$(getScalarPosition(), "the cursor selected invalid timestamp value: ").put(value);
+                    throw SqlException.$(getScalarPosition(0), "the cursor selected invalid timestamp value: ").put(value);
                 }
             } else {
                 final CharSequence value = record.getStrA(0);
@@ -296,7 +296,7 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
                     epoch = instant.getCeil(driver);
                     isEpochExact = epoch == instant.getFloor(driver);
                 } catch (NumericException e) {
-                    throw SqlException.$(getScalarPosition(), "the cursor selected invalid timestamp value: ").put(value);
+                    throw SqlException.$(getScalarPosition(0), "the cursor selected invalid timestamp value: ").put(value);
                 }
             }
         }

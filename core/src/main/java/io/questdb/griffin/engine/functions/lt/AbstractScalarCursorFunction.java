@@ -34,12 +34,12 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.ComparisonFunction;
-import io.questdb.griffin.engine.functions.DeferredScalarBooleanFunction;
+import io.questdb.griffin.engine.functions.ScalarCursorPredicate;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Base of the numeric cursor-comparison functions ({@code col < (select ...)},
+ * Base of the cursor-comparison functions ({@code col < (select ...)},
  * {@code col > (select ...)} and their negations). Owns the cold lifecycle shared by every typed
  * variant:
  * <ul>
@@ -54,7 +54,7 @@ import org.jetbrains.annotations.Nullable;
  * The per-row {@link #getBool(Record)} stays specialized in the concrete subclasses, so the hot
  * path is unaffected by this sharing.
  */
-public abstract class AbstractScalarCursorFunction extends ComparisonFunction implements BinaryFunction, DeferredScalarBooleanFunction.Scalar {
+public abstract class AbstractScalarCursorFunction extends ComparisonFunction implements BinaryFunction, ScalarCursorPredicate {
     protected final Function leftFunc;
     private final RecordCursorFactory factory;
     private final Function rightFunc;
@@ -82,7 +82,7 @@ public abstract class AbstractScalarCursorFunction extends ComparisonFunction im
 
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-        DeferredScalarBooleanFunction.Scalar.super.init(symbolTableSource, executionContext);
+        ScalarCursorPredicate.super.init(symbolTableSource, executionContext);
     }
 
     @Override
@@ -103,7 +103,7 @@ public abstract class AbstractScalarCursorFunction extends ComparisonFunction im
     }
 
     @Override
-    public @Nullable RecordCursor openScalar(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+    public @Nullable RecordCursor openScalar(int index, SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         BinaryFunction.super.init(symbolTableSource, executionContext);
         if (stateInherited) {
             return null;
@@ -113,12 +113,12 @@ public abstract class AbstractScalarCursorFunction extends ComparisonFunction im
     }
 
     @Override
-    public int getScalarPosition() {
+    public int getScalarPosition(int index) {
         return rightPos;
     }
 
     @Override
-    public void readScalarValue(@Nullable Record record) {
+    public void readScalarValue(int index, @Nullable Record record) throws SqlException {
         if (record == null) {
             setNullValue();
         } else {
@@ -162,7 +162,7 @@ public abstract class AbstractScalarCursorFunction extends ComparisonFunction im
     /**
      * Reads the sub-query scalar from the first cursor row into the typed cache field.
      */
-    protected abstract void readValue(Record record);
+    protected abstract void readValue(Record record) throws SqlException;
 
     /**
      * Caches the typed null value (empty sub-query); the predicate then follows QuestDB's

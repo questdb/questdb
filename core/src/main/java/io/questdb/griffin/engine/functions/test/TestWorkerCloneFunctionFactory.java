@@ -34,16 +34,12 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchExpressionCompiler;
-import io.questdb.griffin.batch.BatchKernelFactory;
-import io.questdb.griffin.batch.FixedWidthKernel;
+import io.questdb.griffin.batch.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
-import io.questdb.std.ReadOnlyObjList;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.CountDownLatch;
@@ -56,7 +52,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * probe is as constant as both its arguments, as the factory declares, see {@link FunctionFactory#getConstness}, which
  * its boolean argument alone, a fold outside dev mode would build, is not.
  */
-public class TestWorkerCloneFunctionFactory implements BatchKernelFactory<FixedWidthKernel> {
+public class TestWorkerCloneFunctionFactory implements HostFunctionFactory {
     private static final ThreadLocal<RunState> RUN_STATE = new ThreadLocal<>();
 
     public static void arm(double threshold) {
@@ -96,31 +92,6 @@ public class TestWorkerCloneFunctionFactory implements BatchKernelFactory<FixedW
             throw new IllegalStateException("test_worker_clone run is not armed on this thread");
         }
         return state;
-    }
-
-    @Override
-    public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments,
-                                         boolean negated) throws SqlException {
-        final FixedWidthKernel predicate = compiler.argument(arguments.getQuick(0), ColumnType.BOOLEAN, input);
-        if (!compiler.getConfiguration().isDevModeEnabled()) {
-            // newInstance returns the predicate outside dev mode
-            return predicate;
-        }
-        final FixedWidthKernel value = compiler.argument(arguments.getQuick(1), ColumnType.DOUBLE, input);
-        final RunState state = armedState(position);
-        final int instanceId = state.registerInstance();
-        final Inputs inputs = new Inputs() {
-            @Override
-            public boolean matches(int row) {
-                return predicate.get(row) != 0;
-            }
-
-            @Override
-            public double value(int row) {
-                return value.getDouble(row);
-            }
-        };
-        return row -> state.evaluate(instanceId, inputs, row) ? 1 : 0;
     }
 
     @Override
@@ -173,14 +144,7 @@ public class TestWorkerCloneFunctionFactory implements BatchKernelFactory<FixedW
         return state;
     }
 
-    public interface Inputs {
-        boolean matches(int row);
-
-        double value(int row);
-    }
-
-    private static class Func extends BooleanFunction implements BinaryFunction, Inputs {
-        private Record active;
+    private static class Func extends BooleanFunction implements BinaryFunction {
         private final Function comparison;
         private final int instanceId;
         private final RunState state;
@@ -195,22 +159,7 @@ public class TestWorkerCloneFunctionFactory implements BatchKernelFactory<FixedW
 
         @Override
         public boolean getBool(Record rec) {
-            active = rec;
-            try {
-                return state.evaluate(instanceId, this, 0);
-            } finally {
-                active = null;
-            }
-        }
-
-        @Override
-        public boolean matches(int row) {
-            return comparison.getBool(active);
-        }
-
-        @Override
-        public double value(int row) {
-            return value.getDouble(active);
+            return state.evaluate(instanceId, comparison, value, rec);
         }
 
         @Override
@@ -256,14 +205,14 @@ public class TestWorkerCloneFunctionFactory implements BatchKernelFactory<FixedW
             return evaluations.size();
         }
 
-        private boolean evaluate(int instanceId, Inputs inputs, int row) {
+        private boolean evaluate(int instanceId, Function comparison, Function value, Record rec) {
             final boolean isWorkerClone = Thread.currentThread().threadId() != ownerThreadId && instanceId > 0;
             incrementEvaluation(instanceId);
             if (isWorkerClone) {
                 workerEvaluations.incrementAndGet();
                 try {
-                    final boolean result = inputs.matches(row);
-                    if (result != (inputs.value(row) > expectedThreshold)) {
+                    final boolean result = comparison.getBool(rec);
+                    if (result != (value.getDouble(rec) > expectedThreshold)) {
                         mismatches.incrementAndGet();
                     }
                     return result;
@@ -272,7 +221,7 @@ public class TestWorkerCloneFunctionFactory implements BatchKernelFactory<FixedW
                 }
             }
 
-            final boolean result = inputs.matches(row);
+            final boolean result = comparison.getBool(rec);
             if (Thread.currentThread().threadId() == ownerThreadId) {
                 try {
                     if (!workerReached.await(10, TimeUnit.SECONDS)) {

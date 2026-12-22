@@ -44,8 +44,8 @@ pub struct Avx2(());
 ///
 /// # Safety
 ///
-/// The CPU supports AVX2 and POPCNT.
-#[target_feature(enable = "avx2,popcnt")]
+/// The CPU supports AVX2, FMA and POPCNT.
+#[target_feature(enable = "avx2,fma,popcnt")]
 pub unsafe fn run<T: SimdTask>(task: T) -> T::Output {
     task.run(Avx2(()))
 }

@@ -34,16 +34,14 @@ import io.questdb.std.IntList;
  */
 final class ColumnSelectionDescriptor extends OperatorDescriptor<BatchProjection> {
     private final IntList inputIndexes;
-    private final RecordMetadata metadata;
 
     ColumnSelectionDescriptor(RecordMetadata metadata, IntList inputIndexes) {
-        super(BatchProjection.traits(metadata, inputIndexes, true, true, null));
-        this.metadata = metadata;
+        super(BatchProjection.traits(metadata, inputIndexes, true, null));
         this.inputIndexes = inputIndexes;
     }
 
     @Override
     BatchProjection build(ExecutionScope scope, int driver) {
-        return new BatchProjection(metadata, new IntList(inputIndexes));
+        return new BatchProjection(inputIndexes, traits());
     }
 }

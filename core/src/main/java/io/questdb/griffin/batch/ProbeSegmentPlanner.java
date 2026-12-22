@@ -527,9 +527,10 @@ final class ProbeSegmentPlanner implements QuietCloseable {
                 metadata = projected;
                 isEvaluating = true;
             }
+            RecordMetadata driverOutput = metadata;
             if (partialStates != null) {
                 // the partial of each driver, over the projected rows, joins the list the execution holds under partialStates
-                fusion.addPartial(generator.aggregates, metadata, chains.getQuick(0), partialStates, false, false);
+                driverOutput = fusion.addPartial(generator.aggregates, metadata, chains.getQuick(0), partialStates, false, false);
                 chains.getQuick(0).getLast().show(Fusion.partialNode(output));
             }
             final BatchDelivery delivery = delivery(aggregate);
@@ -550,7 +551,7 @@ final class ProbeSegmentPlanner implements QuietCloseable {
                     ? new JoinSegmentDescriptor.MatchCounts(partialStates, countingProbes, builds.getLast(), emitsUnmatchedBuildRows(lastStep)) : null;
             segment = JoinSegmentDescriptor.ofJoin(generator.configuration, scan, fanIn, relay != null ? relayMetadata : inputMetadata,
                     new ObjList<>(chains), new ObjList<>(unmatched), hashBuilds, new ObjList<>(stepBuilds), new ObjList<>(copies), copySteps,
-                    stepCount == 1 ? countedCopy : null, isCountedScanPreserved, matchCounts, metadata, delivery, isLocal, drivers, probes);
+                    stepCount == 1 ? countedCopy : null, isCountedScanPreserved, matchCounts, driverOutput, delivery, isLocal, drivers, probes);
             scan = null;
             relay = null;
             input = null;

@@ -36,6 +36,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.QuietCloseable;
@@ -50,7 +51,7 @@ import java.util.Objects;
  * compiles it, so the functions it builds adopt the roots the binder prepared; a later one builds them again. A scope
  * lives for one instantiation; the execution keeps nothing of it. A planner describes the plan in the scope of the
  * plan's first execution, through which it compiles the plan's code and lowers the expressions of the nodes it
- * constructs, see {@link #planColumn}, and builds no object of the execution, see physical-plan.md.
+ * constructs, see {@link #planProgram}, and builds no object of the execution, see physical-plan.md.
  * <p>
  * The objects that several descriptors share are found by handle: one that a descriptor builds before those that read
  * it, such as the builds and copies a join's segment builds before the stages of its drivers, see {@link #put} and
@@ -261,37 +262,23 @@ public final class ExecutionScope {
     }
 
     /**
-     * Enters {@code planData}, the plan data of a node's expressions, and {@code copies}, the scalar copies of the build,
+     * Enters {@code planData}, the plan data of a node's expressions, and {@code results}, the scalar results the build shares,
      * for the expressions a build lowers until the returned scope closes, see
      * {@link FunctionInstantiator#enterBatchPlanData}.
      */
-    QuietCloseable enter(ExpressionPlanData planData, ExpressionPlanData.@Nullable ScalarCopies copies) {
-        return functionInstantiator.enterBatchPlanData(planData, copies);
+    QuietCloseable enter(ExpressionPlanData planData, ExpressionPlanData.@Nullable ScalarResults results) {
+        return functionInstantiator.enterBatchPlanData(planData, results);
     }
 
     /**
-     * What lowering {@code expression}, a column a node computes over rows of {@code metadata}, whose leading columns
-     * {@code input} describes, decides for the plan, see {@link BatchExpression.Facts}: a planner lowers it under
-     * {@code planData}, the plan data of the node it constructs, which records the facts for the builds of the node.
+     * The program of {@code expressions}, the values a node computes over rows of {@code input} as values of
+     * {@code types}, see {@link NativeExpression#of}: a planner creates it under {@code planData}, the plan data of the
+     * node it constructs, for what the program decides for the plan, and each build of the node evaluates it.
      */
-    BatchExpression.Facts planColumn(ExpressionPlanData planData, BoundExpression expression, OutputSchema input, RecordMetadata metadata)
+    NativeExpression planProgram(ExpressionPlanData planData, ObjList<BoundExpression> expressions, @Nullable IntList types, OutputSchema input)
             throws SqlException {
         try (QuietCloseable ignored = enter(planData, null)) {
-            final BatchExpression.Facts facts = BatchExpression.planColumn(expression, input, metadata, functionInstantiator, executionContext);
-            planData.decide(expression, facts);
-            return facts;
-        }
-    }
-
-    /**
-     * As {@link #planColumn}, for a predicate a filter selects rows by.
-     */
-    BatchExpression.Facts planPredicate(ExpressionPlanData planData, BoundExpression predicate, OutputSchema input, RecordMetadata metadata)
-            throws SqlException {
-        try (QuietCloseable ignored = enter(planData, null)) {
-            final BatchExpression.Facts facts = BatchExpression.planPredicate(predicate, input, metadata, functionInstantiator, executionContext);
-            planData.decide(predicate, facts);
-            return facts;
+            return planData.program(expressions, types, input, functionInstantiator, executionContext);
         }
     }
 

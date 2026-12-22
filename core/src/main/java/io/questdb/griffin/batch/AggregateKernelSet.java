@@ -163,9 +163,7 @@ final class AggregateKernelSet implements QuietCloseable, MapValueMergeFunction 
                 ? 1 : BatchRuntime.BATCH_ROW_COUNT;
         firstRows = new DirectIntList(scratchRows, MemoryTag.NATIVE_GROUP_BY_FUNCTION, true);
         rowStates = new DirectLongList(scratchRows, MemoryTag.NATIVE_GROUP_BY_FUNCTION, true);
-        final AggregateArguments.Order order = computesArguments && saved == null && plan != null
-                ? BatchAggregateCompiler.argumentOrder(plan) : AggregateArguments.Order.COLUMN;
-        updatesBooleansInOrder = order == AggregateArguments.Order.DEMANDED_BOOLEAN;
+        updatesBooleansInOrder = computesArguments && saved == null && plan != null && BatchAggregateCompiler.updatesBooleansInOrder(plan);
         kernels = new ObjList<>(calls.size());
         heap = new StateHeap(configuration);
         int stateSize = 0;
@@ -180,7 +178,9 @@ final class AggregateKernelSet implements QuietCloseable, MapValueMergeFunction 
                 final FunctionExpression base = call.withoutAggregateFilters();
                 FunctionExpression physical = base;
                 if (base != call && AggregateFilters.canMask(call, plan)) {
-                    physical = AggregateFilters.masked(call, base);
+                    final ExpressionPlanData planData = instantiator.getBatchPlanData();
+                    // the node keeps the call, so that every build evaluates the same expression
+                    physical = planData != null ? planData.maskedCall(call, base) : AggregateFilters.masked(call, base);
                     if (physicalCalls == calls) {
                         physicalCalls = new ObjList<>(calls);
                     }
@@ -217,7 +217,7 @@ final class AggregateKernelSet implements QuietCloseable, MapValueMergeFunction 
             this.stateSize = stateSize;
             this.scratchSize = updatesBooleansInOrder ? Math.max(2 * Long.BYTES, stateSize) : stateSize;
             arguments = computesArguments && saved == null
-                    ? new AggregateArguments(physicalCalls, kernels, filterOffsets, useRowIds, order, schema, input, instantiator, context, plan == null) : null;
+                    ? new AggregateArguments(physicalCalls, kernels, filterOffsets, useRowIds, updatesBooleansInOrder, schema, input, instantiator, context) : null;
             this.rowUpdate = computesArguments && saved != null
                     ? new AggregateRowUpdate(physicalCalls, kernels, offsets, filterOffsets, schema, input, instantiator, context, saved) : null;
         } catch (Throwable th) {

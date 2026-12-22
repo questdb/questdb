@@ -22,7 +22,7 @@
  *
  ******************************************************************************/
 use std::alloc::{AllocError, Allocator, AllocatorClone, Global, Layout};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::{Display, Formatter};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,6 +36,32 @@ use std::sync::Arc;
 // We do this since we can't pass it back via the Allocator trait's return type.
 thread_local! {
     static ALLOC_ERROR: RefCell<Option<AllocFailure>> = const { RefCell::new(None) };
+    static RECLAIM: Cell<Option<&'static dyn Reclaim>> = const { Cell::new(None) };
+}
+
+/// Frees memory that the workload of a memory tracker can do without, as Java's
+/// `MemoryTracker` does when an allocation of its own passes a limit.
+pub trait Reclaim {
+    /// Frees `bytes` or more, if it can. It allocates nothing from a
+    /// [`QdbAllocator`].
+    fn reclaim(&self, bytes: usize);
+}
+
+/// Runs `run`, whose allocations on this thread ask `reclaim` to free memory
+/// before a limit of their tracker fails them.
+pub fn with_reclaim<R>(reclaim: &dyn Reclaim, run: impl FnOnce() -> R) -> R {
+    /// Puts back what an outer call installed, also when `run` unwinds.
+    struct Restore(Option<&'static dyn Reclaim>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RECLAIM.set(self.0);
+        }
+    }
+    // SAFETY: only the lifetime changes, and nothing reads the reference past
+    // the call: `Restore` takes it back before `reclaim` ends.
+    let reclaim = unsafe { std::mem::transmute::<&dyn Reclaim, &'static dyn Reclaim>(reclaim) };
+    let _restore = Restore(RECLAIM.replace(Some(reclaim)));
+    run()
 }
 
 /// Takes (and clears) the last allocation error that occurred.
@@ -267,6 +293,15 @@ impl QdbAllocator {
     }
 }
 
+// SAFETY: the pointers lead to counters that Java allocates before any
+// allocator and frees after them all, and every access to a counter is atomic,
+// so threads may share an allocator and what it allocated. `Unsafe.java` and
+// the queries that own a tracker keep that order.
+#[cfg(not(test))]
+unsafe impl Send for QdbAllocator {}
+#[cfg(not(test))]
+unsafe impl Sync for QdbAllocator {}
+
 // SAFETY: every allocator allocates from `Global`, and a clone charges the same
 // counters, so a clone frees what the allocator it came from allocated.
 unsafe impl AllocatorClone for QdbAllocator {}
@@ -325,7 +360,12 @@ impl QdbAllocator {
         let Some(tracker) = self.memory_tracker() else {
             return Ok(false);
         };
-        if let Err(breach) = tracker.try_charge(requested_size) {
+        let mut charge = tracker.try_charge(requested_size);
+        if let (Err(_), Some(reclaim)) = (&charge, RECLAIM.get()) {
+            reclaim.reclaim(requested_size);
+            charge = tracker.try_charge(requested_size);
+        }
+        if let Err(breach) = charge {
             ALLOC_ERROR.with(|error| {
                 *error.borrow_mut() = Some(AllocFailure::MemoryLimitExceeded {
                     memory_tag: self.memory_tag,
@@ -594,13 +634,58 @@ impl TestAllocatorState {
 
 #[cfg(test)]
 mod tests {
-    use crate::allocator::{take_last_alloc_error, AllocFailure, TestAllocatorState};
+    use crate::allocator::{
+        take_last_alloc_error, with_reclaim, AllocFailure, QdbAllocator, Reclaim,
+        TestAllocatorState,
+    };
     use qdb_core::memory_tracker::MemoryScope;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
     use std::alloc::Allocator;
+    use std::cell::{Cell, RefCell};
     use std::ptr::NonNull;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn a_charge_past_the_limit_reclaims_first() {
+        struct Spare(RefCell<Option<Vec<u8, QdbAllocator>>>, Cell<usize>);
+        impl Reclaim for Spare {
+            fn reclaim(&self, bytes: usize) {
+                self.0.take();
+                self.1.set(self.1.get() + bytes);
+            }
+        }
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        tas.set_tracker_limit(1000);
+        let allocate = |size| {
+            let mut bytes = Vec::new_in(tas.allocator());
+            bytes.try_reserve_exact(size).map(|_| bytes)
+        };
+        let spare = Spare(RefCell::new(Some(allocate(600).unwrap())), Cell::new(0));
+        // nobody frees the spare bytes
+        allocate(500).unwrap_err();
+        with_reclaim(&spare, || {
+            drop(allocate(400).unwrap());
+            assert_eq!(spare.1.get(), 0);
+            drop(allocate(500).unwrap());
+            assert_eq!(spare.1.get(), 500);
+            // the reclaim frees nothing more
+            allocate(1001).unwrap_err();
+            assert_eq!(spare.1.get(), 1501);
+        });
+        take_last_alloc_error();
+        allocate(1001).unwrap_err();
+        assert_eq!(spare.1.get(), 1501);
+        assert!(matches!(
+            take_last_alloc_error(),
+            Some(AllocFailure::MemoryLimitExceeded {
+                requested_size: 1001,
+                scope: MemoryScope::Query,
+                ..
+            })
+        ));
+        assert_eq!(tas.tracker_used(), 0);
+    }
 
     #[test]
     fn test_mem_tracking_size() {

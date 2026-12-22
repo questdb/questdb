@@ -131,6 +131,13 @@ fn clear_lo(x: F) -> F {
     F::from_bits(x.to_bits() & Simd::splat(0xffff_ffff_0000_0000))
 }
 
+/// The lanes of `lanes` where `x` is a number. A NaN is a NULL, which columns
+/// have many of: no function takes its lane apart.
+#[inline(always)]
+fn numbers(lanes: M, x: F) -> M {
+    lanes & !x.is_nan()
+}
+
 /// Replaces the lanes of `out` that `lanes` sets with `scalar(x)`.
 #[cold]
 #[inline(never)]
@@ -424,6 +431,11 @@ pub fn asin(x: F) -> F {
     let ix = hx & n(0x7fff_ffff);
     // |x| < 0.5 evaluates at x*x, 0.5 <= |x| < 1 at (1-|x|)/2
     let small = ix.simd_lt(n(0x3fe0_0000));
+    // |x| < 2^-27 returns x
+    let tiny = ix.simd_lt(n(0x3e40_0000));
+    if small.all() {
+        return tiny.select(x, x + x * asin_ratio(x * x));
+    }
     let t = small.select(x * x, (f(1.0) - x.abs()) * f(0.5));
     let w = asin_ratio(t);
     let small_value = x + x * w;
@@ -437,11 +449,9 @@ pub fn asin(x: F) -> F {
     let middle = f(PIO4_HI) - (p - q);
     let large = ix.simd_ge(n(0x3fef_3333)).select(near_one, middle);
     let large = hx.simd_gt(n(0)).select(large, -large);
-    // |x| < 2^-27 returns x
-    let out = ix
-        .simd_lt(n(0x3e40_0000))
-        .select(x, small.select(small_value, large));
-    let rare = ix.simd_ge(n(0x3ff0_0000));
+    let out = tiny.select(x, small.select(small_value, large));
+    // |x| >= 1
+    let rare = numbers(ix.simd_ge(n(0x3ff0_0000)), x);
     if rare.any() {
         per_lane1(x, out, rare, scalar::asin)
     } else {
@@ -455,14 +465,23 @@ pub fn acos(x: F) -> F {
     let hx = hi(x);
     let ix = hx & n(0x7fff_ffff);
     let small = ix.simd_lt(n(0x3fe0_0000));
+    // |x| <= 2^-57 returns pi/2
+    let tiny = ix.simd_le(n(0x3c60_0000));
+    let near_zero = |r: F| {
+        tiny.select(
+            f(PIO2_HI) + f(PIO2_LO),
+            f(PIO2_HI) - (x - (f(PIO2_LO) - x * r)),
+        )
+    };
+    if small.all() {
+        return near_zero(asin_ratio(x * x));
+    }
     let negative = hx.simd_lt(n(0));
     let z = small.select(
         x * x,
         negative.select((f(1.0) + x) * f(0.5), (f(1.0) - x) * f(0.5)),
     );
     let r = asin_ratio(z);
-    // |x| < 0.5
-    let small_value = f(PIO2_HI) - (x - (f(PIO2_LO) - x * r));
     let s = z.sqrt();
     // x < -0.5
     let negative_value = f(PI) - f(2.0) * (s + (r * s - f(PIO2_LO)));
@@ -470,12 +489,10 @@ pub fn acos(x: F) -> F {
     let s_hi = clear_lo(s);
     let c = (z - s_hi * s_hi) / (s + s_hi);
     let positive_value = f(2.0) * (s_hi + (r * s + c));
-    // |x| <= 2^-57 returns pi/2
-    let out = ix.simd_le(n(0x3c60_0000)).select(
-        f(PIO2_HI) + f(PIO2_LO),
-        small.select(small_value, negative.select(negative_value, positive_value)),
-    );
-    let rare = ix.simd_ge(n(0x3ff0_0000));
+    let large = negative.select(negative_value, positive_value);
+    let out = small.select(near_zero(r), large);
+    // |x| >= 1
+    let rare = numbers(ix.simd_ge(n(0x3ff0_0000)), x);
     if rare.any() {
         per_lane1(x, out, rare, scalar::acos)
     } else {
@@ -494,38 +511,51 @@ fn atan_finite(x: F, hx: I, ix: I) -> F {
     // the interval of |x| that the reduction picks: below 7/16 none, then
     // around 0.5, 1, 1.5 and infinity
     let below_7_16 = ix.simd_lt(n(0x3fdc_0000));
-    let below_11_16 = ix.simd_lt(n(0x3fe6_0000));
-    let below_19_16 = ix.simd_lt(n(0x3ff3_0000));
     let below_39_16 = ix.simd_lt(n(0x4003_8000));
-    let numerator = below_19_16.select(
-        below_11_16.select(f(2.0) * ax - f(1.0), ax - f(1.0)),
-        below_39_16.select(ax - f(1.5), f(-1.0)),
-    );
-    let denominator = below_19_16.select(
-        below_11_16.select(f(2.0) + ax, ax + f(1.0)),
-        below_39_16.select(f(1.0) + f(1.5) * ax, ax),
-    );
+    // the numerator and the denominator of what |x| reduces to, and the
+    // arctangent of the interval's centre
+    let (numerator, denominator, atan_hi, atan_lo) = if !below_39_16.any() {
+        (f(-1.0), ax, f(ATANHI[3]), f(ATANLO[3]))
+    } else if below_7_16.all() {
+        let (even, odd) = atan_terms(x);
+        return atan_tiny(x, ix, x - x * (even + odd));
+    } else {
+        let below_11_16 = ix.simd_lt(n(0x3fe6_0000));
+        let below_19_16 = ix.simd_lt(n(0x3ff3_0000));
+        let pick = |a: F, b: F, c: F, d: F| {
+            below_19_16.select(below_11_16.select(a, b), below_39_16.select(c, d))
+        };
+        (
+            pick(f(2.0) * ax - f(1.0), ax - f(1.0), ax - f(1.5), f(-1.0)),
+            pick(f(2.0) + ax, ax + f(1.0), f(1.0) + f(1.5) * ax, ax),
+            pick(f(ATANHI[0]), f(ATANHI[1]), f(ATANHI[2]), f(ATANHI[3])),
+            pick(f(ATANLO[0]), f(ATANLO[1]), f(ATANLO[2]), f(ATANLO[3])),
+        )
+    };
     let xr = below_7_16.select(x, numerator / denominator);
-    let z = xr * xr;
+    let (even, odd) = atan_terms(xr);
+    let tail = xr * (even + odd);
+    let reduced = atan_hi - ((tail - atan_lo) - xr);
+    let reduced = hx.simd_lt(n(0)).select(-reduced, reduced);
+    atan_tiny(x, ix, below_7_16.select(xr - tail, reduced))
+}
+
+/// The two halves of the polynomial of `atan` at `x`.
+#[inline(always)]
+fn atan_terms(x: F) -> (F, F) {
+    let z = x * x;
     let w = z * z;
-    let s1 = z
+    let even = z
         * (f(AT[0])
             + w * (f(AT[2]) + w * (f(AT[4]) + w * (f(AT[6]) + w * (f(AT[8]) + w * f(AT[10]))))));
-    let s2 = w * (f(AT[1]) + w * (f(AT[3]) + w * (f(AT[5]) + w * (f(AT[7]) + w * f(AT[9])))));
-    let near_zero = xr - xr * (s1 + s2);
-    let atan_hi = below_19_16.select(
-        below_11_16.select(f(ATANHI[0]), f(ATANHI[1])),
-        below_39_16.select(f(ATANHI[2]), f(ATANHI[3])),
-    );
-    let atan_lo = below_19_16.select(
-        below_11_16.select(f(ATANLO[0]), f(ATANLO[1])),
-        below_39_16.select(f(ATANLO[2]), f(ATANLO[3])),
-    );
-    let reduced = atan_hi - ((xr * (s1 + s2) - atan_lo) - xr);
-    let reduced = hx.simd_lt(n(0)).select(-reduced, reduced);
-    // |x| < 2^-29 returns x
-    ix.simd_lt(n(0x3e20_0000))
-        .select(x, below_7_16.select(near_zero, reduced))
+    let odd = w * (f(AT[1]) + w * (f(AT[3]) + w * (f(AT[5]) + w * (f(AT[7]) + w * f(AT[9])))));
+    (even, odd)
+}
+
+/// `value`, and `x` where `|x| < 2^-29`.
+#[inline(always)]
+fn atan_tiny(x: F, ix: I, value: F) -> F {
+    ix.simd_lt(n(0x3e20_0000)).select(x, value)
 }
 
 /// The arctangent of `x`, as `StrictMath.atan`.
@@ -534,8 +564,8 @@ pub fn atan(x: F) -> F {
     let hx = hi(x);
     let ix = hx & n(0x7fff_ffff);
     let out = atan_finite(x, hx, ix);
-    // |x| >= 2^66 and NaN
-    let rare = ix.simd_ge(n(0x4410_0000));
+    // |x| >= 2^66
+    let rare = numbers(ix.simd_ge(n(0x4410_0000)), x);
     if rare.any() {
         per_lane1(x, out, rare, scalar::atan)
     } else {
@@ -548,10 +578,8 @@ pub fn atan(x: F) -> F {
 pub fn atan2(y: F, x: F) -> F {
     let hx = hi(x);
     let ix = hx & n(0x7fff_ffff);
-    let lx = lo(x);
     let hy = hi(y);
     let iy = hy & n(0x7fff_ffff);
-    let ly = lo(y);
     // 2*sign(x) + sign(y)
     let m = ((hy >> 31) & n(1)) | ((hx >> 30) & n(2));
     let k = (iy - ix) >> 20;
@@ -564,14 +592,15 @@ pub fn atan2(y: F, x: F) -> F {
         (hx.simd_lt(n(0)) & k.simd_lt(n(-60))).select(f(0.0), z),
     );
     let out = quadrant(m, z, -z, f(PI) - (z - f(PI_LO)), (z - f(PI_LO)) - f(PI));
-    // NaN, x == 1, a zero or an infinity
-    let rare = x.is_nan()
-        | y.is_nan()
-        | ((hx - n(0x3ff0_0000)) | lx).simd_eq(n(0))
-        | (iy | ly).simd_eq(n(0))
-        | (ix | lx).simd_eq(n(0))
-        | ix.simd_eq(n(0x7ff0_0000))
-        | iy.simd_eq(n(0x7ff0_0000));
+    let nan = x.is_nan() | y.is_nan();
+    let out = nan.select(x + y, out);
+    // an infinity, a zero, or a subnormal as small as its high word shows
+    let is_usual = |high: I| {
+        (high - n(1))
+            .cast::<u64>()
+            .simd_lt(Simd::splat(0x7ff0_0000 - 1))
+    };
+    let rare = !(nan | is_usual(ix) & is_usual(iy));
     if rare.any() {
         per_lane2(y, x, out, rare, scalar::atan2)
     } else {
@@ -611,7 +640,7 @@ pub fn exp(x: F) -> F {
     let scaled = F::from_bits((y.to_bits().cast::<i64>() + (k << 52)).cast::<u64>());
     // |x| < 2^-28 returns 1 + x
     let out = ix.simd_lt(n(0x3e30_0000)).select(f(1.0) + x, scaled);
-    let rare = ix.simd_ge(n(0x4086_2e42)) | k.simd_lt(n(-1021));
+    let rare = numbers(ix.simd_ge(n(0x4086_2e42)) | k.simd_lt(n(-1021)), x);
     if rare.any() {
         exp_rare(x, negative, k, y, out, rare)
     } else {
@@ -629,13 +658,10 @@ fn exp_rare(x: F, negative: M, k: I, y: F, out: F, rare: M) -> F {
     let out = k.simd_lt(n(-1021)).select(subnormal, out);
     let over = x.simd_gt(f(O_THRESHOLD));
     let under = x.simd_lt(f(U_THRESHOLD));
-    let special = rare & (x.is_nan() | x.is_infinite() | over | under);
-    let value = x.is_nan().select(
-        x + x,
-        x.is_infinite().select(
-            negative.select(f(0.0), x),
-            over.select(f(HUGE) * f(HUGE), f(TWOM1000) * f(TWOM1000)),
-        ),
+    let special = rare & (over | under);
+    let value = x.is_infinite().select(
+        negative.select(f(0.0), x),
+        over.select(f(HUGE) * f(HUGE), f(TWOM1000) * f(TWOM1000)),
     );
     special.select(value, out)
 }
@@ -680,7 +706,7 @@ fn log_normal(x: F, k0: I) -> F {
 
 /// `x` scaled into the normal range and the power of two that scaling
 /// took off, with the mask of the lanes `log` and `log10` take apart: zeros,
-/// negatives, infinities and NaNs.
+/// negatives and infinities.
 #[inline(always)]
 fn log_argument(x: F, hx: I) -> (F, I, M) {
     // x < 2^-1022: scale subnormals up by 2^54
@@ -689,11 +715,10 @@ fn log_argument(x: F, hx: I) -> (F, I, M) {
     let k0 = below.select(n(-54), n(0));
     let rare = below & (hx.simd_lt(n(0)) | ((hx & n(0x7fff_ffff)) | lo(x)).simd_eq(n(0)))
         | hx.simd_ge(n(0x7ff0_0000));
-    (scaled, k0, rare)
+    (scaled, k0, numbers(rare, x))
 }
 
-/// The value `log` and `log10` return for a zero, a negative, an infinity
-/// or a NaN.
+/// The value `log` and `log10` return for a zero, a negative or an infinity.
 #[cold]
 #[inline(never)]
 fn log_rare(x: F, hx: I, out: F, rare: M) -> F {
@@ -701,7 +726,7 @@ fn log_rare(x: F, hx: I, out: F, rare: M) -> F {
     rare.select(
         zero.select(
             f(f64::NEG_INFINITY),
-            hx.simd_lt(n(0)).select(f(f64::NAN), x + x),
+            hx.simd_lt(n(0)).select(f(f64::NAN), x),
         ),
         out,
     )
@@ -712,7 +737,7 @@ fn log_rare(x: F, hx: I, out: F, rare: M) -> F {
 pub fn log(x: F) -> F {
     let hx = hi(x);
     let (scaled, k0, rare) = log_argument(x, hx);
-    let out = log_normal(scaled, k0);
+    let out = x.is_nan().select(x, log_normal(scaled, k0));
     if rare.any() {
         log_rare(x, hx, out, rare)
     } else {
@@ -732,7 +757,7 @@ pub fn log10(x: F) -> F {
     let reduced = with_hi(scaled, (hs & n(0x000f_ffff)) | ((n(0x3ff) - i) << 20));
     let y = (k + i).cast::<f64>();
     let z = y * f(LOG10_2LO) + f(IVLN10) * log_normal(reduced, n(0));
-    let out = z + y * f(LOG10_2HI);
+    let out = x.is_nan().select(x, z + y * f(LOG10_2HI));
     if rare.any() {
         log_rare(x, hx, out, rare)
     } else {
@@ -765,7 +790,7 @@ pub fn pow(x: F, y: F) -> F {
     let iy = hy & n(0x7fff_ffff);
     if y.simd_eq(f(0.5)).all() {
         // fdlibm returns sqrt(x) for y == 0.5 and x >= +0, NaN included
-        let rare = hx.simd_lt(n(0));
+        let rare = numbers(hx.simd_lt(n(0)), x);
         let out = x.sqrt();
         return if rare.any() {
             per_lane2(x, y, out, rare, scalar::pow)
@@ -864,10 +889,12 @@ pub fn pow(x: F, y: F) -> F {
     let high = hi(z) + (whole << 20);
     let out = sign * with_hi(z, high);
 
+    // a NaN to the power 0 is 1
+    let zero = (iy | ly).simd_eq(n(0));
+    let nan = (x.is_nan() | y.is_nan()) & !zero;
+    let out = nan.select(x + y, out);
     // fdlibm's special cases and the paths it leaves the main one by
-    let rare = (iy | ly).simd_eq(n(0))
-        | x.is_nan()
-        | y.is_nan()
+    let special = zero
         | (ly.simd_eq(n(0))
             & (iy.simd_eq(n(0x7ff0_0000))
                 | iy.simd_eq(n(0x3ff0_0000))
@@ -883,6 +910,7 @@ pub fn pow(x: F, y: F) -> F {
         | i.simd_ge(n(0x4090_cc00))
         // a subnormal result
         | (high >> 20).simd_le(n(0));
+    let rare = special & !nan;
     if rare.any() {
         per_lane2(x, y, out, rare, scalar::pow)
     } else {

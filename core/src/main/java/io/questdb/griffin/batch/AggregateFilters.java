@@ -92,7 +92,10 @@ final class AggregateFilters {
         return (ColumnType.isFixedSize(type) || ColumnType.isSymbol(type)) && !BatchFallibility.canFail(plan.getChild(), value);
     }
 
-    /** COUNT(*) counts a non-null marker on matching rows. Other calls read their original value on matching rows. */
+    /**
+     * The call whose argument is NULL where the FILTER of {@code call} rejects the row: COUNT(*) counts a non-null marker on
+     * matching rows, and any other call reads the argument of {@code base}, the call without its FILTER.
+     */
     static FunctionExpression masked(FunctionExpression call, FunctionExpression base) {
         final int position = call.getPosition();
         final boolean countsRows = base.getOverload().getAggregateLowering() == AggregateLowering.Family.COUNT_STAR;

@@ -718,7 +718,7 @@ final class BatchWindowJoin implements BatchOperator {
         @Override
         SymbolTable newSymbolTable(int call) {
             final int column = symbolColumns.getQuick(call);
-            return column >= 0 ? joinedSymbols.newSymbolTable(column) : ((SymbolFunction) kernels.getResultSymbols(call)).newSymbolTable();
+            return column >= 0 ? joinedSymbols.newSymbolTable(column) : NativeSymbolTable.newView(kernels.getResultSymbols(call));
         }
 
         @Override

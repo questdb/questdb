@@ -68,6 +68,7 @@ abstract class AggregateAssembly {
     final ObjList<Function> keyFunctions = new ObjList<>();
     // the memoized keys and arguments of an aggregation that computes them for one row at a time, or null
     final @Nullable ObjList<MemoizerFunction> saved;
+    // the aggregate reads its rows through a lazy chain, which computes no key ahead
     private @Nullable AggregateState state;
 
     private AggregateAssembly(CairoConfiguration configuration, GroupingPlan plan, boolean isSaving) {
@@ -77,24 +78,25 @@ abstract class AggregateAssembly {
     }
 
     /**
-     * Builds the calls and the keys of {@code plan} over rows of {@code input}, which the caller frees with
+     * Builds the calls and the keys of {@code plan} over {@code rows}, which the caller frees with
      * {@link #free} unless an operator took them. {@code computesArguments}: the aggregate computes the arguments of its
      * rows, which a merge of partial states does not. {@code isScanOrdered}: the aggregate is the partial state of a
      * driver, whose rows an order-sensitive call compares by the row ids they carry, their places in the scan, rather
      * than by their places in the input. {@code isOverLazyChain}: the aggregate reads the rows through a lazy chain,
-     * whose values can wait in any call that reads them.
+     * whose values can wait in any call that reads them. {@code hasPartitionSlots}: the partitions of the groups update
+     * the states of kernels outside the map, see {@link PartitionAggregateDescriptor}, which holds the slot of each group.
      */
-    static AggregateAssembly of(CairoConfiguration configuration, GroupingPlan plan, RecordMetadata input, boolean computesArguments,
-                                boolean isScanOrdered, boolean isOverLazyChain, @Nullable PartitionAggregateDescriptor partition, ExecutionScope scope)
+    static AggregateAssembly of(CairoConfiguration configuration, GroupingPlan plan, AggregateRows rows, boolean computesArguments,
+                                boolean isScanOrdered, boolean isOverLazyChain, boolean hasPartitionSlots, ExecutionScope scope)
             throws SqlException {
         final AggregateAssembly assembly = BatchAggregateCompiler.isRouted(plan.getAggregates())
                 ? new Kernels(configuration, plan, computesArguments, isScanOrdered, isOverLazyChain)
                 : new Functions(configuration, plan, computesArguments, isScanOrdered, isOverLazyChain);
         try {
-            assembly.build(plan, input, partition, scope);
+            assembly.build(plan, rows, hasPartitionSlots, scope);
             if (plan instanceof SampleByPlan sample) {
-                assembly.keyColumns.add(input.getColumnCount() + 1);
-                assembly.keyTypes.add(input.getColumnType(SampleByAggregateDescriptor.timestampIndex(sample, input)));
+                assembly.keyColumns.add(rows.metadata.getColumnCount() + 1);
+                assembly.keyTypes.add(rows.metadata.getColumnType(SampleByAggregateDescriptor.timestampIndex(sample, rows.metadata)));
             }
             return assembly;
         } catch (Throwable th) {
@@ -147,19 +149,7 @@ abstract class AggregateAssembly {
         return state = newState(nulledColumns != null ? newGroupingSets(scope, input, nulledColumns) : newGroups(scope, input, isOrdered), scope);
     }
 
-    private static Function recordFunction(BoundExpression expression, OutputSchema schema, RecordMetadata input, FunctionInstantiator instantiator,
-                                           SqlExecutionContext context, @Nullable ObjList<MemoizerFunction> saved,
-                                           @Nullable PartitionAggregateDescriptor partition) throws SqlException {
-        if (partition != null) {
-            final Function column = partition.projectedKey(expression);
-            if (column != null) {
-                return column;
-            }
-        }
-        return BatchExpression.recordFunction(expression, schema, input, instantiator, context, saved);
-    }
-
-    abstract void build(GroupingPlan plan, RecordMetadata input, @Nullable PartitionAggregateDescriptor partition, ExecutionScope scope) throws SqlException;
+    abstract void build(GroupingPlan plan, AggregateRows rows, boolean hasPartitionSlots, ExecutionScope scope) throws SqlException;
 
     /**
      * Frees what the calls hold that neither the output functions nor a state took.
@@ -167,18 +157,40 @@ abstract class AggregateAssembly {
     abstract void freeCalls(Throwable th);
 
     /**
-     * Lays out the keys of {@code plan} behind the states of its calls and builds the function of each. The batch kernels
-     * of its expression compute a key, see {@link BatchExpression#recordFunction}. {@code memoized}: the memoizers that
-     * the computed keys join, or null.
+     * Lays out the keys of {@code plan} behind the states of its calls: the columns of the input, then the keys that a
+     * projection computed ahead, which are columns of {@code rows} too, then the keys the aggregate computes as it
+     * reads a row, whose functions join {@link #keyFunctions}. {@code memoized}: the memoizers that these functions
+     * join, or null.
      */
-    final void layOutKeys(GroupingPlan plan, RecordMetadata input, @Nullable PartitionAggregateDescriptor partition, ExecutionScope scope,
-                          @Nullable ObjList<MemoizerFunction> memoized) throws SqlException {
+    final void layOutKeys(GroupingPlan plan, AggregateRows rows, ExecutionScope scope, @Nullable ObjList<MemoizerFunction> memoized) throws SqlException {
         final OutputSchema schema = plan.getChild().getOutput();
-        final FunctionInstantiator instantiator = scope.getFunctionInstantiator();
-        final SqlExecutionContext context = scope.getExecutionContext();
-        AggregateFactoryGenerator.layOutKeys(plan, schema, input, instantiator, context, keyFunctions, columns, keyTypes, valueTypes, keyColumns,
-                new IntList(plan.getGroupingExpressions().size()), memoized,
-                expression -> recordFunction(expression, schema, input, instantiator, context, saved, partition));
+        final ObjList<BoundExpression> keys = plan.getGroupingExpressions();
+        final IntList slots = new IntList(keys.size());
+        columns.setPos(plan.getOutput().getColumnCount());
+        AggregateFactoryGenerator.layOutColumnKeys(plan, schema, rows.input, columns, keyTypes, valueTypes, keyColumns, slots);
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            if (rows.getKeyColumn(i) >= 0) {
+                keyColumns.add(rows.getKeyColumn(i) + 1);
+                AggregateFactoryGenerator.layOutComputedKey(i, keys.getQuick(i).getDataType(), columns, keyTypes, valueTypes, slots);
+            }
+        }
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final BoundExpression key = keys.getQuick(i);
+            if (LogicalPlans.isColumnKey(plan, key) || rows.getKeyColumn(i) >= 0) {
+                continue;
+            }
+            Function function = scope.getFunctionInstantiator().instantiateBatchExpression(key, schema, rows.input, scope.getExecutionContext(), saved);
+            keyFunctions.add(function);
+            if (memoized != null && !function.isConstant()) {
+                final MemoizerFunction memo = MemoizerFunction.newInstance(function);
+                if (memo != null) {
+                    memoized.add(memo);
+                    keyFunctions.setQuick(keyFunctions.size() - 1, memo);
+                    function = memo;
+                }
+            }
+            AggregateFactoryGenerator.layOutComputedKey(i, function.getType(), columns, keyTypes, valueTypes, slots);
+        }
     }
 
     /**
@@ -210,16 +222,16 @@ abstract class AggregateAssembly {
         }
 
         @Override
-        void build(GroupingPlan plan, RecordMetadata input, @Nullable PartitionAggregateDescriptor partition, ExecutionScope scope) throws SqlException {
+        void build(GroupingPlan plan, AggregateRows rows, boolean hasPartitionSlots, ExecutionScope scope) throws SqlException {
             final ObjList<FunctionExpression> calls = plan.getAggregates();
             final OutputSchema schema = plan.getChild().getOutput();
             final FunctionInstantiator instantiator = scope.getFunctionInstantiator();
             final SqlExecutionContext context = scope.getExecutionContext();
             AggregateDescriptor.observeLegacyCalls(scope, calls.size());
             // a SAMPLE BY computes the arguments of a call row by row
-            AggregateFactoryGenerator.instantiateAggregates(plan, schema, input, instantiator, context, functions, columns, valueTypes, saved,
-                    plan instanceof SampleByPlan ? null : expression -> recordFunction(expression, schema, input, instantiator, context, saved, partition));
-            layOutKeys(plan, input, partition, scope, saved);
+            AggregateFactoryGenerator.instantiateAggregates(plan, schema, rows.input, instantiator, context, functions, columns, valueTypes, saved,
+                    plan instanceof SampleByPlan ? null : expression -> instantiator.instantiateBatchExpression(expression, schema, rows.input, context, saved));
+            layOutKeys(plan, rows, scope, saved);
             if (saved != null) {
                 AggregateFunctions.requireRestartable(calls, functions, isOverLazyChain);
             }
@@ -291,17 +303,17 @@ abstract class AggregateAssembly {
         }
 
         @Override
-        void build(GroupingPlan plan, RecordMetadata input, @Nullable PartitionAggregateDescriptor partition, ExecutionScope scope) throws SqlException {
-            kernels = new AggregateKernelSet(configuration, plan, input, scope.getFunctionInstantiator(), scope.getExecutionContext(), computesArguments,
+        void build(GroupingPlan plan, AggregateRows rows, boolean hasPartitionSlots, ExecutionScope scope) throws SqlException {
+            kernels = new AggregateKernelSet(configuration, plan, rows.input, scope.getFunctionInstantiator(), scope.getExecutionContext(), computesArguments,
                     isScanOrdered, saved);
-            if (partition != null && partition.usesSlots) {
+            if (hasPartitionSlots) {
                 // The map record exposes the slot id followed by the keys. Its implementation is still
                 // selected from the equivalent serial aggregate's value size, see GroupStore.createMap.
                 valueTypes.add(ColumnType.LONG);
             } else {
                 kernels.layOutValues(valueTypes);
             }
-            layOutKeys(plan, input, partition, scope, null);
+            layOutKeys(plan, rows, scope, null);
         }
 
         @Override

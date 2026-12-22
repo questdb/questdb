@@ -209,9 +209,9 @@ final class WindowKernels extends WindowCalls {
                         && stage.isPreEvaluated(call.argumentAt(0));
                 final WindowRowValue rowValue;
                 if (accumulatesWholeDecimalWithKey() && !(call.argumentAt(0) instanceof ColumnExpression column && !column.isCast())) {
-                    rowValue = WindowRowValue.decimalInput(call.argumentAt(0), plan, base, scope);
+                    rowValue = WindowRowValue.decimalInput(call.argumentAt(0), schema, base, scope);
                 } else {
-                    rowValue = preparedCapture ? null : WindowRowValue.of(call, kernel, plan, base, scope);
+                    rowValue = preparedCapture ? null : WindowRowValue.of(call, kernel, plan, schema, base, scope);
                 }
                 rowValues.add(rowValue);
                 directReductions &= rowValue == null && kernel.reductionSize() > 0;
@@ -254,15 +254,6 @@ final class WindowKernels extends WindowCalls {
                         volatileKeySpecs.add(specIndex);
                     }
                     specKeys.add(partitionBy);
-                    if (stage == null) {
-                        keys.add(WindowPartitionKeys.of(configuration, scope, partitionBy, schema, base));
-                    } else {
-                        final ObjList<BoundExpression> preparedKeys = new ObjList<>(partitionBy.size());
-                        for (int k = 0, n = partitionBy.size(); k < n; k++) {
-                            preparedKeys.add(stage.windowArgument(partitionBy.getQuick(k), schema));
-                        }
-                        keys.add(WindowPartitionKeys.of(configuration, scope, preparedKeys, schema, base));
-                    }
                     keyFailureRows.add(-1);
                     keyFailures.add(null);
                     strides.add(0);
@@ -297,9 +288,19 @@ final class WindowKernels extends WindowCalls {
                 readsTimestamps |= kernel.readsTimestamps();
                 peerKeys.add(kernel.readsPeers() && callOrders != null ? peerKeys(BatchWindowCompiler.orderColumns(spec, schema), base) : null);
             }
+            for (int s = 0, m = specKeys.size(); s < m; s++) {
+                ObjList<BoundExpression> partitionBy = specKeys.getQuick(s);
+                if (stage != null) {
+                    partitionBy = new ObjList<>(partitionBy.size());
+                    for (int k = 0, n = specKeys.getQuick(s).size(); k < n; k++) {
+                        partitionBy.add(stage.windowArgument(specKeys.getQuick(s).getQuick(k), schema));
+                    }
+                }
+                keys.add(WindowPartitionKeys.of(configuration, scope, partitionBy, hasOrderedInputs, schema, base));
+            }
             for (int i = 0, n = argumentTypes.size(); i < n; i++) {
                 if (argumentTypes.getQuick(i) != ColumnType.UNDEFINED) {
-                    arguments = new AggregateArguments(argumentExpressions, argumentTypes, schema, base, scope.getFunctionInstantiator(),
+                    arguments = new AggregateArguments(argumentExpressions, argumentTypes, hasOrderedInputs, schema, base, scope.getFunctionInstantiator(),
                             scope.getExecutionContext());
                     break;
                 }
@@ -350,7 +351,7 @@ final class WindowKernels extends WindowCalls {
                         pass.canBatchArguments = readsWholeKeyWithValue ? BatchWindowCompiler.canBatchCheckedCount(plan, argument)
                                 : wholeInputKeyCall < 0 && !SqlExecutionRequirements.requiresLiveWalProgress(argument)
                                 && !BatchFallibility.canFail(plan.getChild(), argument)
-                                && (argument.getDataType() == argumentTypes.getQuick(slot) || BatchConversions.convertsWithoutFailure(argument.getDataType()));
+                                && (argument.getDataType() == argumentTypes.getQuick(slot) || BatchFallibility.convertsWithoutFailure(argument.getDataType()));
                     }
                     if (pass.steps != null) {
                         final IntList seenKeys = new IntList();
@@ -416,7 +417,7 @@ final class WindowKernels extends WindowCalls {
     @Override
     boolean isResultSymbolTableStatic(int index, RecordMetadata base) {
         final int column = symbolColumns.getQuick(index);
-        return column >= 0 ? base.isSymbolTableStatic(column) : computedSymbols(index).isSymbolTableStatic();
+        return column >= 0 ? base.isSymbolTableStatic(column) : computedSymbols(index) instanceof SymbolFunction symbols && symbols.isSymbolTableStatic();
     }
 
     @Override
@@ -779,7 +780,7 @@ final class WindowKernels extends WindowCalls {
     private static boolean observableOffsetInput(WindowPlan plan, BoundExpression value, int type) {
         final int source = value.getDataType();
         return value.isVolatile() || BatchFallibility.canFail(plan.getChild(), value)
-                || source != type && source != ColumnType.NULL && !BatchConversions.convertsWithoutFailure(source);
+                || source != type && source != ColumnType.NULL && !BatchFallibility.convertsWithoutFailure(source);
     }
 
     private void addCall(Pass pass, int call) {
@@ -946,15 +947,15 @@ final class WindowKernels extends WindowCalls {
         return column >= 0 ? input.getSymbolTable(column) : computedSymbols(index);
     }
 
-    private SymbolFunction computedSymbols(int index) {
+    private SymbolTable computedSymbols(int index) {
         assert arguments != null;
         final SymbolTable symbols = arguments.symbols(slot(index, 0));
-        return symbols != null ? (SymbolFunction) symbols : SymbolConstant.NULL;
+        return symbols != null ? symbols : SymbolConstant.NULL;
     }
 
     private @Nullable SymbolTable newArgumentSymbolTable(int index) {
         final int column = symbolColumns.getQuick(index);
-        return column >= 0 ? input.newSymbolTable(column) : computedSymbols(index).newSymbolTable();
+        return column >= 0 ? input.newSymbolTable(column) : NativeSymbolTable.newView(computedSymbols(index));
     }
 
     /**
@@ -1025,6 +1026,9 @@ final class WindowKernels extends WindowCalls {
             }
             return stop;
         }
+        if (partitions.computesBatches()) {
+            partitions.prepare(input, stop);
+        }
         int row = 0;
         try {
             final long column = stop >= KEY_CACHE_ROWS ? partitions.contiguousKey(input) : 0;
@@ -1067,7 +1071,7 @@ final class WindowKernels extends WindowCalls {
 
     private long partitionState(int spec, WindowPartitionKeys partitions, int row) {
         record.setRow(row);
-        final MapValue value = partitions.valueOf(record);
+        final MapValue value = partitions.computesBatches() ? partitions.valueAt(row) : partitions.valueOf(record);
         if (value.isNew()) {
             final long state = newPartition(spec);
             value.putLong(0, state);

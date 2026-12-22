@@ -33,27 +33,20 @@ import io.questdb.std.Numbers;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * The 64 bits a fixed-width kernel carries for a value of a fixed-width SQL type: an integral value sign-extended, a
+ * The 64 bits a kernel carries for a value of a fixed-width SQL type: an integral value sign-extended, a
  * BOOLEAN as 0 or 1, a CHAR as its code, a FLOAT or DOUBLE as its raw bits, a GEOHASH or a DECIMAL of up to 64 bits as
- * its value sign-extended, NULL as the type's sentinel. Reads a value the way the getter of its type reads it.
+ * its value sign-extended, NULL as the type's sentinel.
  */
 final class FixedBits {
     private FixedBits() {
     }
 
-    /** The bits of NULL of {@code type}; a type without NULL reads 0. */
-    static long nullOf(int type) {
+    /** Whether {@code type} is a type of at most 64 bits other than a GEOHASH and a DECIMAL. */
+    static boolean isPrimitive(int type) {
         return switch (ColumnType.tagOf(type)) {
-            case ColumnType.INT -> Numbers.INT_NULL;
-            case ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.LONG -> Numbers.LONG_NULL;
-            case ColumnType.FLOAT -> Float.floatToRawIntBits(Float.NaN);
-            case ColumnType.DOUBLE -> Double.doubleToRawLongBits(Double.NaN);
-            case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG -> GeoHashes.NULL;
-            case ColumnType.DECIMAL8 -> Decimals.DECIMAL8_NULL;
-            case ColumnType.DECIMAL16 -> Decimals.DECIMAL16_NULL;
-            case ColumnType.DECIMAL32 -> Decimals.DECIMAL32_NULL;
-            case ColumnType.DECIMAL64 -> Decimals.DECIMAL64_NULL;
-            default -> 0;
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT, ColumnType.LONG,
+                 ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.IPv4 -> true;
+            default -> false;
         };
     }
 
@@ -79,32 +72,6 @@ final class FixedBits {
             case ColumnType.DECIMAL16 -> function.getDecimal16(record);
             case ColumnType.DECIMAL32 -> function.getDecimal32(record);
             case ColumnType.DECIMAL64 -> function.getDecimal64(record);
-            default -> throw new AssertionError(ColumnType.nameOf(type));
-        };
-    }
-
-    /** The value of column {@code column} of {@code record}. */
-    static long read(Record record, int column, int type) {
-        return switch (ColumnType.tagOf(type)) {
-            case ColumnType.DATE -> record.getDate(column);
-            case ColumnType.TIMESTAMP -> record.getTimestamp(column);
-            case ColumnType.BOOLEAN -> record.getBool(column) ? 1 : 0;
-            case ColumnType.BYTE -> record.getByte(column);
-            case ColumnType.CHAR -> record.getChar(column);
-            case ColumnType.IPv4 -> record.getIPv4(column);
-            case ColumnType.SHORT -> record.getShort(column);
-            case ColumnType.INT -> record.getInt(column);
-            case ColumnType.LONG -> record.getLong(column);
-            case ColumnType.FLOAT -> Float.floatToRawIntBits(record.getFloat(column));
-            case ColumnType.DOUBLE -> Double.doubleToRawLongBits(record.getDouble(column));
-            case ColumnType.GEOBYTE -> record.getGeoByte(column);
-            case ColumnType.GEOSHORT -> record.getGeoShort(column);
-            case ColumnType.GEOINT -> record.getGeoInt(column);
-            case ColumnType.GEOLONG -> record.getGeoLong(column);
-            case ColumnType.DECIMAL8 -> record.getDecimal8(column);
-            case ColumnType.DECIMAL16 -> record.getDecimal16(column);
-            case ColumnType.DECIMAL32 -> record.getDecimal32(column);
-            case ColumnType.DECIMAL64 -> record.getDecimal64(column);
             default -> throw new AssertionError(ColumnType.nameOf(type));
         };
     }

@@ -26,6 +26,7 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.griffin.SqlException;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
@@ -52,7 +53,7 @@ abstract class Described<T extends QuietCloseable> implements QuietCloseable {
 
     /**
      * {@code planData}: the plan data under which the planner lowered the node's expressions as it constructed the node,
-     * see {@link ExecutionScope#planColumn}, which every build reads.
+     * see {@link ExecutionScope#planProgram}, which every build reads.
      */
     Described(ExpressionPlanData planData) {
         this.planData = planData;
@@ -68,11 +69,19 @@ abstract class Described<T extends QuietCloseable> implements QuietCloseable {
         return workers > 0 ? node.workers(workers) : node;
     }
 
-    /**
-     * Frees what the descriptor owns, nothing unless a descriptor says otherwise.
-     */
     @Override
-    public void close() {
+    public final void close() {
+        try {
+            freeOwned();
+        } finally {
+            Misc.free(planData);
+        }
+    }
+
+    /**
+     * Frees what the descriptor owns besides its plan data, nothing unless a descriptor says otherwise.
+     */
+    void freeOwned() {
     }
 
     /**
@@ -172,7 +181,7 @@ abstract class Described<T extends QuietCloseable> implements QuietCloseable {
      * see {@link AggregateDescriptor}.
      */
     final T newInstance(ExecutionScope scope, int driver) throws SqlException {
-        try (QuietCloseable ignored = scope.enter(planData, scalarCopies(scope, driver))) {
+        try (QuietCloseable ignored = scope.enter(planData, scalarResults(scope))) {
             return build(scope, driver);
         }
     }
@@ -201,10 +210,10 @@ abstract class Described<T extends QuietCloseable> implements QuietCloseable {
     }
 
     /**
-     * The results of the scalar sub-queries that the build of driver {@code driver} of the execution of {@code scope}
-     * shares with the builds of the other drivers, or null, as {@link FilterDescriptor} shares them.
+     * The results of scalar sub-queries that the drivers of the execution of {@code scope} share, or null, as
+     * {@link FilterDescriptor} shares them.
      */
-    ExpressionPlanData.@Nullable ScalarCopies scalarCopies(ExecutionScope scope, int driver) throws SqlException {
+    ExpressionPlanData.@Nullable ScalarResults scalarResults(ExecutionScope scope) throws SqlException {
         return null;
     }
 }

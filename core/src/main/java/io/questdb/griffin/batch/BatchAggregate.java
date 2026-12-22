@@ -34,7 +34,6 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -150,7 +149,7 @@ public final class BatchAggregate implements BatchOperator {
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         final int index = symbolColumnIndexes.getQuick(columnIndex);
-        return index >= 0 ? input.newSymbolTable(index) : ((SymbolFunction) resultSymbols(columnIndex)).newSymbolTable();
+        return index >= 0 ? input.newSymbolTable(index) : NativeSymbolTable.newView(resultSymbols(columnIndex));
     }
 
     @Override

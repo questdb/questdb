@@ -75,7 +75,7 @@ final class FanOutSegmentDescriptor extends SourceDescriptor<DriverSegment> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeObjListBestEffort(null, stages), fanIn));
     }
 

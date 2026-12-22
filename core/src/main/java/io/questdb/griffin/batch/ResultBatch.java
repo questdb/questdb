@@ -128,6 +128,11 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         return column.isIdentity() && column.getIdentityStep() == 1 && !column.hasRowErrors() ? column : null;
     }
 
+    /** The column {@code index} of the batch with the mapping of its rows, or null where the batch is no set of columns. */
+    public @Nullable ColumnView mappedColumn(int index) {
+        return output.hasDirectColumns && batch.deferredProjection == null ? batch.getColumn(index) : null;
+    }
+
     /** Whether the current output can be read by column without changing the order of evaluation or row errors. */
     public boolean canReadByColumn() {
         return output.hasDirectColumns && batch.deferredProjection == null && !batch.hasRowErrors();
@@ -229,15 +234,6 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
     public Record nextRow() {
         assert remaining() > 0;
         return output.at(nextRow++);
-    }
-
-    @Override
-    @Nullable CharSequence nextText(TextOperands.Column column) {
-        assert remaining() > 0;
-        column.bind(selectBatch());
-        final CharSequence value = column.string(nextRow, false);
-        nextRow++;
-        return value;
     }
 
     private BatchView selectBatch() {

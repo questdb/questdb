@@ -26,7 +26,6 @@ package io.questdb.griffin.batch;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.DirectIntList;
@@ -36,28 +35,27 @@ import io.questdb.std.QuietCloseable;
 
 /**
  * The ON residual of a join over candidate pairs of one probe row, or of the probe rows the caller pairs, see
- * {@link #selectPairs}. The pairs' build columns map onto the candidates; index lists 0 to 3 of {@link #pairs()} hold
- * the candidates, the matches, the probe row of each pair and the chain the caller collected, {@link #BUILD_MAPPING_SLOT} and the one after it are the caller's for build columns it publishes
- * itself, and the mappings of probe columns follow. A wait of the residual selects none of the pairs, which the caller
- * evaluates again when it resumes; the caller evaluates a residual that can wait for WAL progress one pair at a time,
- * see {@link BatchExpression#compilePredicate}.
+ * {@link #selectPairs}. The pairs' build columns map onto the candidates; index lists 0 to 3 of {@link #pairs()} hold the
+ * candidates, the matches, the probe row of each pair and the chain the caller collected, {@link #BUILD_MAPPING_SLOT} and
+ * the one after it are the caller's for build columns it publishes itself, and the mappings of probe columns follow.
+ * The caller evaluates a residual that can wait for WAL progress one pair at a time, and a pair that waited again.
  */
 final class BatchJoinPredicate implements QuietCloseable {
     static final int BUILD_MAPPING_SLOT = 4;
     private static final int PROBE_MAPPING_SLOT = BUILD_MAPPING_SLOT + 2;
-    private final BatchExpression expression;
+    private final BatchPredicate predicate;
     private final LongList mappings = new LongList();
     private final BatchView pairs;
 
-    BatchJoinPredicate(BatchExpression expression, int columns) {
-        this.expression = expression;
+    BatchJoinPredicate(BatchPredicate predicate, int columns) {
+        this.predicate = predicate;
         pairs = new BatchView(columns);
     }
 
     @Override
     public void close() {
         final Throwable failure = Misc.freeBestEffort(null, pairs);
-        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, expression));
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, predicate));
     }
 
     BatchMapping candidates() {
@@ -68,13 +66,18 @@ final class BatchJoinPredicate implements QuietCloseable {
         return pairs.getIntList(3);
     }
 
+    /** Whether the residual can wait for WAL progress, see {@link BatchPredicate#isWaiting}. */
+    boolean isWaiting() {
+        return predicate.isWaiting();
+    }
+
     DirectIntList matches() {
         return pairs.getIntList(1);
     }
 
     void open(SymbolTableSource input, SqlExecutionContext context) throws SqlException {
         pairs.open(context.getMemoryTracker());
-        expression.open(input, context);
+        predicate.open(input, context);
     }
 
     BatchView pairs() {
@@ -95,7 +98,7 @@ final class BatchJoinPredicate implements QuietCloseable {
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
-        return expression.release(failure);
+        return predicate.release(failure);
     }
 
     /**
@@ -134,19 +137,13 @@ final class BatchJoinPredicate implements QuietCloseable {
     }
 
     private void evaluate(BatchView probe, int count, int buildColumns, boolean buildFirst, int firstSlot) {
-        assert count == 1 || !expression.hasSavedWaits();
+        assert count == 1 || !isWaiting();
         final BatchMapping probeRows = pairs.getIntList(2);
         mapColumns(probe, pairs.getColumnCount() - buildColumns, buildFirst ? buildColumns : 0, probeRows, firstSlot);
         pairs.setRowCount(count);
         final DirectIntList selected = matches();
         selected.clear();
-        try {
-            expression.select(pairs, selected);
-        } catch (QueryPendingException e) {
-            selected.clear();
-            throw e;
-        }
-        expression.clearSavedArguments();
+        predicate.select(pairs, selected, Long.MAX_VALUE);
     }
 
     private void mapColumns(BatchView source, int count, int offset, BatchMapping selected, int firstSlot) {

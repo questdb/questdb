@@ -104,10 +104,6 @@ final class EmittedBatches {
      * execution runs.
      */
     private long byteLimit() {
-        if (tracker == null) {
-            return 0;
-        }
-        final long batchByteLimit = tracker.getBudget().getBatchByteLimit();
-        return batchByteLimit > 0 ? batchByteLimit : tracker.getEffectiveLimit() / 8;
+        return tracker != null ? tracker.getBudget().getBatchShare() : 0;
     }
 }

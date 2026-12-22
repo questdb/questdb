@@ -1134,7 +1134,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     @Test
     public void testPlanSplitAggregateShapesMatchLegacy() throws Exception {
         // a plan of the aggregate families instantiates each execution after its first from its descriptors, which
-        // generates nothing, compiles nothing and selects no overload, at one driver and at four, where the drivers of
+        // generates nothing, compiles nothing and builds no program, at one driver and at four, where the drivers of
         // a segment keep partial states that the aggregate over the segment merges; each execution returns legacy's
         // rows, with its own parameter values, after toTop, new data and compiler reuse; a partitioned aggregate over a
         // set of described branches is described too; a plan with a one-shot part generates each execution and
@@ -1181,7 +1181,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                     assertPlanSplitRowsConcurrently(plan, contexts, expected, aggregate.isOrdered());
                                     final String executed = counts.take();
                                     if (aggregate.isDescribed()) {
-                                        TestUtils.assertContains(sql + ", step " + step, executed, counts(0, 0, 0) + " classes=0 sel=0");
+                                        TestUtils.assertContains(sql + ", step " + step, executed, counts(0, 0, 0) + " classes=0 programs=0");
                                     } else {
                                         // the plan's own execution and its spare serve two, the first round builds both
                                         TestUtils.assertContains(sql + ", step " + step, executed, "generations=" + (step == 0 ? 2 : 1) + " ");
@@ -1374,7 +1374,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         // generations and the IR serializations of its JIT filters, and compiles no JIT filter and defines no class;
         // the first generation defines a class once for all its drivers, the same classes as with one driver, and
         // serializes the IR of a JIT filter once for all of them; an execution of a plan made of converted families
-        // generates nothing, serializes no IR and selects no overload, see testPlanSplitDescribedShapesMatchLegacy
+        // generates nothing, serializes no IR and builds no program, see testPlanSplitDescribedShapesMatchLegacy
         final ObjList<PlanSplitShape> shapes = new ObjList<>(PLAN_SPLIT_SHAPES);
         shapes.addAll(new ObjList<>(PLAN_SPLIT_AGGREGATE_ORDERED_SHAPES));
         shapes.addAll(new ObjList<>(PLAN_SPLIT_CONVERTED_SHAPES));
@@ -1397,9 +1397,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             Assert.assertEquals(shape.sql, shape.hasJitFilter, plan.usesCompiledFilter());
                             final String compiled = counts.take();
                             TestUtils.assertContains(shape.sql, compiled, counts(generations, serializations, shape.hasJitFilter ? 1 : 0));
-                            final String classes = compiled.substring(compiled.indexOf(" classes="), compiled.indexOf(" sel="));
-                            // the arms of the CASE cast to the common DECIMAL type, an overload the first build selects
-                            Assert.assertEquals(shape.sql, shape.sql.contains("CASE"), !compiled.endsWith(" sel=0"));
+                            final String classes = compiled.substring(compiled.indexOf(" classes="), compiled.indexOf(" programs="));
                             if (drivers == 1) {
                                 serialClasses[index] = classes;
                             } else {
@@ -1409,13 +1407,13 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             for (int i = 0; i < 3; i++) {
                                 assertPlanSplitRows(plan, context, expected);
                             }
-                            Assert.assertEquals(shape.sql, counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                            Assert.assertEquals(shape.sql, counts(0, 0, 0) + " classes=0 programs=0", counts.take());
                             // three at once take the plan's execution and build two, of which one stays as the spare
                             for (int round = 0; round < 3; round++) {
                                 final int generated = shape.isDescribed ? 0 : round == 0 ? 2 : 1;
                                 assertPlanSplitRowsConcurrently(plan, contexts, expected);
                                 TestUtils.assertContains(shape.sql + ", round " + round, counts.take(),
-                                        counts(generated * generations, generated * serializations, 0) + " classes=0 sel=" + (shape.isDescribed ? "0" : ""));
+                                        counts(generated * generations, generated * serializations, 0) + " classes=0 programs=" + (shape.isDescribed ? "0" : ""));
                             }
                         } finally {
                             context.setQueryEngine(QueryEngine.LEGACY);
@@ -1468,7 +1466,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         counts.overlapInstantiations(contexts.size() - 1);
                         assertPlanSplitRowsConcurrently(plan, contexts, expected);
                         Assert.assertEquals(shape.sql, contexts.size() - 1, counts.overlapInstantiations(0));
-                        Assert.assertEquals(shape.sql, counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                        Assert.assertEquals(shape.sql, counts(0, 0, 0) + " classes=0 programs=0", counts.take());
                     } catch (Throwable th) {
                         throw new AssertionError(shape.sql, th);
                     } finally {
@@ -1502,7 +1500,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                     counts.take();
                     try (RecordCursor first = plan.getCursor(left); RecordCursor second = plan.getCursor(right)) {
-                        Assert.assertEquals(counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                        Assert.assertEquals(counts(0, 0, 0) + " classes=0 programs=0", counts.take());
                         Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
                         assertNext(first, 98);
                         assertNext(second, 98);
@@ -1858,7 +1856,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             Assert.assertEquals(PLAN_SPLIT_T_ROWS, frameRows(frames.getPageFrameCursor()));
                         }
                     }
-                    Assert.assertEquals(counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                    Assert.assertEquals(counts(0, 0, 0) + " classes=0 programs=0", counts.take());
                 }
                 // the same readers on five threads, all open at once before any reads
                 final CyclicBarrier opened = new CyclicBarrier(contexts.size());
@@ -1962,7 +1960,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         Assert.assertThrows(TableReferenceOutOfDateException.class, () -> batch.openFrames(context));
                         Assert.assertThrows(TableReferenceOutOfDateException.class, () -> plan.getCursor(context));
                     }
-                    Assert.assertEquals(counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                    Assert.assertEquals(counts(0, 0, 0) + " classes=0 programs=0", counts.take());
                 }
                 Assert.assertEquals(0, registeredExecutions(sql));
                 Assert.assertNull(context.getMemoryTracker());
@@ -2481,7 +2479,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         for (int round = 0; round < 2; round++) {
                             assertPlanSplitRowsConcurrently(plan, contexts, expected);
                         }
-                        TestUtils.assertContains(sql, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                        TestUtils.assertContains(sql, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
                     } finally {
                         context.setQueryEngine(QueryEngine.LEGACY);
                     }
@@ -2495,7 +2493,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     @Test
     public void testPlanSplitDescribedShapesMatchLegacy() throws Exception {
         // a plan made of converted families instantiates each execution after its first from its descriptors, which
-        // generates nothing, compiles nothing and selects no overload, and each execution returns legacy's rows, with
+        // generates nothing, compiles nothing and builds no program, and each execution returns legacy's rows, with
         // its own parameter values, after toTop, new data and compiler reuse, at one driver and at four; a plan whose
         // table changed its structure fails each open with the out-of-date error, on which the caller compiles again
         assertDescribedShapesMatchLegacy(PLAN_SPLIT_DESCRIBED_SHAPES);
@@ -2505,7 +2503,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     public void testPlanSplitSubqueriesMatchLegacy() throws Exception {
         // a plan whose expressions read sub-queries of converted families instantiates each execution after its first,
         // and each of its sub-queries from the plan of the sub-query, which generates nothing, compiles nothing and
-        // selects no overload, and each execution returns legacy's rows with its own parameter values, after toTop,
+        // builds no program, and each execution returns legacy's rows with its own parameter values, after toTop,
         // new data and compiler reuse; a table the sub-query reads that changed its structure fails each open with the
         // out-of-date error
         assertDescribedShapesMatchLegacy(PLAN_SPLIT_SUBQUERY_SHAPES);
@@ -2595,7 +2593,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             }
                             counts.take();
                             assertPlanSplitRowsConcurrently(plan, contexts, expected);
-                            Assert.assertEquals(sql + ", round " + round, counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                            Assert.assertEquals(sql + ", round " + round, counts(0, 0, 0) + " classes=0 programs=0", counts.take());
                         }
                     }
                 }
@@ -2633,7 +2631,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         context.setQueryEngine(QueryEngine.LEGACY);
                     }
                     try (plan) {
-                        Assert.assertEquals(counts(1, 0, 0) + " classes=0 sel=0", counts.take());
+                        Assert.assertEquals(counts(1, 0, 0) + " classes=0 programs=0", counts.take());
                         for (int round = 0; round < 3; round++) {
                             final ObjList<String> expected = new ObjList<>();
                             for (int i = 0; i < contexts.size(); i++) {
@@ -2658,7 +2656,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             if (round == 0) {
                                 Assert.assertEquals(contexts.size() - 1, counts.overlapInstantiations(0));
                             }
-                            Assert.assertEquals("round " + round, counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                            Assert.assertEquals("round " + round, counts(0, 0, 0) + " classes=0 programs=0", counts.take());
                         }
                     }
                 } finally {
@@ -2675,7 +2673,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         // four opens of one published plan at once, three of them instantiating its nodes at the same time: a filter
         // whose predicate compiles to native code, a projection that computes a column and casts a SYMBOL, and the
         // casts of the second branch of a set operation, whose facts the planner computed as it constructed them, see
-        // physical-plan.md; no open generates the plan, compiles code or selects an overload, and each reads the rows
+        // physical-plan.md; no open generates the plan, compiles code or builds a program, and each reads the rows
         // that plain arithmetic over the table's columns gives, twice
         runPlanSplit(4, (engine, compiler, context) -> {
             final String sql = """
@@ -2713,7 +2711,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         if (round == 0) {
                             Assert.assertEquals(contexts.size() - 1, counts.overlapInstantiations(0));
                         }
-                        Assert.assertEquals("round " + round, counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                        Assert.assertEquals("round " + round, counts(0, 0, 0) + " classes=0 programs=0", counts.take());
                     }
                 }
             } finally {
@@ -2829,7 +2827,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         }
                         counts.take();
                         assertPlanSplitRowsConcurrently(plan, contexts, expected);
-                        Assert.assertEquals("step " + step, counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                        Assert.assertEquals("step " + step, counts(0, 0, 0) + " classes=0 programs=0", counts.take());
                     }
                     // text that is no timestamp fails the open of an instantiated execution as legacy's open fails
                     context.getBindVariableService().setStr(0, "1970-13-45");
@@ -2851,7 +2849,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     @Test
     public void testPlanSplitTableFunctionsMatchLegacy() throws Exception {
         // the source of a table function builds for each execution after the first from a factory of its own, which the
-        // execution creates from the function's call: nothing generates, compiles or selects a batch overload, and each
+        // execution creates from the function's call: nothing generates, compiles or builds a program, and each
         // execution returns legacy's rows for its own parameter values, after toTop and compiler reuse
         for (int workers : new int[]{1, 4}) {
             final int drivers = workers;
@@ -2886,7 +2884,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                     }
                                     counts.take();
                                     assertPlanSplitRowsConcurrently(plan, contexts, expected);
-                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
                                 }
                             }
                         } catch (AssertionError e) {
@@ -2996,7 +2994,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     public void testPlanSplitIndexSourcesMatchLegacy() throws Exception {
         // the reads of a posting index whose rows its fetch reads back from Parquet frames, and of its distinct keys,
         // instantiate each execution after the first from the plan's descriptors, which generates nothing, compiles
-        // nothing and selects no overload, and each execution returns legacy's rows, with its own parameter value, after
+        // nothing and builds no program, and each execution returns legacy's rows, with its own parameter value, after
         // toTop, new data, whose keys the index lists, and compiler reuse, at one driver and at four; once the table
         // changed its structure, each open fails with the out-of-date error
         for (int workers : new int[]{1, 4}) {
@@ -3110,7 +3108,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                     }
                                     counts.take();
                                     assertPlanSplitRowsConcurrently(plan, contexts, expected);
-                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
                                 }
                             }
                         } catch (AssertionError e) {
@@ -3338,7 +3336,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         // a set operation whose branch reads an index in key order, or whose rows feed partial aggregates or a parallel
         // DISTINCT through the lanes of the drivers of its branches' scans or of a fan-out, instantiates each execution
         // after its first from its descriptors, at one driver and at four, which generates nothing, compiles nothing and
-        // selects no overload, and each execution returns legacy's rows, with its own parameter values, after toTop, new
+        // builds no program, and each execution returns legacy's rows, with its own parameter values, after toTop, new
         // data and compiler reuse; once its table changed its structure, each open fails with the out-of-date error
         for (int workers : new int[]{1, 4}) {
             final int drivers = workers;
@@ -3520,7 +3518,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             for (int round = 0; round < 2; round++) {
                                 assertPlanSplitRowsConcurrently(plan, contexts, expected);
                             }
-                            TestUtils.assertContains(sql, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                            TestUtils.assertContains(sql, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
                         } finally {
                             context.setQueryEngine(QueryEngine.LEGACY);
                         }
@@ -3811,7 +3809,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         // a sort whose payload, a Top K whose candidates' filter, a window whose argument, a LATEST ON whose keys and a
         // LATEST ON whose candidate predicate read a sub-query of the parameter instantiate each execution after the
         // first from their descriptors, and the sub-query from its plan, which generates nothing, compiles nothing and
-        // selects no overload: each execution returns legacy's rows for its own parameter value, at one driver and at
+        // builds no program: each execution returns legacy's rows for its own parameter value, at one driver and at
         // four; these stages generated each execution while their sub-queries had no plans of their own
         final String[] queries = {
                 "SELECT id, v < (SELECT max(w) / 10 FROM u WHERE w <= $1) x FROM t WHERE v < 2 ORDER BY id DESC",
@@ -3844,7 +3842,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                                 Assert.assertNotEquals(sql, expected.getQuick(0), expected.getQuick(1));
                                 counts.take();
                                 assertPlanSplitRowsConcurrently(plan, contexts, expected);
-                                TestUtils.assertContains(sql, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                                TestUtils.assertContains(sql, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
                             }
                         } catch (AssertionError e) {
                             throw new AssertionError(sql + ", workers " + drivers, e);
@@ -3907,13 +3905,11 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPlanSplitDescribedSegmentSharesTheFirstDriversSymbolKeys() throws Exception {
-        // the filters of the four drivers of a segment match the symbol keys of a pattern once per execution: the first
-        // driver's filter publishes its keys in the execution's scope and the others read them, in a segment the plan
-        // describes, whose later executions build four filters from one descriptor, and in one it does not
+    public void testPlanSplitDescribedSegmentBuildsAFilterForEachDriver() throws Exception {
+        // an execution of a segment the plan describes builds a filter of a pattern over a SYMBOL column for each of its
+        // four drivers from one descriptor, and two executions open at once return legacy's rows
         runPlanSplit(4, (engine, compiler, context) -> {
             final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 1);
-            final AtomicInteger matches = new AtomicInteger();
             final AtomicInteger instantiations = new AtomicInteger();
             try {
                 for (String sql : new String[]{"SELECT id FROM t WHERE k ~ 'k[12]'", "SELECT count() c FROM t WHERE k ~ 'k[12]'"}) {
@@ -3938,21 +3934,14 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             @Override
                             public void onJitSerialize() {
                             }
-
-                            @Override
-                            public void onSymbolKeyMatch() {
-                                matches.incrementAndGet();
-                            }
                         });
                         try {
                             final SqlExecutionContextImpl reader = contexts.getQuick(0);
                             // the plan's own execution, the spare, which the second open builds while the first is open, and both again
                             for (int round = 0; round < 2; round++) {
                                 try (RecordCursor first = plan.getCursor(reader)) {
-                                    Assert.assertEquals(sql, 1, matches.getAndSet(0));
                                     instantiations.set(0);
                                     try (RecordCursor second = plan.getCursor(reader)) {
-                                        Assert.assertEquals(sql, 1, matches.getAndSet(0));
                                         if (round == 0 && isDescribed) {
                                             // the pipeline, the segment, its scan, and in each of its four drivers the
                                             // filter and the projection that drops k
@@ -4212,7 +4201,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     counts.overlapInstantiations(contexts.size() - 1);
                     assertPlanSplitRowsConcurrently(plan, contexts, rows.toString());
                     Assert.assertEquals(contexts.size() - 1, counts.overlapInstantiations(0));
-                    Assert.assertEquals(counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                    Assert.assertEquals(counts(0, 0, 0) + " classes=0 programs=0", counts.take());
                 }
             } finally {
                 Misc.freeObjList(contexts);
@@ -4312,7 +4301,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
     @Test
     public void testPlanSplitJoinShapesMatchLegacy() throws Exception {
         // a plan of the join families instantiates each execution after its first from its descriptors, which
-        // generates nothing, compiles nothing and selects no overload, and each execution returns legacy's rows, with
+        // generates nothing, compiles nothing and builds no program, and each execution returns legacy's rows, with
         // its own parameter value, after toTop, new data and compiler reuse, at one driver and at four, the count-only
         // probe's partial aggregates as many as each execution's drivers; a plan whose table changed its structure
         // fails each open with the out-of-date error, on which the caller compiles again
@@ -4459,7 +4448,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                         for (int round = 0; round < 2; round++) {
                             counts.take();
                             assertPlanSplitRowsConcurrently(plan, contexts, expected, false);
-                            TestUtils.assertContains("round " + round, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                            TestUtils.assertContains("round " + round, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
                         }
                     } finally {
                         context.setQueryEngine(QueryEngine.LEGACY);
@@ -4889,7 +4878,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     assertPlanSplitRowsConcurrently(plan, contexts, expected);
                     final String executed = counts.take();
                     if (joinShape.isDescribed) {
-                        TestUtils.assertContains(sql + ", step " + step, executed, counts(0, 0, 0) + " classes=0 sel=0");
+                        TestUtils.assertContains(sql + ", step " + step, executed, counts(0, 0, 0) + " classes=0 programs=0");
                     } else {
                         // the first round builds the two executions the plan's own does not serve, a later one the third
                         TestUtils.assertContains(sql + ", step " + step, executed, "generations=" + (step == 0 ? 2 : 1) + " ");
@@ -4947,7 +4936,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
 
     /**
      * Asserts that the plan of {@code sql}, which reads {@code table} and a LONG parameter, instantiates each execution
-     * after its first from its descriptors, generating nothing, compiling nothing and selecting no overload, and that
+     * after its first from its descriptors, generating nothing, compiling nothing and building no program, and that
      * each execution on {@code contexts} returns legacy's rows for its own parameter value after toTop, rows inserted
      * into the table and compiler reuse; once a column is added to the table, each open fails with the out-of-date
      * error, and the plan compiled again returns legacy's rows. {@code shape}: the shape's index, which names the rows
@@ -4987,7 +4976,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                     counts.take();
                     assertPlanSplitRowsConcurrently(plan, contexts, expected);
                     // the first round builds the two executions the plan's own does not serve
-                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0, 0, 0) + " classes=0 programs=0");
                 }
                 engine.execute("ALTER TABLE " + table + " ADD COLUMN extra" + shape + " INT", context);
                 for (int i = 0; i < contexts.size(); i++) {
@@ -5014,7 +5003,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             disabled.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
             scalar.setJitMode(SqlJitMode.JIT_MODE_FORCE_SCALAR);
             try (RecordCursorFactory plan = select(sql, enabled)) {
-                Assert.assertEquals(counts(1, 1, 1) + " classes=0 sel=0", counts.take());
+                Assert.assertEquals(counts(1, 1, 1) + " classes=0 programs=1", counts.take());
                 // opened in this order: the first takes the plan's execution, the second the spare from the round before
                 final SqlExecutionContextImpl[][] rounds = {{disabled, scalar, enabled}, {enabled, disabled, scalar}, {scalar, enabled, disabled}};
                 for (int round = 0; round < rounds.length; round++) {
@@ -5027,7 +5016,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
                             final RecordCursor cursor = plan.getCursor(context);
                             cursors.add(cursor);
                             final String taken = counts.take();
-                            if (!taken.equals(counts(0, 0, 0) + " classes=0 sel=0")) {
+                            if (!taken.equals(counts(0, 0, 0) + " classes=0 programs=0")) {
                                 generated.append(generated.length() > 0 ? "|" : "").append(taken);
                             }
                             final StringSink actual = new StringSink();
@@ -5714,7 +5703,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         private final BatchTestHooks hooks;
         private final AtomicInteger jitCompiles = new AtomicInteger();
         private final AtomicInteger jitSerializations = new AtomicInteger();
-        private final AtomicInteger overloadSelections = new AtomicInteger();
+        private final AtomicInteger nativePrograms = new AtomicInteger();
         // the threads whose instantiations met at the barrier of overlapInstantiations
         private final Set<Thread> overlapping = ConcurrentHashMap.newKeySet();
         private volatile CyclicBarrier overlap;
@@ -5759,8 +5748,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
         }
 
         @Override
-        public void onOverloadSelection() {
-            overloadSelections.incrementAndGet();
+        public void onNativeProgram() {
+            nativePrograms.incrementAndGet();
         }
 
         @Override
@@ -5784,7 +5773,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
          */
         private String take() {
             return "generations=" + generations.getAndSet(0) + " ir=" + jitSerializations.getAndSet(0)
-                    + " jit=" + jitCompiles.getAndSet(0) + " classes=" + classes.getAndSet(0) + " sel=" + overloadSelections.getAndSet(0);
+                    + " jit=" + jitCompiles.getAndSet(0) + " classes=" + classes.getAndSet(0) + " programs=" + nativePrograms.getAndSet(0);
         }
     }
 }

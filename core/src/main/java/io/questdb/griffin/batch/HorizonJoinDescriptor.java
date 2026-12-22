@@ -75,13 +75,13 @@ final class HorizonJoinDescriptor extends SourceDescriptor<BatchHorizonJoin> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         final Throwable failure = Misc.freeObjListBestEffort(null, inputs);
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, master));
     }
 
     private static Function function(BoundExpression expression, OutputSchema input, RecordMetadata metadata, ExecutionScope scope) throws SqlException {
-        return BatchExpression.recordFunction(expression, input, metadata, scope.getFunctionInstantiator(), scope.getExecutionContext(), null);
+        return scope.getFunctionInstantiator().instantiateBatchExpression(expression, input, metadata, scope.getExecutionContext(), null);
     }
 
     @Override
@@ -157,7 +157,7 @@ final class HorizonJoinDescriptor extends SourceDescriptor<BatchHorizonJoin> {
         }
 
         @Override
-        public void close() {
+        void freeOwned() {
             Misc.free(scan);
         }
 
@@ -216,7 +216,7 @@ final class HorizonJoinDescriptor extends SourceDescriptor<BatchHorizonJoin> {
         }
 
         @Override
-        public void close() {
+        void freeOwned() {
             Misc.free(slave);
         }
 

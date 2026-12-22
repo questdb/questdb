@@ -73,6 +73,11 @@ public final class ScalarSubQueryDecimalFunction extends DecimalFunction {
     }
 
     @Override
+    public void cursorClosed() {
+        cursorFunction.cursorClosed();
+    }
+
+    @Override
     public void getDecimal128(Record rec, Decimal128 sink) {
         sink.copyFrom(value128);
     }

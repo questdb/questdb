@@ -22,10 +22,10 @@
  *
  ******************************************************************************/
 
-//! The comparisons of fixed-width values of `BatchPrimitiveComparison`.
+//! The comparisons of fixed-width values.
 //!
 //! Each operand converts to the type of the comparison as a comparison
-//! reads it (`BatchConversions.Mode.COMPARE`), and a negated overload
+//! reads it ([`Mode::Compare`]), and a negated overload
 //! selects the complement of its comparison. Comparisons of text with a
 //! timestamp, and of the floors and ceilings of temporal text, belong to the
 //! text families.
@@ -33,8 +33,9 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::ops::arith::{EQ_LONG, GE_LONG, LT_LONG, NE_LONG};
-use crate::kernel::expr::ops::convert_arg;
 use crate::kernel::expr::ops::kernels::{boolean, is_true, kernel2, splat, LANES, V};
+use crate::kernel::expr::ops::time::intervals::equality_side;
+use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::program::{flags, Context, RawInstr};
 use crate::kernel::expr::registry::{Conversion, Kernel, Mode, Op};
 use crate::kernel::expr::types::{nulls, tag, SqlType};
@@ -164,7 +165,9 @@ fn fixed_boolean(value: bool) -> [u8; 32] {
     bytes
 }
 
-pub fn resolve(
+pub(super) const FAMILY: Family = Family::new(resolve);
+
+fn resolve(
     raw: &RawInstr,
     cx: &Context,
     conversions: &mut AcVec<Option<Conversion>>,
@@ -202,7 +205,7 @@ pub fn resolve(
             both(SqlType::CHAR, Mode::Compare)?;
             pick(LT_CHAR, GE_CHAR)
         }
-        "EQ_IPV4" | "LT_IPV4" if !left.is_text() && !right.is_text() => {
+        "EQ_IPV4" | "LT_IPV4" => {
             both(SqlType::IPV4, Mode::Compare)?;
             if raw.name == "EQ_IPV4" {
                 pick(EQ_IPV4, NE_IPV4)
@@ -236,7 +239,7 @@ pub fn resolve(
                 pick(EQ_DOUBLE_BITS, NE_DOUBLE_BITS)
             }
         }
-        "EQ_TIMESTAMP_KEY" if !left.is_text() && !right.is_text() => {
+        "EQ_TIMESTAMP_KEY" => {
             // each operand in its implicit timestamp type
             let implicit = |ty: SqlType| {
                 ty.timestamp_type()
@@ -253,14 +256,16 @@ pub fn resolve(
                 pick(EQ_LONG, NE_LONG)
             }
         }
-        "EQ_TIMESTAMP" | "LT_TIMESTAMP" if !left.is_text() && !right.is_text() => {
+        "EQ_TIMESTAMP" | "LT_TIMESTAMP" => {
             let is_equal = raw.name == "EQ_TIMESTAMP";
             let (lt, rt) = (left.timestamp_type(), right.timestamp_type());
             let target = lt.higher_precision(rt);
-            both(target, Mode::Compare)?;
             if !is_equal {
+                both(target, Mode::Compare)?;
                 return Ok(Some(Op::Kernel(pick(LT_LONG, GE_LONG))));
             }
+            equality_side(raw, cx, 0, target, conversions)?;
+            equality_side(raw, cx, 1, target, conversions)?;
             let kernel = pick(EQ_LONG, NE_LONG);
             // Java reads the converted right operand first
             return Ok(Some(

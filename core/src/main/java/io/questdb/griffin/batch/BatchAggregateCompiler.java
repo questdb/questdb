@@ -109,7 +109,7 @@ public final class BatchAggregateCompiler {
         final FunctionFactoryDescriptor overload = call.getOverload();
         final AggregateLowering.Family family = overload.getAggregateLowering();
         if (family == null && overload.getImplementation() instanceof AggregateKernelFactory extension) {
-            return extension.newAggregateKernel(call, argument -> BatchExpression.recordFunction(argument, schema, input, instantiator, context, null),
+            return extension.newAggregateKernel(call, argument -> instantiator.instantiateBatchExpression(argument, schema, input, context, null),
                     heap.allocator());
         }
         assert family != null : call.getSignature();
@@ -119,7 +119,7 @@ public final class BatchAggregateCompiler {
             case APPROX_COUNT_DISTINCT -> AggregateSetKernels.approxCountDistinct(type, precision(call, schema, input, instantiator, context), heap);
             case APPROX_MEDIAN -> approxPercentile(type, DoubleConstant.newInstance(0.5), call.getPosition(), histogramPrecision(call), call.getPosition(),
                     heap.allocator());
-            case APPROX_PERCENTILE -> approxPercentile(type, BatchExpression.recordFunction(call.argumentAt(1), schema, input, instantiator, context, null),
+            case APPROX_PERCENTILE -> approxPercentile(type, instantiator.instantiateBatchExpression(call.argumentAt(1), schema, input, context, null),
                     call.argumentAt(1).getPosition(), histogramPrecision(call), call.getPosition(), heap.allocator());
             case ARG_MAX, ARG_MIN -> ColumnType.tagOf(type) == ColumnType.VARCHAR
                     ? ordered(family, type, argumentType(call, 1), heap.allocator())
@@ -220,7 +220,7 @@ public final class BatchAggregateCompiler {
      * once and restarts the arguments.
      */
     static boolean readsRowByRow(GroupingPlan plan) {
-        if (readsArgumentsByRow(plan.getAggregates(), plan, plan.getChild()) && argumentOrder(plan) == AggregateArguments.Order.COLUMN) {
+        if (readsArgumentsByRow(plan.getAggregates(), plan, plan.getChild()) && !updatesBooleansInOrder(plan) && !preparesReductionsInRowOrder(plan)) {
             return true;
         }
         final ObjList<BoundExpression> keys = plan.getGroupingExpressions();
@@ -723,7 +723,7 @@ public final class BatchAggregateCompiler {
      */
     private static long constant(FunctionExpression call, int index, OutputSchema schema, RecordMetadata input, FunctionInstantiator instantiator,
                                  SqlExecutionContext context) throws SqlException {
-        final Function constant = BatchExpression.recordFunction(call.argumentAt(index), schema, input, instantiator, context, null);
+        final Function constant = instantiator.instantiateBatchExpression(call.argumentAt(index), schema, input, context, null);
         try {
             constant.init(null, context);
             return FixedBits.read(constant, null, FunctionFactoryDescriptor.toTypeTag(call.getOverload().getArgTypeWithFlags(index)));
@@ -770,7 +770,7 @@ public final class BatchAggregateCompiler {
      */
     private static AggregatePercentileKernels.Percentiles percentiles(FunctionExpression call, OutputSchema schema, RecordMetadata input,
                                                                       FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
-        return new AggregatePercentileKernels.Percentiles(BatchExpression.recordFunction(call.argumentAt(1), schema, input, instantiator, context, null),
+        return new AggregatePercentileKernels.Percentiles(instantiator.instantiateBatchExpression(call.argumentAt(1), schema, input, context, null),
                 call.argumentAt(1).getPosition());
     }
 
@@ -789,7 +789,7 @@ public final class BatchAggregateCompiler {
         // A scalar callback can observe another aggregate or key on this row unless it explicitly allows read-ahead.
         return (expression.getFunctionFlags() & BoundExpression.RANDOM) == 0 && !SqlExecutionRequirements.requiresLiveWalProgress(expression)
                 && expression.walk(node -> node instanceof FunctionExpression call
-                        && call.getOverload().getImplementation() instanceof BatchKernelFactory<?> scalar && !scalar.canReadAhead()
+                        && call.getOverload().getImplementation() instanceof HostFunctionFactory scalar && !scalar.canReadAhead()
                         ? TreeWalk.STOP : TreeWalk.CONTINUE);
     }
 
@@ -875,7 +875,7 @@ public final class BatchAggregateCompiler {
      * call order after finding the groups. WAL waits and a lazy input need the resumable row reader, and SAMPLE BY
      * restarts its functions per bucket. Infallible, read-ahead-safe booleans use the dense loops.
      */
-    private static boolean updatesBooleansInOrder(GroupingPlan plan) {
+    static boolean updatesBooleansInOrder(GroupingPlan plan) {
         if (!(plan instanceof AggregatePlan aggregate) || aggregate.getGroupingSets().size() > 1) {
             return false;
         }
@@ -917,28 +917,20 @@ public final class BatchAggregateCompiler {
         final AggregateLowering.Family family = call.getOverload().getAggregateLowering();
         if ((family != AggregateLowering.Family.FIRST && family != AggregateLowering.Family.LAST
                 && family != AggregateLowering.Family.ARG_MAX && family != AggregateLowering.Family.ARG_MIN) || !value.isVolatile()
-                || ValueFamily.of(value.getDataType()) != ValueFamily.PRIMITIVE || ValueFamily.of(argumentType(call, 0)) != ValueFamily.PRIMITIVE) {
+                || !FixedBits.isPrimitive(value.getDataType()) || !FixedBits.isPrimitive(argumentType(call, 0))) {
             return false;
         }
         for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
             final BoundExpression key = call.argumentAt(i);
             final int type = key.getDataType();
-            if (ValueFamily.of(type) != ValueFamily.PRIMITIVE || ValueFamily.of(argumentType(call, i)) != ValueFamily.PRIMITIVE
-                    || ColumnType.tagOf(type) != argumentType(call, i) && !BatchConversions.convertsWithoutFailure(type)
+            if (!FixedBits.isPrimitive(type) || !FixedBits.isPrimitive(argumentType(call, i))
+                    || ColumnType.tagOf(type) != argumentType(call, i) && !BatchFallibility.convertsWithoutFailure(type)
                     || key.isVolatile() || BatchFallibility.canFail(plan.getChild(), key)) {
                 return false;
             }
         }
         final AggregateKernel kernel = kernel(family, argumentType(call, 0), argumentType(call, 1));
         return kernel.hasDemandPass() && kernel.argumentType() == ColumnType.tagOf(value.getDataType());
-    }
-
-    /** How a kernel aggregate can evaluate its arguments once a batch's groups have been found. */
-    static AggregateArguments.Order argumentOrder(GroupingPlan plan) {
-        if (updatesBooleansInOrder(plan)) {
-            return AggregateArguments.Order.DEMANDED_BOOLEAN;
-        }
-        return preparesReductionsInRowOrder(plan) ? AggregateArguments.Order.ROW : AggregateArguments.Order.COLUMN;
     }
 
     /** The inputs of these reductions can be written into dense buffers in SQL row and call order. */
@@ -965,11 +957,11 @@ public final class BatchAggregateCompiler {
 
     /** These reductions read every primitive input in full and their updates cannot fail. */
     private static boolean isPrimitiveReduction(FunctionExpression call) {
-        if (call.getArgumentCount() != 1 || ValueFamily.of(call.argumentAt(0).getDataType()) != ValueFamily.PRIMITIVE) {
+        if (call.getArgumentCount() != 1 || !FixedBits.isPrimitive(call.argumentAt(0).getDataType())) {
             return false;
         }
         final int type = argumentType(call, 0);
-        if (ValueFamily.of(type) != ValueFamily.PRIMITIVE) {
+        if (!FixedBits.isPrimitive(type)) {
             return false;
         }
         final AggregateLowering.Family family = call.getOverload().getAggregateLowering();

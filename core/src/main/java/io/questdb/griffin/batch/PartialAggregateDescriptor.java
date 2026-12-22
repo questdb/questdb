@@ -36,8 +36,8 @@ import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * The description of the {@link BatchPartialAggregate} of each driver of a parallel aggregate over rows of
- * {@code base}: the plan, an {@link AggregatePlan} or the {@link SampleByPlan} whose drivers aggregate by bucket, and
+ * The description of the {@link BatchPartialAggregate} of each driver of a parallel aggregate over {@code rows}: the
+ * plan, an {@link AggregatePlan} or the {@link SampleByPlan} whose drivers aggregate by bucket, and
  * the overloads the build of the plan's first execution selects. The partial of each driver joins the list the
  * execution holds under {@code partials}, which the merging aggregate reads: by driver, see
  * {@link ExecutionScope#shareByDriver}, or, for the lanes of the branches of a set operation, which several segments
@@ -45,7 +45,6 @@ import org.jetbrains.annotations.Nullable;
  * does not describe yet, joins none.
  */
 final class PartialAggregateDescriptor extends OperatorDescriptor<BatchPartialAggregate> {
-    private final RecordMetadata base;
     private final CairoConfiguration configuration;
     private final boolean isBranchLane;
     private final boolean isEmittingKeys;
@@ -54,14 +53,15 @@ final class PartialAggregateDescriptor extends OperatorDescriptor<BatchPartialAg
     private final boolean isSharded;
     private final @Nullable Handle<ObjList<BatchPartialAggregate>> partials;
     private final GroupingPlan plan;
+    private final AggregateRows rows;
 
     /**
      * {@code isEmittingKeys} and {@code isSharded}: see {@link BatchPartialAggregate}. {@code isBranchLane}: the partial
      * is a lane of a branch of a set operation, whose list collects the lanes of every branch.
      */
-    PartialAggregateDescriptor(CairoConfiguration configuration, AggregatePlan plan, RecordMetadata base, @Nullable Handle<ObjList<BatchPartialAggregate>> partials,
+    PartialAggregateDescriptor(CairoConfiguration configuration, AggregatePlan plan, AggregateRows rows, @Nullable Handle<ObjList<BatchPartialAggregate>> partials,
                                boolean isEmittingKeys, boolean isSharded, boolean isBranchLane) {
-        this(configuration, (GroupingPlan) plan, base, partials, isEmittingKeys, isSharded, isBranchLane);
+        this(configuration, (GroupingPlan) plan, rows, partials, isEmittingKeys, isSharded, isBranchLane);
     }
 
     /**
@@ -69,10 +69,10 @@ final class PartialAggregateDescriptor extends OperatorDescriptor<BatchPartialAg
      * of its new groups on, for the merge to keep the buckets in the order of their first rows.
      */
     PartialAggregateDescriptor(CairoConfiguration configuration, SampleByPlan plan, RecordMetadata base, Handle<ObjList<BatchPartialAggregate>> partials) {
-        this(configuration, (GroupingPlan) plan, base, partials, true, false, false);
+        this(configuration, (GroupingPlan) plan, AggregateRows.ofInput(plan, base), partials, true, false, false);
     }
 
-    private PartialAggregateDescriptor(CairoConfiguration configuration, GroupingPlan plan, RecordMetadata base,
+    private PartialAggregateDescriptor(CairoConfiguration configuration, GroupingPlan plan, AggregateRows rows,
                                        @Nullable Handle<ObjList<BatchPartialAggregate>> partials, boolean isEmittingKeys, boolean isSharded,
                                        boolean isBranchLane) {
         super(BatchTraits.BLOCKING);
@@ -80,7 +80,7 @@ final class PartialAggregateDescriptor extends OperatorDescriptor<BatchPartialAg
         assert !isBranchLane || partials != null;
         this.configuration = configuration;
         this.plan = plan;
-        this.base = base;
+        this.rows = rows;
         this.partials = partials;
         this.isEmittingKeys = isEmittingKeys;
         this.isSharded = isSharded;
@@ -90,17 +90,17 @@ final class PartialAggregateDescriptor extends OperatorDescriptor<BatchPartialAg
     }
 
     /**
-     * The partial state of a driver of an aggregate of {@code plan} over rows of {@code base}, which the caller owns, or
+     * The partial state of a driver of an aggregate of {@code plan} over {@code rows}, which the caller owns, or
      * of a partition of its groups. {@code isMorselMerged}: see {@link BatchPartialAggregate}.
      */
-    static BatchPartialAggregate newPartial(CairoConfiguration configuration, AggregatePlan plan, RecordMetadata base, boolean isEmittingKeys,
+    static BatchPartialAggregate newPartial(CairoConfiguration configuration, AggregatePlan plan, AggregateRows rows, boolean isEmittingKeys,
                                             boolean isSharded, boolean isMorselMerged, @Nullable PartitionAggregateDescriptor partition, ExecutionScope scope) throws SqlException {
         assert !isMorselMerged || BatchAggregateCompiler.isRouted(plan.getAggregates()) : "a partial state per morsel holds the states of kernels";
-        final AggregateAssembly assembly = AggregateAssembly.of(configuration, plan, partition == null ? base : partition.argumentInput, true,
-                partition == null, false, partition, scope);
+        final AggregateAssembly assembly = AggregateAssembly.of(configuration, plan, rows, true,
+                partition == null, false, partition != null && partition.usesSlots, scope);
         try {
-            final AggregateState state = assembly.newState(scope, base, null, plan.getStreamKeyIndex() >= 0 && (isEmittingKeys || partition != null));
-            return new BatchPartialAggregate(state, assembly.columns, base.getColumnCount(), configuration, assembly.keyTypes, assembly.valueTypes,
+            final AggregateState state = assembly.newState(scope, rows.metadata, null, plan.getStreamKeyIndex() >= 0 && (isEmittingKeys || partition != null));
+            return new BatchPartialAggregate(state, assembly.columns, rows.metadata.getColumnCount(), configuration, assembly.keyTypes, assembly.valueTypes,
                     isEmittingKeys, isSharded, isMorselMerged);
         } catch (Throwable th) {
             assembly.free(th);
@@ -110,8 +110,8 @@ final class PartialAggregateDescriptor extends OperatorDescriptor<BatchPartialAg
 
     @Override
     BatchPartialAggregate build(ExecutionScope scope, int driver) throws SqlException {
-        final BatchPartialAggregate partial = plan instanceof SampleByPlan sample ? SampleByAggregateDescriptor.newPartial(configuration, sample, base, scope)
-                : newPartial(configuration, (AggregatePlan) plan, base, isEmittingKeys, isSharded, isMorselMerged, null, scope);
+        final BatchPartialAggregate partial = plan instanceof SampleByPlan sample ? SampleByAggregateDescriptor.newPartial(configuration, sample, rows, scope)
+                : newPartial(configuration, (AggregatePlan) plan, rows, isEmittingKeys, isSharded, isMorselMerged, null, scope);
         if (partials != null) {
             try {
                 if (isBranchLane) {

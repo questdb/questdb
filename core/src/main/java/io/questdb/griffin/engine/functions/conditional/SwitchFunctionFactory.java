@@ -1058,6 +1058,84 @@ public class SwitchFunctionFactory implements FunctionFactory {
         return key;
     }
 
+    /**
+     * Converts a WHEN constant to the operand's type as = does to compare the two.
+     *
+     * @return the constant, when it is NULL, has the operand's type or is an array that = compares with the operand;
+     * else a constant of the operand's type; or null when = finds the constant unequal to every value of the operand's
+     * type
+     */
+    public static Function toOperandKey(
+            Function key,
+            int keyPosition,
+            int operandType,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        final int keyType = key.getType();
+        if (keyType == operandType || ColumnType.isNull(keyType)) {
+            return key;
+        }
+        switch (ColumnType.tagOf(operandType)) {
+            case ColumnType.UUID: {
+                final CharSequence value = key.getStrA(null);
+                if (value == null) {
+                    return Constants.getNullConstant(operandType);
+                }
+                try {
+                    Uuid.checkDashesAndLength(value);
+                    return new UuidConstant(Uuid.parseLo(value), Uuid.parseHi(value));
+                } catch (NumericException e) {
+                    return null;
+                }
+            }
+            case ColumnType.LONG256: {
+                final CharSequence value = key.getStrA(null);
+                if (value == null) {
+                    return Constants.getNullConstant(operandType);
+                }
+                final Long256Impl long256 = new Long256Impl();
+                // = reads the digits after the '0x' prefix
+                Long256FromCharSequenceDecoder.decode(value, 2, value.length(), long256::setAll);
+                return new Long256Constant(long256);
+            }
+            case ColumnType.GEOBYTE:
+            case ColumnType.GEOSHORT:
+            case ColumnType.GEOINT:
+            case ColumnType.GEOLONG:
+                if (ColumnType.isGeoHash(keyType)) {
+                    // a geohash of another precision equals no value, unless both are NULL
+                    return GeoHashes.getGeoLong(keyType, key, null) == GeoHashes.NULL ? Constants.getNullConstant(operandType) : null;
+                }
+                return CastStrToGeoHashFunctionFactory.newInstance(keyPosition, operandType, key);
+            case ColumnType.DECIMAL8:
+            case ColumnType.DECIMAL16:
+            case ColumnType.DECIMAL32:
+            case ColumnType.DECIMAL64:
+            case ColumnType.DECIMAL128:
+            case ColumnType.DECIMAL256: {
+                final Decimal256 decimal = sqlExecutionContext.getDecimal256();
+                if (!loadDecimalKey(key, operandType, decimal, sqlExecutionContext.getDecimal128())) {
+                    return null;
+                }
+                final int precision = ColumnType.getDecimalPrecision(operandType);
+                final int scale = ColumnType.getDecimalScale(operandType);
+                return decimal.isNull()
+                        ? DecimalUtil.createNullDecimalConstant(precision, scale)
+                        : DecimalUtil.createDecimalConstant(decimal, precision, scale);
+            }
+            case ColumnType.ARRAY:
+                if (ArrayConstant.isUntypedEmpty(key)) {
+                    assignDoubleArrayType(key, sqlExecutionContext);
+                }
+                // an operand whose dimensionality is not known until a bind variable is bound, as in 'a + $1',
+                // compares with the key at run time
+                return EqDoubleArrayFunctionFactory.isAlwaysUnequal(operandType, key.getType()) ? null : key;
+            default:
+                // an INTERVAL of another type equals no value
+                return null;
+        }
+    }
+
     private static void checkConvertibleKey(int constantType, int keyType, int position) throws SqlException {
         if (isInconvertibleKey(constantType, keyType)) {
             throw SqlException.position(position)
@@ -1558,84 +1636,6 @@ public class SwitchFunctionFactory implements FunctionFactory {
             return false;
         }
         return decimal.comparePrecision(ColumnType.getDecimalPrecision(operandType));
-    }
-
-    /**
-     * Converts a WHEN constant to the operand's type as = does to compare the two.
-     *
-     * @return the constant, when it is NULL, has the operand's type or is an array that = compares with the operand;
-     * else a constant of the operand's type; or null when = finds the constant unequal to every value of the operand's
-     * type
-     */
-    private static Function toOperandKey(
-            Function key,
-            int keyPosition,
-            int operandType,
-            SqlExecutionContext sqlExecutionContext
-    ) throws SqlException {
-        final int keyType = key.getType();
-        if (keyType == operandType || ColumnType.isNull(keyType)) {
-            return key;
-        }
-        switch (ColumnType.tagOf(operandType)) {
-            case ColumnType.UUID: {
-                final CharSequence value = key.getStrA(null);
-                if (value == null) {
-                    return Constants.getNullConstant(operandType);
-                }
-                try {
-                    Uuid.checkDashesAndLength(value);
-                    return new UuidConstant(Uuid.parseLo(value), Uuid.parseHi(value));
-                } catch (NumericException e) {
-                    return null;
-                }
-            }
-            case ColumnType.LONG256: {
-                final CharSequence value = key.getStrA(null);
-                if (value == null) {
-                    return Constants.getNullConstant(operandType);
-                }
-                final Long256Impl long256 = new Long256Impl();
-                // = reads the digits after the '0x' prefix
-                Long256FromCharSequenceDecoder.decode(value, 2, value.length(), long256::setAll);
-                return new Long256Constant(long256);
-            }
-            case ColumnType.GEOBYTE:
-            case ColumnType.GEOSHORT:
-            case ColumnType.GEOINT:
-            case ColumnType.GEOLONG:
-                if (ColumnType.isGeoHash(keyType)) {
-                    // a geohash of another precision equals no value, unless both are NULL
-                    return GeoHashes.getGeoLong(keyType, key, null) == GeoHashes.NULL ? Constants.getNullConstant(operandType) : null;
-                }
-                return CastStrToGeoHashFunctionFactory.newInstance(keyPosition, operandType, key);
-            case ColumnType.DECIMAL8:
-            case ColumnType.DECIMAL16:
-            case ColumnType.DECIMAL32:
-            case ColumnType.DECIMAL64:
-            case ColumnType.DECIMAL128:
-            case ColumnType.DECIMAL256: {
-                final Decimal256 decimal = sqlExecutionContext.getDecimal256();
-                if (!loadDecimalKey(key, operandType, decimal, sqlExecutionContext.getDecimal128())) {
-                    return null;
-                }
-                final int precision = ColumnType.getDecimalPrecision(operandType);
-                final int scale = ColumnType.getDecimalScale(operandType);
-                return decimal.isNull()
-                        ? DecimalUtil.createNullDecimalConstant(precision, scale)
-                        : DecimalUtil.createDecimalConstant(decimal, precision, scale);
-            }
-            case ColumnType.ARRAY:
-                if (ArrayConstant.isUntypedEmpty(key)) {
-                    assignDoubleArrayType(key, sqlExecutionContext);
-                }
-                // an operand whose dimensionality is not known until a bind variable is bound, as in 'a + $1',
-                // compares with the key at run time
-                return EqDoubleArrayFunctionFactory.isAlwaysUnequal(operandType, key.getType()) ? null : key;
-            default:
-                // an INTERVAL of another type equals no value
-                return null;
-        }
     }
 
     private static void removeBranch(ObjList<Function> args, int keyIndex) {

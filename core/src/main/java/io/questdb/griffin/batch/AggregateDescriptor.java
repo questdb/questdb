@@ -55,7 +55,7 @@ import org.jetbrains.annotations.Nullable;
  * describes, which it owns, or aggregates its input rows. Grouping sets aggregate in one pass, a map per set.
  */
 final class AggregateDescriptor extends OperatorDescriptor<BatchAggregate> {
-    private final @Nullable RecordMetadata base;
+    private final AggregateRows rows;
     private final CairoConfiguration configuration;
     private final boolean isOrderPreserved;
     private final @Nullable LazyProjectionDescriptor lazy;
@@ -70,15 +70,14 @@ final class AggregateDescriptor extends OperatorDescriptor<BatchAggregate> {
     // the input column whose symbol table each output column keeps, or -1
     private final IntList symbolColumnIndexes;
 
-    private AggregateDescriptor(CairoConfiguration configuration, AggregatePlan plan, @Nullable RecordMetadata base, @Nullable LazyProjectionDescriptor lazy,
+    private AggregateDescriptor(CairoConfiguration configuration, AggregatePlan plan, AggregateRows rows, @Nullable LazyProjectionDescriptor lazy,
                                 @Nullable Handle<ObjList<BatchPartialAggregate>> partials, boolean isOrderPreserved,
                                 @Nullable PartitionAggregateDescriptor partitions) {
         // an aggregate of the row count alone ends early, reading no row of an input that reports its size
         super(BatchAggregateCompiler.isRowCountOnly(plan) ? BatchAggregate.ROW_COUNT_TRAITS : BatchTraits.BLOCKING);
-        assert (base == null) != (lazy == null);
         this.configuration = configuration;
         this.plan = plan;
-        this.base = base;
+        this.rows = rows;
         this.lazy = lazy;
         this.partials = partials;
         this.isOrderPreserved = isOrderPreserved;
@@ -86,41 +85,41 @@ final class AggregateDescriptor extends OperatorDescriptor<BatchAggregate> {
         this.isRouted = BatchAggregateCompiler.isRouted(plan.getAggregates());
         this.isRowCountOnly = BatchAggregateCompiler.isRowCountOnly(plan);
         this.symbolColumnIndexes = new IntList(plan.getOutput().getColumnCount());
-        this.metadata = layOut(lazy != null ? lazy.getMetadata() : base, symbolColumnIndexes);
+        this.metadata = layOut(rows.input, symbolColumnIndexes);
     }
 
     /**
-     * The aggregate of the rows of {@code base}.
+     * The aggregate of {@code rows}.
      */
-    static AggregateDescriptor of(CairoConfiguration configuration, AggregatePlan plan, RecordMetadata base) {
-        return new AggregateDescriptor(configuration, plan, base, null, null, false, null);
+    static AggregateDescriptor of(CairoConfiguration configuration, AggregatePlan plan, AggregateRows rows) {
+        return new AggregateDescriptor(configuration, plan, rows, null, null, false, null);
     }
 
     /**
      * The aggregate that reads the rows of its input through {@code lazy}, which it takes; the chain has no grouping
-     * sets above it.
+     * sets above it. It computes its keys as the chain computes the columns they read.
      */
     static AggregateDescriptor ofLazy(CairoConfiguration configuration, AggregatePlan plan, LazyProjectionDescriptor lazy) {
-        return new AggregateDescriptor(configuration, plan, null, lazy, null, false, null);
+        return new AggregateDescriptor(configuration, plan, AggregateRows.ofInput(plan, lazy.getMetadata()), lazy, null, false, null);
     }
 
     /**
-     * The aggregate that merges the partial states of the drivers of its input, rows of {@code base}, which the
+     * The aggregate that merges the partial states of the drivers of its input, over {@code rows}, which the
      * execution holds under {@code partials}, keeping the groups in the order of their first rows with
      * {@code isOrderPreserved}. It reads the first rows of the groups the drivers found, for their keys alone, so it
      * computes no argument.
      */
-    static AggregateDescriptor merging(CairoConfiguration configuration, AggregatePlan plan, RecordMetadata base,
+    static AggregateDescriptor merging(CairoConfiguration configuration, AggregatePlan plan, AggregateRows rows,
                                        Handle<ObjList<BatchPartialAggregate>> partials, boolean isOrderPreserved) {
-        return new AggregateDescriptor(configuration, plan, base, null, partials, isOrderPreserved, null);
+        return new AggregateDescriptor(configuration, plan, rows, null, partials, isOrderPreserved, null);
     }
 
     /**
      * The aggregate that finalizes the group partitions the execution holds under {@code partitions}.
      */
-    static AggregateDescriptor mergingPartitions(CairoConfiguration configuration, AggregatePlan plan, RecordMetadata base,
+    static AggregateDescriptor mergingPartitions(CairoConfiguration configuration, AggregatePlan plan, AggregateRows rows,
                                                  PartitionAggregateDescriptor partitions) {
-        return new AggregateDescriptor(configuration, plan, base, null, null, true, partitions);
+        return new AggregateDescriptor(configuration, plan, rows, null, null, true, partitions);
     }
 
     /**
@@ -137,7 +136,7 @@ final class AggregateDescriptor extends OperatorDescriptor<BatchAggregate> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         Misc.free(lazy);
     }
 
@@ -171,40 +170,39 @@ final class AggregateDescriptor extends OperatorDescriptor<BatchAggregate> {
     BatchAggregate build(ExecutionScope scope, int driver) throws SqlException {
         // a merge of partial states or of the partitions of the groups computes no argument
         final boolean isMerging = partials != null || partitions != null;
-        final RecordMetadata input = lazy != null ? lazy.getMetadata() : base;
         AggregateAssembly assembly = null;
         GroupFinalizer finalizer = null;
-        AggregateInput rows = null;
+        AggregateInput input = null;
         try {
             boolean isOpenWaiting = false;
             if (lazy != null) {
                 final BatchLazyProjection projection = lazy.newInstance(scope, driver);
-                rows = new AggregateInput.Lazy(projection);
+                input = new AggregateInput.Lazy(projection);
                 // a fused aggregate opens its order-sensitive chain
                 isOpenWaiting = projection.waitsAtOpen() || BatchAggregatePlanner.waitsAtOpen(plan);
             }
-            assembly = AggregateAssembly.of(configuration, plan, partitions == null ? input : partitions.argumentInput, !isMerging, false, lazy != null,
-                    partitions, scope);
+            assembly = AggregateAssembly.of(configuration, plan, rows, !isMerging, false, lazy != null,
+                    partitions != null && partitions.usesSlots, scope);
             assert isComputedAsLaidOut(assembly.columns) : "aggregate built other columns than it declares";
-            final AggregateState state = assembly.newState(scope, input, plan.hasGroupingSets() ? nulledColumns(plan) : null,
+            final AggregateState state = assembly.newState(scope, rows.metadata, plan.hasGroupingSets() ? nulledColumns(plan) : null,
                     plan.getStreamKeyIndex() >= 0 && (partials == null || isOrderPreserved));
             if (isMerging) {
                 finalizer = finalizer(scope, state);
-                rows = new AggregateInput.MergeKeys();
+                input = new AggregateInput.MergeKeys();
             } else {
                 finalizer = GroupFinalizer.NONE;
-                if (rows == null) {
-                    rows = new AggregateInput.Plain();
+                if (input == null) {
+                    input = new AggregateInput.Plain();
                     isOpenWaiting = state.hasSavedArguments() && BatchAggregatePlanner.waitsAtOpen(plan);
                 }
             }
-            return new BatchAggregate(metadata, assembly.columns, symbolColumnIndexes, state, rows, finalizer, isOpenWaiting, null, isRowCountOnly);
+            return new BatchAggregate(metadata, assembly.columns, symbolColumnIndexes, state, input, finalizer, isOpenWaiting, null, isRowCountOnly);
         } catch (Throwable th) {
             Misc.free(finalizer, th);
             if (assembly != null) {
                 assembly.free(th);
             }
-            Misc.free(rows, th);
+            Misc.free(input, th);
             throw th;
         }
     }

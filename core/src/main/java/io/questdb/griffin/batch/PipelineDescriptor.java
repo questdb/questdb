@@ -57,7 +57,7 @@ final class PipelineDescriptor extends SourceDescriptor<BatchPipeline> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         final Throwable failure = Misc.freeObjListBestEffort(null, operators);
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, source));
     }

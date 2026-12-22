@@ -41,7 +41,6 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
-import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -55,7 +54,6 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
-import io.questdb.std.Vect;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8SplitString;
@@ -65,9 +63,9 @@ import org.jetbrains.annotations.Nullable;
  * The inputs of the aggregate calls of one aggregation, which a batch computes before any kernel updates a group: for
  * each argument a kernel reads, the dense values of the batch's rows in the physical type the kernel reads, and the
  * first row whose value is an error, and, for the kernels that read them, the rows' tokens. An argument of a column of
- * that type reads the column, a computed one of that type its expression's kernel, and one of another type the getter
- * of that type of the argument's function, which converts the value as legacy's function reads it. Values that the
- * batch does not hold densely, mapped rows or a constant, are gathered into a buffer of the argument's own.
+ * that type reads the column; the Rust expression engine computes the others together, each in the type its kernel reads,
+ * see {@link NativeValues}. Values that the batch does not hold densely, mapped rows or a constant, are gathered into a
+ * buffer of the argument's own.
  * <p>
  * An argument is computed for every row, also at rows whose value a kernel that reads it at some rows only does not
  * read, see {@link AggregateKernel#isDemanded}: such a value that fails is an error of its cell, which fails nothing
@@ -85,18 +83,6 @@ import org.jetbrains.annotations.Nullable;
  * {@link #arrayAt}.
  */
 final class AggregateArguments implements QuietCloseable {
-    interface DoubleInput {
-        void bind(BatchView rows);
-
-        double getDouble(int row);
-    }
-
-    enum Order {
-        COLUMN,
-        ROW,
-        DEMANDED_BOOLEAN
-    }
-
     private static final int ARRAY_ENTRY_SHIFT = 5;
     private static final int TEXT_ENTRY_SHIFT = 4;
     // the flag of an ASCII value in a slice header, see VarcharTypeDriver.getSliceValue
@@ -107,12 +93,10 @@ final class AggregateArguments implements QuietCloseable {
     private final IntList counts = new IntList();
     // Calls whose first argument is computed for its kernel's selected rows.
     private final IntList demandPasses = new IntList();
-    private IntList activeDemandPasses = demandPasses;
-    // A pure timestamp conversion can fill the window's only joined cell without listing that row first.
-    private @Nullable IntList singleJoinedPasses;
     // The input carrying a FILTER predicate for each call with a batch selection, see predicate().
     private final @Nullable IntList predicates;
-    private final Order order;
+    // the arguments the Rust expression engine computes, or null where it computes none
+    private final @Nullable NativeValues nativeValues;
     private final boolean readsOrder;
     private final IntList starts = new IntList();
     // the byte offset of the input table of each call whose kernel reads one, see AggregateKernel, or -1
@@ -130,15 +114,17 @@ final class AggregateArguments implements QuietCloseable {
     /**
      * The inputs of {@code calls}, which {@code kernels} evaluate, over rows of {@code input}, which {@code schema}
      * describes; the caller frees them with {@link #close()}. {@code useRowIds}: the tokens are the ids the rows carry.
+     * {@code readsBooleans}: each call reads its one BOOLEAN argument at a row with {@link #booleanAt}, which computes it.
      */
     AggregateArguments(ObjList<FunctionExpression> calls, ObjList<AggregateKernel> kernels, @Nullable IntList filterOffsets,
-                       boolean useRowIds, Order order, OutputSchema schema, RecordMetadata input, FunctionInstantiator instantiator,
-                       SqlExecutionContext context, boolean joinedRows) throws SqlException {
+                       boolean useRowIds, boolean readsBooleans, OutputSchema schema, RecordMetadata input,
+                       FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
         this.useRowIds = useRowIds;
-        this.order = order;
         this.predicates = filterOffsets == null ? null : new IntList(calls.size());
         boolean readsOrder = false;
         int tableSize = 0;
+        this.nativeValues = readsBooleans ? null : NativeValues.of(calls, kernels, filterOffsets, schema, instantiator, context);
+        int nativeCount = 0;
         try {
             for (int i = 0, n = calls.size(); i < n; i++) {
                 final AggregateKernel kernel = kernels.getQuick(i);
@@ -148,38 +134,28 @@ final class AggregateArguments implements QuietCloseable {
                     predicates.add(selected ? arguments.size() : -1);
                     if (selected) {
                         final FunctionExpression call = calls.getQuick(i);
-                        arguments.add(newArgument(ColumnType.BOOLEAN, call.argumentAt(call.getArgumentCount() - 1), schema, input, instantiator, context, false));
+                        final BoundExpression predicate = call.argumentAt(call.getArgumentCount() - 1);
+                        arguments.add(NativeValues.computes(ColumnType.BOOLEAN, predicate)
+                                ? new NativeArgument(ColumnType.BOOLEAN, nativeValues, nativeCount++)
+                                : newStoredArgument(ColumnType.BOOLEAN, predicate, schema));
                     }
                 }
                 starts.add(arguments.size());
                 counts.add(count);
                 for (int j = 0; j < count; j++) {
                     final BoundExpression value = calls.getQuick(i).argumentAt(j);
-                    arguments.add(switch (order) {
-                        case COLUMN -> newArgument(kernel.argumentType(j), value, schema, input, instantiator, context, joinedRows);
-                        case ROW -> new Expression(value.getDataType(), BatchExpression.compileColumn(value, schema, input, instantiator, context));
-                        case DEMANDED_BOOLEAN -> new OrderedBoolean(BatchExpression.compileColumn(value, schema, input, instantiator, context));
-                    });
-                }
-                if (!selected && count > 0 && kernel.hasDemandPass() && arguments.getQuick(starts.getLast()) instanceof Expression expression
-                        && (calls.getQuick(i).argumentAt(0).isVolatile() || !expression.expression.canReadAhead())) {
-                    final BoundExpression value = calls.getQuick(i).argumentAt(0);
-                    final boolean joinedRange = joinedRows && (expression instanceof BoundParameter || hasComputedTimestampGetter(value, kernel.argumentType(0), true)
-                            && BatchAggregateCompiler.isComputedAhead(value));
-                    expression.demandOver(input.getColumnCount(), joinedRange);
-                    if (joinedRange && singleJoinedPasses == null) {
-                        singleJoinedPasses = new IntList(demandPasses);
-                    }
-                    demandPasses.add(1);
-                    if (singleJoinedPasses != null) {
-                        singleJoinedPasses.add(joinedRange ? 0 : 1);
-                    }
-                } else {
-                    demandPasses.add(0);
-                    if (singleJoinedPasses != null) {
-                        singleJoinedPasses.add(0);
+                    final int type = kernel.argumentType(j);
+                    if (readsBooleans) {
+                        arguments.add(new OrderedBoolean(instantiator.instantiateBatchExpression(value, schema, input, context, null)));
+                    } else if (!NativeValues.computes(type, value)) {
+                        arguments.add(newStoredArgument(type, value, schema));
+                    } else if (NativeValues.isDemanded(kernel, j, selected)) {
+                        arguments.add(newDemandedArgument(type, value, schema, input.getColumnCount(), instantiator, context));
+                    } else {
+                        arguments.add(new NativeArgument(valueType(type, value), nativeValues, nativeCount++));
                     }
                 }
+                demandPasses.add(count > 0 && arguments.getQuick(starts.getLast()) instanceof NativeDemandedArgument ? 1 : 0);
                 if (count > 1 || kernel.readsOrder()) {
                     tableOffsets.add(tableSize);
                     tableSize += count * Long.BYTES;
@@ -207,12 +183,13 @@ final class AggregateArguments implements QuietCloseable {
      * The inputs of the calls of a window node: one input of one argument for each of {@code expressions} whose type in
      * {@code types} a kernel reads, and none for an entry whose type is {@link ColumnType#UNDEFINED}, over rows of
      * {@code input}, which {@code schema} describes; the caller frees them with {@link #close()}. A window reads every
-     * argument at every row, see {@link #prepareRows}.
+     * argument at every row, see {@link #prepareRows}. With {@code readsByRow} it reads them for one row after another,
+     * as what one of its calls evaluates shows in the next.
      */
-    AggregateArguments(ObjList<BoundExpression> expressions, IntList types, OutputSchema schema, RecordMetadata input, FunctionInstantiator instantiator,
-                       SqlExecutionContext context) throws SqlException {
+    AggregateArguments(ObjList<BoundExpression> expressions, IntList types, boolean readsByRow, OutputSchema schema, RecordMetadata input,
+                       FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
         this.predicates = null;
-        this.order = Order.COLUMN;
+        this.nativeValues = null;
         this.useRowIds = false;
         this.readsOrder = false;
         this.tableSize = 0;
@@ -228,10 +205,14 @@ final class AggregateArguments implements QuietCloseable {
                     final BoundExpression expression = expressions.getQuick(i);
                     if (SqlExecutionRequirements.requiresLiveWalProgress(expression)) {
                         final ObjList<MemoizerFunction> memoizers = new ObjList<>();
-                        final Function function = BatchExpression.recordFunction(expression, schema, input, instantiator, context, memoizers);
-                        arguments.add(new Converted(valueType(type, expression), function, memoizers));
+                        final Function function = instantiator.instantiateBatchExpression(expression, schema, input, context, memoizers);
+                        arguments.add(new ByRow(valueType(type, expression), function, memoizers));
+                    } else if (!NativeValues.computes(type, expression)) {
+                        arguments.add(newStoredArgument(type, expression, schema));
+                    } else if (readsByRow) {
+                        arguments.add(new ByRow(valueType(type, expression), instantiator.instantiateBatchExpression(expression, schema, input, context, null)));
                     } else {
-                        arguments.add(newArgument(type, expression, schema, input, instantiator, context, false));
+                        arguments.add(new NativeOwnArgument(valueType(type, expression), NativeValues.of(type, expression, schema, instantiator, context)));
                     }
                 }
             }
@@ -322,7 +303,7 @@ final class AggregateArguments implements QuietCloseable {
     public void close() {
         final Throwable failure = Misc.freeObjListBestEffort(release(null), arguments);
         arguments.clear();
-        CairoException.rethrowCleanupFailure(failure);
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, nativeValues));
     }
 
     /**
@@ -332,7 +313,7 @@ final class AggregateArguments implements QuietCloseable {
      * rows whose values the kernel applies, those before that one.
      */
     int computeDemanded(int call, int count) {
-        return ((Expression) arguments.getQuick(starts.getQuick(call))).computeDemanded(count);
+        return ((NativeDemandedArgument) arguments.getQuick(starts.getQuick(call))).computeDemanded(count);
     }
 
     /**
@@ -340,7 +321,7 @@ final class AggregateArguments implements QuietCloseable {
      * room for every row of the batch.
      */
     long demandedRows(int call) {
-        return ((Expression) arguments.getQuick(starts.getQuick(call))).demandedRows();
+        return ((NativeDemandedArgument) arguments.getQuick(starts.getQuick(call))).demandedRows();
     }
 
     /**
@@ -367,10 +348,11 @@ final class AggregateArguments implements QuietCloseable {
      * kernels updated last.
      */
     long getComputedVariableBytes() {
-        long bytes = 0;
+        long bytes = nativeValues != null ? nativeValues.getVariableBytes() : 0;
         for (int i = 0, n = arguments.size(); i < n; i++) {
-            if (arguments.getQuick(i) instanceof Computed computed && computed.isVariableSize) {
-                bytes += computed.getAppendedBytes();
+            final Argument argument = arguments.getQuick(i);
+            if (argument.hasComputedVariableSize()) {
+                bytes += argument.getComputedBytes();
             }
         }
         return bytes;
@@ -381,8 +363,11 @@ final class AggregateArguments implements QuietCloseable {
      * batch tell, see {@link #getComputedVariableBytes}.
      */
     boolean hasComputedVariableSize() {
+        if (nativeValues != null && nativeValues.isVariableSize) {
+            return true;
+        }
         for (int i = 0, n = arguments.size(); i < n; i++) {
-            if (arguments.getQuick(i) instanceof Computed computed && computed.isVariableSize) {
+            if (arguments.getQuick(i).hasComputedVariableSize()) {
                 return true;
             }
         }
@@ -412,7 +397,7 @@ final class AggregateArguments implements QuietCloseable {
      * see {@link #computeDemanded}, rather than for every row of a batch.
      */
     boolean isDemandPass(int call) {
-        return activeDemandPasses.getQuick(call) == 1;
+        return demandPasses.getQuick(call) == 1;
     }
 
     void open(SymbolTableSource symbols, SqlExecutionContext context) throws SqlException {
@@ -424,14 +409,17 @@ final class AggregateArguments implements QuietCloseable {
         if (readsOrder && tokens == 0) {
             tokens = Unsafe.malloc((long) BatchRuntime.BATCH_ROW_COUNT << 3, MemoryTag.NATIVE_GROUP_BY_FUNCTION, tracker);
         }
+        if (nativeValues != null) {
+            nativeValues.open(symbols, context);
+        }
         for (int i = 0, n = arguments.size(); i < n; i++) {
             arguments.getQuick(i).open(symbols, context);
         }
     }
 
+    /** The BOOLEAN argument of call {@code call} at row {@code row}, which the call computes there. */
     boolean booleanAt(int call, int row) {
-        // Every call in this mode has exactly one BOOLEAN argument.
-        return ((OrderedBoolean) arguments.getQuick(call)).value.get(row) != 0;
+        return ((OrderedBoolean) arguments.getQuick(call)).get(row);
     }
 
     /** The dense BOOLEAN values of the infallible FILTER predicate of a call with a batch selection. */
@@ -442,17 +430,11 @@ final class AggregateArguments implements QuietCloseable {
 
     /**
      * Computes the inputs of rows {@code [0, rowCount)} of {@code input}, whose first row is the row
-     * {@code rowIdLo} of the input of the aggregation: the values of every argument and the rows' tokens. A wait in a
-     * computation leaves the values computed before it to the expression, which resumes when the same input comes
-     * again.
+     * {@code rowIdLo} of the input of the aggregation: the values of every argument and the rows' tokens.
      */
     void prepare(BatchView input, long rowIdLo, int rowCount) {
-        if (singleJoinedPasses != null) {
-            activeDemandPasses = rowCount == 1 ? singleJoinedPasses : demandPasses;
-        }
-        if (order == Order.ROW) {
-            prepareInCallOrder(input, rowCount);
-            return;
+        if (nativeValues != null) {
+            nativeValues.evaluate(input, rowCount);
         }
         for (int i = 0, n = arguments.size(); i < n; i++) {
             arguments.getQuick(i).prepare(input, rowCount);
@@ -537,38 +519,6 @@ final class AggregateArguments implements QuietCloseable {
         selectsFixedColumns = true;
     }
 
-    /** Every call reads its one value at each row. Stop at the first error before another expression can run. */
-    private void prepareInCallOrder(BatchView input, int count) {
-        final int n = arguments.size();
-        for (int i = 0; i < n; i++) {
-            final Expression value = (Expression) arguments.getQuick(i);
-            value.expression.bind(input);
-            value.buffer.clear();
-            value.error.clear();
-            value.failedRow = -1;
-        }
-        int row = 0;
-        int call = 0;
-        try {
-            for (; row < count; row++) {
-                for (call = 0; call < n; call++) {
-                    final Expression value = (Expression) arguments.getQuick(call);
-                    value.buffer.appendFixedBits(value.expression.get(row));
-                }
-            }
-        } catch (RuntimeException e) {
-            BatchOperator.checkRowError(e);
-            final Expression failed = (Expression) arguments.getQuick(call);
-            failed.error.setError(e);
-            failed.failedRow = row;
-        }
-        for (int i = 0; i < n; i++) {
-            final Expression value = (Expression) arguments.getQuick(i);
-            value.read(value.publish(), row);
-            value.errorRow = value.firstErrorRow = value.failedRow < 0 ? count : row;
-        }
-    }
-
     /**
      * The failure of call {@code call} at row {@code row}, see {@link #errorRow}: that of its first argument in order
      * that fails there, which a caller raises.
@@ -614,14 +564,14 @@ final class AggregateArguments implements QuietCloseable {
     }
 
     /** The getter a retained window can read directly at its physical row. */
-    @Nullable DoubleInput windowDoubleInput(int slot) {
+    @Nullable ByRow windowDoubleInput(int slot) {
         assert counts.getQuick(slot) == 1;
         final Argument argument = arguments.getQuick(starts.getQuick(slot));
-        return argument.type == ColumnType.DOUBLE && argument instanceof DoubleInput input ? input : null;
+        return argument.type == ColumnType.DOUBLE && argument instanceof ByRow input ? input : null;
     }
 
     int prepareWaitingDoubles(int slot, BatchView input, int rows) {
-        return ((Converted) arguments.getQuick(starts.getQuick(slot))).prepareWaitingDoubles(input, rows);
+        return ((ByRow) arguments.getQuick(starts.getQuick(slot))).prepareWaitingDoubles(input, rows);
     }
 
     /** Prepares one argument of a window pass and returns its first failing row or the row count. */
@@ -635,6 +585,9 @@ final class AggregateArguments implements QuietCloseable {
     Throwable release(Throwable failure) {
         for (int i = 0, n = arguments.size(); i < n; i++) {
             failure = arguments.getQuick(i).release(failure);
+        }
+        if (nativeValues != null) {
+            failure = nativeValues.release(failure);
         }
         if (tables != 0) {
             tables = Unsafe.free(tables, tableSize, MemoryTag.NATIVE_GROUP_BY_FUNCTION, tracker);
@@ -710,47 +663,21 @@ final class AggregateArguments implements QuietCloseable {
         return ColumnType.tagOf(arg.getDataType()) == ColumnType.tagOf(type) ? arg.getDataType() : type;
     }
 
-    private static boolean hasComputedTimestampGetter(BoundExpression arg, int type, boolean joinedRows) {
-        return ColumnType.isTimestamp(type) && arg instanceof FunctionExpression call && !call.isAggregate() && !call.isWindow()
-                && (call.getFunctionFlags() & BoundExpression.CONSTANT) == 0
-                && (!joinedRows || (call.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) == 0 && ColumnType.isVarcharOrString(arg.getDataType())) && BatchConversions.parsesAggregateText(arg.getDataType(), type);
+    /**
+     * The argument {@code value} of a kernel with a demand pass over rows of {@code columnCount} columns: the pass lists
+     * the rows it is computed for, unless no row of it fails or shows that it ran.
+     */
+    private static Argument newDemandedArgument(int type, BoundExpression value, OutputSchema schema, int columnCount, FunctionInstantiator instantiator,
+                                                SqlExecutionContext context) throws SqlException {
+        final NativeValues values = NativeValues.of(type, value, schema, instantiator, context);
+        return values.state.canReadAhead() ? new NativeOwnArgument(valueType(type, value), values)
+                : new NativeDemandedArgument(valueType(type, value), values, columnCount);
     }
 
-    private static Argument newArgument(int type, BoundExpression arg, OutputSchema schema, RecordMetadata input, FunctionInstantiator instantiator,
-                                        SqlExecutionContext context, boolean joinedRows) throws SqlException {
-        final int valueType = valueType(type, arg);
-        if (valueType != arg.getDataType()) {
-            final int sourceType = arg.getDataType();
-            if (sourceType == ColumnType.NULL && arg instanceof ConstantExpression) {
-                return new LiteralNull(valueType);
-            }
-            if (joinedRows && ColumnType.isTimestamp(valueType) && arg instanceof ColumnExpression column && !column.isCast()
-                    && BatchConversions.parsesAggregateText(sourceType, valueType)) {
-                return new JoinedTimestamp(valueType, sourceType, schema.getColumnIndexById(column.getColumnId()));
-            }
-            if (arg instanceof BindVariableExpression && (ColumnType.isTimestamp(valueType) || valueType == ColumnType.DOUBLE || valueType == ColumnType.LONG)
-                    && BatchConversions.parsesAggregateText(sourceType, valueType)) {
-                return new BoundParameter(valueType, BatchExpressionCompiler.compileConvertedColumn(arg, valueType, schema, input, instantiator, context, true,
-                        joinedRows && ColumnType.isVarcharOrString(sourceType) && ColumnType.isTimestamp(valueType)));
-            }
-            if (BatchPrimitiveCast.isWidening(sourceType, valueType)
-                    || arg instanceof ColumnExpression column && !column.isCast() && BatchConversions.parsesAggregateText(sourceType, valueType)
-                    || hasComputedTimestampGetter(arg, valueType, joinedRows)
-                    || switch (sourceType) {
-                case ColumnType.DATE -> ColumnType.isTimestamp(valueType);
-                case ColumnType.STRING -> valueType == ColumnType.VARCHAR || valueType == ColumnType.DOUBLE && arg instanceof FunctionExpression;
-                case ColumnType.VARCHAR -> valueType == ColumnType.DOUBLE && arg instanceof FunctionExpression;
-                case ColumnType.SYMBOL -> valueType == ColumnType.STRING || valueType == ColumnType.VARCHAR;
-                default -> false;
-            }) {
-                return new Expression(valueType, BatchExpressionCompiler.compileConvertedColumn(arg, valueType, schema, input, instantiator, context, true));
-            }
-            return new Converted(valueType, BatchExpression.recordFunction(arg, schema, input, instantiator, context, null));
-        }
-        if (arg instanceof ColumnExpression column && !column.isCast()) {
-            return new Column(valueType, schema.getColumnIndexById(column.getColumnId()));
-        }
-        return new Expression(valueType, BatchExpression.compileColumn(arg, schema, input, instantiator, context));
+    /** The argument that computes nothing, see {@link NativeValues#computes}: a column in the type the kernel reads, or NULL. */
+    private static Argument newStoredArgument(int type, BoundExpression value, OutputSchema schema) {
+        return value instanceof ColumnExpression column ? new Column(valueType(type, value), schema.getColumnIndexById(column.getColumnId()))
+                : new LiteralNull(valueType(type, value));
     }
 
     private static void putArrayEntry(ColumnView view, int row, int type, long target, @Nullable BorrowedArray array) {
@@ -896,6 +823,16 @@ final class AggregateArguments implements QuietCloseable {
             view = null;
             isOpen = false;
             return failure;
+        }
+
+        /** The bytes of the text or the arrays the argument computed for the last batch, see {@link #hasComputedVariableSize}. */
+        long getComputedBytes() {
+            return 0;
+        }
+
+        /** Whether the argument alone computes text or arrays, whose values take what only the rows of a batch tell. */
+        boolean hasComputedVariableSize() {
+            return false;
         }
 
         boolean isOpen() {
@@ -1081,11 +1018,14 @@ final class AggregateArguments implements QuietCloseable {
             return buffer;
         }
 
-        /**
-         * The bytes of the values and offsets of the batch the argument computed last.
-         */
-        long getAppendedBytes() {
+        @Override
+        long getComputedBytes() {
             return buffer.getAppendedBytes();
+        }
+
+        @Override
+        boolean hasComputedVariableSize() {
+            return isVariableSize;
         }
 
         ColumnView publish() {
@@ -1095,10 +1035,10 @@ final class AggregateArguments implements QuietCloseable {
     }
 
     /**
-     * A value that the getter of the kernel's type of the argument's function reads, row by row, as legacy's function
-     * reads its argument of another type.
+     * A value that the argument's function computes one row after another, read with the getter of the kernel's type: one
+     * that waits for WAL progress, or a window's whose calls show in which order they read their arguments.
      */
-    private static final class Converted extends Computed implements DoubleInput {
+    static final class ByRow extends Computed {
         private final Function function;
         private final @Nullable ObjList<MemoizerFunction> memoizers;
         private final BatchRecord record = new BatchRecord();
@@ -1107,23 +1047,21 @@ final class AggregateArguments implements QuietCloseable {
         /**
          * Takes {@code function}.
          */
-        Converted(int type, Function function) {
+        ByRow(int type, Function function) {
             this(type, function, null);
         }
 
-        Converted(int type, Function function, @Nullable ObjList<MemoizerFunction> memoizers) {
+        ByRow(int type, Function function, @Nullable ObjList<MemoizerFunction> memoizers) {
             super(type);
             this.function = function;
             this.memoizers = memoizers;
         }
 
-        @Override
-        public void bind(BatchView rows) {
+        void bind(BatchView rows) {
             record.of(rows);
         }
 
-        @Override
-        public double getDouble(int row) {
+        double getDouble(int row) {
             record.setRow(row);
             final double value = function.getDouble(record);
             if (memoizers != null) {
@@ -1198,43 +1136,286 @@ final class AggregateArguments implements QuietCloseable {
         }
     }
 
-    /** A window's already selected joined rows. Each timestamp conversion error belongs to its source cell. */
-    private static final class JoinedTimestamp extends Computed {
-        private final int index;
-        private final FixedWidthKernel parser;
-        private final TextOperands.Column text;
+    /**
+     * The values of arguments that the Rust expression engine computes together: one program computes them for a batch,
+     * each in the type its kernel reads, row by row in the order of the calls where that shows, and each
+     * {@link NativeArgument} reads its column where the program wrote it.
+     */
+    private static final class NativeValues implements QuietCloseable {
+        // the failure that stopped the evaluation before a row's values, no error of a value
+        private final AsyncQueryErrorState error = new AsyncQueryErrorState();
+        // a column holds text or arrays, whose values take what only the rows of a batch tell
+        private final boolean isVariableSize;
+        private final NativeExpressionState state;
+        private boolean isOpen;
+        // the rows of the batch before that failure
+        private int rowCount;
 
-        JoinedTimestamp(int target, int source, int index) {
-            super(target);
-            this.index = index;
-            text = TextOperands.column(index, source);
-            parser = BatchConversions.parseAggregateText(text, source, target);
+        private NativeValues(NativeExpressionState state, boolean isVariableSize) {
+            this.state = state;
+            this.isVariableSize = isVariableSize;
+        }
+
+        @Override
+        public void close() {
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(release(null), state));
+        }
+
+        /**
+         * Whether the engine computes {@code value} for a kernel that reads values of {@code type}: all but a column
+         * that has them and the literal NULL.
+         */
+        static boolean computes(int type, BoundExpression value) {
+            return value instanceof ColumnExpression column ? column.isCast() || valueType(type, value) != value.getDataType()
+                    : !(value instanceof ConstantExpression && value.getDataType() == ColumnType.NULL);
+        }
+
+        /**
+         * Whether a demand pass of {@code kernel} may list the rows of its argument {@code index}, which then has values
+         * of its own. The rows a FILTER clause selects, {@code isSelected}, need no such pass.
+         */
+        static boolean isDemanded(AggregateKernel kernel, int index, boolean isSelected) {
+            return index == 0 && !isSelected && kernel.hasDemandPass();
+        }
+
+        /**
+         * The value of the one argument {@code value} as a kernel that reads {@code type} reads it.
+         */
+        static NativeValues of(int type, BoundExpression value, OutputSchema schema, FunctionInstantiator instantiator, SqlExecutionContext context)
+                throws SqlException {
+            final ObjList<BoundExpression> values = new ObjList<>(1);
+            values.add(value);
+            final IntList types = new IntList(1);
+            types.add(valueType(type, value));
+            return of(values, types, schema, instantiator, context);
+        }
+
+        /**
+         * The values of the arguments of {@code calls} the engine computes together, in the order of the arguments, or
+         * null when there is none.
+         */
+        static @Nullable NativeValues of(ObjList<FunctionExpression> calls, ObjList<AggregateKernel> kernels, @Nullable IntList filterOffsets,
+                                         OutputSchema schema, FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
+            final ObjList<BoundExpression> values = new ObjList<>();
+            final IntList types = new IntList();
+            for (int i = 0, n = calls.size(); i < n; i++) {
+                final FunctionExpression call = calls.getQuick(i);
+                final AggregateKernel kernel = kernels.getQuick(i);
+                final boolean isSelected = filterOffsets != null && filterOffsets.getQuick(i) >= 0;
+                if (isSelected) {
+                    final BoundExpression predicate = call.argumentAt(call.getArgumentCount() - 1);
+                    if (computes(ColumnType.BOOLEAN, predicate)) {
+                        values.add(predicate);
+                        types.add(ColumnType.BOOLEAN);
+                    }
+                }
+                for (int j = 0, m = kernel.argumentCount(); j < m; j++) {
+                    final BoundExpression value = call.argumentAt(j);
+                    final int type = kernel.argumentType(j);
+                    if (computes(type, value) && !isDemanded(kernel, j, isSelected)) {
+                        values.add(value);
+                        types.add(valueType(type, value));
+                    }
+                }
+            }
+            return values.size() > 0 ? of(values, types, schema, instantiator, context) : null;
+        }
+
+        private static NativeValues of(ObjList<BoundExpression> values, IntList types, OutputSchema schema, FunctionInstantiator instantiator,
+                                       SqlExecutionContext context) throws SqlException {
+            boolean isVariableSize = false;
+            for (int i = 0, n = types.size(); i < n; i++) {
+                isVariableSize |= ColumnType.isVarSize(types.getQuick(i));
+            }
+            return new NativeValues(NativeExpression.newState(values, types, schema, instantiator, context), isVariableSize);
+        }
+
+        void evaluate(BatchView input, int count) {
+            error.clear();
+            rowCount = state.evaluate(input, count, error);
+        }
+
+        /** The bytes of the text and the arrays of the last batch. */
+        long getVariableBytes() {
+            return isVariableSize ? state.getVariableBytes() : 0;
+        }
+
+        void open(SymbolTableSource symbols, SqlExecutionContext context) throws SqlException {
+            // an open that a wait interrupted runs again
+            if (!isOpen) {
+                state.open(symbols, context);
+                isOpen = true;
+            }
+        }
+
+        @Nullable Throwable release(@Nullable Throwable failure) {
+            error.clear();
+            isOpen = false;
+            return state.release(failure);
+        }
+    }
+
+    /**
+     * An argument that the Rust expression engine computes with the others, see {@link NativeValues}.
+     */
+    private static class NativeArgument extends Argument {
+        final NativeValues values;
+        private final ColumnView column = new ColumnView();
+        private final int expression;
+
+        NativeArgument(int type, NativeValues values, int expression) {
+            super(type);
+            this.values = values;
+            this.expression = expression;
         }
 
         @Override
         void prepare(BatchView input, int stop) {
-            final ColumnBuffer output = buffer();
-            final ColumnView column = input.getColumn(index);
-            text.bind(input);
-            for (int row = 0; row < stop; row++) {
-                final RuntimeException prior = column.rowError(row);
-                if (prior != null) {
-                    output.appendError(row, prior);
-                } else {
-                    try {
-                        output.appendLong(parser.get(row));
-                    } catch (RuntimeException e) {
-                        output.appendFailedValue(row, e);
-                    }
-                }
-            }
-            read(publish(), stop);
+            readValues();
+        }
+
+        @Override
+        RuntimeException failure(int row) {
+            return row == values.rowCount ? values.error.buildException() : super.failure(row);
+        }
+
+        final void readValues() {
+            values.state.publish(expression, values.rowCount, column);
+            // a failure of the evaluation fails its row whatever reads the row, see isValueError
+            read(column, values.rowCount);
+        }
+
+        @Override
+        SymbolTable symbols() {
+            return values.state.getSymbolTable(expression);
+        }
+    }
+
+    /**
+     * An argument that the Rust expression engine computes with a program of its own, for every row of a batch.
+     */
+    private static class NativeOwnArgument extends NativeArgument {
+
+        /**
+         * Takes {@code values}.
+         */
+        NativeOwnArgument(int type, NativeValues values) {
+            super(type, values, 0);
+        }
+
+        @Override
+        public void close() {
+            final Throwable failure = Misc.freeBestEffort(release(null), values);
+            CairoException.rethrowCleanupFailure(failure);
+        }
+
+        @Override
+        long getComputedBytes() {
+            return values.getVariableBytes();
+        }
+
+        @Override
+        boolean hasComputedVariableSize() {
+            return values.isVariableSize;
+        }
+
+        @Override
+        void open(SymbolTableSource symbols, SqlExecutionContext context) throws SqlException {
+            super.open(symbols, context);
+            values.open(symbols, context);
+        }
+
+        @Override
+        void prepare(BatchView input, int stop) {
+            values.evaluate(input, stop);
+            readValues();
         }
 
         @Override
         @Nullable Throwable release(@Nullable Throwable failure) {
-            text.release();
-            return super.release(failure);
+            return super.release(values.release(failure));
+        }
+    }
+
+    /**
+     * An argument that the Rust expression engine computes for the rows a demand pass lists, see
+     * {@link AggregateArguments#computeDemanded}.
+     */
+    private static final class NativeDemandedArgument extends NativeOwnArgument {
+        // the view of the rows the pass lists
+        private final BatchView demanded;
+        private final LongList mappingKeys = new LongList();
+        // the position in the listed rows of the value that fails first, or their count
+        private int failedPosition;
+        private BatchView input;
+
+        NativeDemandedArgument(int type, NativeValues values, int columnCount) {
+            super(type, values);
+            this.demanded = new BatchView(columnCount);
+        }
+
+        @Override
+        public void close() {
+            Throwable failure = null;
+            try {
+                super.close();
+            } catch (Throwable th) {
+                failure = th;
+            }
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, demanded));
+        }
+
+        int computeDemanded(int count) {
+            errorRow = firstErrorRow = Integer.MAX_VALUE;
+            if (count == 0) {
+                return 0;
+            }
+            final BatchMapping rows = demanded.getIntList(0);
+            rows.setPos(count);
+            BatchView selected = input;
+            // the pass lists each row once, in the order of the input
+            if (count != input.getRowCount()) {
+                BatchFilter.select(input, rows, demanded, mappingKeys);
+                selected = demanded;
+            }
+            values.evaluate(selected, count);
+            // a failure of the computation fails its row, as does an error of a value
+            readValues();
+            failedPosition = errorRow;
+            errorRow = firstErrorRow = failedPosition < count ? rows.get(failedPosition) : Integer.MAX_VALUE;
+            return failedPosition;
+        }
+
+        long demandedRows() {
+            final BatchMapping rows = demanded.getIntList(0);
+            rows.clear();
+            rows.ensureCapacity(BatchRuntime.BATCH_ROW_COUNT);
+            return rows.getAddress();
+        }
+
+        @Override
+        RuntimeException failure(int row) {
+            // a value is at its position in the listed rows
+            return super.failure(failedPosition);
+        }
+
+        @Override
+        void open(SymbolTableSource symbols, SqlExecutionContext context) throws SqlException {
+            super.open(symbols, context);
+            demanded.open(context.getMemoryTracker());
+        }
+
+        @Override
+        void prepare(BatchView input, int stop) {
+            // the pass lists the rows to compute
+            this.input = input;
+            errorRow = firstErrorRow = Integer.MAX_VALUE;
+        }
+
+        @Override
+        @Nullable Throwable release(@Nullable Throwable failure) {
+            input = null;
+            return super.release(demanded.release(failure));
         }
     }
 
@@ -1252,211 +1433,57 @@ final class AggregateArguments implements QuietCloseable {
         }
     }
 
-    /** A boolean whose expression runs at a row only when its group's earlier values demand it. */
+    /** A boolean whose function runs at a row only when its group's earlier values demand it. */
     private static final class OrderedBoolean extends Argument {
-        private final BatchExpression value;
+        private final Function function;
+        private final BatchRecord record = new BatchRecord();
 
-        OrderedBoolean(BatchExpression value) {
+        /**
+         * Takes {@code function}.
+         */
+        OrderedBoolean(Function function) {
             super(ColumnType.BOOLEAN);
-            this.value = value;
+            this.function = function;
         }
 
         @Override
         public void close() {
-            super.close();
-            Misc.free(value);
+            Throwable failure = Misc.freeBestEffort(release(null), function);
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, record));
+        }
+
+        boolean get(int row) {
+            record.setRow(row);
+            return function.getBool(record);
         }
 
         @Override
         void open(SymbolTableSource symbols, SqlExecutionContext context) throws SqlException {
             super.open(symbols, context);
-            value.open(symbols, context);
+            function.init(symbols, context);
         }
 
         @Override
         void prepare(BatchView input, int stop) {
-            value.bind(input);
+            record.of(input);
             errorRow = firstErrorRow = stop;
         }
 
         @Override
         @Nullable Throwable release(@Nullable Throwable failure) {
-            return super.release(isOpen() ? value.release(failure) : failure);
-        }
-    }
-
-    /** The parameter has one value during a synchronous pass over the listed winning rows. */
-    private static final class BoundParameter extends Expression {
-        BoundParameter(int type, BatchExpression expression) {
-            super(type, expression);
-        }
-
-        @Override
-        int writeDemanded(BatchView selected, int count, ColumnBuffer output, AsyncQueryErrorState failure) {
-            if (count == 0 || super.writeDemanded(selected, 1, output, failure) == 0) {
-                return 0;
-            }
-            if (count == 1) {
-                return 1;
-            }
-            final ColumnView value = publish();
-            if (value.hasRowErrors()) {
-                return 1;
-            }
-            // Preserve all 64 bits, including the target type's NULL, before growing the output.
-            final long bits = Unsafe.getLong(value.getDataAddress());
-            Vect.setMemoryLong(output.appendFixedRows(count - 1), bits, count - 1);
-            return count;
-        }
-    }
-
-    /**
-     * A computed value in the kernel's type, which its expression's kernel writes for the rows of a batch; a constant
-     * writes its one value.
-     */
-    private static class Expression extends Computed implements DoubleInput {
-        // the failure that stopped the expression before a row's value, no error of the value, and that row, or -1
-        private final AsyncQueryErrorState error = new AsyncQueryErrorState();
-        private final BatchExpression expression;
-        private final LongList mappingKeys = new LongList();
-        // the view of the rows a demand pass lists, which the expression computes, or null when it computes every row
-        private @Nullable BatchView demanded;
-        // of a demand pass: the position in the listed rows of the value that fails first, or their count
-        private int failedPosition;
-        private int failedRow = -1;
-        private @Nullable BatchView input;
-        private boolean joinedRange;
-
-        /**
-         * Takes {@code expression}.
-         */
-        Expression(int type, BatchExpression expression) {
-            super(type);
-            this.expression = expression;
-        }
-
-        @Override
-        public void bind(BatchView rows) {
-            expression.bind(rows);
-        }
-
-        @Override
-        public double getDouble(int row) {
-            final long bits = expression.get(row);
-            expression.clearSavedArguments();
-            return Double.longBitsToDouble(bits);
-        }
-
-        @Override
-        public void close() {
-            final Throwable failure = Misc.freeBestEffort(release(null), expression);
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, demanded));
-        }
-
-        /**
-         * Computes the expression for the {@code count} rows of the prepared batch listed at {@link #demandedRows},
-         * see {@link AggregateArguments#computeDemanded}.
-         */
-        int computeDemanded(int count) {
-            assert demanded != null;
-            final BatchMapping rows = demanded.getIntList(0);
-            rows.setPos(count);
-            assert input != null;
-            BatchView selected = input;
-            // Demand lists unique rows in input order. A full joined range already has exactly this mapping.
-            if (!joinedRange || count != input.getRowCount()) {
-                BatchFilter.select(input, rows, demanded, mappingKeys);
-                selected = demanded;
-            }
-            final ColumnBuffer buffer = buffer();
-            error.clear();
-            final int written = writeDemanded(selected, count, buffer, error);
-            // a failure of the computation fails its row, as does an error of a value
-            read(publish(), written);
-            failedPosition = errorRow;
-            errorRow = firstErrorRow = failedPosition < count ? rows.get(failedPosition) : Integer.MAX_VALUE;
-            failedRow = written < count ? written : -1;
-            return failedPosition;
-        }
-
-        /**
-         * Makes the expression compute the rows a demand pass lists alone, over rows of {@code columnCount} columns.
-         */
-        void demandOver(int columnCount, boolean joinedRange) {
-            demanded = new BatchView(columnCount);
-            this.joinedRange = joinedRange;
-        }
-
-        int writeDemanded(BatchView selected, int count, ColumnBuffer output, AsyncQueryErrorState failure) {
-            return expression.write(selected, count, output, failure);
-        }
-
-        long demandedRows() {
-            assert demanded != null;
-            final BatchMapping rows = demanded.getIntList(0);
-            rows.clear();
-            rows.ensureCapacity(BatchRuntime.BATCH_ROW_COUNT);
-            return rows.getAddress();
-        }
-
-        @Override
-        void open(SymbolTableSource symbols, SqlExecutionContext context) throws SqlException {
-            super.open(symbols, context);
-            expression.open(symbols, context);
-            if (demanded != null) {
-                demanded.open(context.getMemoryTracker());
-            }
-        }
-
-        @Override
-        void prepare(BatchView input, int stop) {
-            if (demanded != null && !(joinedRange && stop == 1)) {
-                // the demand pass lists the rows the expression computes
-                this.input = input;
-                errorRow = firstErrorRow = Integer.MAX_VALUE;
-                return;
-            }
-            this.input = null;
-            final ColumnBuffer buffer = buffer();
-            error.clear();
-            failedRow = -1;
-            if (expression.isConstant()) {
-                expression.append(0, buffer);
-                final ColumnView view = publish();
-                view.mapConstant();
-                read(view, stop);
-                return;
-            }
-            final int written = expression.write(input, stop, buffer, error);
-            if (error.hasError()) {
-                failedRow = written;
-            }
-            // a failure of the computation fails its row whatever reads the row, see isValueError
-            read(publish(), written);
-        }
-
-        @Override
-        RuntimeException failure(int row) {
-            // a value of a demand pass is at its position in the listed rows
-            final int at = input != null ? failedPosition : row;
-            return at == failedRow ? error.buildException() : super.failure(at);
-        }
-
-        @Override
-        @Nullable Throwable release(@Nullable Throwable failure) {
             if (isOpen()) {
-                failure = expression.release(failure);
+                failure = Function.cursorClosed(failure, function);
             }
-            if (demanded != null) {
-                failure = demanded.release(failure);
-            }
-            input = null;
+            record.of(null);
             return super.release(failure);
         }
+    }
 
-        @Override
-        @Nullable SymbolTable symbols() {
-            return expression.symbol().dictionary();
+    /** Whether an aggregate that reads {@code target} parses the text of an argument of type {@code source}. */
+    static boolean parsesText(int source, int target) {
+        if (ColumnType.isTimestamp(target)) {
+            return ColumnType.isVarcharOrString(source) || ColumnType.isSymbol(source);
         }
+        return ColumnType.isVarcharOrString(source) && (target == ColumnType.DOUBLE || target == ColumnType.LONG);
     }
 }

@@ -27,16 +27,10 @@ package io.questdb.griffin.batch;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.LogicalPlans;
-import io.questdb.griffin.plan.logical.OutputSchema;
-import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -47,69 +41,22 @@ import org.jetbrains.annotations.Nullable;
  * Each execution binds only its own workers to its final result.
  */
 final class PartitionAggregateDescriptor extends OperatorDescriptor<BatchOperator> {
-    final RecordMetadata argumentInput;
     final boolean usesSlots;
-    private final RecordMetadata base;
     private final CairoConfiguration configuration;
     private final int partitionCount;
     private final Handle<BatchPartitionAggregate> partitions = new Handle<>("group partitions");
     private final AggregatePlan plan;
+    private final AggregateRows rows;
     private final Handle<BatchSlotAggregate> slotUpdates = new Handle<>("partition slot updates");
 
-    PartitionAggregateDescriptor(CairoConfiguration configuration, AggregatePlan plan, RecordMetadata argumentInput, RecordMetadata base, int partitionCount) {
+    PartitionAggregateDescriptor(CairoConfiguration configuration, AggregatePlan plan, AggregateRows rows, int partitionCount) {
         super(BatchTraits.BLOCKING);
         assert !BatchAggregatePlanner.readsSubquery(plan) : "a partition of the groups reads a sub-query";
         this.configuration = configuration;
         this.plan = plan;
         usesSlots = BatchAggregateCompiler.isRouted(plan.getAggregates()) && !BatchAggregateCompiler.readsRowByRow(plan);
-        this.argumentInput = argumentInput;
-        this.base = base;
+        this.rows = rows;
         this.partitionCount = partitionCount;
-    }
-
-    /**
-     * Appends each computed key as a physical column. The original input columns keep their indexes and symbol
-     * bindings, so aggregate arguments still see their input and all consumers of a key read the same stored value.
-     */
-    static @Nullable ProjectPlan keyProjection(AggregatePlan plan) {
-        ProjectPlan projection = null;
-        final OutputSchema input = plan.getChild().getOutput();
-        int nextId = 0;
-        for (int i = 0, n = plan.getGroupingExpressions().size(); i < n; i++) {
-            final BoundExpression key = plan.getGroupingExpressions().getQuick(i);
-            if (!LogicalPlans.isColumnKey(plan, key)) {
-                if (projection == null) {
-                    projection = new ProjectPlan().of(plan.getChild(), plan.getPosition());
-                    projection.getOutput().copyFrom(input);
-                    for (int c = 0, k = input.getColumnCount(); c < k; c++) {
-                        final int id = input.getColumnId(c);
-                        projection.getExpressions().add(new ColumnExpression().of(id, input.getColumnType(c), plan.getPosition()));
-                        nextId = Math.max(nextId, id + 1);
-                    }
-                }
-                projection.getExpressions().add(key);
-                final String name = BatchAggregatePlanner.hiddenName(projection.getOutput(), "$partition_key");
-                projection.getOutput().add(nextId++, name, key.getDataType(), false);
-            }
-        }
-        return projection;
-    }
-
-    /**
-     * The physical column holding a computed key, or null for an ordinary aggregate argument.
-     */
-    @Nullable Function projectedKey(BoundExpression expression) throws SqlException {
-        int index = base.getColumnCount();
-        for (int i = plan.getGroupingExpressions().size() - 1; i >= 0; i--) {
-            final BoundExpression key = plan.getGroupingExpressions().getQuick(i);
-            if (!LogicalPlans.isColumnKey(plan, key)) {
-                --index;
-                if (key == expression) {
-                    return FunctionResolver.createColumn(expression.getPosition(), index, base);
-                }
-            }
-        }
-        return null;
     }
 
     GroupFinalizer finalizer(ExecutionScope scope, AggregateState target) {
@@ -135,9 +82,8 @@ final class PartitionAggregateDescriptor extends OperatorDescriptor<BatchOperato
                     return null;
                 }
                 integer = plan.getChild().getOutput().getColumnIndexById(column.getColumnId());
-            } else if (!LogicalPlans.isColumnKey(plan, key) && ColumnType.isTimestamp(key.getDataType()) && timestamp < 0) {
-                // keyProjection appends the sole computed key after the original input columns.
-                timestamp = base.getColumnCount() - 1;
+            } else if (rows.getKeyColumn(i) >= 0 && ColumnType.isTimestamp(key.getDataType()) && timestamp < 0) {
+                timestamp = rows.getKeyColumn(i);
             } else {
                 return null;
             }
@@ -152,10 +98,10 @@ final class PartitionAggregateDescriptor extends OperatorDescriptor<BatchOperato
             BatchSlotAggregate updates = null;
             try {
                 for (int i = 0; i < partitionCount; i++) {
-                    workers.add(new AggregateKernelSet(configuration, plan, argumentInput, scope.getFunctionInstantiator(), scope.getExecutionContext(),
+                    workers.add(new AggregateKernelSet(configuration, plan, rows.input, scope.getFunctionInstantiator(), scope.getExecutionContext(),
                             true, false, null));
                 }
-                updates = new BatchSlotAggregate(base, workers, BatchAggregatePlanner.hasDirectAggregateArguments(plan), timestampRuns());
+                updates = new BatchSlotAggregate(rows.metadata, workers, BatchAggregatePlanner.hasDirectAggregateArguments(plan), timestampRuns());
                 scope.put(slotUpdates, updates);
                 return updates;
             } catch (Throwable th) {
@@ -172,18 +118,16 @@ final class PartitionAggregateDescriptor extends OperatorDescriptor<BatchOperato
         try {
             for (int i = 0; i < partitionCount; i++) {
                 // the tasks of the partitions update the partials' states, which run no batch of their own
-                partials.add(PartialAggregateDescriptor.newPartial(configuration, plan, base, false, false, false, this, scope));
+                partials.add(PartialAggregateDescriptor.newPartial(configuration, plan, rows, false, false, false, this, scope));
             }
             final ObjList<BoundExpression> keys = plan.getGroupingExpressions();
             final int singleKeyColumn;
             if (keys.size() == 1 && keys.getQuick(0) instanceof ColumnExpression column) {
                 singleKeyColumn = plan.getChild().getOutput().getColumnIndexById(column.getColumnId());
-            } else if (keys.size() == 1) {
-                singleKeyColumn = base.getColumnCount() - 1;
             } else {
-                singleKeyColumn = -1;
+                singleKeyColumn = keys.size() == 1 ? rows.getKeyColumn(0) : -1;
             }
-            partition = new BatchPartitionAggregate(base, singleKeyColumn, partials);
+            partition = new BatchPartitionAggregate(rows.metadata, singleKeyColumn, partials);
             scope.put(partitions, partition);
             return partition;
         } catch (Throwable th) {

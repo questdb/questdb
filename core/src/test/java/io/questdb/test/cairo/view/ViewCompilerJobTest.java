@@ -42,6 +42,7 @@ import io.questdb.cairo.view.ViewStateStoreImpl;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
@@ -214,29 +215,39 @@ public class ViewCompilerJobTest extends AbstractViewTest {
             drainViewQueue();
             final QueryEngine previous = sqlExecutionContext.getQueryEngine();
             final QueryEngine configured = engine.getConfiguration().getSqlQueryEngine();
-            final AtomicInteger scalarReads = new AtomicInteger();
-            final TestLatchedCounterFunctionFactory.Callback callback = new TestLatchedCounterFunctionFactory.Callback() {
+            // the batch engine alone generates batch plans
+            final AtomicInteger batchPlans = new AtomicInteger();
+            engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
                 @Override
-                public void onScalarGet() {
-                    scalarReads.incrementAndGet();
+                public void onGenerate() {
+                    batchPlans.incrementAndGet();
                 }
-            };
+
+                @Override
+                public void onJitCompile() {
+                }
+
+                @Override
+                public void onJitSerialize() {
+                }
+            });
             try {
                 for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                    TestLatchedCounterFunctionFactory.reset(callback);
-                    scalarReads.set(0);
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    batchPlans.set(0);
                     sqlExecutionContext.setQueryEngine(mode);
                     execute("compile view pivot_view");
                     Assert.assertTrue(TestLatchedCounterFunctionFactory.getCount() >= 2);
-                    Assert.assertEquals(mode == QueryEngine.LEGACY, scalarReads.get() > 0);
+                    Assert.assertEquals(mode == QueryEngine.BATCH, batchPlans.get() > 0);
 
-                    TestLatchedCounterFunctionFactory.reset(callback);
-                    scalarReads.set(0);
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    batchPlans.set(0);
                     drainViewQueue();
                     Assert.assertTrue(TestLatchedCounterFunctionFactory.getCount() >= 2);
-                    Assert.assertEquals(configured == QueryEngine.LEGACY, scalarReads.get() > 0);
+                    Assert.assertEquals(configured == QueryEngine.BATCH, batchPlans.get() > 0);
                 }
             } finally {
+                engine.getBatchTestHooks().setCompileObserver(null);
                 TestLatchedCounterFunctionFactory.reset(null);
                 sqlExecutionContext.setQueryEngine(previous);
             }

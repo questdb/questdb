@@ -29,26 +29,21 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchExpressionCompiler;
-import io.questdb.griffin.batch.BatchKernelFactory;
-import io.questdb.griffin.batch.FixedWidthKernel;
+import io.questdb.griffin.batch.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
-import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
-import io.questdb.std.ReadOnlyObjList;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * An audited scalar that returns its LONG argument and counts how often its legacy function is constructed. Its
- * batch kernel reads the argument directly, so a call the batch engine lowers needs no legacy function.
+ * operation, see {@link io.questdb.griffin.BuiltinFunctionLowerings}, is the cast of a LONG to a LONG, so a call the
+ * batch engine lowers needs no legacy function.
  */
-public class TestConstructionCounterFunctionFactory implements BatchKernelFactory<FixedWidthKernel> {
+public class TestConstructionCounterFunctionFactory implements HostFunctionFactory {
     private static final AtomicInteger CONSTRUCTIONS = new AtomicInteger();
 
     public static int constructions() {
@@ -62,12 +57,6 @@ public class TestConstructionCounterFunctionFactory implements BatchKernelFactor
     @Override
     public boolean canReadAhead() {
         return true;
-    }
-
-    @Override
-    public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments,
-                                         boolean negated) throws SqlException {
-        return compiler.argument(arguments.getQuick(0), ColumnType.LONG, input);
     }
 
     @Override

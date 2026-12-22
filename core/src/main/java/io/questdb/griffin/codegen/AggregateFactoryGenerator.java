@@ -154,74 +154,29 @@ public final class AggregateFactoryGenerator {
             ListColumnFilter columnFilter,
             IntList keySlots
     ) throws SqlException {
-        assemble(plan, input, inputMetadata, instantiator, executionContext, aggregates, keyFunctions, recordFunctions, keyTypes,
-                valueTypes, columnFilter, keySlots, null, null);
-    }
-
-    public static void assemble(
-            GroupingPlan plan,
-            OutputSchema input,
-            RecordMetadata inputMetadata,
-            FunctionInstantiator instantiator,
-            SqlExecutionContext executionContext,
-            ObjList<GroupByFunction> aggregates,
-            ObjList<Function> keyFunctions,
-            ObjList<Function> recordFunctions,
-            ArrayColumnTypes keyTypes,
-            ArrayColumnTypes valueTypes,
-            ListColumnFilter columnFilter,
-            IntList keySlots,
-            @Nullable ObjList<MemoizerFunction> savedArguments,
-            @Nullable FunctionInstantiator.ChildCompiler recordCompiler
-    ) throws SqlException {
-        instantiateAggregates(plan, input, inputMetadata, instantiator, executionContext, aggregates, recordFunctions, valueTypes, savedArguments, recordCompiler);
-        layOutKeys(plan, input, inputMetadata, instantiator, executionContext, keyFunctions, recordFunctions, keyTypes, valueTypes, columnFilter, keySlots,
-                savedArguments, recordCompiler);
-    }
-
-    /**
-     * Lays out the keys of the plan in the GROUP BY map after its value columns, {@code valueTypes}: the column keys, see
-     * {@link #layOutColumnKeys}, then the computed keys, whose functions join {@code keyFunctions}, and builds the output
-     * function of each key into {@code recordFunctions}.
-     */
-    public static void layOutKeys(
-            GroupingPlan plan,
-            OutputSchema input,
-            RecordMetadata inputMetadata,
-            FunctionInstantiator instantiator,
-            SqlExecutionContext executionContext,
-            ObjList<Function> keyFunctions,
-            ObjList<Function> recordFunctions,
-            ArrayColumnTypes keyTypes,
-            ArrayColumnTypes valueTypes,
-            ListColumnFilter columnFilter,
-            IntList keySlots,
-            @Nullable ObjList<MemoizerFunction> savedArguments,
-            @Nullable FunctionInstantiator.ChildCompiler recordCompiler
-    ) throws SqlException {
-        recordFunctions.setPos(plan.getOutput().getColumnCount());
+        instantiateAggregates(plan, input, inputMetadata, instantiator, executionContext, aggregates, recordFunctions, valueTypes);
         layOutColumnKeys(plan, input, inputMetadata, recordFunctions, keyTypes, valueTypes, columnFilter, keySlots);
         final ObjList<BoundExpression> keys = plan.getGroupingExpressions();
         for (int i = 0, n = keys.size(); i < n; i++) {
-            final BoundExpression key = keys.getQuick(i);
-            if (!LogicalPlans.isColumnKey(plan, key)) {
-                final Function function = recordCompiler != null ? recordCompiler.compile(key)
-                        : instantiator.instantiateBatchExpression(key, input, inputMetadata, executionContext, savedArguments);
+            if (!LogicalPlans.isColumnKey(plan, keys.getQuick(i))) {
+                final Function function = instantiator.instantiate(keys.getQuick(i), input, inputMetadata, executionContext);
                 keyFunctions.add(function);
-                if (savedArguments != null && !function.isConstant()) {
-                    final MemoizerFunction memo = MemoizerFunction.newInstance(function);
-                    if (memo != null) {
-                        savedArguments.add(memo);
-                        keyFunctions.setQuick(keyFunctions.size() - 1, memo);
-                    }
-                }
-                final int slot = valueTypes.getColumnCount() + keyTypes.getColumnCount() + 1;
-                final Function slotColumn = GroupByUtils.createColumnFunction(null, slot, function.getType(), -1);
-                keyTypes.add(slotColumn.getType());
-                keySlots.setQuick(i, slot);
-                recordFunctions.setQuick(i, keyColumn(slotColumn, function.getType()));
+                layOutComputedKey(i, function.getType(), recordFunctions, keyTypes, valueTypes, keySlots);
             }
         }
+    }
+
+    /**
+     * Lays out computed key {@code key} of {@code keyType} in the GROUP BY map after the keys already laid out in
+     * {@code keyTypes}, and builds its output function into {@code recordFunctions}.
+     */
+    public static void layOutComputedKey(int key, int keyType, ObjList<Function> recordFunctions, ArrayColumnTypes keyTypes,
+                                         ArrayColumnTypes valueTypes, IntList keySlots) {
+        final int slot = valueTypes.getColumnCount() + keyTypes.getColumnCount() + 1;
+        final Function slotColumn = GroupByUtils.createColumnFunction(null, slot, keyType, -1);
+        keyTypes.add(slotColumn.getType());
+        keySlots.setQuick(key, slot);
+        recordFunctions.setQuick(key, keyColumn(slotColumn, keyType));
     }
 
     /**

@@ -29,25 +29,24 @@ import io.questdb.cairo.sql.RecordMetadata;
 
 /**
  * The description of the gate of the master side of a RIGHT or FULL join under an OUTER CROSS join, a
- * {@link BatchFilter} over the master's rows, which passes them when the OUTER CROSS join's build input holds rows:
- * each execution builds the gate and its filter, and puts the gate in its scope under {@code gate}, where the OUTER
+ * {@link BatchGate} over the master's rows, which passes them when the OUTER CROSS join's build input holds rows:
+ * each execution builds the gate and its predicate, and puts the predicate in its scope under {@code gate}, where the OUTER
  * CROSS join, whose master the filter's rows reach, finds it and sets it.
  */
-final class RowsGateDescriptor extends OperatorDescriptor<BatchFilter> {
+final class RowsGateDescriptor extends OperatorDescriptor<BatchGate> {
     private final Handle<HashJoinStep.BuildRowsGate> gate;
     private final RecordMetadata metadata;
 
     RowsGateDescriptor(Handle<HashJoinStep.BuildRowsGate> gate, RecordMetadata metadata) {
-        // a gate calls its predicate's function once
-        super(BatchFilter.traits(true, false));
+        super(BatchGate.sharedTraits());
         this.gate = gate;
         this.metadata = metadata;
     }
 
     @Override
-    BatchFilter build(ExecutionScope scope, int driver) {
+    BatchGate build(ExecutionScope scope, int driver) {
         final HashJoinStep.BuildRowsGate predicate = new HashJoinStep.BuildRowsGate();
         scope.put(gate, predicate);
-        return new BatchFilter(predicate, metadata, true);
+        return new BatchGate(predicate, metadata.getColumnCount(), false);
     }
 }

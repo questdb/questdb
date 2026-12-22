@@ -40,6 +40,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.LongLongHashSet;
 import io.questdb.std.Misc;
@@ -53,6 +54,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public final class InUuidFunctionFactory implements MembershipFunctionFactory {
+    private static final FiberLocal<Uuid> PARSED = new FiberLocal<>(Uuid::new);
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -207,51 +209,59 @@ public final class InUuidFunctionFactory implements MembershipFunctionFactory {
         return new InUUIDRuntimeConstFunction(args.getQuick(0), new ObjList<>(args), positions, makeUUIDHashSet(argCount));
     }
 
-    private static void addParsedUUID(LongLongHashSet set, long lo, long hi) {
-        if (Uuid.isNull(lo, hi)) {
+    public static void addUUIDToSet(Function func, int argPosition, LongLongHashSet set) throws SqlException {
+        final Uuid parsed = PARSED.get();
+        parseElement(func, argPosition, parsed);
+        if (Uuid.isNull(parsed.getLo(), parsed.getHi())) {
             set.addNull();
         } else {
-            set.add(lo, hi);
+            set.add(parsed.getLo(), parsed.getHi());
         }
     }
 
-    public static void addUUIDToSet(Function func, int argPosition, LongLongHashSet set) throws SqlException {
+    public static @NotNull LongLongHashSet makeUUIDHashSet(int argCount) {
+        return new LongLongHashSet(argCount, 0.6, Numbers.LONG_NULL, LongLongHashSet.UUID_STRATEGY);
+    }
+
+    /**
+     * Reads an element of the list into {@code parsed}. A NULL of the type UUID is not allowed, unlike one of any other
+     * type.
+     */
+    public static void parseElement(Function func, int argPosition, Uuid parsed) throws SqlException {
         switch (ColumnType.tagOf(func.getType())) {
             case ColumnType.VARCHAR:
-                Utf8Sequence value2 = func.getVarcharA(null);
-                if (value2 == null) {
-                    set.addNull();
+                final Utf8Sequence utf8 = func.getVarcharA(null);
+                if (utf8 == null) {
+                    parsed.ofNull();
                 } else {
                     try {
-                        Uuid.checkDashesAndLength(value2);
-                        addParsedUUID(set, Uuid.parseLo(value2, 0), Uuid.parseHi(value2, 0));
+                        parsed.of(utf8);
                     } catch (NumericException e) {
-                        throw SqlException.$(argPosition, "invalid UUID value [").put(value2).put(']');
+                        throw SqlException.$(argPosition, "invalid UUID value [").put(utf8).put(']');
                     }
                 }
                 break;
             case ColumnType.NULL:
             case ColumnType.STRING:
             case ColumnType.SYMBOL:
-                CharSequence value = func.getStrA(null);
-                if (value == null) {
-                    set.addNull();
+                final CharSequence text = func.getStrA(null);
+                if (text == null) {
+                    parsed.ofNull();
                 } else {
                     try {
-                        Uuid.checkDashesAndLength(value);
-                        addParsedUUID(set, Uuid.parseLo(value), Uuid.parseHi(value));
+                        parsed.of(text);
                     } catch (NumericException e) {
-                        throw SqlException.$(argPosition, "invalid UUID value [").put(value).put(']');
+                        throw SqlException.$(argPosition, "invalid UUID value [").put(text).put(']');
                     }
                 }
                 break;
             case ColumnType.UUID:
-                long lo = func.getLong128Lo(null);
-                long hi = func.getLong128Hi(null);
+                final long lo = func.getLong128Lo(null);
+                final long hi = func.getLong128Hi(null);
                 if (hi == Numbers.LONG_NULL && lo == Numbers.LONG_NULL) {
                     throw SqlException.$(argPosition, "NULL is not allowed in IN list");
                 }
-                set.add(lo, hi);
+                parsed.of(lo, hi);
                 break;
             default:
                 throw SqlException.inconvertibleTypes(
@@ -262,10 +272,6 @@ public final class InUuidFunctionFactory implements MembershipFunctionFactory {
                         ColumnType.nameOf(ColumnType.UUID)
                 );
         }
-    }
-
-    public static @NotNull LongLongHashSet makeUUIDHashSet(int argCount) {
-        return new LongLongHashSet(argCount, 0.6, Numbers.LONG_NULL, LongLongHashSet.UUID_STRATEGY);
     }
 
     private static class InUUIDConstFunction extends BooleanFunction implements UnaryFunction {

@@ -91,7 +91,7 @@ final class BatchBlockJoin implements BatchOperator {
     private int row;
     private long totalCopiedRows;
 
-    BatchBlockJoin(int drivingColumns, Table table, @Nullable BatchExpression predicate, boolean preserve, boolean mirrored) {
+    BatchBlockJoin(int drivingColumns, Table table, @Nullable NativePredicate predicate, boolean preserve, boolean mirrored) {
         this.drivingColumns = drivingColumns;
         this.drivingOffset = mirrored ? table.metadata.getColumnCount() : 0;
         this.predicate = predicate == null ? null : new BatchJoinPredicate(predicate, drivingColumns + table.metadata.getColumnCount());

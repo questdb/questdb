@@ -49,6 +49,10 @@
 //! - A kernel that can fail computes only the rows of its selection, so a
 //!   row whose value no reader needs never raises an error.
 //!
+//! A batch whose values between the columns and the outputs would take more than
+//! their share of memory evaluates in pieces, see [`pieces`]. The outputs own
+//! what they hold, see [`output`], and the state the rest.
+//!
 //! # Vector code
 //!
 //! Kernels are explicit vector code over `std::simd`: a formula maps vectors
@@ -66,24 +70,43 @@
 //! the type's NULL; nothing else evaluates on that row; and Java turns the
 //! record into the exception its own kernel raises for it.
 //!
+//! # Symbols
+//!
+//! A SYMBOL is a key into a dictionary, see [`symbols`]. What depends on one
+//! SYMBOL column and nothing else that changes from row to row computes once
+//! per key, whatever its operations are, and a row then reads the value of its
+//! key, see [`keyed`].
+//!
 //! # Exactness
 //!
-//! Every operation reproduces the Java batch kernels bit for bit: values,
+//! Every operation reproduces Java's functions bit for bit: values,
 //! NULL handling, wrapping, the floating-point tolerance, and which operand a
-//! row reads first, since that decides which error a row raises. The Java
+//! row reads first, since that decides which error a row raises. The
+//! differences are listed in `griffin/batch/rust-expressions.md`. The Java
 //! tests evaluate every operation both ways and compare the results.
 
+pub mod arena;
+pub mod array;
 pub mod errors;
 pub mod eval;
+pub mod host;
 pub mod input;
+pub mod keyed;
 mod ops;
+pub mod order;
 pub mod output;
+pub mod pieces;
+pub mod prepared;
 pub mod program;
+pub mod random;
 pub mod registry;
 pub mod rows;
+pub mod slots;
 pub mod state;
+pub mod symbols;
 pub mod types;
 pub mod vector;
+pub mod view;
 
 #[cfg(feature = "jni-exports")]
 mod jni;

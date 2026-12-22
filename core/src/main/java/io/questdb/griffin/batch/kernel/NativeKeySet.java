@@ -24,7 +24,9 @@
 
 package io.questdb.griffin.batch.kernel;
 
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Os;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The key set of the SEMI and ANTI joins of the batch engine, which qdbr's key-set kernel builds in parallel and probes
@@ -95,29 +97,32 @@ public final class NativeKeySet {
     /**
      * Collects the keys of the batch at {@code keyBatch} into the lane of a KEYS set.
      */
-    public static native void collect(long lane, long keyBatch);
+    public static native void collect(long lane, long keyBatch, @Nullable MemoryTracker tracker);
 
     /**
      * Collects the keys of the batch at {@code keyBatch} into the lane of a ROWS or SUMMARY set, each row's with the
      * row's payload in the batch at {@code payloadBatch}: an 8-byte row reference of a ROWS set, a value of the width of
      * a SUMMARY set's values.
      */
-    public static native void collectPayload(long lane, long keyBatch, long payloadBatch);
+    public static native void collectPayload(long lane, long keyBatch, long payloadBatch, @Nullable MemoryTracker tracker);
 
     /**
      * A key set of keys {@code keyWidth} bytes wide, 1 to {@link #MAX_KEY_WIDTH}, or 0 for variable-width keys, of
      * {@code keyKind}, that allocates through the {@code QdbAllocator} at {@code allocator}. {@code estimatedKeys}, the
      * build rows the caller expects, and {@code laneCount} fix its partitions.
+     * <p>
+     * {@code tracker} is the tracker of the allocator, here and in every call that allocates: an allocation past its limit
+     * asks it to {@link MemoryTracker#reclaim reclaim} memory first.
      */
-    public static native long create(long allocator, int keyWidth, int keyKind, long estimatedKeys, int laneCount);
+    public static native long create(long allocator, int keyWidth, int keyKind, long estimatedKeys, int laneCount, @Nullable MemoryTracker tracker);
 
-    public static native long createLane(long keySet);
+    public static native long createLane(long keySet, @Nullable MemoryTracker tracker);
 
     /**
      * A ROWS set, see {@link #create} for the arguments; {@code estimatedRows} counts build rows, duplicate keys
      * included.
      */
-    public static native long createRows(long allocator, int keyWidth, int keyKind, long estimatedRows, int laneCount);
+    public static native long createRows(long allocator, int keyWidth, int keyKind, long estimatedRows, int laneCount, @Nullable MemoryTracker tracker);
 
     /**
      * A SUMMARY set, see {@link #create} for the first arguments, of the comparison {@code op}, one of the
@@ -125,7 +130,7 @@ public final class NativeKeySet {
      * whose smallest value is NULL with {@code valueHasNull}.
      */
     public static native long createSummary(long allocator, int keyWidth, int keyKind, long estimatedKeys, int laneCount, int op, int valueWidth,
-                                            boolean valueHasNull);
+                                            boolean valueHasNull, @Nullable MemoryTracker tracker);
 
     public static native void destroy(long keySet);
 
@@ -140,7 +145,7 @@ public final class NativeKeySet {
      * Finalizes partition {@code partition} from the {@code laneCount} lanes whose addresses the 8-byte words at
      * {@code lanes} hold, and frees what they collected for it. A call that fails leaves the partition to another call.
      */
-    public static native void finalizePartition(long keySet, int partition, long lanes, int laneCount);
+    public static native void finalizePartition(long keySet, int partition, long lanes, int laneCount, @Nullable MemoryTracker tracker);
 
     /**
      * The size of a key batch descriptor as Rust lays it out, which {@link #KEY_BATCH_SIZE} must equal.

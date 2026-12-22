@@ -14,7 +14,7 @@ LogicalPlan            engine-neutral; the optimiser annotates the choices both
    |                   delivery, read path, evaluation strategy, aggregation
    v
 BatchPlan              immutable tree of physical nodes; owns the plan-scoped
-                       artifacts: JIT code, generated classes, resolved calls
+                       artifacts: JIT code, generated classes, programs of expressions
    |
    |  instantiate      one build path for every execution, the first included
    v
@@ -114,7 +114,7 @@ does (`BatchDelivery#isArrivalFailure`).
 |---|---|
 | I1 | met: every field of a node is final, or set while the planners construct the plan: a consumer of a segment asks it for the frame row ids of its scan, for its table scan or to yield after each step (`SegmentDescriptor`), and a plan fixes the frame split of a scan (`TableScanDescriptor#fixFrames`), as the planners describe the consumer, before any build; the plan takes its explain tree once it is described whole, and from then on each of those setters fails an assertion (`Described#checkDescribing`, and `isExplained` of the read path of a scan, see `ReadPathPolicy`) |
 | I2 | met: no planner builds an object of an execution. A scan's runtime intervals extract at planning only to record their template, with sub-queries that stand in (`FunctionInstantiator#beginSubqueryStandIns`); the generation of a sub-query generates its plan alone (`BatchPlanGenerator#prepareSubquery`), which every execution of the parent instantiates, and the planner of a node that reads a sub-query, such as the keys of an index read or the bounds of runtime intervals, claims that plan for the plan's sub-queries (`SubqueryCatalog#claim`), so EXPLAIN shows it under the node; the generation asserts that no plan is left unclaimed, which an execution would have to build on its own (`SubqueryCatalog#hasPlans`); the factory that the binding of a table function created to type the call stays with the binding (`TableFunctionSources#peekSourceFactory`), and the first build of the source takes it from there rather than create another |
-| I3 | met: the routing of each node (kernels or functions, row count only, interpolation) is a field decided as the planner constructs it; a build lowers its expressions under the node's plan data, so the lowering is a pure function of the node |
+| I3 | met: the routing of each node (row count only, interpolation) is a field decided as the planner constructs it; a build lowers its expressions under the node's plan data, so the lowering is a pure function of the node |
 | I4 | met for the nodes: the aggregate, window, fill and window join families lay their metadata, symbol tables and traits out from the logical plan as the planner constructs them, and each build asserts that it built what the node declares (`PlanMetadata#isLaidOutAs` and `#isComputedAs`, `OperatorDescriptor#describes`). Met for expressions: the planner decides the facts it reads of an expression without creating a function, the node records them, and each build follows them and asserts that it lowered to the same, see "Planning facts of expressions" |
 | I5 | met: a filter compiles its JIT code once, at planning, into the plan's artifact cache and holds it in a final field; generated classes and resolved calls were plan-scoped caches already |
 | I6 | met: each node holds the labels it shows (`Described#show`), and `BatchPlan` takes the explain tree from a walk of the nodes (`SourceDescriptor#explain`, `OperatorDescriptor#explain`), in which a pipeline shows its source, then its operators, a segment its scan, then its driver stages on its workers and its gather, and a join its probe input, then its build or slave, while a scan renders its read path and a segment its choice and adaptive index from their own fields |
@@ -122,44 +122,56 @@ does (`BatchDelivery#isArrivalFailure`).
 
 ### Planning facts of expressions
 
-A node whose operator evaluates expressions needs facts of the compiled
-expression before any execution exists: whether it reads ahead, whether a
-predicate has bound inputs (which rules out its JIT code), whether a cast reads
-a SYMBOL as text. `BatchExpressionCompiler` works in two phases that share one
-set of lowering rules, so that no mirror of a rule in the planners can drift
-from the compiler:
+A node whose operator evaluates expressions needs facts of them before any
+execution exists: whether they read ahead, whether a predicate reads values of
+the execution (which rules out its JIT code), whether an input's column can move
+to the consumer as it is. They come from two places:
 
-- **Decide.** The planner lowers each expression in plan mode
-  (`BatchExpression.planColumn` and `planPredicate`), under the node's
-  `ExpressionPlanData`. Lowering chooses each kernel from the bound call: the
-  operation its overload declares, the types and the flags of its operands. It
-  resolves the overloads of implicit conversions into the plan data and
-  evaluates constants, and creates no function: a part that needs one (a value
-  only a function computes, the generator of a random function, the match of a
-  symbol pattern, a sub-query's cursor) creates it as it prepares
-  (`BatchKernel.Preparable`), which plan mode never does. The result is
-  `BatchExpression.Facts`, which the plan data records.
-- **Build.** An execution lowers the expression by the same rules, reads the
-  resolved calls and the recorded facts from the plan data
-  (`ExpressionPlanData#factsOf`), and then creates the functions and prepares
-  the parts. Where a choice depends on the whole expression, such as whether a
-  kernel buffers an operand to read it ahead, the build follows the recorded
-  fact rather than what it has lowered so far, and it asserts that the kernel
-  has the facts the plan recorded.
+- **The bound expression.** `BatchFallibility` says what can fail and what may
+  run ahead of its consumer, from the factory of each call, its scalar operation
+  and the types of its operands. The flags of a `BoundExpression` say what the
+  value depends on.
+- **The program.** `ExpressionPlanData` keeps the `NativeExpression`s of a node:
+  the programs of the Rust expression engine that compute its expressions. The
+  planner or the first build that needs one creates it, and every later build of
+  any execution, on any thread, reads the same one. A program is the lowering's
+  only result, so no second form of a choice exists that could drift from it.
+  Creating it creates no function: a part that needs one, such as a value only a
+  function computes or the cursor of a sub-query, is a slot, which the execution
+  fills as it opens (see `rust-expressions.md`).
 
-The node does not record the kernel chosen for each call. That choice is a pure
-function of the bound call and the resolved overloads, which the node holds
-(I3), so a record of it would be a second form of the same information that
-every kernel family would have to write and read. Such a form earns its place
-with a second consumer of the lowering, such as a native expression engine.
+An expression that a consumer reads value by value, such as a lazily read result
+column, has no program: the instantiator builds its function.
 
-An expression whose node reads no fact of it, such as the argument of an
-aggregate or the residual of a join, has none recorded, and its build lowers it
-by the same rules alone.
+## Adding an operator
 
-## Migration table
+Take `LimitDescriptor` and `BatchLimit` as the model of a small one.
 
-No row remains. The description machinery that the planners used to build the
-first execution's objects (`Described#describe`, `learn`, `ExecutionScope#keep`
-and `take`) is gone. A change that breaks an invariant adds a row here with the
-node, the invariant and the fix.
+1. **The rule of the plan.** `BatchStageRule` holds, for each logical plan of one
+   input, how it lowers, what EXPLAIN shows, what it requires of the order of its
+   input, and whether the drivers of a scan can run it. An operator that reads its
+   input in order says so there (`requireOrdered`); the gather below it follows.
+2. **The descriptor**, an `OperatorDescriptor`: the choices of the planner, in
+   final fields. `build` creates the operator of one driver from them and the
+   scope, and frees what it created when it fails.
+3. **The traits** (`BatchTraits`): how the output rows map to the input rows, and
+   each further fact by name. An operator that declares nothing is `BLOCKING`,
+   which is always correct and only costs optimizations. Declare that the operator
+   can read ahead or replay only when no row has an effect a user can observe.
+4. **The operator**, a `BatchOperator`. `execute` consumes the input batch or
+   returns `HAVE_MORE_OUTPUT` and gets the same batch again. A value it computes
+   goes to buffers of the output view, which bounds them by the memory limit. It
+   keeps input rows past a call only by copying them, or with `retainsInput`. It
+   returns `INPUT_DONE` as soon as no further input can change its output.
+   `beginOpen` starts an execution and `release` ends it, whatever failed before.
+5. **Errors.** A row that fails becomes the error of its cell
+   (`ColumnBuffer#appendError`), or ends the batch before it
+   (`BatchOperator#deferRowError`), so a query raises the first error in row order,
+   and none for a row that nobody reads. When the operator evaluates something that
+   can fail, `BatchFallibility` has to know.
+6. **Tests** against the LEGACY engine in `BatchEngineTest`: parallel and serial,
+   with batches of one row, under a LIMIT, executed twice, and with a memory limit
+   that makes it fail.
+
+A change that breaks an invariant on purpose says so in the table under Status,
+with the node and the fix.

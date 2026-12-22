@@ -68,12 +68,16 @@ public class LateralLimitFunctionFactory implements FunctionFactory {
 
     public static long checkLimit(long value) {
         if (value < 0) {
-            throw CairoException.nonCritical()
-                    .put("negative LIMIT is not supported in a correlated lateral sub-query [limit=")
-                    .put(value)
-                    .put(']');
+            throw negativeLimit(value);
         }
         return value;
+    }
+
+    public static CairoException negativeLimit(long value) {
+        return CairoException.nonCritical()
+                .put("negative LIMIT is not supported in a correlated lateral sub-query [limit=")
+                .put(value)
+                .put(']');
     }
 
     private static class LateralLimitFunction extends LongFunction implements BinaryFunction {

@@ -77,12 +77,27 @@ public class DateLocale {
         return ampmArray[index];
     }
 
+    /** The names {@link #matchAMPM} finds, see {@link #getZoneTokens()}. */
+    public IntObjHashMap<ObjList<CharSequence>> getAMPMTokens() {
+        return amspms;
+    }
+
     public String getEra(int index) {
         return eraArray[index];
     }
 
+    /** The names {@link #matchEra} finds, see {@link #getZoneTokens()}. */
+    public IntObjHashMap<ObjList<CharSequence>> getEraTokens() {
+        return eras;
+    }
+
     public String getMonth(int index) {
         return monthArray[index];
+    }
+
+    /** The names {@link #matchMonth} finds, see {@link #getZoneTokens()}. */
+    public IntObjHashMap<ObjList<CharSequence>> getMonthTokens() {
+        return months;
     }
 
     public String getName() {
@@ -105,8 +120,21 @@ public class DateLocale {
         return weekdayArray[index];
     }
 
+    /** The names {@link #matchWeekday} finds, see {@link #getZoneTokens()}. */
+    public IntObjHashMap<ObjList<CharSequence>> getWeekdayTokens() {
+        return weekdays;
+    }
+
     public TimeZoneRules getZoneRules(int index, int resolution) {
         return factory.getTimeZoneRulesQuick(index, resolution);
+    }
+
+    /**
+     * The names {@link #matchZone} finds, which the caller must not change: by their first letter, the names in the order
+     * the search compares them, each the character of its index and its text in upper case.
+     */
+    public IntObjHashMap<ObjList<CharSequence>> getZoneTokens() {
+        return zones;
     }
 
     public long matchAMPM(CharSequence content, int lo, int hi) throws NumericException {

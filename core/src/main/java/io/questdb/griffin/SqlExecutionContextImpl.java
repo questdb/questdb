@@ -62,6 +62,8 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.NanosecondClock;
+import io.questdb.std.datetime.microtime.MicrosecondClockImpl;
+import io.questdb.std.datetime.nanotime.NanosecondClockImpl;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.StringSink;
 import io.questdb.tasks.TelemetryTask;
@@ -619,6 +621,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public boolean isStreamGroupByEnabled() {
         return streamGroupByEnabled;
+    }
+
+    @Override
+    public boolean isSystemClock() {
+        return !clockUseNow && microClock == MicrosecondClockImpl.INSTANCE && nanoClock == NanosecondClockImpl.INSTANCE;
     }
 
     @Override

@@ -1112,6 +1112,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     /**
+     * Returns the instantiator of the expressions of the plan that {@link #getPlanForTesting} returns.
+     */
+    @TestOnly
+    public FunctionInstantiator getFunctionInstantiatorForTesting() {
+        return planner.getFunctionInstantiator();
+    }
+
+    /**
      * Returns the room, in values, that the optimiser keeps to evaluate predicates on the rows a join NULL-extends.
      */
     @TestOnly
@@ -8899,6 +8907,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     protected void authorizeColumnAccess(SqlExecutionContext executionContext, LogicalPlan root) throws SqlException {
     }
 
+    /**
+     * Receives the plan of a statement whose tables are acquired and whose access paths are chosen, before the batch
+     * engine generates it. A test that generates parts of a plan itself, the values its expressions read included,
+     * overrides it.
+     */
+    protected void beforeGeneration(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException {
+    }
+
     protected void compileAlterExt(SqlExecutionContext executionContext, CharSequence tok) throws SqlException {
         if (tok == null) {
             throw SqlException.position(lexer.getPosition()).put("'table' or 'materialized' or 'live' or 'view' expected");
@@ -9320,6 +9336,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         @Override
         public void authorizeColumnAccess(SqlExecutionContext executionContext, LogicalPlan root) throws SqlException {
             SqlCompilerImpl.this.authorizeColumnAccess(executionContext, root);
+        }
+
+        @Override
+        public void beforeGeneration(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException {
+            SqlCompilerImpl.this.beforeGeneration(root, executionContext);
         }
 
         @Override

@@ -43,21 +43,15 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchExpressionCompiler;
-import io.questdb.griffin.batch.BatchKernelFactory;
-import io.questdb.griffin.batch.FixedWidthKernel;
+import io.questdb.griffin.batch.HostFunctionFactory;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
-import io.questdb.griffin.engine.functions.constants.LongConstant;
-import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.Chars;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
-import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.tools.TestUtils;
 import io.questdb.test.tools.TestUtils.CursorFunctionFactory;
@@ -127,23 +121,7 @@ final class OwnershipFixture implements AutoCloseable {
                 return new CursorFunction(factory);
             }
         }, TABLE_FUNCTION);
-        register(new BatchKernelFactory<FixedWidthKernel>() {
-            @Override
-            public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments, boolean negated) throws SqlException {
-                if (++longCompilations == failingLongCompilation) {
-                    throw SqlException.$(position, LONG_COMPILATION_FAULT);
-                }
-                final FixedWidthKernel inputValue = compiler.value(arguments.getQuick(0), input);
-                final TrackingLong owner = track(LongConstant.ZERO);
-                compiler.register(owner);
-                return row -> {
-                    if (owner.readFailure != null) {
-                        throw owner.readFailure;
-                    }
-                    return inputValue.get(row);
-                };
-            }
-
+        register(new HostFunctionFactory() {
             @Override
             public Constness getConstness() {
                 return isLongRuntimeConstant ? Constness.RUNTIME_CONSTANT : Constness.ROW;

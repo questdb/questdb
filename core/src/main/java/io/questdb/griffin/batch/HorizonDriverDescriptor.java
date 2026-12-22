@@ -82,7 +82,7 @@ final class HorizonDriverDescriptor extends OperatorDescriptor<BatchHorizonDrive
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         Misc.freeObjList(scans);
     }
 

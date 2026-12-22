@@ -432,6 +432,15 @@ public abstract class MemoryTracker implements Closeable {
         }
     }
 
+    /**
+     * Frees memory that the workload can do without for an allocation of {@code bytes} that a limit refused, as
+     * {@link #reserve} does for its own: native code that charges the tracker itself calls it and charges again.
+     */
+    public final void reclaim(long bytes) {
+        budget.reclaim(bytes);
+        reclaim();
+    }
+
     // Whether an allocation can pass a limit. A Resource Group tracker's limits may change at any time.
     public final boolean hasLimit() {
         final long base = nativeAddress;

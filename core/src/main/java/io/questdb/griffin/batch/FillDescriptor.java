@@ -225,7 +225,7 @@ final class FillDescriptor extends OperatorDescriptor<BatchFill> {
                 if (modes.getQuick(i) == BatchFill.FILL_CONSTANT) {
                     final BoundExpression value = values.getQuick(i);
                     constants.setQuick(i, value == null ? NullConstant.NULL : instantiator.convertFillValue(value, metadata.getColumnType(i),
-                            BatchExpression.recordFunction(value, schema, fill != null ? metadata : null, instantiator, context, null), context));
+                            instantiator.instantiateBatchExpression(value, schema, fill != null ? metadata : null, context, null), context));
                 }
             }
             if (fill == null) {

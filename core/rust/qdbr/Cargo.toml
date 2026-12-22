@@ -34,6 +34,28 @@ seq-macro = "0.3.6"
 rapidhash = "4.4.1"
 zstd = "0.14.3"
 memmap2 = "0.9.11"
+# The automatons of regular expressions. The versions before 0.4.18 may find a
+# later match than the first of a pattern whose suffix is also inside a match.
+regex-automata = { version = "0.4.18", default-features = false, features = [
+    "std",
+    "syntax",
+    "perf",
+    "unicode-word-boundary",
+    "meta",
+    "nfa",
+    "dfa",
+    "hybrid",
+] }
+# The tables of Unicode: a version whose Unicode is that of the JDK, see
+# kernel/expr/ops/regex/unicode.rs.
+regex-syntax = { version = "=0.8.10", default-features = false, features = [
+    "std",
+    "unicode-bool",
+    "unicode-gencat",
+    "unicode-script",
+] }
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -87,4 +109,8 @@ harness = false
 
 [[bench]]
 name = "key_set_probe"
+harness = false
+
+[[bench]]
+name = "expr_text"
 harness = false

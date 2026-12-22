@@ -255,11 +255,11 @@ public class LiveViewTest extends AbstractLiveViewTest {
 
     /**
      * Seeds a live view over a filtered and projected base on the batch engine, with a refresh job and a query pool of
-     * {@code workers}, checks its rows against the query it stands for, and returns the overloads the batch kernels of
-     * the refresh job's compile selected.
+     * {@code workers}, checks its rows against the query it stands for, and returns the programs of the Rust
+     * expression engine the refresh job's compile built.
      */
     private int assertPlanSplitLiveViewInput(int workers) throws Exception {
-        final AtomicInteger selections = new AtomicInteger();
+        final AtomicInteger programs = new AtomicInteger();
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO base SELECT (x * 30_000_000L)::TIMESTAMP, x, ('k' || (x % 3))::SYMBOL FROM long_sequence(30_000)");
@@ -277,8 +277,8 @@ public class LiveViewTest extends AbstractLiveViewTest {
             WorkerPoolUtils.setupQueryJobs(pool, engine, true);
             pool.start(LOG);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, workers)) {
-                // the arms of the filter's CASE cast to their common DECIMAL type, an overload the first build of the
-                // filter selects, and the input projection names the partition key
+                // the arms of the filter's CASE cast to their common DECIMAL type, and the input projection
+                // names the partition key
                 final String view = "SELECT ts, x, g AS s, count(*) OVER (PARTITION BY s ORDER BY ts ROWS 7 PRECEDING) c FROM base "
                         + "WHERE x % 17 = 1 AND CASE WHEN x % 2 = 0 THEN x::DECIMAL(30, 2) ELSE x::DECIMAL(25, 1) END > 0";
                 execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + view + " AND test_latched_counter()");
@@ -296,8 +296,8 @@ public class LiveViewTest extends AbstractLiveViewTest {
                     }
 
                     @Override
-                    public void onOverloadSelection() {
-                        selections.incrementAndGet();
+                    public void onNativeProgram() {
+                        programs.incrementAndGet();
                     }
                 });
                 try {
@@ -319,7 +319,7 @@ public class LiveViewTest extends AbstractLiveViewTest {
             execute("DROP LIVE VIEW lv");
             execute("DROP TABLE base");
         });
-        return selections.get();
+        return programs.get();
     }
 
     private void assertRebaseWalReachesSuspensionCheck(TableToken token) {
@@ -1023,11 +1023,11 @@ public class LiveViewTest extends AbstractLiveViewTest {
     @Test
     public void testPlanSplitLiveViewInputDescribesEachStageOnce() throws Exception {
         // the batch engine describes the filter and the projection of a live view's input once, and builds them for
-        // each driver of a parallel read of the base from that description: four drivers select as many overloads as
-        // one, as no driver selects one of its own, and they read the rows a serial read reads
+        // each driver of a parallel read of the base from that description: four drivers read as many programs of the
+        // Rust expression engine as one, as no driver builds one of its own, and they read the rows a serial read reads
         setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
         final int serial = assertPlanSplitLiveViewInput(1);
-        Assert.assertTrue("the compile selects no overload", serial > 0);
+        Assert.assertTrue("the compile builds no program", serial > 0);
         Assert.assertEquals(serial, assertPlanSplitLiveViewInput(4));
     }
 

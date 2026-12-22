@@ -280,7 +280,7 @@ pub enum Isa {
     Neon,
     #[cfg(target_arch = "x86_64")]
     Sse2,
-    /// AVX2 with POPCNT: Intel Haswell and AMD Excavator on.
+    /// AVX2 with FMA and POPCNT: Intel Haswell and AMD Excavator on.
     #[cfg(target_arch = "x86_64")]
     Avx2,
     /// AVX-512 F, BW, VL and DQ with POPCNT: Intel Skylake-SP and AMD Zen 4 on.
@@ -336,7 +336,11 @@ impl Isa {
             #[cfg(target_arch = "x86_64")]
             Isa::Sse2 => true,
             #[cfg(target_arch = "x86_64")]
-            Isa::Avx2 => is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt"),
+            Isa::Avx2 => {
+                is_x86_feature_detected!("avx2")
+                    && is_x86_feature_detected!("fma")
+                    && is_x86_feature_detected!("popcnt")
+            }
             #[cfg(target_arch = "x86_64")]
             Isa::Avx512 => {
                 is_x86_feature_detected!("avx512f")

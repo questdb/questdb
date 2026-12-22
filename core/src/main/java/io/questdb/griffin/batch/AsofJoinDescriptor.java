@@ -84,7 +84,7 @@ final class AsofJoinDescriptor extends SourceDescriptor<BatchAsofJoin> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         final Throwable failure = Misc.freeBestEffort(null, master);
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, slave));
     }
@@ -103,8 +103,7 @@ final class AsofJoinDescriptor extends SourceDescriptor<BatchAsofJoin> {
                 evictionMap = JoinKeys.newSlotMap(configuration, keys);
             }
             if (keyCheck != null) {
-                check = BatchExpression.recordFunction(keyCheck, masterOutput, masterMetadata, scope.getFunctionInstantiator(), scope.getExecutionContext(),
-                        null);
+                check = scope.getFunctionInstantiator().instantiateBatchExpression(keyCheck, masterOutput, masterMetadata, scope.getExecutionContext(), null);
             }
             return new BatchAsofJoin(masterInput, slaveInput, masterMetadata, slaveMetadata, isLt, map, evictionMap, JoinKeys.newMasterSink(keys),
                     JoinKeys.newSlaveSink(keys), check, tolerance);

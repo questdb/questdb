@@ -39,13 +39,80 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::Failures;
+use crate::kernel::expr::host::Services;
 use crate::kernel::expr::input::{self, ColumnDesc};
-use crate::kernel::expr::program::{Instr, Program};
-use crate::kernel::expr::registry::{Args, Cx, Kernel, Op};
+use crate::kernel::expr::keyed::KeyTables;
+use crate::kernel::expr::ops::blend;
+use crate::kernel::expr::ops::kernels::sparse;
+use crate::kernel::expr::prepared::DriverKernel;
+use crate::kernel::expr::program::{Instr, Program, HEAVY};
+use crate::kernel::expr::registry::{Args, Cx, Op};
 use crate::kernel::expr::rows;
+use crate::kernel::expr::slots::Slots;
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{Sel, Vector};
 use crate::kernel::simd::Tier;
+
+/// What an evaluation reads.
+#[derive(Copy, Clone)]
+pub struct Batch<'a> {
+    pub program: &'a Program,
+    pub slots: &'a Slots,
+    pub columns: &'a [ColumnDesc],
+    pub rows: usize,
+    /// For each instruction, whether evaluating it can fail on a row of the
+    /// batch: an operation whose other operand decides some rows then leaves
+    /// those out.
+    pub fallible: &'a [bool],
+    /// The values that depend on a symbol alone, by key, unless the batch is
+    /// that of the keys.
+    pub keyed: Option<&'a KeyTables>,
+    pub services: Services<'a>,
+    /// Whether the calls of the program's order ran, see [`Evaluator::draw`].
+    pub is_drawn: bool,
+}
+
+/// What an evaluation writes, and its driver keeps from batch to batch.
+pub struct Memory {
+    /// The values of each instruction.
+    pub vectors: AcVec<Vector>,
+    /// The driver's part of each kernel the program prepares.
+    pub kernels: AcVec<DriverKernel>,
+    pub failures: Failures,
+}
+
+/// A vector for each instruction of `program`, none of which holds a value.
+pub fn vectors(program: &Program, allocator: &QdbAllocator) -> KernelResult<AcVec<Vector>> {
+    let instrs = program.instrs();
+    let mut vectors = AcVec::with_capacity_in(instrs.len(), allocator.clone())?;
+    for instr in instrs {
+        let width = instr
+            .ty
+            .vector_width()
+            .ok_or_else(|| KernelError::invalid(format!("{} has no values", instr.ty)))?;
+        vectors.push(Vector::new(width, allocator.clone()))?;
+    }
+    Ok(vectors)
+}
+
+impl Memory {
+    pub fn new(program: &Program, allocator: &QdbAllocator) -> KernelResult<Self> {
+        let mut kernels = AcVec::new_in(allocator.clone());
+        kernels.resize_with(program.preparations().len(), DriverKernel::default)?;
+        Ok(Self {
+            vectors: vectors(program, allocator)?,
+            kernels,
+            failures: Failures::new(allocator.clone()),
+        })
+    }
+
+    /// Starts an evaluation, which ends every value and every error of the
+    /// last one.
+    pub fn begin(&mut self) {
+        self.vectors.iter_mut().for_each(Vector::begin);
+        self.failures.clear();
+    }
+}
 
 /// The rows an instruction evaluates: all rows of the batch, or a selection
 /// of the [`Selections`] stack.
@@ -55,12 +122,22 @@ enum SelId {
     Pool(u32),
 }
 
-/// The last stage of an operation that evaluated its second operand on a
+/// The last stage of an operation that evaluated its later operands on a
 /// selection it derived, which it pops.
 const NARROWED: u16 = 2;
-/// The last stage of an operation that evaluated its second operand on its
+/// The last stage of an operation that evaluated its later operands on its
 /// own selection.
 const WHOLE: u16 = 3;
+/// The last stage of a CASE or COALESCE that evaluated all its operands on its
+/// own selection.
+const BLENDED: u16 = u16::MAX - 1;
+/// How many light kernels compute the operands that a CASE or a COALESCE
+/// evaluates at the rows of other arms too, and the right operand of an AND or
+/// an OR at rows its left one decides, for less than it costs to leave those
+/// rows out.
+const BLENDED_WORK: u16 = 8;
+/// The last stage of an instruction whose value a table holds by key.
+const KEYED: u16 = u16::MAX;
 
 /// A stage of an instruction still to run.
 #[derive(Copy, Clone)]
@@ -71,6 +148,8 @@ struct Frame {
     /// The depth of the selections stack when the instruction started, for
     /// an operation that derives selections.
     mark: u32,
+    /// The first stage of a [`Op::Staged`] that has not dropped its rows.
+    tested: u16,
 }
 
 /// A stack of row selections that operations derive and the evaluation of
@@ -157,8 +236,40 @@ impl Selections {
         let hit = self.push()?;
         let miss = self.push()?;
         let (hit_buffer, miss_buffer, sel) = self.split_borrow(hit, miss, from, rows)?;
-        rows::split_present(tier, value, ty, null, sel, hit_buffer, miss_buffer)?;
+        rows::split_present(tier, value, ty, null, sel, hit_buffer, Some(miss_buffer))?;
         Ok((hit, miss))
+    }
+
+    /// Splits the rows of `from` into new selections, pushed in order: those of
+    /// each index below `count` in `index`, an INT, then the others.
+    fn split_by_index(
+        &mut self,
+        from: SelId,
+        rows: usize,
+        index: &Vector,
+        count: usize,
+    ) -> KernelResult<()> {
+        let mark = self.depth();
+        for _ in 0..=count {
+            self.push()?;
+        }
+        let (lower, upper) = self.buffers.split_at_mut(mark as usize);
+        let sel = match from {
+            SelId::All => Sel::All(rows),
+            SelId::Pool(id) => Sel::Rows(
+                lower
+                    .get(id as usize)
+                    .map(|buffer| buffer.as_slice())
+                    .ok_or_else(|| KernelError::invalid(format!("no selection {id}")))?,
+            ),
+        };
+        let index = index.per_row::<i32>(rows)?;
+        // a negative index is past them all
+        let arm = |row: usize| (index.at(row) as u32 as usize).min(count);
+        sel.try_for_each(|row| match upper.get_mut(arm(row)) {
+            Some(buffer) => Ok(buffer.push(row as u32)?),
+            None => Err(KernelError::invalid("no selection to split into")),
+        })
     }
 
     /// The two buffers `a` and `b`, which are the top two of the stack, and
@@ -204,55 +315,176 @@ pub struct Evaluator {
     selections: Selections,
     /// The instruction set the kernels compute with.
     tier: Tier,
+    allocator: QdbAllocator,
 }
 
 impl Evaluator {
+    pub fn tier(&self) -> Tier {
+        self.tier
+    }
+
     pub fn new(allocator: QdbAllocator, tier: Tier) -> Self {
         Self {
             stack: AcVec::new_in(allocator.clone()),
-            selections: Selections::new(allocator),
+            selections: Selections::new(allocator.clone()),
             tier,
+            allocator,
         }
     }
 
-    /// Evaluates the tree of `root` over the `rows` rows of the batch.
-    /// `fallible` tells for each instruction whether evaluating it can fail
-    /// on a row of the batch: an operation whose other operand decides some
-    /// rows then leaves those out.
+    /// Evaluates the tree of `root` over the rows of `batch`.
     ///
     /// # Safety
     /// The columns describe memory that stays valid and unchanged for the
     /// evaluation, see [`input::load`].
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn evaluate_root(
+    pub unsafe fn evaluate(
         &mut self,
-        program: &Program,
         root: u16,
-        rows: usize,
-        columns: &[ColumnDesc],
-        binds: &[[u8; 32]],
-        fallible: &[bool],
-        vectors: &mut [Vector],
-        failures: &mut Failures,
+        batch: &Batch,
+        memory: &mut Memory,
     ) -> KernelResult<()> {
-        let is_fallible = |instr: u16| fallible.get(instr as usize).copied().unwrap_or(true);
-        self.stack.clear();
         self.selections.truncate(0);
-        self.stack
-            .push(Frame { instr: root, stage: 0, sel: SelId::All, mark: 0 })?;
+        // SAFETY: forwarded to the caller.
+        unsafe { self.walk(root, SelId::All, batch, memory) }
+    }
+
+    /// Evaluates the tree of `root` for the row `row` alone. The vectors keep
+    /// the values of the rows that evaluated before in the same evaluation.
+    ///
+    /// # Safety
+    /// As for [`Evaluator::evaluate`].
+    unsafe fn evaluate_row(
+        &mut self,
+        root: u16,
+        row: u32,
+        batch: &Batch,
+        memory: &mut Memory,
+    ) -> KernelResult<()> {
+        self.selections.truncate(0);
+        let id = self.selections.push()?;
+        if let Some(buffer) = self.selections.buffers.get_mut(id as usize) {
+            buffer.push(row)?;
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { self.walk(root, SelId::Pool(id), batch, memory) }
+    }
+
+    /// Evaluates the roots that hold the calls of the program's order for one
+    /// row after another. Their failures are those of each row in turn.
+    ///
+    /// # Safety
+    /// As for [`Evaluator::evaluate`].
+    pub unsafe fn evaluate_by_row(
+        &mut self,
+        batch: &Batch,
+        memory: &mut Memory,
+    ) -> KernelResult<()> {
+        let program = batch.program;
+        for row in 0..batch.rows as u32 {
+            for root in program.order().roots() {
+                memory.failures.begin_root(root, batch.rows)?;
+                let instr = arg_at(program.roots(), root as usize)?;
+                // SAFETY: forwarded to the caller.
+                unsafe { self.evaluate_row(instr, row, batch, memory) }?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the calls of the program's order for one row after another, so
+    /// that a batch with [`Batch::is_drawn`] reads their values. The failures
+    /// among them wait for their roots.
+    pub fn draw(&mut self, batch: &Batch, memory: &mut Memory) -> KernelResult<()> {
+        let program = batch.program;
+        let Memory { vectors, kernels, failures } = memory;
+        for row in 0..batch.rows as u32 {
+            let mut root = None;
+            for call in program.order().calls() {
+                if root != Some(call.root) {
+                    root = Some(call.root);
+                    failures.begin_root(call.root, batch.rows)?;
+                }
+                let instr = program.instr(call.instr as usize)?;
+                self.run_prepared(
+                    call.instr,
+                    instr,
+                    Sel::Rows(&[row]),
+                    batch,
+                    vectors,
+                    kernels,
+                    failures,
+                )?;
+            }
+        }
+        failures.hold();
+        Ok(())
+    }
+
+    unsafe fn walk(
+        &mut self,
+        root: u16,
+        sel: SelId,
+        batch: &Batch,
+        memory: &mut Memory,
+    ) -> KernelResult<()> {
+        let &Batch {
+            program,
+            slots,
+            columns,
+            rows,
+            fallible,
+            keyed,
+            services,
+            is_drawn,
+        } = batch;
+        let Memory { vectors, kernels, failures } = memory;
+        let is_fallible = |instr: u16| fallible.get(instr as usize).copied().unwrap_or(true);
+        let work_of = |instr: u16| {
+            program
+                .instrs()
+                .get(instr as usize)
+                .map_or(HEAVY, |i| i.work)
+        };
+        self.stack.clear();
+        self.operand(root, sel)?;
         while let Some(&frame) = self.stack.as_slice().last() {
             self.stack.truncate(self.stack.len() - 1);
             let instr = program.instr(frame.instr as usize)?;
             let args = program.args(instr);
+            if let (Some(site), Some(keyed)) = (instr.site, keyed) {
+                if let Some(table) = keyed.ready(site) {
+                    let keys = program.site(site)?.keys;
+                    if frame.stage == 0 {
+                        self.then(frame, KEYED)?;
+                        self.operand(keys, frame.sel)?;
+                    } else {
+                        let (before, after) = vectors.split_at_mut(frame.instr as usize);
+                        let keys = vector(before, keys)?;
+                        let out = vector_mut(after, 0)?;
+                        let sel = self.sel(frame.sel, rows)?;
+                        let mut cx = Cx {
+                            tier: self.tier,
+                            rows,
+                            sel,
+                            failures,
+                            ty: instr.ty,
+                            imms: &[],
+                            services,
+                        };
+                        table.read(&mut cx, keys, out)?;
+                    }
+                    continue;
+                }
+            }
             match instr.op {
                 Op::Column { index } => {
                     let desc = columns.get(index as usize).ok_or_else(|| {
                         KernelError::invalid(format!("the batch has no column {index}"))
                     })?;
-                    let sel = self.sel(frame.sel, rows)?;
-                    let out = vector_mut(vectors, frame.instr)?;
-                    // SAFETY: forwarded to the caller.
-                    unsafe { input::load(desc, index, instr.ty, rows, sel, out, failures) }?;
+                    self.run(frame, instr, batch, vectors, failures, |cx, _, out| {
+                        // SAFETY: forwarded to the caller.
+                        unsafe { input::load(desc, index, cx, out) }
+                    })?;
                 }
                 Op::Constant { offset } => {
                     let width = out_width(vectors, frame.instr)?;
@@ -263,12 +495,24 @@ impl Evaluator {
                         .ok_or_else(|| KernelError::invalid("constant out of the pool"))?;
                     vector_mut(vectors, frame.instr)?.set_scalar_bytes(value)?;
                 }
-                Op::Bind { slot } => {
-                    let width = out_width(vectors, frame.instr)?;
-                    let value = binds
-                        .get(slot as usize)
-                        .ok_or_else(|| KernelError::invalid(format!("no bind slot {slot}")))?;
-                    vector_mut(vectors, frame.instr)?.set_scalar_bytes(&value[..width])?;
+                Op::ConstantList { offset, length, count } => {
+                    let start = offset as usize;
+                    let values = program
+                        .pool()
+                        .get(start..start + length as usize)
+                        .ok_or_else(|| KernelError::invalid("constants out of the pool"))?;
+                    let out = vector_mut(vectors, frame.instr)?;
+                    input::load_constants(instr.ty, values, count as usize, out)?;
+                }
+                Op::Bind { slot } | Op::BindList { slot } => {
+                    let value = slots.get(slot)?;
+                    let out = vector_mut(vectors, frame.instr)?;
+                    // SAFETY: the slots stay unchanged for the evaluation, and
+                    // the program declared the slot with the type of the
+                    // instruction.
+                    unsafe {
+                        out.borrow(value.bytes().as_ptr(), value.rows(), value.is_scalar());
+                    }
                 }
                 Op::Kernel(kernel) => {
                     if frame.stage == 0 {
@@ -278,7 +522,7 @@ impl Evaluator {
                             self.operand(arg, frame.sel)?;
                         }
                     } else {
-                        self.run(kernel, frame, instr, program, rows, vectors, failures)?;
+                        self.run(frame, instr, batch, vectors, failures, kernel.run)?;
                     }
                 }
                 Op::Reversed(kernel) => {
@@ -288,7 +532,29 @@ impl Evaluator {
                             self.operand(arg, frame.sel)?;
                         }
                     } else {
-                        self.run(kernel, frame, instr, program, rows, vectors, failures)?;
+                        self.run(frame, instr, batch, vectors, failures, kernel.run)?;
+                    }
+                }
+                Op::Ordered(_) if is_drawn => {}
+                Op::Prepared(preparer) | Op::Ordered(preparer) => {
+                    if frame.stage == 0 && reads_operands(program, kernels, frame.instr)? {
+                        self.then(frame, 1)?;
+                        for (index, &arg) in args.iter().enumerate().rev() {
+                            if !preparer.setup.contains(index) {
+                                self.operand(arg, frame.sel)?;
+                            }
+                        }
+                    } else {
+                        let sel = self.sel(frame.sel, rows)?;
+                        self.run_prepared(
+                            frame.instr,
+                            instr,
+                            sel,
+                            batch,
+                            vectors,
+                            kernels,
+                            failures,
+                        )?;
                     }
                 }
                 Op::Fixed { value } => {
@@ -296,34 +562,81 @@ impl Evaluator {
                     vector_mut(vectors, frame.instr)?.set_scalar_bytes(&value[..width])?;
                 }
                 Op::Guarded { kernel, first, guard } => {
-                    let first = first as usize;
-                    let first_arg = arg_at(args, first)?;
-                    let second_arg = arg_at(args, 1 - first.min(1))?;
+                    let first_arg = arg_at(args, first as usize)?;
+                    // the stack pops the first of them first
+                    let others = args
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .filter(|(index, _)| *index != first as usize)
+                        .map(|(_, &arg)| arg);
                     match frame.stage {
                         0 => {
                             self.then(frame, 1)?;
                             self.operand(first_arg, frame.sel)?;
                         }
                         1 => {
-                            if is_fallible(second_arg) {
+                            let sel = if others.clone().any(is_fallible) {
                                 let mark = self.selections.depth();
                                 let id = self.selections.push()?;
                                 let tier = self.tier;
                                 let (sel_rows, buffer) = self.sel_and_top(frame.sel, rows, id)?;
                                 guard(tier, vector(vectors, first_arg)?, sel_rows, buffer)?;
                                 self.stack.push(Frame { stage: NARROWED, mark, ..frame })?;
-                                self.operand(second_arg, SelId::Pool(id))?;
+                                SelId::Pool(id)
                             } else {
                                 self.then(frame, WHOLE)?;
-                                self.operand(second_arg, frame.sel)?;
+                                frame.sel
+                            };
+                            for other in others {
+                                self.operand(other, sel)?;
                             }
                         }
                         _ => {
-                            self.run(kernel, frame, instr, program, rows, vectors, failures)?;
+                            self.run(frame, instr, batch, vectors, failures, kernel.run)?;
                             if frame.stage == NARROWED {
                                 self.selections.truncate(frame.mark);
                             }
                         }
+                    }
+                }
+                Op::Staged { kernel, staging } => {
+                    let stage = frame.stage as usize;
+                    let mark = if stage == 0 {
+                        self.selections.depth()
+                    } else {
+                        frame.mark
+                    };
+                    let operand = |at| {
+                        (staging.operand)(stage, at).and_then(|index| args.get(index).copied())
+                    };
+                    let count = (0..).map_while(operand).count();
+                    if count == 0 {
+                        self.run(frame, instr, batch, vectors, failures, kernel.run)?;
+                        self.selections.truncate(mark);
+                        continue;
+                    }
+                    // the rows the stages before left open
+                    let mut sel = match self.selections.depth() {
+                        depth if depth > mark => SelId::Pool(depth - 1),
+                        _ => frame.sel,
+                    };
+                    let mut tested = frame.tested;
+                    if stage > 0 && (0..count).filter_map(operand).any(is_fallible) {
+                        let id = self.selections.push()?;
+                        let tier = self.tier;
+                        let (open, buffer) = self.sel_and_top(sel, rows, id)?;
+                        let args = Args::of(program, instr, vectors);
+                        let stages = tested as usize..stage;
+                        (staging.keep)(tier, &args, stages, rows, open, buffer)?;
+                        sel = SelId::Pool(id);
+                        tested = frame.stage;
+                    }
+                    self.stack
+                        .push(Frame { stage: frame.stage + 1, mark, tested, ..frame })?;
+                    // the stack pops the first operand first
+                    for arg in (0..count).rev().filter_map(operand) {
+                        self.operand(arg, sel)?;
                     }
                 }
                 Op::And | Op::Or => {
@@ -336,18 +649,26 @@ impl Evaluator {
                             self.operand(left, frame.sel)?;
                         }
                         1 => {
-                            if is_fallible(right) {
+                            if is_fallible(right) || work_of(right) > BLENDED_WORK {
                                 let mark = self.selections.depth();
-                                let (hit, miss) = self.selections.split(
-                                    self.tier,
-                                    frame.sel,
-                                    rows,
-                                    vector(vectors, left)?,
-                                )?;
-                                self.stack.push(Frame { stage: NARROWED, mark, ..frame })?;
+                                let id = self.selections.push()?;
+                                let tier = self.tier;
+                                let (sel_rows, buffer) = self.sel_and_top(frame.sel, rows, id)?;
                                 // AND reads its right operand where its left is
                                 // true, OR where its left is not.
-                                self.operand(right, SelId::Pool(if is_and { hit } else { miss }))?;
+                                let decided = if is_and { 0 } else { u64::MAX };
+                                let condition = vector(vectors, left)?;
+                                rows::split::<u8, _>(
+                                    tier,
+                                    condition,
+                                    sel_rows,
+                                    #[inline(always)]
+                                    |value| rows::holds(value) ^ decided,
+                                    buffer,
+                                    None,
+                                )?;
+                                self.stack.push(Frame { stage: NARROWED, mark, ..frame })?;
+                                self.operand(right, SelId::Pool(id))?;
                             } else {
                                 self.then(frame, WHOLE)?;
                                 self.operand(right, frame.sel)?;
@@ -361,15 +682,61 @@ impl Evaluator {
                         }
                     }
                 }
+                Op::Case { .. } | Op::Coalesce { .. } if frame.stage == BLENDED => {
+                    self.run(
+                        frame,
+                        instr,
+                        batch,
+                        vectors,
+                        failures,
+                        |cx, args, out| match instr.op {
+                            Op::Case { has_else, null } => {
+                                blend::case(cx, args, out, has_else, &null)
+                            }
+                            Op::Coalesce { null } => blend::coalesce(cx, args, out, &null),
+                            _ => Err(KernelError::invalid("no values to choose from")),
+                        },
+                    )?;
+                }
+                Op::Case { .. } | Op::Coalesce { .. }
+                    if frame.stage == 0
+                        && args
+                            .iter()
+                            .skip(1)
+                            .fold(0u16, |work, &arg| work.saturating_add(work_of(arg)))
+                            <= BLENDED_WORK
+                        && !args.iter().skip(1).any(|&arg| is_fallible(arg))
+                        && sparse(self.sel(frame.sel, rows)?, rows).is_none() =>
+                {
+                    self.then(frame, BLENDED)?;
+                    for &arg in args.iter().rev() {
+                        self.operand(arg, frame.sel)?;
+                    }
+                }
                 Op::Case { has_else, null } => {
                     self.case(frame, args, has_else, &null, rows, vectors)?;
                 }
                 Op::Coalesce { null } => {
                     self.coalesce(frame, args, instr.ty, &null, rows, vectors)?;
                 }
-                Op::Forward => {
+                Op::Choose { has_else, null } => {
+                    self.choose(frame, args, has_else, &null, rows, vectors)?;
+                }
+                Op::Let => match frame.stage {
+                    0 => {
+                        self.then(frame, 1)?;
+                        self.operand(arg_at(args, 0)?, frame.sel)?;
+                    }
+                    1 => {
+                        self.then(frame, 2)?;
+                        self.operand(arg_at(args, 1)?, frame.sel)?;
+                    }
+                    _ => alias(vectors, frame.instr, arg_at(args, 1)?)?,
+                },
+                Op::Ref => alias(vectors, frame.instr, arg_at(args, 0)?)?,
+                Op::Forward | Op::Through(_) => {
                     return Err(KernelError::invalid(format!(
-                        "instruction {} forwards its argument, which the builder resolves",
+                        "instruction {} is one the builder resolves",
                         frame.instr
                     )));
                 }
@@ -437,37 +804,101 @@ impl Evaluator {
                 return self.operand(arg_at(args, 2 * arms)?, remaining(arms));
             }
         }
-        // merge: the else value or NULL where no condition held, then each arm
-        let width = out_width(vectors, frame.instr)?;
-        let rest = remaining(arms);
-        let (before, after) = vectors.split_at_mut(frame.instr as usize);
-        let out = after
-            .first_mut()
-            .ok_or_else(|| KernelError::invalid("no CASE vector"))?;
-        out.dense_bytes(rows)?;
-        let rest_rows = self.sel(rest, rows)?;
-        if has_else {
-            let value = before
-                .get(arg_at(args, 2 * arms)? as usize)
-                .ok_or_else(|| KernelError::invalid("no CASE else value"))?;
-            rows::scatter(self.tier, out, width, value, rest_rows)?;
+        let rest = if has_else {
+            Some(arg_at(args, 2 * arms)?)
         } else {
-            rows::fill(self.tier, out, width, &null[..width], rest_rows)?;
-        }
-        for k in 0..arms {
-            let hit = self.sel(SelId::Pool(frame.mark + 2 * k as u32), rows)?;
-            let value = before
-                .get(arg_at(args, 2 * k + 1)? as usize)
-                .ok_or_else(|| KernelError::invalid("no CASE value"))?;
-            rows::scatter(self.tier, out, width, value, hit)?;
-        }
+            None
+        };
+        let hits = (0..arms).map(|k| {
+            let hit = SelId::Pool(frame.mark + 2 * k as u32);
+            (arg_at(args, 2 * k + 1), hit)
+        });
+        self.merge(frame, (rest, remaining(arms)), hits, null, rows, vectors)?;
         self.selections.truncate(frame.mark);
+        Ok(())
+    }
+
+    /// The stages of a CHOOSE: after the index, split its rows by arm and
+    /// schedule each arm that has any; then merge.
+    fn choose(
+        &mut self,
+        frame: Frame,
+        args: &[u16],
+        has_else: bool,
+        null: &[u8; 32],
+        rows: usize,
+        vectors: &mut [Vector],
+    ) -> KernelResult<()> {
+        let arms = args.len().saturating_sub(1 + has_else as usize);
+        // the rows of arm `k`, and past the arms those that choose none
+        let chosen = |k: usize| SelId::Pool(frame.mark + k as u32);
+        match frame.stage {
+            0 => {
+                let mark = self.selections.depth();
+                self.stack.push(Frame { stage: 1, mark, ..frame })?;
+                self.operand(arg_at(args, 0)?, frame.sel)
+            }
+            1 => {
+                let index = vector(vectors, arg_at(args, 0)?)?;
+                self.selections
+                    .split_by_index(frame.sel, rows, index, arms)?;
+                self.then(frame, 2)?;
+                for k in 0..arms + has_else as usize {
+                    if !self.sel(chosen(k), rows)?.is_empty() {
+                        self.operand(arg_at(args, k + 1)?, chosen(k))?;
+                    }
+                }
+                Ok(())
+            }
+            _ => {
+                let rest = if has_else {
+                    Some(arg_at(args, arms + 1)?)
+                } else {
+                    None
+                };
+                let hits = (0..arms).map(|k| (arg_at(args, k + 1), chosen(k)));
+                self.merge(frame, (rest, chosen(arms)), hits, null, rows, vectors)?;
+                self.selections.truncate(frame.mark);
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes the vector of `frame`, a choice between values: at the rows of
+    /// `rest` its value, or NULL when it has none, and at the rows of each hit
+    /// its value. A value no row chose has none.
+    fn merge(
+        &self,
+        frame: Frame,
+        rest: (Option<u16>, SelId),
+        hits: impl Iterator<Item = (KernelResult<u16>, SelId)>,
+        null: &[u8; 32],
+        rows: usize,
+        vectors: &mut [Vector],
+    ) -> KernelResult<()> {
+        let width = out_width(vectors, frame.instr)?;
+        let (before, after) = vectors.split_at_mut(frame.instr as usize);
+        let out = vector_mut(after, 0)?;
+        out.dense_bytes(rows)?;
+        let (value, sel) = rest;
+        let sel = self.sel(sel, rows)?;
+        match value {
+            _ if sel.is_empty() => {}
+            Some(value) => rows::scatter(self.tier, out, width, vector(before, value)?, sel)?,
+            None => rows::fill(self.tier, out, width, &null[..width], sel)?,
+        }
+        for (value, sel) in hits {
+            let sel = self.sel(sel, rows)?;
+            if !sel.is_empty() {
+                rows::scatter(self.tier, out, width, vector(before, value?)?, sel)?;
+            }
+        }
         Ok(())
     }
 
     /// The stages of a COALESCE: after value `k`, split its rows into those
     /// where it is present and the others, which value `k + 1` reads; after
-    /// the last, merge. As Java's batch kernel, the last value counts where
+    /// the last, merge. As in Java, the last value counts where
     /// no other is present, except that past two values a FLOAT or DOUBLE
     /// that is not finite reads as NULL.
     fn coalesce(
@@ -546,7 +977,8 @@ impl Evaluator {
     }
 
     fn operand(&mut self, instr: u16, sel: SelId) -> KernelResult<()> {
-        self.stack.push(Frame { instr, stage: 0, sel, mark: 0 })?;
+        self.stack
+            .push(Frame { instr, stage: 0, sel, mark: 0, tested: 0 })?;
         Ok(())
     }
 
@@ -581,33 +1013,97 @@ impl Evaluator {
         Ok((sel, buffer))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Computes the vector of `instr` with `compute`, its kernel.
     fn run(
         &self,
-        kernel: Kernel,
         frame: Frame,
         instr: &Instr,
-        program: &Program,
-        rows: usize,
+        batch: &Batch,
         vectors: &mut [Vector],
         failures: &mut Failures,
+        compute: impl FnOnce(&mut Cx, &Args, &mut Vector) -> KernelResult<()>,
     ) -> KernelResult<()> {
-        let sel = self.sel(frame.sel, rows)?;
+        let sel = self.sel(frame.sel, batch.rows)?;
         let (before, after) = vectors.split_at_mut(frame.instr as usize);
         let out = after.first_mut().ok_or_else(|| {
             KernelError::invalid(format!("no vector for instruction {}", frame.instr))
         })?;
+        failures.locate(instr.position);
         let mut cx = Cx {
             tier: self.tier,
-            rows,
+            rows: batch.rows,
+            sel,
+            failures,
+            ty: instr.ty,
+            imms: batch.program.imms(instr),
+            services: batch.services,
+        };
+        let args = Args::of(batch.program, instr, before);
+        compute(&mut cx, &args, out)
+    }
+
+    /// Computes the rows `sel` of the vector of instruction `at`, `instr`, with
+    /// the kernel the program prepares for it.
+    #[allow(clippy::too_many_arguments)]
+    fn run_prepared(
+        &self,
+        at: u16,
+        instr: &Instr,
+        sel: Sel,
+        batch: &Batch,
+        vectors: &mut [Vector],
+        kernels: &mut [DriverKernel],
+        failures: &mut Failures,
+    ) -> KernelResult<()> {
+        let program = batch.program;
+        let (index, preparation) = program.preparation(at)?;
+        let kernel = kernels.get_mut(index).ok_or_else(|| no_kernel(index))?;
+        let (before, after) = vectors.split_at_mut(at as usize);
+        failures.locate(instr.position);
+        let mut cx = Cx {
+            tier: self.tier,
+            rows: batch.rows,
             sel,
             failures,
             ty: instr.ty,
             imms: program.imms(instr),
+            services: batch.services,
         };
-        let args = Args { vectors: before, indexes: program.args(instr) };
-        (kernel.run)(&mut cx, &args, out)
+        let args = Args::of(program, instr, before);
+        kernel.run(
+            preparation,
+            &mut cx,
+            &args,
+            &self.allocator,
+            vector_mut(after, 0)?,
+        )
     }
+}
+
+/// Whether the prepared kernel of instruction `instr` reads its operands.
+fn reads_operands(program: &Program, kernels: &[DriverKernel], instr: u16) -> KernelResult<bool> {
+    let (index, preparation) = program.preparation(instr)?;
+    let kernel = kernels.get(index).ok_or_else(|| no_kernel(index))?;
+    kernel.reads_operands(preparation)
+}
+
+#[cold]
+fn no_kernel(index: usize) -> KernelError {
+    KernelError::invalid(format!("no memory for prepared kernel {index}"))
+}
+
+/// Makes the vector of instruction `instr` read the values of that of `value`,
+/// an earlier one, until the evaluation ends.
+fn alias(vectors: &mut [Vector], instr: u16, value: u16) -> KernelResult<()> {
+    let (before, after) = vectors.split_at_mut(instr as usize);
+    let value = vector(before, value)?;
+    let out = vector_mut(after, 0)?;
+    // SAFETY: a value evaluates once in an evaluation, or once per row over
+    // the same storage, before what names it, and its vector writes to that
+    // storage at no other time.
+    unsafe { out.borrow(value.bytes().as_ptr(), value.rows(), value.is_scalar()) };
+    out.set_symbols(value.symbols().copied());
+    Ok(())
 }
 
 fn arg_at(args: &[u16], index: usize) -> KernelResult<u16> {

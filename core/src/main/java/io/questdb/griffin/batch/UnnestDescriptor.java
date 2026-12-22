@@ -76,7 +76,7 @@ final class UnnestDescriptor extends OperatorDescriptor<BatchUnnest> {
         final ObjList<Function> functions = new ObjList<>(expressions.size());
         try {
             for (int i = 0, n = expressions.size(); i < n; i++) {
-                functions.add(BatchExpression.recordFunction(expressions.getQuick(i), input, inputMetadata, instantiator, context, null));
+                functions.add(instantiator.instantiateBatchExpression(expressions.getQuick(i), input, inputMetadata, context, null));
             }
             return functions;
         } catch (Throwable th) {

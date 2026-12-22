@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlExecutionContext;
@@ -34,6 +35,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
@@ -43,8 +45,10 @@ final class BatchTopKCandidates implements BatchOperator {
     static final BatchTraits TRAITS = BatchTraits.subsetRows().selection();
     private final int columnCount;
     private final DirectLongList entries = new DirectLongList(0, MemoryTag.NATIVE_DEFAULT, true);
-    private final BatchOperands.Column keyValues;
+    private final int keyColumn;
     private final long keyMask;
+    // the keys are INTs or LONGs
+    private final int keyShift;
     private final LongList mappingKeys = new LongList();
     private LimitBounds.Values bounds;
     private boolean useSourceRowId;
@@ -52,7 +56,8 @@ final class BatchTopKCandidates implements BatchOperator {
 
     BatchTopKCandidates(int columnCount, int keyColumn, int keyType, boolean descending) {
         this.columnCount = columnCount;
-        this.keyValues = new BatchOperands.Column(keyColumn, keyType);
+        this.keyColumn = keyColumn;
+        this.keyShift = ColumnType.pow2SizeOf(keyType);
         this.keyMask = descending ? Long.MAX_VALUE : Long.MIN_VALUE;
     }
 
@@ -89,9 +94,10 @@ final class BatchTopKCandidates implements BatchOperator {
         final long boundary = full ? entries.get(boundaryIndex) : 0;
         final long boundaryRow = full && useSourceRowId ? entries.get(boundaryIndex + 1) : 0;
         entries.ensureCapacity((long) rowCount * words);
-        keyValues.bind(input);
+        final ColumnView keys = input.getColumn(keyColumn);
+        final long flatKeys = keys.contiguousAddress(keyShift);
         for (int i = 0; i < rowCount; i++) {
-            final long key = keyValues.get(i) ^ keyMask;
+            final long key = readKey(flatKeys != 0 ? flatKeys + ((long) i << keyShift) : keys.fixedAddress(i, keyShift)) ^ keyMask;
             final long rowId = useSourceRowId ? input.getRowId(i) : 0;
             if (full) {
                 int cmp = Long.compareUnsigned(key, boundary);
@@ -190,12 +196,19 @@ final class BatchTopKCandidates implements BatchOperator {
     public @Nullable Throwable release(@Nullable Throwable failure) {
         try {
             entries.close();
-            keyValues.release();
             input = null;
             return failure;
         } catch (Throwable th) {
             return Misc.foldCleanupFailure(failure, th);
         }
+    }
+
+    /** The key at {@code address}, or the NULL of an absent column for 0. */
+    private long readKey(long address) {
+        if (keyShift == 2) {
+            return address != 0 ? Unsafe.getInt(address) : Numbers.INT_NULL;
+        }
+        return address != 0 ? Unsafe.getLong(address) : Numbers.LONG_NULL;
     }
 
     void setBounds(LimitBounds.Values bounds, boolean useSourceRowId) {

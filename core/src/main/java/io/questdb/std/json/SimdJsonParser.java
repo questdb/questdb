@@ -79,6 +79,12 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
         return 4L * inputBytes + 5L * inputBytes / 3 + 18 * 1024;
     }
 
+    /**
+     * Returns the address of the parser's table of entry points, through which a native library that does not link
+     * this one calls the parser. The table lives as long as the process.
+     */
+    public static native long getNativeApi();
+
     @TestOnly
     public static long getOpenCount() {
         return OPEN_COUNT.get();

@@ -38,18 +38,12 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
-import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchExpressionCompiler;
-import io.questdb.griffin.batch.BatchKernelFactory;
-import io.questdb.griffin.batch.FixedWidthKernel;
-import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.batch.HostFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
-import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -1028,13 +1022,7 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
     /**
      * {@code binding_probe(i)}: its argument; it counts how often a call of it binds.
      */
-    private record BindingProbe(AtomicInteger bindings) implements BatchKernelFactory<FixedWidthKernel> {
-
-        @Override
-        public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position,
-                                             ReadOnlyObjList<BoundExpression> arguments, boolean negated) throws SqlException {
-            return compiler.value(arguments.getQuick(0), input);
-        }
+    private record BindingProbe(AtomicInteger bindings) implements HostFunctionFactory {
 
         @Override
         public int getResultType(IntList argTypes) {

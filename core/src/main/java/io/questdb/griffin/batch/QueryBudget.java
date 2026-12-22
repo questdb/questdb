@@ -150,6 +150,15 @@ public final class QueryBudget {
         return batchByteLimit;
     }
 
+    /**
+     * The bytes that one batch, or the values an operator computes on the way to it, may take now, 0 without a memory
+     * limit: the share of a batch of the drivers that write batches, or, where none does, that of a single writer.
+     */
+    public long getBatchShare() {
+        final long limit = batchByteLimit;
+        return limit > 0 ? limit : tracker.getEffectiveLimit() / 8;
+    }
+
     @TestOnly
     public long getDecodePageBytes() {
         synchronized (lock) {
@@ -678,6 +687,12 @@ public final class QueryBudget {
         }
     }
 
+    private boolean fitsDecodeShare(long held, long wanted, boolean isSoleAllowed, boolean isMeasured) {
+        final long others = decodePageBytes - held;
+        return isSoleAllowed && others == 0
+                || isMeasured && addSaturating(addSaturating(others, wanted), decodePageUnit) <= tracker.getEffectiveLimit() / 2;
+    }
+
     private boolean hasKeyCacheGrowth() {
         return keyCacheGrowth > 0 || pendingKeyCacheGrowth > 0;
     }
@@ -687,40 +702,19 @@ public final class QueryBudget {
     }
 
     private boolean isWithinDecodeShare(long held, long wanted, boolean isSoleAllowed, boolean isMeasured) {
-        final long share = tracker.getEffectiveLimit() / 2;
-        if (!isSoleAllowed && (!isMeasured || addSaturating(wanted, decodePageUnit) > share)) {
+        if (!isSoleAllowed && (!isMeasured || addSaturating(wanted, decodePageUnit) > tracker.getEffectiveLimit() / 2)) {
             return false;
         }
-        for (int attempts = handles.size(); ; attempts--) {
-            final long others = decodePageBytes - held;
-            if (isSoleAllowed && others == 0 || isMeasured && addSaturating(addSaturating(others, wanted), decodePageUnit) <= share) {
-                return true;
-            }
-            if (attempts <= 0) {
-                return false;
-            }
-            final Handle keeper = mostReclaimable(Kind.DECODE_DRIVER);
-            if (keeper == null) {
-                return false;
-            }
-            keeper.reclaimable.reclaim();
-        }
-    }
-
-    private @Nullable Handle mostReclaimable(Kind kind) {
-        Handle most = null;
-        long mostBytes = 0;
-        for (int i = 0, n = handles.size(); i < n; i++) {
-            final Handle candidate = handles.getQuick(i);
-            if (candidate.kind == kind) {
-                final long bytes = candidate.reclaimableBytes();
-                if (bytes > mostBytes) {
-                    most = candidate;
-                    mostBytes = bytes;
-                }
+        // the frames that other drivers keep give way, one driver after another
+        boolean isWithin = fitsDecodeShare(held, wanted, isSoleAllowed, isMeasured);
+        for (int i = 0, n = handles.size(); i < n && !isWithin; i++) {
+            final Handle handle = handles.getQuick(i);
+            if (handle.isReclaimable(Kind.DECODE_DRIVER)) {
+                handle.reclaimable.reclaim();
+                isWithin = fitsDecodeShare(held, wanted, isSoleAllowed, isMeasured);
             }
         }
-        return most;
+        return isWithin;
     }
 
     private long reclaimableBytes(Kind kind) {
@@ -735,27 +729,28 @@ public final class QueryBudget {
     }
 
     private void reclaimKind(Kind kind, long bytes) {
-        for (int attempts = handles.size(); attempts > 0 && excessBytes(tracker.getAvailableBytes(), bytes) > 0; attempts--) {
-            final Handle most = mostReclaimable(kind);
-            if (most == null) {
-                return;
+        for (int i = 0, n = handles.size(); i < n && excessBytes(tracker.getAvailableBytes(), bytes) > 0; i++) {
+            final Handle handle = handles.getQuick(i);
+            if (handle.isReclaimable(kind)) {
+                handle.reclaimable.reclaim();
+                MemoryTracker.publishResourceMemoryCurrentThread();
             }
-            most.reclaimable.reclaim();
-            MemoryTracker.publishResourceMemoryCurrentThread();
         }
     }
 
     private boolean reclaimLocked(long bytes, boolean isHard) {
         // Flush any unpublished Resource Group TLS delta on this carrier before measuring headroom.
         MemoryTracker.publishResourceMemoryCurrentThread();
-        for (long excess = excessBytes(tracker.getAvailableBytes(), bytes); excess > 0; excess = excessBytes(tracker.getAvailableBytes(), bytes)) {
-            final Handle holder = mostReclaimable(Kind.SPARE);
-            if (holder == null || holder.spareHolder.freeSpare(excess) == 0) {
-                break;
+        long excess = excessBytes(tracker.getAvailableBytes(), bytes);
+        for (int i = 0, n = handles.size(); i < n && excess > 0; i++) {
+            final Handle handle = handles.getQuick(i);
+            if (handle.isReclaimable(Kind.SPARE)) {
+                handle.spareHolder.freeSpare(excess);
+                MemoryTracker.publishResourceMemoryCurrentThread();
+                excess = excessBytes(tracker.getAvailableBytes(), bytes);
             }
-            MemoryTracker.publishResourceMemoryCurrentThread();
         }
-        if (excessBytes(tracker.getAvailableBytes(), bytes) == 0) {
+        if (excess == 0) {
             return true;
         }
         reclaimKind(Kind.DECODE_DRIVER, bytes);
@@ -869,6 +864,10 @@ public final class QueryBudget {
             assert kind == Kind.BATCH_WRITERS && budget == null;
             this.writers = writers;
             return this;
+        }
+
+        boolean isReclaimable(Kind kind) {
+            return this.kind == kind && reclaimableBytes() > 0;
         }
 
         long reclaimableBytes() {

@@ -1,0 +1,977 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! The sets and maps kernels prepare from values that do not change from row
+//! to row, and look up a vector of keys at a time: the elements of an IN, the
+//! WHEN values of a SWITCH.
+//!
+//! - [`WordSet`] and [`WordMap`]: 64-bit words;
+//! - [`WideSet`]: values of several words, a UUID or a LONG256;
+//! - [`DoubleSet`] and [`DoubleMap`]: doubles, which equal within a tolerance;
+//! - [`TextSet`] and [`TextMap`]: texts.
+
+use crate::allocator::{AcVec, QdbAllocator};
+use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::arena::Arena;
+use crate::kernel::expr::ops::arith::DOUBLE_TOLERANCE;
+use crate::kernel::expr::ops::blocks::equal;
+use crate::kernel::expr::ops::kernels::{splat, LANES, V};
+use crate::kernel::expr::ops::text::kernels::{heads, keys, longer_than, settle, Views};
+use crate::kernel::expr::ops::text::utf::equal_bytes;
+use crate::kernel::expr::view::{Encoding, View, KEY_MASK};
+use crate::kernel::hash::hash_var;
+use std::array::from_fn;
+use std::marker::PhantomData;
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::num::{SimdFloat, SimdInt, SimdUint};
+use std::simd::{Mask, Select, Simd};
+
+/// The lanes of a vector of 64-bit values.
+pub type Lanes = Mask<i64, LANES>;
+
+/// A set of 64-bit words, which tests a vector of them at once.
+///
+/// A few elements compare with every key. More are a hash table of open
+/// addressing, at most half full, whose slots hold the elements themselves:
+/// the probe of a vector gathers a slot per lane, and goes on with the next
+/// slots only for the lanes that found another element.
+pub struct WordSet {
+    /// The elements, or the slots of the table.
+    slots: AcVec<i64>,
+    /// What an empty slot of the table holds, which is no element.
+    empty: i64,
+    /// The bits of a hash above the index of a slot, or 0 without a table.
+    shift: u32,
+}
+
+/// The largest set that compares every element, or every word of its values.
+const MAX_LISTED: usize = 16;
+/// The largest set, whose table has slots a hash of 32 bits indexes.
+const MAX_ELEMENTS: usize = 1 << 30;
+
+impl WordSet {
+    pub fn new(mut elements: AcVec<i64>) -> KernelResult<Self> {
+        elements.sort_unstable();
+        dedup(&mut elements, |a, b| a == b);
+        let count = elements.len();
+        if count <= MAX_LISTED {
+            return Ok(Self { slots: elements, empty: 0, shift: 0 });
+        }
+        // the first gap from 0 on
+        let from = elements.partition_point(|&element| element < 0);
+        let mut empty = 0;
+        for &element in elements.iter().skip(from) {
+            if element != empty {
+                break;
+            }
+            empty = element.wrapping_add(1);
+        }
+        if count > MAX_ELEMENTS {
+            return Err(KernelError::invalid(format!(
+                "a set of too many values [count={count}, max={MAX_ELEMENTS}]"
+            )));
+        }
+        let size = (count * 2).next_power_of_two();
+        let mut slots = AcVec::with_capacity_in(size, elements.allocator().clone())?;
+        slots.resize(size, empty)?;
+        let shift = u32::BITS - size.trailing_zeros();
+        for &element in elements.iter() {
+            let mut slot = (hash(splat(element)).as_array()[0] >> shift) as usize;
+            while slots[slot] != empty {
+                slot = (slot + 1) & (size - 1);
+            }
+            slots[slot] = element;
+        }
+        Ok(Self { slots, empty, shift })
+    }
+
+    /// The number of slots, which number the elements.
+    pub fn slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The slot of `element`.
+    pub fn slot(&self, element: i64) -> Option<usize> {
+        let (found, slots) = self.find(splat(element));
+        found.test(0).then(|| slots.as_array()[0] as usize)
+    }
+
+    /// The lanes of `keys` that are elements.
+    #[inline(always)]
+    pub fn contains(&self, keys: V<i64>) -> Lanes {
+        if self.shift == 0 {
+            return self
+                .slots
+                .iter()
+                .fold(Mask::splat(false), |found, &element| {
+                    found | keys.simd_eq(splat(element))
+                });
+        }
+        self.probe(keys, |_, _| {})
+    }
+
+    /// The lanes of `keys` that are elements, and the slot of each, 0 in the
+    /// other lanes.
+    #[inline(always)]
+    pub fn find(&self, keys: V<i64>) -> (Lanes, V<u32>) {
+        let mut at = splat(0u32);
+        if self.shift != 0 {
+            let found = self.probe(
+                keys,
+                #[inline(always)]
+                |lanes, slots| at = lanes.cast::<i32>().select(slots, at),
+            );
+            return (found, at);
+        }
+        let mut found = Mask::splat(false);
+        for (slot, &element) in self.slots.iter().enumerate() {
+            let equal = keys.simd_eq(splat(element));
+            at = equal.cast::<i32>().select(splat(slot as u32), at);
+            found |= equal;
+        }
+        (found, at)
+    }
+
+    /// The lanes of `keys` the table holds. `on_found` receives lanes whose
+    /// slot the probe found, and the slots.
+    #[inline(always)]
+    fn probe(&self, keys: V<i64>, mut on_found: impl FnMut(Lanes, V<u32>)) -> Lanes {
+        let last = splat(self.slots.len() as u32 - 1);
+        let empty = splat(self.empty);
+        // an empty slot is no element
+        let keyed = keys.simd_ne(empty);
+        let mut at = hash(keys) >> splat(self.shift);
+        let mut found = Mask::splat(false);
+        let mut open = keyed;
+        // the table has an empty slot, so every probe ends
+        while open.any() {
+            let slots =
+                Simd::gather_select(&self.slots, open.cast::<isize>(), at.cast::<usize>(), empty);
+            let equal = open & slots.simd_eq(keys);
+            on_found(equal, at);
+            found |= equal;
+            open &= slots.simd_ne(keys) & slots.simd_ne(empty);
+            at = (at + splat(1)) & last;
+        }
+        found
+    }
+}
+
+/// Removes each element of a sorted list that is the `same` as the one before
+/// it.
+fn dedup<T: Copy>(elements: &mut AcVec<T>, same: impl Fn(&T, &T) -> bool) {
+    let mut count = 0;
+    for index in 0..elements.len() {
+        if index == 0 || !same(&elements[index], &elements[count - 1]) {
+            elements[count] = elements[index];
+            count += 1;
+        }
+    }
+    elements.truncate(count);
+}
+
+/// Spreads `key` over the high bits, which index a table, by products of 32
+/// bits: only AVX-512 multiplies vectors of 64.
+#[inline(always)]
+fn hash(key: V<i64>) -> V<u32> {
+    let key = key.cast::<u64>();
+    let (low, high) = (key.cast::<u32>(), (key >> splat(32)).cast::<u32>());
+    // two of the primes of xxHash
+    (low ^ (high * splat(0x9E37_79B1))) * splat(0x85EB_CA77)
+}
+
+/// The number a map gives a key it does not hold.
+pub const ABSENT: i32 = -1;
+
+/// Maps 64-bit words to numbers.
+pub struct WordMap {
+    words: WordSet,
+    /// The number of the word in each slot of `words`.
+    values: AcVec<i32>,
+}
+
+impl WordMap {
+    /// Maps each word to its position; the first of equal words counts.
+    pub fn new(words: AcVec<i64>) -> KernelResult<Self> {
+        let set = WordSet::new(copy_of(&words)?)?;
+        let values = numbers(&words, set.slots(), |&word| set.slot(word))?;
+        Ok(Self { words: set, values })
+    }
+
+    /// The number of each key, or [`ABSENT`].
+    #[inline(always)]
+    pub fn get(&self, keys: V<i64>) -> V<i32> {
+        number_at(&self.values, self.words.find(keys))
+    }
+}
+
+fn copy_of<T: Copy>(elements: &AcVec<T>) -> KernelResult<AcVec<T>> {
+    let mut copy = AcVec::with_capacity_in(elements.len(), elements.allocator().clone())?;
+    for &element in elements.iter() {
+        copy.push(element)?;
+    }
+    Ok(copy)
+}
+
+/// The numbers of a map whose set has `slots` slots: at the slot of each
+/// element its position, that of the first of equal ones.
+fn numbers<T>(
+    elements: &AcVec<T>,
+    slots: usize,
+    slot: impl Fn(&T) -> Option<usize>,
+) -> KernelResult<AcVec<i32>> {
+    let mut values = AcVec::with_capacity_in(slots, elements.allocator().clone())?;
+    values.resize(slots, ABSENT)?;
+    for (value, element) in elements.iter().enumerate() {
+        if let Some(slot) = slot(element) {
+            if values[slot] == ABSENT {
+                values[slot] = value as i32;
+            }
+        }
+    }
+    Ok(values)
+}
+
+/// The number at the slot of each lane that a set found, and [`ABSENT`].
+#[inline(always)]
+fn number_at(values: &[i32], (found, slots): (Lanes, V<u32>)) -> V<i32> {
+    V::gather_select(
+        values,
+        found.cast::<isize>(),
+        slots.cast::<usize>(),
+        splat(ABSENT),
+    )
+}
+
+/// A set of values of `N` words.
+///
+/// A word of each value, its fold, is in a [`WordSet`], whose slot names the
+/// one value with that fold: a vector of keys compares with the values its
+/// folds name. Values that share a fold, which only a list made to collide
+/// has, are a sorted list of their own. The keys compare with a few values
+/// directly.
+pub struct WideSet<const N: usize> {
+    folds: WordSet,
+    /// The words of a value with the fold of each slot, one value after the
+    /// other.
+    values: AcVec<u64>,
+    /// The other values, sorted.
+    others: AcVec<[u64; N]>,
+}
+
+#[inline(always)]
+fn fold<const N: usize>(words: &[V<u64>; N]) -> V<i64> {
+    let mut fold = splat(0);
+    for word in words {
+        fold = mix(fold) ^ word;
+    }
+    fold.cast()
+}
+
+/// Spreads the bits of `fold` by two products of 32 bits, as [`hash`] does.
+#[inline(always)]
+fn mix(fold: V<u64>) -> V<u64> {
+    let (low, high) = (fold & splat(0xFFFF_FFFF), fold >> splat(32));
+    let high = high * splat(0x85EB_CA77);
+    (low * splat(0x9E37_79B1)) ^ (high << splat(32) | high >> splat(32))
+}
+
+impl<const N: usize> WideSet<N> {
+    pub fn new(mut elements: AcVec<[u64; N]>) -> KernelResult<Self> {
+        elements.sort_unstable();
+        dedup(&mut elements, |a, b| a == b);
+        let allocator = elements.allocator().clone();
+        let mut folds = AcVec::with_capacity_in(elements.len(), allocator.clone())?;
+        for element in elements.iter() {
+            folds.push(Self::fold_of(element))?;
+        }
+        let folds = WordSet::new(folds)?;
+        let mut values = AcVec::with_capacity_in(folds.slots() * N, allocator.clone())?;
+        values.resize(folds.slots() * N, 0)?;
+        let mut is_taken = AcVec::with_capacity_in(folds.slots(), allocator.clone())?;
+        is_taken.resize(folds.slots(), false)?;
+        let mut others = AcVec::new_in(allocator);
+        for &element in elements.iter() {
+            let Some(slot) = folds.slot(Self::fold_of(&element)) else {
+                continue;
+            };
+            if is_taken[slot] {
+                others.push(element)?;
+            } else {
+                is_taken[slot] = true;
+                values[slot * N..][..N].copy_from_slice(&element);
+            }
+        }
+        Ok(Self { folds, values, others })
+    }
+
+    fn fold_of(element: &[u64; N]) -> i64 {
+        fold(&element.map(splat)).as_array()[0]
+    }
+
+    /// The number of slots, which number the elements.
+    fn slots(&self) -> usize {
+        self.folds.slots() + self.others.len()
+    }
+
+    /// The slot of `element`.
+    fn slot(&self, element: &[u64; N]) -> Option<usize> {
+        let (found, slots) = self.find(&element.map(splat));
+        found.test(0).then(|| slots.as_array()[0] as usize)
+    }
+
+    /// The lanes of `keys` that are elements.
+    #[inline(always)]
+    pub fn contains(&self, keys: &[V<u64>; N]) -> Lanes {
+        self.find(keys).0
+    }
+
+    /// The lanes of `keys` that are elements, and the slot of each, any value
+    /// in the other lanes.
+    #[inline(always)]
+    fn find(&self, keys: &[V<u64>; N]) -> (Lanes, V<u32>) {
+        if self.values.len() <= MAX_LISTED && self.others.is_empty() {
+            let (mut found, mut slots) = (Mask::splat(false), splat(0));
+            for (slot, value) in self.values.as_chunks::<N>().0.iter().enumerate() {
+                let is_equal = equal(*keys, value.map(splat));
+                slots = is_equal.cast::<i32>().select(splat(slot as u32), slots);
+                found |= is_equal;
+            }
+            return (found, slots);
+        }
+        let (found, mut slots) = self.folds.find(fold(keys));
+        let at = slots.cast::<usize>() * Simd::splat(N);
+        let mut equal = found;
+        for (index, key) in keys.iter().enumerate() {
+            let words = Simd::gather_select(
+                &self.values,
+                found.cast::<isize>(),
+                at + Simd::splat(index),
+                splat(0),
+            );
+            equal &= words.simd_eq(*key);
+        }
+        if self.others.is_empty() {
+            return (equal, slots);
+        }
+        let mut open = (found & !equal).to_bitmask();
+        let mut bits = equal.to_bitmask();
+        while open != 0 {
+            let lane = open.trailing_zeros() as usize % LANES;
+            open &= open - 1;
+            let key: [u64; N] = from_fn(|index| keys[index].as_array()[lane]);
+            if let Ok(index) = self.others.binary_search(&key) {
+                bits |= 1 << lane;
+                slots.as_mut_array()[lane] = (self.folds.slots() + index) as u32;
+            }
+        }
+        (Mask::from_bitmask(bits), slots)
+    }
+}
+
+/// Maps values of `N` words to numbers.
+pub struct WideMap<const N: usize> {
+    keys: WideSet<N>,
+    /// The number of the value in each slot of `keys`.
+    values: AcVec<i32>,
+}
+
+impl<const N: usize> WideMap<N> {
+    /// Maps each value to its position; the first of equal values counts.
+    pub fn new(elements: AcVec<[u64; N]>) -> KernelResult<Self> {
+        let keys = WideSet::new(copy_of(&elements)?)?;
+        let values = numbers(&elements, keys.slots(), |element| keys.slot(element))?;
+        Ok(Self { keys, values })
+    }
+
+    /// The number of each key, or [`ABSENT`].
+    #[inline(always)]
+    pub fn get(&self, keys: &[V<u64>; N]) -> V<i32> {
+        number_at(&self.values, self.keys.find(keys))
+    }
+}
+
+/// The lanes whose finite values are equal within [`DOUBLE_TOLERANCE`].
+#[inline(always)]
+fn double_equals(a: V<f64>, b: V<f64>) -> Lanes {
+    (a - b).abs().simd_le(splat(DOUBLE_TOLERANCE))
+}
+
+/// A set of doubles, which are equal within [`DOUBLE_TOLERANCE`]. Every value
+/// that is not finite is NULL.
+pub struct DoubleSet {
+    /// The finite elements, in order.
+    elements: AcVec<f64>,
+    pub has_null: bool,
+}
+
+impl DoubleSet {
+    pub fn new(mut elements: AcVec<f64>) -> Self {
+        elements.sort_unstable_by(f64::total_cmp);
+        let count = elements.len();
+        let mut kept = 0;
+        for index in 0..count {
+            if elements[index].is_finite() {
+                elements[kept] = elements[index];
+                kept += 1;
+            }
+        }
+        elements.truncate(kept);
+        dedup(&mut elements, |a, b| a == b);
+        Self { elements, has_null: kept < count }
+    }
+
+    /// The lanes of `keys` that equal a finite element, and the element, any
+    /// value in the other lanes. No key that is not finite equals one.
+    #[inline(always)]
+    pub fn find(&self, keys: V<f64>) -> (Lanes, V<f64>) {
+        if self.elements.len() <= MAX_LISTED {
+            let mut found = Mask::splat(false);
+            let mut value = keys;
+            for &element in self.elements.iter() {
+                let equal = double_equals(keys, splat(element));
+                value = equal.select(splat(element), value);
+                found |= equal;
+            }
+            return (found, value);
+        }
+        let (found, at) = search(&self.elements, keys);
+        (found, element_at(&self.elements, at))
+    }
+}
+
+/// The lanes of `keys` that equal one of `elements`, which are finite, ascend and
+/// are not empty, and its position, any one in the other lanes.
+#[inline(always)]
+fn search(elements: &[f64], keys: V<f64>) -> (Lanes, Simd<usize, LANES>) {
+    // the last element that is at most the key, or the first
+    let mut at = Simd::splat(0);
+    let mut size = elements.len();
+    while size > 1 {
+        let half = size / 2;
+        let middle = at + Simd::splat(half);
+        let is_past = element_at(elements, middle).simd_le(keys);
+        at = is_past.cast::<isize>().select(middle, at);
+        size -= half;
+    }
+    // an equal element is that one or the next
+    let next = at + Simd::splat(1);
+    let is_below = double_equals(keys, element_at(elements, at));
+    let is_above = double_equals(keys, element_at(elements, next));
+    (
+        is_below | is_above,
+        is_below.cast::<isize>().select(at, next),
+    )
+}
+
+/// The elements at the positions `at`; past the end, NaN, which equals nothing.
+#[inline(always)]
+fn element_at(elements: &[f64], at: Simd<usize, LANES>) -> V<f64> {
+    V::gather_or(elements, at, splat(f64::NAN))
+}
+
+/// Maps doubles to numbers. Values are equal as those of a [`DoubleSet`] are, so a
+/// key can equal several, of which the first counts.
+pub struct DoubleMap {
+    /// The finite values: in the order of their numbers, or, with `is_sorted`,
+    /// ascending and so far apart that a key equals one alone.
+    keys: AcVec<f64>,
+    is_sorted: bool,
+    /// The number of each of `keys`.
+    values: AcVec<i32>,
+    /// The number of NULL, or [`ABSENT`].
+    null: i32,
+}
+
+impl DoubleMap {
+    /// Maps each value to its position.
+    pub fn new(elements: AcVec<f64>) -> KernelResult<Self> {
+        let null = elements.iter().position(|element| !element.is_finite());
+        let null = null.map_or(ABSENT, |at| at as i32);
+        let sorted = DoubleSet::new(copy_of(&elements)?).elements;
+        // the rounding of a difference is far below a tolerance
+        let is_apart = |pair: &[f64]| pair[1] - pair[0] > 3.0 * DOUBLE_TOLERANCE;
+        if sorted.len() > MAX_LISTED && sorted.windows(2).all(is_apart) {
+            let values = numbers(&elements, sorted.len(), |&element| {
+                let at = sorted.partition_point(|&key| key < element);
+                element.is_finite().then_some(at)
+            })?;
+            return Ok(Self { keys: sorted, is_sorted: true, values, null });
+        }
+        let mut keys = AcVec::with_capacity_in(sorted.len(), elements.allocator().clone())?;
+        let mut values = AcVec::with_capacity_in(sorted.len(), elements.allocator().clone())?;
+        for (value, &element) in elements.iter().enumerate() {
+            if element.is_finite() {
+                keys.push(element)?;
+                values.push(value as i32)?;
+            }
+        }
+        Ok(Self { keys, is_sorted: false, values, null })
+    }
+
+    /// The number of each key, or [`ABSENT`].
+    #[inline(always)]
+    pub fn get(&self, keys: V<f64>) -> V<i32> {
+        let mut number = keys
+            .is_finite()
+            .cast::<i32>()
+            .select(splat(ABSENT), splat(self.null));
+        if self.is_sorted {
+            let (found, at) = search(&self.keys, keys);
+            return V::gather_select(&self.values, found.cast::<isize>(), at, number);
+        }
+        for (&key, &value) in self.keys.iter().zip(self.values.iter()).rev() {
+            let equal = double_equals(keys, splat(key));
+            number = equal.cast::<i32>().select(splat(value), number);
+        }
+        number
+    }
+}
+
+/// The texts of `E` longer than the prefix a head holds, in a hash table of
+/// open addressing at most half full.
+struct LongTexts<E> {
+    /// NULL marks an empty slot.
+    slots: AcVec<View>,
+    /// What the views point at.
+    texts: Arena,
+    encoding: PhantomData<fn() -> E>,
+}
+
+impl<E: Encoding> LongTexts<E> {
+    /// Copies the long texts of `texts`.
+    ///
+    /// # Safety
+    /// As for [`View::units`], for every one.
+    unsafe fn new(texts: &[View], allocator: &QdbAllocator) -> KernelResult<Self> {
+        let is_long = |text: &&View| text.len() > E::PREFIX_UNITS;
+        let count = texts.iter().filter(is_long).count();
+        let mut table = Self {
+            slots: AcVec::new_in(allocator.clone()),
+            texts: Arena::new(allocator.clone()),
+            encoding: PhantomData,
+        };
+        if count == 0 {
+            return Ok(table);
+        }
+        table
+            .slots
+            .resize_with((count * 2).next_power_of_two(), || View::NULL)?;
+        for text in texts.iter().filter(is_long) {
+            // SAFETY: forwarded to the caller.
+            let slot = unsafe { table.probe(text) };
+            if table.slots[slot].is_null() {
+                // SAFETY: forwarded to the caller.
+                table.slots[slot] = unsafe { text.copy_to(E::TYPE, &mut table.texts) }?;
+            }
+        }
+        Ok(table)
+    }
+
+    /// The slot of the long text of `key`.
+    ///
+    /// # Safety
+    /// As for [`View::units`].
+    #[inline(always)]
+    unsafe fn find(&self, key: &View) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        // SAFETY: forwarded to the caller.
+        let slot = unsafe { self.probe(key) };
+        (!self.slots[slot].is_null()).then_some(slot)
+    }
+
+    /// The slot that holds the text of `key`, or the empty one it would take.
+    /// The table is not empty.
+    ///
+    /// # Safety
+    /// As for [`View::units`].
+    #[inline(always)]
+    unsafe fn probe(&self, key: &View) -> usize {
+        // SAFETY: forwarded to the caller.
+        let text = E::bytes(unsafe { key.units::<E>() });
+        let last = self.slots.len() - 1;
+        let mut slot = hash_var(text) as usize & last;
+        loop {
+            let element = &self.slots[slot];
+            if element.is_null() {
+                return slot;
+            }
+            if (element.head() ^ key.head()) & KEY_MASK == 0 {
+                // SAFETY: the table owns the texts of its elements.
+                let other = E::bytes(unsafe { element.units::<E>() });
+                if equal_bytes(text, other) {
+                    return slot;
+                }
+            }
+            slot = (slot + 1) & last;
+        }
+    }
+}
+
+/// The part of the head of `text` that equal texts share, as a word.
+fn key_of(text: &View) -> i64 {
+    (text.head() & KEY_MASK) as i64
+}
+
+/// A set of texts of the encoding `E`, in which NULL is a text like any other.
+///
+/// The part of the heads two equal texts share is a word, so a [`WordSet`] of
+/// them rejects most keys and decides those that fit in the prefix. The others
+/// look the whole text up in a hash table.
+pub struct TextSet<E> {
+    heads: WordSet,
+    long: LongTexts<E>,
+}
+
+impl<E: Encoding> TextSet<E> {
+    /// The set of `texts`, which it copies.
+    ///
+    /// # Safety
+    /// As for [`View::units`], for every one.
+    pub unsafe fn new(texts: &[View], allocator: &QdbAllocator) -> KernelResult<Self> {
+        let mut words = AcVec::with_capacity_in(texts.len(), allocator.clone())?;
+        for text in texts {
+            words.push(key_of(text))?;
+        }
+        Ok(Self {
+            heads: WordSet::new(words)?,
+            // SAFETY: forwarded to the caller.
+            long: unsafe { LongTexts::new(texts, allocator) }?,
+        })
+    }
+
+    /// The lanes of `views` that are elements.
+    ///
+    /// # Safety
+    /// As for [`View::units`], for every view.
+    #[inline(always)]
+    pub unsafe fn contains(&self, views: &Views) -> Mask<i8, LANES> {
+        let heads = heads(views);
+        let found = self.heads.contains(keys(heads).cast::<i64>());
+        let open = found & longer_than(heads, E::PREFIX_UNITS);
+        Mask::from_bitmask(settle(
+            found.to_bitmask(),
+            open.to_bitmask(),
+            #[inline(always)]
+            // SAFETY: forwarded to the caller.
+            |lane| unsafe { self.long.find(&views[lane]) }.is_some(),
+        ))
+    }
+}
+
+/// Maps texts of the encoding `E`, and NULL, to numbers.
+pub struct TextMap<E> {
+    /// The number of each short text by its head. The number of a long one is
+    /// in `values`.
+    heads: WordMap,
+    long: LongTexts<E>,
+    /// The number of the text in each slot of `long`.
+    values: AcVec<i32>,
+}
+
+impl<E: Encoding> TextMap<E> {
+    /// Maps each of `texts`, which it copies, to its position; the first of
+    /// equal texts counts.
+    ///
+    /// # Safety
+    /// As for [`View::units`], for every one.
+    pub unsafe fn new(texts: &[View], allocator: &QdbAllocator) -> KernelResult<Self> {
+        let mut words = AcVec::with_capacity_in(texts.len(), allocator.clone())?;
+        for text in texts {
+            words.push(key_of(text))?;
+        }
+        // SAFETY: forwarded to the caller.
+        let long = unsafe { LongTexts::<E>::new(texts, allocator) }?;
+        let mut values = AcVec::with_capacity_in(long.slots.len(), allocator.clone())?;
+        values.resize(long.slots.len(), ABSENT)?;
+        for (value, text) in texts.iter().enumerate() {
+            if text.len() > E::PREFIX_UNITS {
+                // SAFETY: forwarded to the caller.
+                if let Some(slot) = unsafe { long.find(text) } {
+                    if values[slot] == ABSENT {
+                        values[slot] = value as i32;
+                    }
+                }
+            }
+        }
+        Ok(Self { heads: WordMap::new(words)?, long, values })
+    }
+
+    /// The number of the text of each view, or [`ABSENT`].
+    ///
+    /// # Safety
+    /// As for [`View::units`], for every view.
+    #[inline(always)]
+    pub unsafe fn get(&self, views: &Views) -> V<i32> {
+        let heads = heads(views);
+        let mut values = self.heads.get(keys(heads).cast::<i64>());
+        let is_long = longer_than(heads, E::PREFIX_UNITS);
+        let mut open = (is_long & values.simd_ne(splat(ABSENT)).cast::<i64>()).to_bitmask();
+        while open != 0 {
+            let lane = open.trailing_zeros() as usize % LANES;
+            open &= open - 1;
+            // SAFETY: forwarded to the caller.
+            let slot = unsafe { self.long.find(&views[lane]) };
+            values.as_mut_array()[lane] = slot.map_or(ABSENT, |slot| self.values[slot]);
+        }
+        values
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::view::Utf8;
+
+    fn list<T: Copy>(tas: &TestAllocatorState, elements: &[T]) -> AcVec<T> {
+        let mut values = AcVec::new_in(tas.allocator());
+        for &element in elements {
+            values.push(element).unwrap();
+        }
+        values
+    }
+
+    /// Lists of every size, clustered, spread, with duplicates, the extremes,
+    /// 0 and its neighbours.
+    fn words() -> Vec<Vec<i64>> {
+        let mut lists = vec![];
+        for count in [0, 1, 2, MAX_LISTED, MAX_LISTED + 1, 100, 5_000] {
+            for step in [1, 2, 1 << 20, 1 << 40] {
+                let mut elements: Vec<i64> = (0..count as i64)
+                    .map(|i| (i - count as i64 / 2).wrapping_mul(step))
+                    .collect();
+                elements.extend(elements.clone());
+                if count > 2 {
+                    elements.extend([i64::MIN, i64::MAX, -1, 0, 1]);
+                }
+                lists.push(elements);
+            }
+        }
+        lists
+    }
+
+    fn probes(elements: &[i64], empty: i64) -> Vec<i64> {
+        let mut probes = elements.to_vec();
+        probes.extend(elements.iter().map(|element| element.wrapping_add(1)));
+        probes.extend([i64::MIN, i64::MAX, 0, empty]);
+        probes
+    }
+
+    #[test]
+    fn word_sets_of_every_size_hold_their_elements_alone() {
+        let tas = TestAllocatorState::new();
+        for elements in words() {
+            let set = WordSet::new(list(&tas, &elements)).unwrap();
+            for chunk in probes(&elements, set.empty).chunks(LANES) {
+                let keys = V::load_or_default(chunk);
+                let found = set.contains(keys);
+                let (also_found, slots) = set.find(keys);
+                assert_eq!(found, also_found);
+                for (lane, key) in chunk.iter().enumerate() {
+                    let is_found = found.test(lane);
+                    assert_eq!(is_found, elements.contains(key), "{key} in {elements:?}");
+                    if is_found {
+                        assert_eq!(*key, set.slots[slots.as_array()[lane] as usize]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_maps_to_its_first_position() {
+        let tas = TestAllocatorState::new();
+        for elements in words() {
+            let map = WordMap::new(list(&tas, &elements)).unwrap();
+            for chunk in probes(&elements, map.words.empty).chunks(LANES) {
+                let values = map.get(V::load_or_default(chunk));
+                for (lane, key) in chunk.iter().enumerate() {
+                    let expected = elements.iter().position(|element| element == key);
+                    assert_eq!(
+                        values.as_array()[lane],
+                        expected.map_or(-1, |position| position as i32)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_sets_compare_every_word() {
+        let tas = TestAllocatorState::new();
+        // values that differ in one word, and values whose folds collide
+        let next = |a: u64| mix(splat(a)).as_array()[0];
+        let mut elements = vec![[0, 0], [0, 1], [1, 0], [u64::MAX; 2]];
+        elements.extend((0..200).map(|i| [i * 3, i << 40]));
+        elements.extend((0..50u64).map(|i| [i + 1_000, next(i + 1_000) ^ 42]));
+        let folds: Vec<i64> = elements.iter().map(WideSet::<2>::fold_of).collect();
+        assert_eq!(50, folds.iter().filter(|&&fold| fold == 42).count());
+        let set = WideSet::new(list(&tas, &elements)).unwrap();
+        assert_eq!(49, set.others.len());
+        let mut probes = elements.clone();
+        probes.extend(elements.iter().map(|&[a, b]| [a, b ^ 1]));
+        probes.extend(elements.iter().map(|&[a, b]| [a ^ 1 << 63, b]));
+        // of a fold in the set, and of none of its values
+        probes.extend((0..50u64).map(|i| [i + 5_000, next(i + 5_000) ^ 42]));
+        for chunk in probes.as_chunks::<LANES>().0 {
+            let keys = from_fn(|word| V::from_array(from_fn(|lane| chunk[lane][word])));
+            let found = set.contains(&keys);
+            for (lane, key) in chunk.iter().enumerate() {
+                assert_eq!(found.test(lane), elements.contains(key), "{key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn double_sets_take_values_within_the_tolerance_for_equal() {
+        let tas = TestAllocatorState::new();
+        for count in [0, 1, MAX_LISTED, MAX_LISTED + 1, 1_000] {
+            let mut elements: Vec<f64> = (0..count).map(|i| (i as f64 - 7.0) * 0.5).collect();
+            elements.reverse();
+            if count > 1 {
+                elements.extend([f64::INFINITY, 1e300, -1e300, -0.0]);
+            }
+            let set = DoubleSet::new(list(&tas, &elements));
+            assert_eq!(count > 1, set.has_null);
+            let mut probes = elements.clone();
+            for &element in &elements {
+                for distance in [0.5e-10, 2e-10] {
+                    probes.extend([element + distance, element - distance]);
+                }
+            }
+            probes.extend([
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                0.25,
+                -1e301,
+                1e301,
+            ]);
+            probes.resize(probes.len().next_multiple_of(LANES), 0.25);
+            for chunk in probes.chunks(LANES) {
+                let (found, values) = set.find(V::from_slice(chunk));
+                for (lane, &key) in chunk.iter().enumerate() {
+                    let equal = |element: &&f64| (**element - key).abs() <= 0.000_000_000_1;
+                    let expected = elements.iter().find(equal);
+                    assert_eq!(found.test(lane), expected.is_some(), "{key}");
+                    if let Some(&element) = expected {
+                        assert_eq!(element, values.as_array()[lane]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn doubles_map_to_the_first_value_within_the_tolerance() {
+        let tas = TestAllocatorState::new();
+        let apart = |count: i32| (0..count).map(move |i| f64::from(i * 7 % count) * 0.5 - 7.0);
+        // values a key equals several of, in and out of order
+        let close = |count: i32| (0..count).map(move |i| f64::from(i * 7 % count) * 0.6e-10);
+        for count in [0, 1, MAX_LISTED as i32, MAX_LISTED as i32 + 1, 1_000] {
+            for mut elements in [Vec::from_iter(apart(count)), Vec::from_iter(close(count))] {
+                if count > 1 {
+                    elements.insert(1, f64::NEG_INFINITY);
+                    elements.extend([f64::NAN, 1e300, -0.0, 0.0, 1e300]);
+                }
+                let map = DoubleMap::new(list(&tas, &elements)).unwrap();
+                let mut probes = elements.clone();
+                for &element in &elements {
+                    for distance in [0.5e-10, 1.5e-10, 1e-9] {
+                        probes.extend([element + distance, element - distance]);
+                    }
+                }
+                probes.extend([f64::NAN, f64::INFINITY, 0.25, -1e301]);
+                probes.resize(probes.len().next_multiple_of(LANES), 0.25);
+                for chunk in probes.chunks(LANES) {
+                    let numbers = map.get(V::from_slice(chunk));
+                    for (&key, &number) in chunk.iter().zip(numbers.as_array()) {
+                        let equal = |&element: &f64| match (element.is_finite(), key.is_finite()) {
+                            (true, true) => (element - key).abs() <= 0.000_000_000_1,
+                            (is_finite, is_key_finite) => is_finite == is_key_finite,
+                        };
+                        let expected = elements.iter().position(equal);
+                        assert_eq!(expected.map_or(ABSENT, |at| at as i32), number, "{key}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_maps_to_its_first_position() {
+        let tas = TestAllocatorState::new();
+        let mut texts: Vec<String> = ["", "a", "abcd", "abcde", "abcdf", "abce"]
+            .map(str::to_owned)
+            .to_vec();
+        texts.extend((0..100).map(|i| format!("a long text {i}")));
+        texts.extend(texts.clone());
+        let view = |text: &str| View::text::<Utf8>(text.as_bytes(), true).unwrap();
+        let mut views: Vec<View> = texts.iter().map(|text| view(text)).collect();
+        // SAFETY: `texts` holds the texts.
+        let without_null = unsafe { TextMap::<Utf8>::new(&views, &tas.allocator()) }.unwrap();
+        views.push(View::NULL);
+        // SAFETY: `texts` holds the texts.
+        let map = unsafe { TextMap::<Utf8>::new(&views, &tas.allocator()) }.unwrap();
+        // SAFETY: `texts` holds the texts.
+        let set = unsafe { TextSet::<Utf8>::new(&views, &tas.allocator()) }.unwrap();
+        let probes = [
+            "a",
+            "",
+            "abcde",
+            "abcdef",
+            "abcdg",
+            "a long text 57",
+            "a long text 100",
+            "abce",
+        ];
+        let views: Views = probes.map(view);
+        // SAFETY: the texts are static.
+        let (values, found) = unsafe { (map.get(&views), set.contains(&views)) };
+        for (lane, &probe) in probes.iter().enumerate() {
+            let expected = texts.iter().position(|text| text == probe);
+            assert_eq!(expected.is_some(), found.test(lane), "{probe}");
+            assert_eq!(
+                expected.map_or(-1, |position| position as i32),
+                values.as_array()[lane],
+                "{probe}"
+            );
+        }
+        let nulls = [View::NULL; LANES];
+        // SAFETY: NULL has no text.
+        let (value, absent, found) = unsafe {
+            (
+                map.get(&nulls),
+                without_null.get(&nulls),
+                set.contains(&nulls),
+            )
+        };
+        assert_eq!(texts.len() as i32, value.as_array()[0]);
+        assert_eq!(ABSENT, absent.as_array()[0]);
+        assert!(found.all());
+    }
+}

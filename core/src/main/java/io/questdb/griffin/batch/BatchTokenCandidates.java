@@ -27,9 +27,11 @@ package io.questdb.griffin.batch;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.AggregateLowering;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -45,6 +47,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.Uuid;
+import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 
 
@@ -52,25 +55,16 @@ import org.jetbrains.annotations.Nullable;
 final class BatchTokenCandidates implements BatchOperator {
     private static final BatchTraits TRAITS = BatchTraits.subsetRows().selection();
     private final Descriptor descriptor;
-    private final BatchOperands.Column keys;
     private final LongList mappingKeys = new LongList();
-    private final BatchOperands.Column scores;
-    private final @Nullable BatchWideInput.Column128 uuidScores;
+    private final BatchRecord record = new BatchRecord();
     // A slot packs the first and best input row, each plus one; zero is an empty slot.
     private final @Nullable DirectLongList groups;
     private int mask;
-    private final @Nullable TextOperands.Column values;
-    private final @Nullable FixedWidthKernel parser;
     private SymbolTableSource input;
 
     private BatchTokenCandidates(Descriptor descriptor) {
-        values = descriptor.valueIndex >= 0 ? TextOperands.column(descriptor.valueIndex, descriptor.valueType) : null;
-        parser = values != null ? BatchConversions.parseAggregateText(values, descriptor.valueType, descriptor.targetType) : null;
         this.descriptor = descriptor;
-        keys = descriptor.key < 0 ? null : new BatchOperands.Column(descriptor.key, descriptor.keyType);
-        uuidScores = descriptor.scoreType == ColumnType.UUID ? new BatchWideInput.Column128(descriptor.score) : null;
-        scores = descriptor.score < 0 || uuidScores != null ? null : new BatchOperands.Column(descriptor.score, descriptor.scoreType);
-        groups = keys == null ? null : new DirectLongList(0, MemoryTag.NATIVE_GROUP_BY_FUNCTION, true);
+        groups = descriptor.key < 0 ? null : new DirectLongList(0, MemoryTag.NATIVE_GROUP_BY_FUNCTION, true);
     }
 
     static @Nullable Descriptor describe(AggregatePlan plan) {
@@ -87,10 +81,9 @@ final class BatchTokenCandidates implements BatchOperator {
         }
         final OutputSchema schema = plan.getChild().getOutput();
         int key = -1;
-        int keyType = 0;
         if (plan.getGroupingExpressions().size() != 0) {
             final BoundExpression group = plan.getGroupingExpressions().getQuick(0);
-            keyType = group.getDataType();
+            final int keyType = group.getDataType();
             if (!directColumn(plan, group) || keyType != ColumnType.INT && keyType != ColumnType.SYMBOL) {
                 return null;
             }
@@ -109,9 +102,9 @@ final class BatchTokenCandidates implements BatchOperator {
         }
         final BoundExpression value = call.argumentAt(0);
         final int target = BatchAggregateCompiler.argumentType(call, 0);
-        final int parsed = score >= 0 && BatchConversions.parsesAggregateText(value.getDataType(), target)
+        final int parsed = score >= 0 && AggregateArguments.parsesText(value.getDataType(), target)
                 ? schema.getColumnIndexById(((ColumnExpression) value).getColumnId()) : -1;
-        return new Descriptor(schema.getColumnCount(), key, keyType, score, scoreType, family == AggregateLowering.Family.ARG_MAX,
+        return new Descriptor(schema.getColumnCount(), key, score, scoreType, family == AggregateLowering.Family.ARG_MAX,
                 parsed, value.getDataType(), target);
     }
 
@@ -132,21 +125,17 @@ final class BatchTokenCandidates implements BatchOperator {
             output.slice(batch, 0, count);
             return Progress.NEED_INPUT;
         }
-        if (count < 2 || keys == null && descriptor.score < 0) {
+        if (count < 2 || groups == null && descriptor.score < 0) {
             output.slice(batch, 0, Math.min(count, 1));
             return Progress.NEED_INPUT;
         }
         final BatchMapping selected = output.getIntList(0);
         selected.clear();
-        if (scores != null) {
-            scores.bind(batch);
-        } else if (uuidScores != null) {
-            uuidScores.bind(batch);
-        }
+        record.of(batch);
         int groupCount = 1;
-        if (keys == null) {
+        if (groups == null) {
             selected.add(0);
-            if (uuidScores != null) {
+            if (descriptor.scoreType == ColumnType.UUID) {
                 int best = 0;
                 for (int row = 1; row < count; row++) {
                     if (improvesUuid(best, row)) {
@@ -155,9 +144,9 @@ final class BatchTokenCandidates implements BatchOperator {
                     }
                 }
             } else {
-                long best = scores.get(0);
+                long best = scoreAt(0);
                 for (int row = 1; row < count; row++) {
-                    final long score = scores.get(row);
+                    final long score = scoreAt(row);
                     if (improves(best, score)) {
                         selected.add(row);
                         best = score;
@@ -166,7 +155,6 @@ final class BatchTokenCandidates implements BatchOperator {
             }
         } else {
             groupCount = 0;
-            keys.bind(batch);
             final int slots = Numbers.ceilPow2(count * 2);
             if (groups.getCapacity() < slots) {
                 groups.setCapacity(slots);
@@ -176,7 +164,7 @@ final class BatchTokenCandidates implements BatchOperator {
             groups.zero();
             mask = slots - 1;
             for (int row = 0; row < count; row++) {
-                final int slot = slotOf((int) keys.get(row));
+                final int slot = slotOf(keyAt(row));
                 final long entry = groups.get(slot);
                 if (entry == 0) {
                     groupCount++;
@@ -188,8 +176,8 @@ final class BatchTokenCandidates implements BatchOperator {
                 }
             }
         }
-        if (values != null && selected.size() > 2L * groupCount) {
-            selectValidated(batch, selected);
+        if (descriptor.valueIndex >= 0 && selected.size() > 2L * groupCount) {
+            selectValidated(selected);
         }
         if (selected.size() == count) {
             output.slice(batch, 0, count);
@@ -200,16 +188,56 @@ final class BatchTokenCandidates implements BatchOperator {
     }
 
     private boolean endpoint(int row, int last) {
-        if (keys == null) {
+        if (groups == null) {
             return row == 0 || row == last;
         }
-        final long entry = groups.get(slotOf((int) keys.get(row)));
+        final long entry = groups.get(slotOf(keyAt(row)));
         return row + 1 == Numbers.decodeLowInt(entry) || row + 1 == Numbers.decodeHighInt(entry);
+    }
+
+    private int keyAt(int row) {
+        record.setRow(row);
+        return record.getInt(descriptor.key);
+    }
+
+    /** Parses the value of {@code row} as the aggregate does, which fails where the text holds none. */
+    private void parseValue(int row) {
+        record.setRow(row);
+        final int index = descriptor.valueIndex;
+        final int target = descriptor.targetType;
+        switch (ColumnType.tagOf(descriptor.valueType)) {
+            case ColumnType.SYMBOL -> NanosTimestampDriver.INSTANCE.implicitCast(record.getSymA(index), ColumnType.SYMBOL);
+            case ColumnType.VARCHAR -> {
+                final Utf8Sequence value = record.getVarcharA(index);
+                if (ColumnType.isTimestamp(target)) {
+                    NanosTimestampDriver.INSTANCE.implicitCastVarchar(value);
+                } else if (target == ColumnType.DOUBLE) {
+                    SqlUtil.implicitCastVarcharAsDouble(value);
+                } else {
+                    SqlUtil.implicitCastVarcharAsLong(value);
+                }
+            }
+            default -> {
+                final CharSequence value = record.getStrA(index);
+                if (ColumnType.isTimestamp(target)) {
+                    NanosTimestampDriver.INSTANCE.implicitCast(value);
+                } else if (target == ColumnType.DOUBLE) {
+                    SqlUtil.implicitCastStrAsDouble(value);
+                } else {
+                    SqlUtil.implicitCastStrAsLong(value);
+                }
+            }
+        }
+    }
+
+    private long scoreAt(int row) {
+        record.setRow(row);
+        return descriptor.scoreType == ColumnType.INT ? record.getInt(descriptor.score) : record.getLong(descriptor.score);
     }
 
     private int slotOf(int key) {
         int slot = (int) Hash.hashInt64(key) & mask;
-        for (long entry = groups.get(slot); entry != 0 && keys.get(Numbers.decodeLowInt(entry) - 1) != key; entry = groups.get(slot)) {
+        for (long entry = groups.get(slot); entry != 0 && keyAt(Numbers.decodeLowInt(entry) - 1) != key; entry = groups.get(slot)) {
             slot = (slot + 1) & mask;
         }
         return slot;
@@ -217,15 +245,14 @@ final class BatchTokenCandidates implements BatchOperator {
 
     // A globally improving value that is superseded within this batch may still raise a conversion error.
     // Prove every omitted value converts; on failure, send all candidates to the ordered consumer.
-    private void selectValidated(BatchView batch, BatchMapping selected) {
+    private void selectValidated(BatchMapping selected) {
         final int n = (int) selected.size();
         final int last = selected.get(n - 1);
-        values.bind(batch);
         try {
             for (int i = 1; i < n - 1; i++) {
                 final int row = selected.get(i);
                 if (!endpoint(row, last)) {
-                    parser.get(row);
+                    parseValue(row);
                 }
             }
         } catch (ImplicitCastException ex) {
@@ -246,17 +273,19 @@ final class BatchTokenCandidates implements BatchOperator {
     }
 
     private boolean improvesAt(int previous, int row) {
-        return uuidScores != null ? improvesUuid(previous, row) : improves(scores.get(previous), scores.get(row));
+        return descriptor.scoreType == ColumnType.UUID ? improvesUuid(previous, row) : improves(scoreAt(previous), scoreAt(row));
     }
 
     private boolean improvesUuid(int previous, int row) {
-        final long lo = uuidScores.lo(row);
-        final long hi = uuidScores.hi(row);
+        record.setRow(row);
+        final long lo = record.getLong128Lo(descriptor.score);
+        final long hi = record.getLong128Hi(descriptor.score);
         if (Uuid.isNull(lo, hi)) {
             return false;
         }
-        final long priorLo = uuidScores.lo(previous);
-        final long priorHi = uuidScores.hi(previous);
+        record.setRow(previous);
+        final long priorLo = record.getLong128Lo(descriptor.score);
+        final long priorHi = record.getLong128Hi(descriptor.score);
         if (Uuid.isNull(priorLo, priorHi)) {
             return true;
         }
@@ -272,7 +301,7 @@ final class BatchTokenCandidates implements BatchOperator {
         if (descriptor.score >= 0) {
             columns.add(descriptor.score);
         }
-        if (values != null) {
+        if (descriptor.valueIndex >= 0) {
             columns.add(descriptor.valueIndex);
         }
         return true;
@@ -310,17 +339,7 @@ final class BatchTokenCandidates implements BatchOperator {
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         input = null;
-        if (scores != null) {
-            scores.release();
-        } else if (uuidScores != null) {
-            uuidScores.release();
-        }
-        if (keys != null) {
-            keys.release();
-        }
-        if (values != null) {
-            values.release();
-        }
+        record.of(null);
         return Misc.freeBestEffort(failure, groups);
     }
 
@@ -335,20 +354,18 @@ final class BatchTokenCandidates implements BatchOperator {
         private final int valueType;
         private final int targetType;
         private final int key;
-        private final int keyType;
         private final boolean max;
         private final long nullScore;
         private final int score;
         private final int scoreType;
 
-        private Descriptor(int columns, int key, int keyType, int score, int scoreType, boolean max, int valueIndex, int valueType, int targetType) {
+        private Descriptor(int columns, int key, int score, int scoreType, boolean max, int valueIndex, int valueType, int targetType) {
             super(TRAITS);
             this.columns = columns;
             this.valueIndex = valueIndex;
             this.valueType = valueType;
             this.targetType = targetType;
             this.key = key;
-            this.keyType = keyType;
             this.score = score;
             this.scoreType = scoreType;
             this.max = max;

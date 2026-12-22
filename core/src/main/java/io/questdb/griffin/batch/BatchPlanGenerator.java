@@ -805,21 +805,26 @@ public final class BatchPlanGenerator {
      * The descriptor of a filter of rows of {@code metadata}, which the predicate reads all columns of, see
      * {@link #describeFilter(BoundExpression, FilterPlan.Algorithm, OutputSchema, RecordMetadata, RecordMetadata, FilterDescriptor.DriverReads)}.
      */
-    FilterDescriptor describeFilter(BoundExpression predicate, @Nullable FilterPlan.Algorithm algorithm, OutputSchema input, RecordMetadata metadata)
+    OperatorDescriptor<?> describeFilter(BoundExpression predicate, @Nullable FilterPlan.Algorithm algorithm, OutputSchema input, RecordMetadata metadata)
             throws SqlException {
         return describeFilter(predicate, algorithm, input, metadata, metadata, FilterDescriptor.DriverReads.NONE);
     }
 
     /**
      * The descriptor of a filter of rows of {@code rowMetadata}, whose leading columns {@code metadata} describes the
-     * predicate over, see {@link FilterDescriptor}. Where the plan proves, by {@code algorithm}, that the predicate has
-     * one value for the execution, the predicate reads no row, and the filter evaluates it once when it opens.
+     * predicate over, see {@link FilterDescriptor}, or of a {@link GateDescriptor gate} where the plan proves, by
+     * {@code algorithm}, that the predicate has one value for the execution.
      */
-    FilterDescriptor describeFilter(BoundExpression predicate, @Nullable FilterPlan.Algorithm algorithm, OutputSchema input, RecordMetadata metadata,
-                                    RecordMetadata rowMetadata, FilterDescriptor.DriverReads driverReads) throws SqlException {
+    OperatorDescriptor<?> describeFilter(BoundExpression predicate, @Nullable FilterPlan.Algorithm algorithm, OutputSchema input, RecordMetadata metadata,
+                                         RecordMetadata rowMetadata, FilterDescriptor.DriverReads driverReads) throws SqlException {
+        if (isGate(algorithm)) {
+            // a gate ends its input, which no driver's copy does
+            assert driverReads.sharedScalars() == null;
+            return new GateDescriptor(predicate, rowMetadata.getColumnCount());
+        }
         // the filter of a non-WAL UPDATE runs no compiled filter
         final boolean isJitAllowed = state.getUpdateTable() == null || state.context().isWalApplication();
-        return FilterDescriptor.of(predicate, isGate(algorithm), isJitAllowed, input, metadata, rowMetadata, driverReads, state.scope());
+        return FilterDescriptor.of(predicate, isJitAllowed, input, metadata, rowMetadata, driverReads, state.scope());
     }
 
     /**

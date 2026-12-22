@@ -97,7 +97,7 @@ final class MergeDescriptor extends SourceDescriptor<BatchMerge> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         final Throwable failure = Misc.freeObjListBestEffort(null, branches);
         branches.clear();
         CairoException.rethrowCleanupFailure(failure);

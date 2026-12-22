@@ -23,13 +23,47 @@
  ******************************************************************************/
 
 //! The output columns of an evaluation, as Java publishes them.
+//!
+//! **An output points into memory of its own, the [`Values`], into the constants
+//! of the program, or into the batch.** It never points into the state, whose
+//! vectors, slots and tables the next batch or the next execution writes again.
+//! Only the dictionary of a computed SYMBOL is that of the state, which adds to
+//! it for as long as its execution lasts. Nor does it point into the batch when
+//! its readers may keep it for longer, see [`Lifetime`]: they then hold the
+//! [`Values`] and nothing else, whose bytes are what their batch takes.
+//!
+//! An output copies its values only where that rule or its layout asks for it:
+//!
+//! - fixed-width values are computed in place: while the state evaluates, the
+//!   storage of the root's vector is that of its output. A root that is a column
+//!   may point at it;
+//! - a VARCHAR column has the layout VARCHAR_SLICE, whose entries hold the
+//!   addresses of the texts. The arena of the root's vector is that of its
+//!   output, so what the root computes is in place, and what it takes from a
+//!   constant, or a column, may stay there. A text the root took from elsewhere,
+//!   such as the arena of an operand, is copied;
+//! - STRING, BINARY and ARRAY have no such layout, so their values are copied
+//!   once.
+//!
+//! A batch that evaluates in pieces, see [`crate::kernel::expr::pieces`], adds
+//! the values of each piece to its outputs, and copies fixed-width ones too.
 
+use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::arena::{self, Arena};
+use crate::kernel::expr::array;
 use crate::kernel::expr::errors::Failures;
-use crate::kernel::expr::input::layout;
-use crate::kernel::expr::types::{null_bytes, SqlType};
+use crate::kernel::expr::input::{layout, VARCHAR_ASCII, VARCHAR_MAX_SIZE, VARCHAR_NULL};
+use crate::kernel::expr::pieces::Piece;
+use crate::kernel::expr::program::Program;
+use crate::kernel::expr::registry::{Op, Scope};
+use crate::kernel::expr::symbols::SymbolsDesc;
+use crate::kernel::expr::types::{null_bytes, tag, SqlType};
 use crate::kernel::expr::vector::Vector;
+use crate::kernel::expr::view::{copy_bytes, View};
 use std::mem::size_of;
+use std::slice;
+use std::sync::Arc;
 
 /// One output column, which Java publishes as a `ColumnView` of `layout`
 /// over the addresses, mapped as the identity when `rows` is the batch's
@@ -44,41 +78,593 @@ pub struct OutputDesc {
     pub data_size: u64,
     pub aux: u64,
     pub aux_size: u64,
+    /// The address of the [`SymbolsDesc`] of a SYMBOL's dictionary, or 0.
+    pub symbols: u64,
 }
 
 /// The size Java reads for each [`OutputDesc`].
 pub const OUTPUT_DESC_SIZE: usize = size_of::<OutputDesc>();
 
-/// Completes the output of the root whose value `vector` holds: writes the
-/// type's NULL at each row of the root that failed, and describes the
-/// values.
-pub fn complete(
+/// What Java reads of [`Values`], after an evaluation wrote them.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ValuesDesc {
+    /// The address of an [`OutputDesc`] per root.
+    pub outputs: u64,
+    /// The bytes the values take, but for what they point at elsewhere.
+    pub written: u64,
+    /// The bytes the values allocated.
+    pub capacity: u64,
+}
+
+/// The size Java reads for a [`ValuesDesc`].
+pub const VALUES_DESC_SIZE: usize = size_of::<ValuesDesc>();
+
+/// How long the outputs of an evaluation last.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Lifetime {
+    /// As long as the batch, into which they may point.
+    #[default]
+    Batch,
+    /// For as long as a reader keeps their [`Values`].
+    Values,
+}
+
+/// The outputs of an evaluation with the memory they point at. A driver whose
+/// reader keeps a batch keeps its values and evaluates the next batch into
+/// others; the values of any program take those of any other.
+pub struct Values {
+    desc: ValuesDesc,
+    outputs: AcVec<OutputDesc>,
+    /// The memory of each output. Outputs past those of the program keep theirs
+    /// for a program with more.
+    buffers: AcVec<OutputBuffer>,
+    /// The program of the outputs, whose constants they may point at.
+    program: Option<Arc<Program, QdbAllocator>>,
+}
+
+impl Values {
+    pub fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            desc: ValuesDesc::default(),
+            outputs: AcVec::new_in(allocator.clone()),
+            buffers: AcVec::new_in(allocator.clone()),
+            program: None,
+        }
+    }
+
+    pub fn allocator(&self) -> &QdbAllocator {
+        self.outputs.allocator()
+    }
+
+    pub fn outputs(&self) -> &[OutputDesc] {
+        &self.outputs
+    }
+
+    pub fn desc(&self) -> &ValuesDesc {
+        &self.desc
+    }
+
+    /// Starts an evaluation of `program`, which ends the outputs of the last.
+    pub fn begin(&mut self, program: &Arc<Program, QdbAllocator>) -> KernelResult<()> {
+        let count = program.roots().len();
+        self.desc.written = 0;
+        self.outputs.clear();
+        self.outputs.resize_with(count, OutputDesc::default)?;
+        if self.buffers.len() < count {
+            let allocator = self.outputs.allocator().clone();
+            self.buffers
+                .resize_with(count, || OutputBuffer::new(allocator.clone()))?;
+        }
+        for buffer in self.buffers.iter_mut() {
+            buffer.arena.clear();
+        }
+        if !self
+            .program
+            .as_ref()
+            .is_some_and(|known| Arc::ptr_eq(known, program))
+        {
+            self.program = Some(Arc::clone(program));
+        }
+        Ok(())
+    }
+
+    /// Tells the arenas what the `rows` rows of a batch take when a row takes what
+    /// it took in the batch before.
+    pub fn expect(&mut self, roots: &[Root], rows: usize) {
+        for (root, buffer) in roots.iter().zip(self.buffers.iter_mut()) {
+            buffer.arena.expect(root.text_bytes * rows);
+        }
+    }
+
+    /// Hands the memory of the outputs to the vectors of their roots, which
+    /// compute into it, or takes it back: the storage of the fixed-width ones,
+    /// when the batch evaluates as a whole, and the arenas of the VARCHAR ones.
+    pub fn exchange(&mut self, roots: &[Root], vectors: &mut [Vector], is_whole: bool) {
+        for (root, buffer) in roots.iter().zip(self.buffers.iter_mut()) {
+            let Some(vector) = vectors.get_mut(root.instr as usize) else {
+                continue;
+            };
+            if root.ty == SqlType::VARCHAR {
+                vector.exchange_arena(&mut buffer.arena);
+            } else if is_whole && !root.ty.is_variable() {
+                vector.exchange_storage(&mut buffer.data);
+            }
+        }
+    }
+
+    /// Adds the values of `piece`, which the vector of the root `index` holds,
+    /// to its output, and the type's NULL at each row of the root that failed.
+    pub fn complete(
+        &mut self,
+        index: usize,
+        root: &Root,
+        piece: &Piece,
+        vector: &mut Vector,
+        failures: &mut Failures,
+        lifetime: Lifetime,
+    ) -> KernelResult<()> {
+        let pool = self.program.as_ref().map(|program| program.pool());
+        let (Some(buffer), Some(output)) =
+            (self.buffers.get_mut(index), self.outputs.get_mut(index))
+        else {
+            return Err(KernelError::invalid(format!("no output for root {index}")));
+        };
+        if failures.has_root_failures() {
+            write_nulls(vector, root.ty, piece.rows, failures)?;
+        }
+        if piece.first == 0 {
+            // a piece may have one value for rows that differ from the others
+            let is_shared = vector.is_scalar() && (root.is_shared || piece.is_whole());
+            output.rows = if is_shared {
+                1
+            } else {
+                piece.batch_rows as i32
+            };
+        } else if output.rows == 1 {
+            return Ok(());
+        }
+        if output.rows != 1 && vector.is_scalar() {
+            vector.materialize(piece.rows)?;
+        }
+        if root.ty == SqlType::VARCHAR {
+            let is_copied = match root.texts {
+                Texts::Program => false,
+                Texts::Batch => lifetime == Lifetime::Values,
+                Texts::State => true,
+            };
+            let (views, arena) = vector.texts()?;
+            let copies = is_copied.then_some(pool.unwrap_or_default());
+            buffer.slices(views, copies.map(|pool| (&mut *arena, pool)), piece, output)?;
+            arena.expect(piece.expect(0, arena.taken()));
+            return Ok(());
+        }
+        let is_kept = root.is_column && lifetime == Lifetime::Batch;
+        if !root.ty.is_variable() && piece.is_whole() && !is_kept {
+            vector.own()?;
+        }
+        buffer.add(vector, root.ty, piece, output)
+    }
+
+    /// The bytes that the values of varying sizes take, of the outputs of
+    /// `roots`.
+    pub fn variable_bytes(&self, roots: &[Root]) -> usize {
+        roots
+            .iter()
+            .zip(self.buffers.iter())
+            .zip(self.outputs.iter())
+            .filter(|((root, _), _)| root.ty.is_variable())
+            .map(|((_, buffer), output)| buffer.written(output))
+            .sum()
+    }
+
+    /// Ends an evaluation of `rows` rows, whose memory [`Values::exchange`] took
+    /// back.
+    pub fn finish(&mut self, roots: &mut [Root], rows: usize) {
+        for (root, buffer) in roots.iter_mut().zip(self.buffers.iter()) {
+            root.text_bytes = buffer.arena.taken().div_ceil(rows.max(1));
+        }
+        let outputs = self.outputs.iter().zip(self.buffers.iter());
+        self.desc = ValuesDesc {
+            outputs: self.outputs.as_ptr() as u64,
+            written: outputs
+                .map(|(output, buffer)| buffer.written(output) as u64)
+                .sum(),
+            capacity: self
+                .buffers
+                .iter()
+                .map(|buffer| buffer.allocated() as u64)
+                .sum(),
+        };
+    }
+}
+
+/// What the output of a root is made of.
+#[derive(Copy, Clone, Debug)]
+pub struct Root {
+    pub instr: u16,
+    pub ty: SqlType,
+    /// Whether the value is the same for every row of an execution.
+    is_shared: bool,
+    /// Whether the root is a column of the batch.
+    is_column: bool,
+    texts: Texts,
+    /// The bytes a row took in the arena of the output in the last batch.
+    text_bytes: usize,
+}
+
+/// Where the texts of a VARCHAR lie that the arena of its vector does not hold.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Texts {
+    /// Among the constants of the program, or in memory that never changes.
+    Program,
+    /// In the batch, or as for [`Texts::Program`].
+    Batch,
+    /// Some lie elsewhere, in memory that the next batch may write.
+    State,
+}
+
+/// The roots of `program`.
+pub fn roots(program: &Program, allocator: &QdbAllocator) -> KernelResult<AcVec<Root>> {
+    // what the values of each instruction point at, itself included
+    let mut texts = AcVec::with_capacity_in(program.instrs().len(), allocator.clone())?;
+    // and what a kernel may take from its operands
+    let mut taken = AcVec::with_capacity_in(program.instrs().len(), allocator.clone())?;
+    for instr in program.instrs() {
+        let of_args = program
+            .args(instr)
+            .iter()
+            .filter_map(|&arg| {
+                Some((
+                    program.instrs().get(arg as usize)?,
+                    *texts.get(arg as usize)?,
+                ))
+            })
+            .fold(Texts::Program, |all, (arg, texts)| {
+                match arg.ty.tag() {
+                    // a text of its dictionary
+                    tag::SYMBOL => Texts::State,
+                    _ if !arg.ty.is_variable() => all,
+                    _ => match (all, texts) {
+                        (Texts::State, _) | (_, Texts::State) => Texts::State,
+                        (Texts::Batch, _) | (_, Texts::Batch) => Texts::Batch,
+                        _ => Texts::Program,
+                    },
+                }
+            });
+        let (own, from_args) = match instr.op {
+            // the value of a key lies in a table of the state
+            _ if instr.site.is_some() => (Texts::State, Texts::State),
+            Op::Column { .. } => (Texts::Batch, Texts::Batch),
+            Op::Constant { .. } | Op::Fixed { .. } => (Texts::Program, Texts::Program),
+            Op::Case { .. } | Op::Coalesce { .. } | Op::Choose { .. } => (of_args, of_args),
+            Op::Kernel(_) | Op::Reversed(_) | Op::Guarded { .. } | Op::Staged { .. } => {
+                (Texts::State, of_args)
+            }
+            _ => (Texts::State, Texts::State),
+        };
+        texts.push(own)?;
+        taken.push(from_args)?;
+    }
+    let mut roots = AcVec::with_capacity_in(program.roots().len(), allocator.clone())?;
+    for &root in program.roots() {
+        let instr = program.instr(root as usize)?;
+        roots.push(Root {
+            instr: root,
+            ty: instr.ty,
+            is_shared: instr.scope != Scope::Row,
+            is_column: matches!(instr.op, Op::Column { .. }),
+            texts: taken.get(root as usize).copied().unwrap_or(Texts::State),
+            text_bytes: 0,
+        })?;
+    }
+    Ok(roots)
+}
+
+/// Writes the NULL of `ty` at each row of the root that failed.
+#[cold]
+fn write_nulls(
     vector: &mut Vector,
     ty: SqlType,
     rows: usize,
     failures: &mut Failures,
-) -> KernelResult<OutputDesc> {
+) -> KernelResult<()> {
     let width = vector.width();
-    if failures.has_root_failures() {
-        let null = null_bytes(ty)
-            .ok_or_else(|| KernelError::invalid(format!("{ty} has no NULL value")))?;
-        let null = &null[..width];
-        vector.materialize(rows)?;
-        let bytes = vector.dense_bytes(rows)?;
-        for row in failures.root_rows() {
-            let at = row * width;
-            if let Some(slot) = bytes.get_mut(at..at + width) {
-                slot.copy_from_slice(null);
-            }
+    let null =
+        null_bytes(ty).ok_or_else(|| KernelError::invalid(format!("{ty} has no NULL value")))?;
+    let null = &null[..width];
+    vector.materialize(rows)?;
+    let bytes = vector.dense_bytes(rows)?;
+    for row in failures.root_rows() {
+        let at = row * width;
+        if let Some(slot) = bytes.get_mut(at..at + width) {
+            slot.copy_from_slice(null);
         }
     }
-    let values = vector.bytes();
-    Ok(OutputDesc {
-        layout: layout::FIXED,
-        rows: vector.rows() as i32,
-        data: values.as_ptr() as u64,
-        data_size: values.len() as u64,
-        aux: 0,
-        aux_size: 0,
-    })
+    Ok(())
+}
+
+/// The memory of one output.
+pub struct OutputBuffer {
+    /// The values of a fixed width, or the data that the entries of a STRING, a
+    /// BINARY or an ARRAY point into: words, as the elements of an ARRAY need
+    /// their alignment.
+    data: AcVec<u64>,
+    /// The entries of values that vary in size.
+    aux: AcVec<u64>,
+    /// The texts of a VARCHAR.
+    arena: Arena,
+    /// The dictionary of a SYMBOL.
+    symbols: SymbolsDesc,
+}
+
+impl OutputBuffer {
+    pub fn new(allocator: QdbAllocator) -> Self {
+        Self {
+            data: AcVec::new_in(allocator.clone()),
+            aux: AcVec::new_in(allocator.clone()),
+            arena: Arena::new(allocator),
+            symbols: SymbolsDesc::default(),
+        }
+    }
+
+    /// Describes the values of type `ty` that `vector` holds for `rows` rows, in
+    /// the layout Java reads. The descriptor may point at the memory of the
+    /// vector.
+    pub fn describe(
+        &mut self,
+        vector: &Vector,
+        ty: SqlType,
+        rows: usize,
+    ) -> KernelResult<OutputDesc> {
+        let mut output = OutputDesc {
+            rows: if vector.is_scalar() { 1 } else { rows as i32 },
+            ..OutputDesc::default()
+        };
+        self.add(vector, ty, &Piece::whole(rows), &mut output)?;
+        Ok(output)
+    }
+
+    /// Adds the values of type `ty` that `vector` holds for `piece` to `output`.
+    fn add(
+        &mut self,
+        vector: &Vector,
+        ty: SqlType,
+        piece: &Piece,
+        output: &mut OutputDesc,
+    ) -> KernelResult<()> {
+        match ty.tag() {
+            tag::VARCHAR => self.slices(vector.values()?, None, piece, output),
+            tag::STRING => self.prefixed::<4>(vector, ty, layout::STRING, piece, output),
+            tag::BINARY => self.prefixed::<8>(vector, ty, layout::BINARY, piece, output),
+            tag::ARRAY => self.arrays(vector, ty, piece, output),
+            _ => self.fixed(vector, piece, output),
+        }
+    }
+
+    /// The bytes the values of `output` take in the buffer. A column of the
+    /// batch takes none.
+    fn written(&self, output: &OutputDesc) -> usize {
+        let is_own = output.data == self.data.as_ptr() as u64;
+        let data = if is_own { output.data_size } else { 0 };
+        (data + output.aux_size) as usize + self.arena.taken()
+    }
+
+    /// The bytes the buffer allocated.
+    fn allocated(&self) -> usize {
+        (self.aux.capacity() + self.data.capacity()) * size_of::<u64>() + self.arena.allocated()
+    }
+
+    /// Adds values of a fixed width, which stay where the vector has them when
+    /// the batch evaluates as a whole.
+    fn fixed(
+        &mut self,
+        vector: &Vector,
+        piece: &Piece,
+        output: &mut OutputDesc,
+    ) -> KernelResult<()> {
+        output.layout = layout::FIXED;
+        if let Some(symbols) = vector.symbols() {
+            self.symbols = *symbols.desc();
+            output.symbols = &raw const self.symbols as u64;
+        }
+        if piece.is_whole() {
+            output.data = vector.bytes().as_ptr() as u64;
+            output.data_size = vector.bytes().len() as u64;
+            return Ok(());
+        }
+        let width = vector.width();
+        let size = output.rows as usize * width;
+        let data = room(&mut self.data, size, piece.first * width)?;
+        let from = piece.first * width;
+        data.get_mut(from..)
+            .and_then(|data| data.get_mut(..vector.bytes().len()))
+            .ok_or_else(past_the_output)?
+            .copy_from_slice(vector.bytes());
+        output.data = data.as_ptr() as u64;
+        output.data_size = size as u64;
+        Ok(())
+    }
+
+    /// Adds VARCHAR values as slices of the memory their views point at. With
+    /// `copies`, an arena and the constants of the program, a text that lies in
+    /// neither is copied into the arena.
+    fn slices(
+        &mut self,
+        views: &[View],
+        mut copies: Option<(&mut Arena, &[u8])>,
+        piece: &Piece,
+        output: &mut OutputDesc,
+    ) -> KernelResult<()> {
+        let size = output.rows as usize * size_of::<View>();
+        let from = piece.first * size_of::<View>();
+        let aux = room(&mut self.aux, size, from)?;
+        let entries = aux
+            .get_mut(from..from + size_of_val(views))
+            .ok_or_else(past_the_output)?;
+        let is_in = |pool: &[u8], address: u64| {
+            address.wrapping_sub(pool.as_ptr() as u64) < pool.len() as u64
+        };
+        let (mut longest, mut near) = (0, 0);
+        for (view, entry) in views.iter().zip(entries.as_chunks_mut::<16>().0) {
+            let size = view.len();
+            longest = longest.max(size);
+            let words = if view.is_null() {
+                [VARCHAR_NULL, 0]
+            } else {
+                let mut address = view.address();
+                if let Some((arena, pool)) = &mut copies {
+                    if size > 0 && !arena.holds(address, &mut near) && !is_in(pool, address) {
+                        // SAFETY: every row of the piece is computed, so each has
+                        // a view of this piece.
+                        let text = unsafe { view.bytes(SqlType::VARCHAR) };
+                        address = arena.store(text, 1)?.as_ptr() as u64;
+                    }
+                }
+                let ascii = if view.is_ascii() { VARCHAR_ASCII } else { 0 };
+                [(size as u64) << 4 | ascii, address]
+            };
+            entry.copy_from_slice(words.map(u64::to_le_bytes).as_flattened());
+        }
+        if longest > VARCHAR_MAX_SIZE {
+            return Err(KernelError::invalid(format!(
+                "a VARCHAR is too long [size={longest}, max={VARCHAR_MAX_SIZE}]"
+            )));
+        }
+        output.layout = layout::VARCHAR_SLICE;
+        output.aux = aux.as_ptr() as u64;
+        output.aux_size = size as u64;
+        Ok(())
+    }
+
+    /// Adds STRING or BINARY values: each its length in `LEN` bytes, -1 for
+    /// NULL, and then its bytes, with an entry for the offset of each value and
+    /// one for the end of the last.
+    fn prefixed<const LEN: usize>(
+        &mut self,
+        vector: &Vector,
+        ty: SqlType,
+        layout: i32,
+        piece: &Piece,
+        output: &mut OutputDesc,
+    ) -> KernelResult<()> {
+        let views = vector.values::<View>()?;
+        let start = output.data_size as usize;
+        let added: usize = views.iter().map(|view| LEN + view.size(ty)).sum();
+        let size = start + added;
+        let count = output.rows as usize + 1;
+        let aux = room(&mut self.aux, count * 8, piece.first * 8)?;
+        let data = room(&mut self.data, piece.expect(start, added), start)?;
+        let entries = aux
+            .get_mut(piece.first * 8..)
+            .ok_or_else(past_the_output)?
+            .as_chunks_mut::<8>()
+            .0;
+        let mut rest = data.get_mut(start..size).ok_or_else(past_the_output)?;
+        for (view, entry) in views.iter().zip(entries.iter_mut()) {
+            *entry = (size - rest.len()).to_le_bytes();
+            // a STRING counts its characters, a BINARY its bytes
+            let len: i64 = if view.is_null() {
+                -1
+            } else if ty.tag() == tag::STRING {
+                view.len() as i64
+            } else {
+                view.size(ty) as i64
+            };
+            // SAFETY: every row of the piece is computed, so each has a view of
+            // this piece.
+            let bytes = unsafe { view.bytes(ty) };
+            let (target, after) = rest
+                .split_at_mut_checked(LEN + bytes.len())
+                .ok_or_else(past_the_output)?;
+            target[..LEN].copy_from_slice(&len.to_le_bytes()[..LEN]);
+            copy_bytes(bytes, &mut target[LEN..]);
+            rest = after;
+        }
+        *entries.get_mut(views.len()).ok_or_else(past_the_output)? = size.to_le_bytes();
+        output.layout = layout;
+        output.data = data.as_ptr() as u64;
+        output.data_size = size as u64;
+        output.aux = aux.as_ptr() as u64;
+        output.aux_size = count as u64 * 8;
+        Ok(())
+    }
+
+    /// Adds ARRAY values: an entry of the offset, the size and the type of each
+    /// data entry. An array that reads the elements of another one becomes an
+    /// entry here, see [`array`].
+    fn arrays(
+        &mut self,
+        vector: &Vector,
+        ty: SqlType,
+        piece: &Piece,
+        output: &mut OutputDesc,
+    ) -> KernelResult<()> {
+        let views = vector.values::<View>()?;
+        let start = output.data_size as usize;
+        let mut size = start;
+        for &view in views.iter().filter(|view| !view.is_null()) {
+            // SAFETY: as for `prefixed`.
+            (_, size) = unsafe { array::place(size, view, ty) }?;
+        }
+        let count = output.rows as usize;
+        let aux = room(&mut self.aux, count * 16, piece.first * 16)?;
+        let data = room(&mut self.data, piece.expect(start, size - start), start)?;
+        let entries = aux
+            .get_mut(piece.first * 16..)
+            .ok_or_else(past_the_output)?
+            .as_chunks_mut::<16>()
+            .0;
+        let mut end = start;
+        for (&view, entry) in views.iter().zip(entries) {
+            let mut words = [end as u64, 0];
+            if !view.is_null() {
+                // SAFETY: as for `prefixed`.
+                let (at, next) = unsafe { array::place(end, view, ty) }?;
+                let target = data.get_mut(end..next).ok_or_else(past_the_output)?;
+                // the gap would otherwise hold bytes of an earlier batch
+                let (gap, target) = target.split_at_mut(at - end);
+                gap.fill(0);
+                // SAFETY: as for `prefixed`.
+                unsafe { array::write_entry(view, ty, target) }?;
+                words = [
+                    at as u64,
+                    (next - at) as u64 | (view.array_type() as u32 as u64) << 32,
+                ];
+                end = next;
+            }
+            entry.copy_from_slice(words.map(u64::to_le_bytes).as_flattened());
+        }
+        output.layout = layout::ARRAY;
+        output.data = data.as_ptr() as u64;
+        output.data_size = size as u64;
+        output.aux = aux.as_ptr() as u64;
+        output.aux_size = count as u64 * 16;
+        Ok(())
+    }
+}
+
+/// The bytes of `buffer`, `size` or more, of which the first `kept` stay as they
+/// are and the others hold anything. A buffer that grows keeps the room that
+/// [`arena::spare`] tells.
+fn room(buffer: &mut AcVec<u64>, size: usize, kept: usize) -> KernelResult<&mut [u8]> {
+    let words = size.div_ceil(8);
+    if buffer.len() < words {
+        if kept == 0 {
+            *buffer = AcVec::new_in(buffer.allocator().clone());
+        }
+        let count = words + arena::spare(words);
+        let mut grown = AcVec::with_capacity_in(count, buffer.allocator().clone())?;
+        grown.extend_from_slice(buffer.get(..kept.div_ceil(8)).unwrap_or_default())?;
+        grown.resize(count, 0)?;
+        *buffer = grown;
+    }
+    let size = buffer.len() * 8;
+    // SAFETY: the words are initialised bytes.
+    Ok(unsafe { slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), size) })
+}
+
+#[cold]
+fn past_the_output() -> KernelError {
+    KernelError::invalid("a value past its output")
 }

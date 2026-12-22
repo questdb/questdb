@@ -25,7 +25,9 @@
 //! QuestDB's SQL types as the expression engine sees them: the type codes of
 //! Java's `ColumnType`, their storage widths and their NULL values.
 
+use crate::kernel::expr::view::View;
 use std::fmt::{Display, Formatter};
+use std::mem::size_of;
 
 /// The tags of Java's `ColumnType`, the low byte of a type code.
 pub mod tag {
@@ -72,6 +74,16 @@ pub mod tag {
 /// `ColumnType.TIMESTAMP_NANO` sets it.
 const TIMESTAMP_NANO_BIT: i32 = 1 << 18;
 
+/// Where the type code of an array holds the tag of its elements, and its
+/// dimensions less one.
+const ARRAY_ELEMENT_AT: u32 = 8;
+const ARRAY_ELEMENT_MASK: i32 = 0x3F;
+const ARRAY_DIMS_AT: u32 = 14;
+const ARRAY_DIMS_MASK: i32 = 31;
+/// The bit of an array's type code that marks dimensions the type does not
+/// know, `ColumnType.TYPE_FLAG_ARRAY_WEAK_DIMS`.
+const ARRAY_WEAK_DIMS_BIT: i32 = 1 << 19;
+
 /// A SQL type: the code of Java's `ColumnType`, which carries the tag in its
 /// low byte and the parameters of the type (timestamp precision, geohash
 /// bits, decimal precision and scale, array element and dimensions) above it.
@@ -90,12 +102,81 @@ impl SqlType {
     pub const TIMESTAMP_NANO: Self = Self(tag::TIMESTAMP as i32 | TIMESTAMP_NANO_BIT);
     pub const FLOAT: Self = Self(tag::FLOAT as i32);
     pub const DOUBLE: Self = Self(tag::DOUBLE as i32);
+    pub const STRING: Self = Self(tag::STRING as i32);
+    pub const LONG256: Self = Self(tag::LONG256 as i32);
+    pub const SYMBOL: Self = Self(tag::SYMBOL as i32);
+    pub const BINARY: Self = Self(tag::BINARY as i32);
+    pub const UUID: Self = Self(tag::UUID as i32);
+    pub const LONG128: Self = Self(tag::LONG128 as i32);
     pub const IPV4: Self = Self(tag::IPV4 as i32);
+    pub const VARCHAR: Self = Self(tag::VARCHAR as i32);
+    /// An array of whatever elements and dimensions: the code of a column's
+    /// type carries both.
+    pub const ARRAY: Self = Self(tag::ARRAY as i32);
     pub const NULL: Self = Self(tag::NULL as i32);
     pub const UNDEFINED: Self = Self(tag::UNDEFINED as i32);
 
     pub const fn of(code: i32) -> Self {
         Self(code)
+    }
+
+    /// `ColumnType.getDecimalType(precision, scale)`: the decimal of
+    /// `precision` digits, `scale` of them after the point, in the narrowest
+    /// storage that holds the precision.
+    pub const fn decimal(precision: u32, scale: u32) -> Self {
+        let tag = match precision {
+            0..=2 => tag::DECIMAL8,
+            3..=4 => tag::DECIMAL16,
+            5..=9 => tag::DECIMAL32,
+            10..=18 => tag::DECIMAL64,
+            19..=38 => tag::DECIMAL128,
+            _ => tag::DECIMAL256,
+        };
+        Self(((scale & 0xFF) << 18 | (precision & 0xFF) << 8 | tag as u32) as i32)
+    }
+
+    /// `ColumnType.getGeoHashTypeWithBits(bits)`: the geohash of `bits` bits, 1
+    /// to 60, in the narrowest storage that leaves its sign bit free.
+    pub const fn geohash(bits: u32) -> Self {
+        let tag = match bits {
+            0..=7 => tag::GEOBYTE,
+            8..=15 => tag::GEOSHORT,
+            16..=31 => tag::GEOINT,
+            _ => tag::GEOLONG,
+        };
+        Self((bits << 8 | tag as u32) as i32)
+    }
+
+    /// `ColumnType.getGeoHashBits`: the bits of a geohash, or `None` for
+    /// another type and for a geohash without a precision.
+    pub const fn geohash_bits(self) -> Option<u32> {
+        let bits = (self.0 as u32 >> 8) & 0xFF;
+        let is_geohash = matches!(
+            self.tag(),
+            tag::GEOBYTE | tag::GEOSHORT | tag::GEOINT | tag::GEOLONG
+        );
+        if is_geohash && bits != 0 {
+            Some(bits)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the type is a decimal of a known width, whose code carries its
+    /// precision and its scale.
+    pub const fn is_decimal(self) -> bool {
+        let tag = self.tag();
+        tag >= tag::DECIMAL8 && tag <= tag::DECIMAL256
+    }
+
+    /// `ColumnType.getDecimalPrecision`: the digits of a decimal.
+    pub const fn decimal_precision(self) -> u32 {
+        (self.0 as u32 >> 8) & 0xFF
+    }
+
+    /// `ColumnType.getDecimalScale`: the digits of a decimal after its point.
+    pub const fn decimal_scale(self) -> u32 {
+        (self.0 as u32 >> 18) & 0xFF
     }
 
     pub const fn code(self) -> i32 {
@@ -191,8 +272,58 @@ impl SqlType {
         }
     }
 
+    /// Whether the values of the type vary in size, so that a vector holds
+    /// a [`View`] of each.
+    pub const fn is_variable(self) -> bool {
+        matches!(
+            self.tag(),
+            tag::STRING | tag::VARCHAR | tag::BINARY | tag::ARRAY
+        )
+    }
+
+    /// The width in bytes of a value of this type in a vector: of the value
+    /// itself, or of its [`View`]; `None` for a type with no values.
+    pub const fn vector_width(self) -> Option<usize> {
+        if self.is_variable() {
+            Some(size_of::<View>())
+        } else {
+            self.fixed_width()
+        }
+    }
+
+    /// `ColumnType.encodeArrayType(DOUBLE, dims)`: the array of DOUBLE
+    /// elements in `dims` dimensions, 1 to 32.
+    pub const fn double_array(dims: usize) -> Self {
+        Self((tag::DOUBLE as i32) << ARRAY_ELEMENT_AT | tag::ARRAY as i32).with_array_dims(dims)
+    }
+
+    /// The array of the same elements in `dims` dimensions, 1 to 32.
+    pub const fn with_array_dims(self, dims: usize) -> Self {
+        let element = self.0 & (ARRAY_ELEMENT_MASK << ARRAY_ELEMENT_AT);
+        let dims = (dims as i32 - 1) & ARRAY_DIMS_MASK;
+        Self(dims << ARRAY_DIMS_AT | element | tag::ARRAY as i32)
+    }
+
+    /// `ColumnType.decodeArrayElementType`: the tag of an array's elements,
+    /// UNDEFINED for the literal `ARRAY[]`.
+    pub const fn array_element(self) -> u8 {
+        (self.0 >> ARRAY_ELEMENT_AT & ARRAY_ELEMENT_MASK) as u8
+    }
+
+    /// `ColumnType.decodeArrayDimensionality`: the dimensions of an array.
+    pub const fn array_dims(self) -> usize {
+        (self.0 >> ARRAY_DIMS_AT & ARRAY_DIMS_MASK) as usize + 1
+    }
+
+    /// `ColumnType.isArrayWithWeakDims`: whether each value has dimensions of
+    /// its own, as those of an array bind variable, which the value's type
+    /// code tells.
+    pub const fn has_weak_dims(self) -> bool {
+        self.tag() == tag::ARRAY && self.0 & ARRAY_WEAK_DIMS_BIT != 0
+    }
+
     /// Whether a value of this type is one of the primitives BOOLEAN to
-    /// DOUBLE, as `BatchPrimitiveCast.isPrimitive` reads it.
+    /// DOUBLE.
     pub const fn is_primitive(self) -> bool {
         let tag = self.tag();
         tag >= tag::BOOLEAN && tag <= tag::DOUBLE
@@ -246,9 +377,10 @@ pub mod nulls {
     pub const DOUBLE_BITS: u64 = 0x7ff8_0000_0000_0000;
 }
 
-/// The bytes of the NULL value of a fixed-width type, little-endian, in the
-/// first `fixed_width` bytes, as Java's `FixedBits.nullOf` and the writers of
-/// the wide types store it; `None` for a type with no fixed width.
+/// The bytes of the NULL value of a type in a vector, little-endian, in the
+/// first `vector_width` bytes: as Java's `FixedBits.nullOf` and the writers of
+/// the wide types store it, or the NULL view of a type whose values vary in
+/// size; `None` for a type with no values.
 pub fn null_bytes(ty: SqlType) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
     let long_min = i64::MIN.to_le_bytes();
@@ -280,6 +412,7 @@ pub fn null_bytes(ty: SqlType) -> Option<[u8; 32]> {
                 word.copy_from_slice(&long_min);
             }
         }
+        _ if ty.is_variable() => out = View::NULL.to_value_bytes(),
         _ => return None,
     }
     Some(out)

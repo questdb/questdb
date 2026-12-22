@@ -44,7 +44,7 @@ import org.jetbrains.annotations.Nullable;
  * selects, see {@link VisibleRows}, when the rows have one.
  */
 final class ScanFrameRows extends FrameRows {
-    private final @Nullable BatchExpression filter;
+    private final @Nullable NativePredicate filter;
     // the reader of the frames whose rows the filter evaluates, when the rows have a filter
     private final @Nullable MorselSource filterSource;
     private final PageFrameAddressCache frames = new PageFrameAddressCache();
@@ -55,7 +55,7 @@ final class ScanFrameRows extends FrameRows {
      * The frames of {@code scan}, whose rows {@code filter} selects, or every row when null. Takes the scan and the
      * filter.
      */
-    ScanFrameRows(CairoConfiguration configuration, TableScan scan, @Nullable BatchExpression filter) {
+    ScanFrameRows(CairoConfiguration configuration, TableScan scan, @Nullable NativePredicate filter) {
         super(configuration, scan);
         this.filter = filter;
         this.filterSource = filter != null ? new MorselSource(configuration, scan, BatchRuntime.BATCH_ROW_COUNT, null, frames) : null;
@@ -158,9 +158,9 @@ final class ScanFrameRows extends FrameRows {
         for (int lo = 0; lo < size; ) {
             breaker.statefulThrowExceptionIfTrippedTimeThrottled();
             final int n = Math.min(BatchRuntime.BATCH_ROW_COUNT, size - lo);
-            filter.bind(filterSource.viewFrame(index, lo, lo + n));
+            filter.prepare(filterSource.viewFrame(index, lo, lo + n));
             for (int i = 0; i < n; i++) {
-                visible.add(filter.get(i) != 0);
+                visible.add(filter.holds(i));
             }
             lo += n;
         }

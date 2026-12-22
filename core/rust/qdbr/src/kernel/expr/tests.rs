@@ -38,11 +38,27 @@ use crate::kernel::expr::types::SqlType;
 use crate::kernel::simd::Tier;
 use std::sync::Arc;
 
-/// Writes the wire format of a program, as Java's lowering does.
+mod array;
+pub(super) mod decimal;
+mod encoding;
+mod execution;
+pub mod layouts;
+mod pattern;
+mod pieces;
+mod prepared;
+mod regex;
+mod symbols;
+mod text;
+mod text_functions;
+mod time;
+mod views;
+mod wide;
+
 /// An instruction as Java writes it: name, flags, type, arguments and
 /// immediates.
-type RawInstr = (u16, u16, i32, Vec<u16>, Vec<i64>);
+type RawInstr = (u16, u16, i32, i32, Vec<u16>, Vec<i64>);
 
+/// Writes the wire format of a program, as Java's lowering does.
 #[derive(Default)]
 struct Writer {
     names: Vec<String>,
@@ -50,6 +66,8 @@ struct Writer {
     types: Vec<SqlType>,
     roots: Vec<u16>,
     pool: Vec<u8>,
+    /// Where the query has the instructions that follow.
+    position: i32,
 }
 
 impl Writer {
@@ -65,8 +83,14 @@ impl Writer {
 
     fn instr(&mut self, name: &str, flags: u16, ty: SqlType, args: &[u16], imms: &[i64]) -> u16 {
         let name = self.name(name);
-        self.instrs
-            .push((name, flags, ty.code(), args.to_vec(), imms.to_vec()));
+        self.instrs.push((
+            name,
+            flags,
+            ty.code(),
+            self.position,
+            args.to_vec(),
+            imms.to_vec(),
+        ));
         self.types.push(ty);
         (self.instrs.len() - 1) as u16
     }
@@ -93,6 +117,28 @@ impl Writer {
 
     fn long(&mut self, value: i64) -> u16 {
         self.constant(SqlType::LONG, &value.to_le_bytes())
+    }
+
+    /// The NULL constant of a type whose values vary in size.
+    fn null(&mut self, ty: SqlType) -> u16 {
+        self.instr("CONSTANT", flags::CONSTANT, ty, &[], &[0, -1])
+    }
+
+    /// `count` constants, whose bytes `values` holds one after another.
+    fn constant_list(&mut self, ty: SqlType, values: &[u8], count: usize) -> u16 {
+        let imms = [self.pool.len() as i64, values.len() as i64, count as i64];
+        self.pool.extend_from_slice(values);
+        self.instr("CONSTANT_LIST", flags::CONSTANT, ty, &[], &imms)
+    }
+
+    fn bind_list(&mut self, slot: u32, ty: SqlType) -> u16 {
+        self.instr(
+            "BIND_LIST",
+            flags::RUNTIME_CONSTANT,
+            ty,
+            &[],
+            &[slot as i64],
+        )
     }
 
     fn bind(&mut self, slot: u32, ty: SqlType) -> u16 {
@@ -129,10 +175,11 @@ impl Writer {
             out.push(name.len() as u8);
             out.extend_from_slice(name.as_bytes());
         }
-        for (name, flags, ty, args, imms) in &self.instrs {
+        for (name, flags, ty, position, args, imms) in &self.instrs {
             out.extend_from_slice(&name.to_le_bytes());
             out.extend_from_slice(&flags.to_le_bytes());
             out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&position.to_le_bytes());
             out.extend_from_slice(&(args.len() as u16).to_le_bytes());
             out.extend_from_slice(&(imms.len() as u16).to_le_bytes());
             for arg in args {
@@ -258,7 +305,7 @@ fn scalar_operands_stay_scalar() {
     let product = w.call("MUL_INT", SqlType::INT, &[a, b]);
     w.root(product);
     let mut s = state(&w, &tas);
-    s.set_bind(0, &7i32.to_le_bytes()).unwrap();
+    s.set_bind(0, Some(&7i32.to_le_bytes())).unwrap();
     let out = evaluate::<i32>(&mut s, &[], 3);
     assert_eq!(out, vec![vec![42, 42, 42]]);
     assert_eq!(s.outputs()[0].rows, 1);
@@ -575,6 +622,25 @@ fn micro_to_nano_overflow_fails_the_row() {
     assert_eq!(errors[0].a, i64::MAX / 1000 + 1);
 }
 
+/// A cast fails where the query has the cast, and the conversion of an operand
+/// where it has the operand.
+#[test]
+fn a_conversion_fails_where_the_query_has_it() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    for name in ["CAST", "READ"] {
+        w.position = 3;
+        let letter = w.column(0, SqlType::CHAR);
+        w.position = 7;
+        let digit = w.call(name, SqlType::INT, &[letter]);
+        w.root(digit);
+    }
+    let mut s = state(&w, &tas);
+    evaluate::<i32>(&mut s, &[fixed(SqlType::CHAR, &[b'a' as u16])], 1);
+    let positions: Vec<i64> = s.errors().iter().map(|error| error.position).collect();
+    assert_eq!(positions, [7, 3]);
+}
+
 #[test]
 fn rejects_malformed_programs() {
     let tas = TestAllocatorState::new();
@@ -585,6 +651,7 @@ fn rejects_malformed_programs() {
         w.names.len() as u16,
         0,
         SqlType::INT.code(),
+        0,
         vec![2],
         vec![],
     ));
@@ -674,11 +741,13 @@ fn reads_columns_through_their_row_mapping() {
         );
     }
 
-    // CASE reads the mapped column where its condition holds
+    // CASE computes an arm that is no light work where its condition holds
     let mut w = Writer::default();
     let flag = w.column(0, SqlType::BOOLEAN);
     let column = w.column(1, SqlType::LONG);
-    let case = w.call("CASE", SqlType::LONG, &[flag, column]);
+    let places = w.constant(SqlType::INT, &1i32.to_le_bytes());
+    let rounded = w.call("ROUND_DOUBLE", SqlType::DOUBLE, &[column, places]);
+    let case = w.call("CASE", SqlType::DOUBLE, &[flag, rounded]);
     w.root(case);
     let mut s = state(&w, &tas);
     let flags = [1u8, 0, 1];
@@ -686,10 +755,9 @@ fn reads_columns_through_their_row_mapping() {
         fixed(SqlType::BOOLEAN, &flags),
         mapped(0, 0, &[2, i32::MAX, 3]),
     ];
-    assert_eq!(
-        evaluate::<i64>(&mut s, &columns, 3),
-        vec![[30, LONG_NULL, 40]]
-    );
+    let out = evaluate::<f64>(&mut s, &columns, 3);
+    assert_eq!((out[0][0], out[0][2]), (30.0, 40.0));
+    assert!(out[0][1].is_nan());
 }
 
 #[test]

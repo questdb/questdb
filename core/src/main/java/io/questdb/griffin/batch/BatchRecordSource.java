@@ -56,7 +56,7 @@ final class BatchRecordSource implements BatchSource {
         if (batch == null) {
             return null;
         }
-        output.getColumn(0).ofRecords(batch, copier, 0);
+        output.getColumn(0).ofRecords(batch, copier, 0, 0);
         output.setRowCount(batch.getRowCount());
         return output;
     }

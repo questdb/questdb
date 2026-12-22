@@ -78,14 +78,13 @@ final class FrameLookupDescriptor extends OperatorDescriptor<BatchFrameAsof> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         Misc.free(table);
     }
 
     @Override
     BatchFrameAsof build(ExecutionScope scope, int driver) throws SqlException {
-        final Function slaveFilter = filter != null ? BatchExpression.recordFunction(filter, filterInput, table.getMetadata(), scope.getFunctionInstantiator(),
-                scope.getExecutionContext(), null) : null;
+        final Function slaveFilter = filter != null ? scope.getFunctionInstantiator().instantiateBatchExpression(filter, filterInput, table.getMetadata(), scope.getExecutionContext(), null) : null;
         final FrameTable shared;
         try {
             shared = scope.shared(frames, () -> new FrameTable(table.instantiate(scope)));

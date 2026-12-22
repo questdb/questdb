@@ -70,8 +70,10 @@ public class NativeExpressionTest extends AbstractCairoTest {
             "SIGN_LONG", "SIGN_SHORT", "SQRT", "SUB_DOUBLE", "SUB_FLOAT", "SUB_INT", "SUB_LONG",
             "EQ_BOOLEAN", "EQ_BYTE", "EQ_CHAR", "EQ_DATE", "EQ_DOUBLE_KEY", "EQ_IPV4", "EQ_LONG_CHAR", "EQ_SHORT", "EQ_TIMESTAMP",
             "EQ_TIMESTAMP_KEY", "LT_CHAR", "LT_DATE", "LT_IPV4", "LT_TIMESTAMP",
-            "NULLIF", "ROUND_DOUBLE", "ROUND_DOWN_DOUBLE", "ROUND_HALF_EVEN_DOUBLE", "ROUND_UP_DOUBLE",
-            "ACOS", "ASIN", "ATAN", "ATAN2", "COS", "COT", "EXP", "LN", "LOG", "POWER", "SIN", "TAN"
+            "MID_PRICE", "NULLIF", "SPREAD", "SPREAD_BPS", "ROUND_DOUBLE", "ROUND_DOWN_DOUBLE", "ROUND_HALF_EVEN_DOUBLE", "ROUND_UP_DOUBLE",
+            "ACOS", "ASIN", "ATAN", "ATAN2", "COS", "COT", "EXP", "LN", "LOG", "POWER", "SIN", "TAN",
+            "ADD_TIMESTAMP_LONG", "DAY", "DAYS_IN_MONTH", "DAY_OF_WEEK", "DAY_OF_WEEK_SUNDAY_FIRST", "HOUR", "IS_END_OF_MONTH",
+            "IS_LEAP_YEAR", "MICROS", "MILLIS", "MINUTE", "MONTH", "NANOS", "SECOND", "WEEK_OF_YEAR", "YEAR"
     );
 
     /** The roundings of a DOUBLE to a scale of decimal places. */
@@ -89,6 +91,9 @@ public class NativeExpressionTest extends AbstractCairoTest {
         Assert.assertEquals(NativeExpressions.COLUMN_DESC_SIZE, NativeExpressions.columnDescSize());
         Assert.assertEquals(NativeExpressions.OUTPUT_DESC_SIZE, NativeExpressions.outputDescSize());
         Assert.assertEquals(NativeExpressions.CELL_ERROR_SIZE, NativeExpressions.cellErrorSize());
+        Assert.assertEquals(NativeExpressions.HOST_CALL_SIZE, NativeExpressions.hostCallSize());
+        Assert.assertEquals(NativeExpressions.SYMBOLS_DESC_SIZE, NativeExpressions.symbolsDescSize());
+        Assert.assertEquals(NativeExpressions.VALUES_DESC_SIZE, NativeExpressions.valuesDescSize());
     }
 
     @Test
@@ -142,8 +147,8 @@ public class NativeExpressionTest extends AbstractCairoTest {
                 for (int i = 0, n = overloads.size(); i < n; i++) {
                     final FunctionFactoryDescriptor overload = overloads.getQuick(i);
                     if (overload.getScalarLowering() == ScalarLowering.Operation.CAST) {
-                        // the batch engine casts a value from its own type, see BatchConversions.cast: the scalar CAST of
-                        // another declared type reads it through an implicit conversion first, so it is no reference
+                        // the batch engine casts a value from its own type: the scalar CAST of another declared type reads it
+                        // through an implicit conversion first, so it is no reference
                         continue;
                     }
                     final int[] declared = argumentTypes(overload);
@@ -440,7 +445,7 @@ public class NativeExpressionTest extends AbstractCairoTest {
         final int arity = types.length;
         long state = 0;
         try {
-            state = NativeExpressions.createState(program, Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT));
+            state = NativeExpressions.createState(program, Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT), null);
             final int[] fixed = new int[arity];
             Arrays.fill(fixed, -1);
             evaluate(state, types, values, fixed, false, scalar, label, counts);
@@ -597,7 +602,7 @@ public class NativeExpressionTest extends AbstractCairoTest {
     }
 
     /**
-     * The ulps a DOUBLE result may differ from Java's: Java's kernels of these operations call {@code Math}, which
+     * The ulps a DOUBLE result may differ from Java's: the Java functions of these operations call {@code Math}, which
      * HotSpot may replace with intrinsics that differ from {@code StrictMath} by an ulp, and the engine computes them
      * as {@code StrictMath} does. COT inverts such a result, which may double the difference.
      */

@@ -134,8 +134,10 @@ import java.util.regex.Pattern;
  */
 @RunWith(Parameterized.class)
 public class BatchExplicitReadTest extends AbstractCairoTest {
-    // what a query held when its memory limit refused an allocation, the allocation and its memory tag
-    private static final Pattern LIMIT_EXCEEDED = Pattern.compile("query memory limit exceeded \\[.*used=(\\d+), size=(\\d+), memoryTag=(\\d+)");
+    // what a query held when its memory limit refused an allocation, the allocation and its memory tag, in the messages
+    // of Java and of native code
+    private static final Pattern LIMIT_EXCEEDED = Pattern.compile("query memory limit exceeded (?:\\[.*used=(\\d+), size=(\\d+), memoryTag=(\\d+)"
+            + "|when allocating (\\d+) with tag (\\d+) \\(used: (\\d+))");
     // the bytes a row of the table of testLateReadCountersMatchTheirModel takes of l, u, the aux entries of v and its
     // values, and their sum; and of ts as well, which a scan from the last row to the first reads to order its output
     private static final long[] BACKWARD_PAYLOAD_WIDTHS = {Long.BYTES, Long.BYTES, 32, 16, 1_024};
@@ -1369,10 +1371,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     Assert.assertTrue(sql + ": " + failure.getFlyweightMessage(), failure.isOutOfMemory() && refused.find());
                     Assert.assertEquals(sql, readerBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TABLE_READER));
                     Assert.assertEquals(sql, 0, engine.getBusyReaderCount());
-                    if (Integer.parseInt(refused.group(3)) == MemoryTag.NATIVE_TABLE_READER) {
+                    final boolean isNative = refused.group(1) == null;
+                    if (Integer.parseInt(refused.group(isNative ? 5 : 3)) == MemoryTag.NATIVE_TABLE_READER) {
                         windowFailures++;
                     }
-                    final long next = Long.parseLong(refused.group(1)) + Long.parseLong(refused.group(2));
+                    final long next = Long.parseLong(refused.group(isNative ? 6 : 1)) + Long.parseLong(refused.group(isNative ? 4 : 2));
                     Assert.assertTrue(sql + " limit " + limit, next > limit);
                     limit = next;
                 }
@@ -6013,9 +6016,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSymbolPatternKeepsItsKeysAcrossExecutions() throws Exception {
-        // a LIKE over a SYMBOL column matches the dictionary of the table's reader, which the executions share, as over
-        // mapped pages: it matches again only when the pattern or the dictionary changes, not in every execution
+    public void testSymbolPatternFollowsTheDictionaryAcrossExecutions() throws Exception {
+        // the expression engine matches the keys of a SYMBOL column by the dictionary of each execution, and by its
+        // pattern; the LIKE function, which would match the whole dictionary first, takes no part in it
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (sym SYMBOL)");
             execute("INSERT INTO x VALUES ('alpha'), ('beta')");
@@ -6027,13 +6030,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(sql)) {
                 bindVariableService.setStr(0, "al%");
                 assertFactory(factory, sqlExecutionContext, "sym\nalpha\n");
-                Assert.assertEquals(1, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
                 execute("INSERT INTO x VALUES ('alto')");
                 assertFactory(factory, sqlExecutionContext, "sym\nalpha\nalto\n");
-                Assert.assertEquals(2, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
                 bindVariableService.setStr(0, "b%");
                 assertFactory(factory, sqlExecutionContext, "sym\nbeta\n");
-                Assert.assertEquals(3, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+                Assert.assertEquals(0, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
             } finally {
                 AbstractLikeSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
                 sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);

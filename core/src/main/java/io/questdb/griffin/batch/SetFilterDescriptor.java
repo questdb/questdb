@@ -53,7 +53,7 @@ final class SetFilterDescriptor extends OperatorDescriptor<BatchSetFilter> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         Misc.free(right);
     }
 

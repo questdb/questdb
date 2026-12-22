@@ -68,7 +68,7 @@ final class SpliceJoinDescriptor extends SourceDescriptor<BatchSpliceJoin> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         final Throwable failure = Misc.freeBestEffort(null, master);
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, slave));
     }

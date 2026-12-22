@@ -81,22 +81,22 @@ final class BatchHashProbe implements BatchOperator {
     private final MatchFlags flags;
     private final SharedOpen.Hold<SqlExecutionContext> hold;
     private final boolean isCounting;
-    // the ON residual can wait for WAL progress, so the probe evaluates it one pair at a time
-    private final boolean isResidualWaiting;
     private final HashBuild build;
     private final OrderedMap.ProbeView keyView = new OrderedMap.ProbeView();
     // the lookups of the probe in a key set build, a batch at a time, or null
     private final KeySetTable.@Nullable Probe keySetProbe;
     private final LongList mappingKeys = new LongList();
     private final int markColumn;
-    private final @Nullable BatchExpression masterNullKeyCheck;
+    // the ON residual can wait for WAL progress, so the probe evaluates it one pair at a time
+    private final boolean isResidualWaiting;
+    private final @Nullable NativePredicate masterNullKeyCheck;
     private final @Nullable RecordSink masterSink;
     private final RecordMetadata metadata;
     private final SymbolTableSource probeColumns = new ProbeColumns();
     private final BatchView probeView;
     private final BatchRecord record = new BatchRecord();
     private final @Nullable BatchJoinPredicate residual;
-    private final @Nullable BatchExpression slaveNullKeyCheck;
+    private final @Nullable NativePredicate slaveNullKeyCheck;
     private final @Nullable RecordSink slaveSink;
     private final BatchTraits traits;
     private SqlExecutionCircuitBreaker circuitBreaker;
@@ -118,9 +118,9 @@ final class BatchHashProbe implements BatchOperator {
     private boolean isUnmatchedOpen;
     // the candidate pairs of a key set of rows the ON residual has yet to evaluate, which a wait leaves pending
     private int pendingPairs;
-    // a wait of the residual suspended the probe after the pairs it found before it
+    // a wait of a read back of build rows or of the residual suspended the probe after the pairs it found before it
     private boolean resuming;
-    private @Nullable BatchExpression probeNullKeyCheck;
+    private @Nullable NativePredicate probeNullKeyCheck;
     private RecordSink probeSink;
     private int row;
     private int rowCount;
@@ -138,10 +138,10 @@ final class BatchHashProbe implements BatchOperator {
             HashBuild build,
             boolean isCounting,
             RecordMetadata metadata,
-            @Nullable BatchExpression residual,
+            @Nullable BatchPredicate residual,
             int markColumn,
-            @Nullable BatchExpression masterNullKeyCheck,
-            @Nullable BatchExpression slaveNullKeyCheck,
+            @Nullable NativePredicate masterNullKeyCheck,
+            @Nullable NativePredicate slaveNullKeyCheck,
             @Nullable RecordSink masterSink,
             @Nullable RecordSink slaveSink
     ) {
@@ -156,7 +156,7 @@ final class BatchHashProbe implements BatchOperator {
         this.isCounting = isCounting;
         this.metadata = metadata;
         this.residual = residual == null ? null : new BatchJoinPredicate(residual, metadata.getColumnCount());
-        this.isResidualWaiting = residual != null && residual.hasSavedWaits();
+        this.isResidualWaiting = residual != null && residual.isWaiting();
         this.markColumn = markColumn;
         this.masterNullKeyCheck = masterNullKeyCheck;
         this.slaveNullKeyCheck = slaveNullKeyCheck;
@@ -628,7 +628,7 @@ final class BatchHashProbe implements BatchOperator {
             return false;
         }
         assert probeNullKeyCheck != null;
-        if (probeNullKeyCheck.get(row) == 0) {
+        if (!probeNullKeyCheck.holds(row)) {
             return true;
         }
         if (build.isPerProbedRow()) {
@@ -765,7 +765,7 @@ final class BatchHashProbe implements BatchOperator {
         rowCount = input.getRowCount();
         record.of(probeView);
         if (probeNullKeyCheck != null) {
-            probeNullKeyCheck.bind(probeView);
+            probeNullKeyCheck.prepare(probeView);
         }
         if (build.hasKeys()) {
             lookupHeads();
@@ -821,14 +821,14 @@ final class BatchHashProbe implements BatchOperator {
                     work += isFiltering ? seekChain(batchRows) : matchChain(probeRows, buildRows, batchLimit - (int) buildRows.size());
                 } else {
                     final int buildRow = chainRow;
-                    final boolean matches = residual == null || testPair(probeView, row, buildRow);
+                    final boolean isMatch = residual == null || testPair(probeView, row, buildRow);
                     chainRow = build.next(buildRow);
                     work++;
-                    if (matches && isFiltering) {
+                    if (isMatch && isFiltering) {
                         // one build row decides a filtering probe's row
                         hasMatch = true;
                         chainRow = -1;
-                    } else if (matches) {
+                    } else if (isMatch) {
                         addMatch(probeRows, buildRows, buildRow);
                     }
                 }
@@ -921,6 +921,7 @@ final class BatchHashProbe implements BatchOperator {
         }
         pendingPairs = 0;
         decidedRows = 0;
+        demand = Long.MAX_VALUE;
         keyView.close();
         heads.close();
         singleKeyAddress = 0;
@@ -930,7 +931,6 @@ final class BatchHashProbe implements BatchOperator {
         isPublishPending = false;
         isUnmatchedOpen = false;
         resuming = false;
-        demand = Long.MAX_VALUE;
         error.clear();
         return failure;
     }

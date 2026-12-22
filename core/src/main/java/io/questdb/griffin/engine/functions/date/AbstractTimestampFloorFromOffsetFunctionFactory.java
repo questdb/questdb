@@ -58,7 +58,6 @@ import io.questdb.std.datetime.millitime.Dates;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.function.LongUnaryOperator;
 /**
  * Shared base for {@link TimestampFloorFromOffsetFunctionFactory} and
  * {@link TimestampFloorFromOffsetUtcFunctionFactory}.
@@ -216,33 +215,6 @@ public abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements
             Misc.free(timezoneFunc);
         }
         return result;
-    }
-
-    public static LongUnaryOperator columnFloor(
-            TimestampDriver driver,
-            CharSequence units,
-            int unitPosition,
-            long origin,
-            CharSequence offsetText,
-            int offsetPosition,
-            CharSequence zone,
-            int zonePosition,
-            boolean utc
-    ) throws SqlException {
-        final int stride = CommonUtils.getStrideMultiple(units, unitPosition);
-        final char unit = CommonUtils.getStrideUnit(units, unitPosition);
-        validateUnit(unit, unitPosition);
-        final long effectiveOrigin = effectiveOrigin(origin, constantOffset(offsetText, offsetPosition, driver));
-        final TimeZoneRules rules = constantZoneRules(zone, zonePosition, driver);
-        final TimestampDriver.TimestampFloorWithOriginMethod floor = driver.getTimestampFloorWithOriginMethod(unit);
-        if (rules != null && !rules.hasFixedOffset()) {
-            return timestamp -> floorWithTz(timestamp, rules, floor, stride, effectiveOrigin, utc, unit);
-        }
-        final long tzOffset = constantZoneOffset(zone, rules, driver);
-        if (tzOffset != 0) {
-            return timestamp -> floorAtFixedOffset(timestamp, tzOffset, floor, stride, effectiveOrigin, utc);
-        }
-        return timestamp -> floor.floor(timestamp, stride, effectiveOrigin);
     }
 
     @Override

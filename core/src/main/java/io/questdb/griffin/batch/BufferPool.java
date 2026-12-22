@@ -42,27 +42,33 @@ import org.jetbrains.annotations.Nullable;
  * while it is registered.
  */
 final class BufferPool implements QueryBudget.SpareHolder {
+    // the kinds of buffers, see held: the column buffers of each type in columnTypes come after the others
+    private static final int KIND_MAPPING = 0;
+    private static final int KIND_OUTPUTS = 1;
+    private static final int KIND_COLUMNS = 2;
     // the free column buffers of each type in columnTypes
     private final ObjList<ObjList<ColumnAllocation>> columns = new ObjList<>();
     private final IntList columnTypes = new IntList();
-    // per kind of buffer, the mappings at 0 and the column buffers of each type in columnTypes after them: the buffers
-    // of this execution that views and batches hold, the most they held at once, and the spent buffers of the kind
-    // when the execution opened
+    // per kind of buffer: the buffers of this execution that views and batches hold, the most they held at once, and the
+    // spent buffers of the kind when the execution opened
     private final IntList held = new IntList();
     private final IntList heldPeaks = new IntList();
     private final ObjList<MappingAllocation> mappings = new ObjList<>();
+    // the free memory for the columns the Rust engine computes
+    private final ObjList<OutputsAllocation> outputs = new ObjList<>();
     // the registration of the pool's pooled buffers as memory the query keeps for reuse, while an execution under a
     // memory limit runs, see open()
     private final QueryBudget.Handle spareHandle = new QueryBudget.Handle(this);
-    // the column buffers of each type in columnTypes and the mappings of earlier executions, whose ends freed their
-    // memory, which this execution takes before it makes any
+    // the column buffers of each type in columnTypes, the mappings and the native outputs of earlier executions, whose
+    // ends freed their memory, which this execution takes before it makes any
     private final ObjList<ObjList<ColumnAllocation>> spentColumns = new ObjList<>();
     private final ObjList<MappingAllocation> spentMappings = new ObjList<>();
+    private final ObjList<OutputsAllocation> spentOutputs = new ObjList<>();
     private final IntList spentAtOpen = new IntList();
     // the buffers the pool made in this execution, for the evidence of where they are
     private int bufferCount;
-    // the column buffers and the mappings the pool made in this execution, where none of an earlier execution stood
-    // for them
+    // the buffers of columns, native outputs among them, and the mappings the pool made in this execution, where none of
+    // an earlier execution stood for them
     private int freshColumnCount;
     private int freshMappingCount;
     private long generation;
@@ -74,7 +80,9 @@ final class BufferPool implements QueryBudget.SpareHolder {
     private @Nullable MemoryTracker tracker;
 
     BufferPool() {
-        addKind();
+        for (int kind = 0; kind < KIND_COLUMNS; kind++) {
+            addKind();
+        }
     }
 
     /**
@@ -90,6 +98,9 @@ final class BufferPool implements QueryBudget.SpareHolder {
         long remaining = bytes;
         for (int i = 0, n = columns.size(); i < n && remaining > 0; i++) {
             remaining -= freeSpare(columns.getQuick(i), remaining);
+        }
+        if (remaining > 0) {
+            remaining -= freeSpare(outputs, remaining);
         }
         if (remaining > 0) {
             remaining -= freeSpare(mappings, remaining);
@@ -111,7 +122,7 @@ final class BufferPool implements QueryBudget.SpareHolder {
             for (int kind = 0, n = held.size(); kind < n; kind++) {
                 held.setQuick(kind, 0);
                 heldPeaks.setQuick(kind, 0);
-                spentAtOpen.setQuick(kind, kind == 0 ? spentMappings.size() : spentColumns.getQuick(kind - 1).size());
+                spentAtOpen.setQuick(kind, spentOf(kind).size());
             }
         }
         if (tracker != null && tracker.hasLimit()) {
@@ -127,8 +138,8 @@ final class BufferPool implements QueryBudget.SpareHolder {
      * excess.
      */
     synchronized void readEvidence(ExchangeEvidence sink) {
-        int pooledCount = mappings.size();
-        long pooledBytes = capacityOf(mappings);
+        int pooledCount = mappings.size() + outputs.size();
+        long pooledBytes = capacityOf(mappings) + capacityOf(outputs);
         for (int i = 0, n = columns.size(); i < n; i++) {
             pooledCount += columns.getQuick(i).size();
             pooledBytes += capacityOf(columns.getQuick(i));
@@ -155,7 +166,7 @@ final class BufferPool implements QueryBudget.SpareHolder {
             isOpen = false;
             generation++;
             tracker = null;
-            failure = spend(mappings, failure);
+            failure = spend(outputs, spend(mappings, failure));
             for (int i = 0, n = columns.size(); i < n; i++) {
                 failure = spend(columns.getQuick(i), failure);
             }
@@ -186,7 +197,7 @@ final class BufferPool implements QueryBudget.SpareHolder {
             bufferCount++;
             freshColumnCount++;
         }
-        take(allocation, index + 1);
+        take(allocation, KIND_COLUMNS + index);
         return allocation.buffer;
     }
 
@@ -209,7 +220,7 @@ final class BufferPool implements QueryBudget.SpareHolder {
                 allocation.mapping.setMemoryTracker(tracker);
                 bufferCount++;
             }
-            take(allocation, 0);
+            take(allocation, KIND_MAPPING);
         }
         if (isSpent) {
             // the caller's alone, it sizes for its rows outside the lock: its allocation may have the budget free the
@@ -222,6 +233,28 @@ final class BufferPool implements QueryBudget.SpareHolder {
             }
         }
         return allocation.mapping;
+    }
+
+    /**
+     * Takes memory for the columns that the Rust engine computes for one view.
+     */
+    synchronized NativeOutputs takeOutputs() {
+        final OutputsAllocation allocation;
+        if (outputs.size() > 0) {
+            allocation = outputs.popLast();
+            spareBytes -= allocation.getCapacity();
+        } else {
+            if (spentOutputs.size() > 0) {
+                allocation = spentOutputs.popLast();
+            } else {
+                allocation = new OutputsAllocation(this);
+                freshColumnCount++;
+            }
+            allocation.outputs.setMemoryTracker(tracker);
+            bufferCount++;
+        }
+        take(allocation, KIND_OUTPUTS);
+        return allocation.outputs;
     }
 
     private static long capacityOf(ObjList<? extends Allocation> allocations) {
@@ -323,6 +356,14 @@ final class BufferPool implements QueryBudget.SpareHolder {
         }
         allocations.clear();
         return failure;
+    }
+
+    private ObjList<? extends Allocation> spentOf(int kind) {
+        return switch (kind) {
+            case KIND_MAPPING -> spentMappings;
+            case KIND_OUTPUTS -> spentOutputs;
+            default -> spentColumns.getQuick(kind - KIND_COLUMNS);
+        };
     }
 
     private void take(Allocation allocation, int kind) {
@@ -440,7 +481,7 @@ final class BufferPool implements QueryBudget.SpareHolder {
 
         @Override
         int kindOf(BufferPool pool) {
-            return pool.typeIndex(buffer.getType()) + 1;
+            return KIND_COLUMNS + pool.typeIndex(buffer.getType());
         }
 
         @Override
@@ -487,12 +528,59 @@ final class BufferPool implements QueryBudget.SpareHolder {
 
         @Override
         int kindOf(BufferPool pool) {
-            return 0;
+            return KIND_MAPPING;
         }
 
         @Override
         void returnTo(BufferPool pool) {
             pool.mappings.add(this);
+        }
+    }
+
+    /**
+     * The columns that the Rust engine computes for a view that publishes.
+     */
+    static final class OutputsAllocation extends Allocation {
+        final NativeOutputs outputs;
+
+        private OutputsAllocation(BufferPool pool) {
+            super(pool);
+            outputs = new NativeOutputs(this);
+        }
+
+        @Override
+        public long getCapacity() {
+            return outputs.getCapacity();
+        }
+
+        @Override
+        long getWrittenBytes() {
+            return outputs.getWrittenBytes();
+        }
+
+        @Override
+        void clear() {
+            outputs.clear();
+        }
+
+        @Override
+        void freeMemory() {
+            outputs.close();
+        }
+
+        @Override
+        void keepSpent(BufferPool pool) {
+            pool.spentOutputs.add(this);
+        }
+
+        @Override
+        int kindOf(BufferPool pool) {
+            return KIND_OUTPUTS;
+        }
+
+        @Override
+        void returnTo(BufferPool pool) {
+            pool.outputs.add(this);
         }
     }
 }

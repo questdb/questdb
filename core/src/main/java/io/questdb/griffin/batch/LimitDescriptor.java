@@ -65,7 +65,7 @@ final class LimitDescriptor extends OperatorDescriptor<BatchLimit> {
      */
     private static Function openFunction(BoundExpression expression, OutputSchema input, boolean isWaiting, FunctionInstantiator instantiator,
                                          SqlExecutionContext context) throws SqlException {
-        return BatchExpression.recordFunction(expression, input, null, instantiator, context, isWaiting ? new ObjList<>() : null);
+        return instantiator.instantiateBatchExpression(expression, input, null, context, isWaiting ? new ObjList<>() : null);
     }
 
     /**

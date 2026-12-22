@@ -46,7 +46,7 @@ final class RecordSourceDescriptor extends SourceDescriptor<BatchRecordSource> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         Misc.free(fields);
     }
 

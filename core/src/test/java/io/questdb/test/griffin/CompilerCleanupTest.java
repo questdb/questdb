@@ -42,19 +42,14 @@ import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.batch.BatchExpressionCompiler;
-import io.questdb.griffin.batch.BatchKernelFactory;
-import io.questdb.griffin.batch.FixedWidthKernel;
-import io.questdb.griffin.batch.kernel.ColumnKernels;
+import io.questdb.griffin.batch.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.math.AddIntFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
-import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
@@ -187,14 +182,7 @@ public class CompilerCleanupTest extends AbstractCairoTest {
         for (int i = 0, n = overloads.size(); i < n; i++) {
             final FunctionFactory original = overloads.getQuick(i).getFactory();
             if (original.getClass() == AddIntFunctionFactory.class) {
-                final FunctionFactory tracking = new BatchKernelFactory<FixedWidthKernel>() {
-                    @Override
-                    public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments, boolean negated) throws SqlException {
-                        final FixedWidthKernel left = compiler.value(arguments.getQuick(0), input);
-                        final FixedWidthKernel right = compiler.value(arguments.getQuick(1), input);
-                        return row -> ColumnKernels.AddInt.get(left, right, row);
-                    }
-
+                final FunctionFactory tracking = new HostFunctionFactory() {
                     @Override
                     public @Nullable BoundExpression bindCall(
                             int position,

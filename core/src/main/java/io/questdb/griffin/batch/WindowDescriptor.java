@@ -99,6 +99,11 @@ final class WindowDescriptor extends OperatorDescriptor<BatchOperator> {
         this.functions = new Functions(configuration, plan, base, stage, projection);
     }
 
+    @Override
+    void freeOwned() {
+        Misc.free(functions);
+    }
+
     RecordMetadata getMetadata() {
         return functions.metadata;
     }
@@ -324,7 +329,7 @@ final class WindowDescriptor extends OperatorDescriptor<BatchOperator> {
                             final BoundExpression expression = partitionBy.getQuick(k);
                             final Function evaluated = stage != null ? stage.column(expression) : null;
                             final Function key = evaluated != null ? evaluated
-                                    : BatchExpression.recordFunction(expression, input, base, instantiator, executionContext, windowSaved(expression, savedCall));
+                                    : instantiator.instantiateBatchExpression(expression, input, base, executionContext, windowSaved(expression, savedCall));
                             partitionFunctions.add(key);
                             partitionFunctions.setQuick(k, WindowPartitionKeys.memoizeKey(expression, key, savedCall));
                             keyTypes.add(key.getType());
@@ -346,12 +351,12 @@ final class WindowDescriptor extends OperatorDescriptor<BatchOperator> {
                                 spec.isIgnoreNulls(), spec.getNullsDescPos());
                         function = stage == null || !hasPreEvaluatedArgument(call, stage)
                                 ? instantiator.instantiateWindow(call, input, base, executionContext, savedCall,
-                                argument -> BatchExpression.recordArgument(argument, input, base, instantiator, executionContext,
-                                        windowSaved(argument, savedCall)))
+                                stage == null ? null : argument -> stage.isSettled(argument)
+                                        ? instantiator.instantiateBatchExpression(argument, input, base, executionContext, new ObjList<>()) : null)
                                 : (WindowFunction) instantiator.instantiateCall(call, argument -> {
                             final Function evaluated = stage.column(argument);
                             return evaluated != null ? evaluated
-                                    : BatchExpression.recordFunction(argument, input, base, instantiator, executionContext, windowSaved(argument, null));
+                                    : instantiator.instantiateBatchExpression(argument, input, base, executionContext, windowSaved(argument, null));
                         }, executionContext);
                     } finally {
                         executionContext.clearWindowContext();

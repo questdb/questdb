@@ -45,13 +45,8 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchExpressionCompiler;
-import io.questdb.griffin.batch.BatchKernel;
-import io.questdb.griffin.batch.BatchKernelFactory;
+import io.questdb.griffin.batch.HostFunctionFactory;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
-import io.questdb.griffin.batch.FixedWidthKernel;
-import io.questdb.griffin.batch.TextKernel;
-import io.questdb.griffin.batch.kernel.ColumnKernels;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -60,14 +55,11 @@ import io.questdb.griffin.engine.functions.rnd.RndFunctionFactory;
 import io.questdb.griffin.engine.functions.str.LengthStrFunctionFactory;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
-import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
-import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
@@ -320,7 +312,7 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                     """);
 
             // Non-scan LimitPlan keeps guarded_filter(TT) in a FilterPlan rather than splitting into GuardedReadPlan,
-            // exercising BatchScalarCompiler.GuardedFilter directly (select + PASS_ALL.select).
+            // so the filter evaluates the guard itself.
             final String eqSql = """
                     SELECT l.k, r.v
                     FROM gf_l l
@@ -769,14 +761,12 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                 Assert.assertEquals(overload.getFactory().getSignature(), lowering, overload.getScalarLowering());
                 if (lowering != null) {
                     declared.add(lowering);
-                    if (ColumnKernels.of(lowering, false) != null && (overload.isNegated() || overload.isSwapped())) {
-                        Assert.assertNotNull(overload.getFactory().getSignature(), ColumnKernels.of(lowering, overload.isNegated()));
-                    }
                 }
             }
         });
         Assert.assertEquals(EnumSet.allOf(ScalarLowering.Operation.class), declared);
     }
+
     @Test
     public void testReplacementDoesNotInheritBuiltinLengthKernel() throws Exception {
         assertMemoryLeak(() -> {
@@ -869,7 +859,7 @@ public class ScalarLoweringTest extends AbstractCairoTest {
     /** Whether {@code overload} declares its batch route: an extension, a random generator, a record-free call or an operation. */
     private static boolean hasRoute(FunctionFactoryDescriptor overload) {
         final FunctionFactory implementation = overload.getImplementation();
-        return implementation instanceof BatchKernelFactory<?> || implementation instanceof RndFunctionFactory
+        return implementation instanceof HostFunctionFactory || implementation instanceof RndFunctionFactory
                 || implementation instanceof RecordFreeFunctionFactory || overload.getScalarLowering() != null;
     }
 
@@ -903,20 +893,10 @@ public class ScalarLoweringTest extends AbstractCairoTest {
     }
 
     /** A factory the registry does not ship, which supplies its batch kernel through the public extension interface. */
-    private static final class OffsetLengthFactory extends LengthStrFunctionFactory implements BatchKernelFactory<FixedWidthKernel> {
+    private static final class OffsetLengthFactory extends LengthStrFunctionFactory implements HostFunctionFactory {
         @Override
         public boolean canReadAhead() {
             return true;
-        }
-
-        @Override
-        public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments,
-                                             boolean negated) throws SqlException {
-            final TextKernel text = compiler.text(arguments.getQuick(0), input);
-            return row -> {
-                final CharSequence value = text.string(row, false);
-                return 100 + (value == null ? -1 : value.length());
-            };
         }
 
         @Override
@@ -929,13 +909,7 @@ public class ScalarLoweringTest extends AbstractCairoTest {
      * A replacement of the builtin LENGTH of STRING whose kernel is its own function: it declares no scalar lowering of
      * its own, so it inherits none of the builtin's.
      */
-    private static final class OffsetLengthReplacement extends LengthStrFunctionFactory implements BatchKernelFactory<BatchKernel> {
-        @Override
-        public BatchKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments,
-                                        boolean negated) {
-            return compiler.functionValue();
-        }
-
+    private static final class OffsetLengthReplacement extends LengthStrFunctionFactory implements HostFunctionFactory {
         @Override
         public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext context) {
             return new OffsetLength(args.getQuick(0));

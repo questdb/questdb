@@ -52,7 +52,7 @@ final class ProbeInputDescriptor extends SourceDescriptor<BatchSetDirectory.Prob
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, left), build));
     }
 

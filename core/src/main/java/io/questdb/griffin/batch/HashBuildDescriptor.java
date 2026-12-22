@@ -107,7 +107,7 @@ final class HashBuildDescriptor extends Described<HashBuild> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         Misc.free(slave);
     }
 

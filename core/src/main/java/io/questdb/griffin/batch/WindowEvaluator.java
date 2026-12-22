@@ -838,8 +838,8 @@ public final class WindowEvaluator implements QuietCloseable, WindowSPI {
             final int secondPairSlot = set.mixedPairReadsKeyAfterValues ? WindowKernels.slot(mixedCall, 1) : Integer.MIN_VALUE;
             final long firstPairValues = set.mixedPairReadsKeyAfterValues ? values(mixedCall, 0) : 0;
             final long secondPairValues = set.mixedPairReadsKeyAfterValues ? values(mixedCall, 1) : 0;
-            final AggregateArguments.DoubleInput firstPairInput;
-            final AggregateArguments.DoubleInput secondPairInput;
+            final AggregateArguments.ByRow firstPairInput;
+            final AggregateArguments.ByRow secondPairInput;
             if (set.mixedPairReadsKeyAfterValues && !hasErrors) {
                 assert arguments != null;
                 firstPairInput = arguments.windowDoubleInput(secondPairSlot - 1);
@@ -1080,8 +1080,8 @@ public final class WindowEvaluator implements QuietCloseable, WindowSPI {
             final AggregateArguments arguments = set.getArguments();
             final WindowPartitionKeys keys = set.getKeys(0);
             assert arguments != null && keys != null;
-            final AggregateArguments.DoubleInput first = arguments.windowDoubleInput(WindowKernels.slot(0, 0));
-            final AggregateArguments.DoubleInput second = arguments.windowDoubleInput(WindowKernels.slot(0, 1));
+            final AggregateArguments.ByRow first = arguments.windowDoubleInput(WindowKernels.slot(0, 0));
+            final AggregateArguments.ByRow second = arguments.windowDoubleInput(WindowKernels.slot(0, 1));
             if (first == null && set.getDirectColumn(0, 0) < 0 || second == null && set.getDirectColumn(0, 1) < 0) {
                 return false;
             }
@@ -1181,6 +1181,10 @@ public final class WindowEvaluator implements QuietCloseable, WindowSPI {
                     continue;
                 }
                 final long ids = columns.partitions.getQuick(s).getAddress();
+                if (keys.computesBatches()) {
+                    partitionCounts.setQuick(s, computePartitions(keys, ordinals, count, ids));
+                    continue;
+                }
                 final long keyAddress = count >= 2 * KEY_CACHE_SIZE ? keys.contiguousIntKey(rows) : 0;
                 long[] cache = null;
                 if (keyAddress != 0) {
@@ -1224,6 +1228,30 @@ public final class WindowEvaluator implements QuietCloseable, WindowSPI {
                 }
                 partitionCounts.setQuick(s, partitionCount);
             }
+        }
+
+        /**
+         * As {@link #computePartitions(DirectIntList, int)}, for {@code keys} that a batch of rows computes at once: writes
+         * the partition of each row to {@code ids}, by row, and returns the count of the partitions.
+         */
+        private int computePartitions(WindowPartitionKeys keys, @Nullable DirectIntList ordinals, int count, long ids) {
+            final long inOrder = ordinals == null ? 0 : ordinals.getAddress();
+            int partitionCount = 0;
+            for (int lo = 0; lo < count; lo += BatchRuntime.BATCH_ROW_COUNT) {
+                final int size = Math.min(count - lo, BatchRuntime.BATCH_ROW_COUNT);
+                bindChunk(inOrder, lo, size);
+                keys.prepare(chunk, size);
+                for (int i = 0; i < size; i++) {
+                    final MapValue value = keys.valueAt(i);
+                    if (value.isNew()) {
+                        value.putLong(0, partitionCount++);
+                    }
+                    final int row = inOrder == 0 ? lo + i : Unsafe.getInt(inOrder + ((long) (lo + i) << 2));
+                    Unsafe.putInt(ids + ((long) row << 2), (int) value.getLong(0));
+                }
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
+            return partitionCount;
         }
 
         private void evaluate(@Nullable DirectIntList ordinals, int rowCount) {

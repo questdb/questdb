@@ -34,7 +34,6 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.std.Chars;
@@ -90,9 +89,8 @@ final class UpdateAssignments extends Described<UpdateAssignments.Values> {
             for (int i = 0, n = expressions.size(); i < n; i++) {
                 final BoundExpression expression = expressions.getQuick(i);
                 functions.add(set.hasUpdateConversions()
-                        ? instantiator.instantiateUpdateAssignment(expression, set.getUpdateTargetTypes().getQuick(i), input, metadata, context,
-                        arg -> arg instanceof FunctionExpression ? BatchExpression.recordFunction(arg, input, metadata, instantiator, context, null) : null)
-                        : BatchExpression.recordFunction(expression, input, metadata, instantiator, context, null));
+                        ? instantiator.instantiateUpdateAssignment(expression, set.getUpdateTargetTypes().getQuick(i), input, metadata, context)
+                        : instantiator.instantiateBatchExpression(expression, input, metadata, context, null));
             }
             return new Values(functions);
         } catch (Throwable th) {

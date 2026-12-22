@@ -98,10 +98,10 @@ final class BlockJoinDescriptor extends OperatorDescriptor<BatchBlockJoin> {
     @Override
     BatchBlockJoin build(ExecutionScope scope, int driver) throws SqlException {
         final BatchBlockJoin.Table table = scope.get(copy);
-        BatchExpression kernel = null;
+        NativePredicate kernel = null;
         try {
             if (residual != null) {
-                kernel = BatchExpression.compilePredicate(residual, residualInput, metadata, scope.getFunctionInstantiator(), scope.getExecutionContext());
+                kernel = NativePredicate.of(residual, residualInput, scope.getFunctionInstantiator(), scope.getExecutionContext());
             }
             return new BatchBlockJoin(drivingColumns, table, kernel, isPreserved, isMirrored);
         } catch (Throwable th) {
@@ -169,7 +169,7 @@ final class BlockJoinDescriptor extends OperatorDescriptor<BatchBlockJoin> {
         }
 
         @Override
-        public void close() {
+        void freeOwned() {
             final Throwable failure = Misc.freeBestEffort(null, rows);
             CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, scan));
         }
@@ -222,11 +222,11 @@ final class BlockJoinDescriptor extends OperatorDescriptor<BatchBlockJoin> {
         private BatchBlockJoin.Table scanCopy(ExecutionScope scope) throws SqlException {
             assert scan != null;
             final TableScan tableScan = scan.instantiate(scope);
-            BatchExpression predicate = null;
+            NativePredicate predicate = null;
             final ScanFrameRows frames;
             try {
                 if (filter != null) {
-                    predicate = BatchExpression.compilePredicate(filter, filterInput, tableScan.getMetadata(), scope.getFunctionInstantiator(),
+                    predicate = NativePredicate.of(filter, filterInput, scope.getFunctionInstantiator(),
                             scope.getExecutionContext());
                 }
                 frames = new ScanFrameRows(configuration, tableScan, predicate);

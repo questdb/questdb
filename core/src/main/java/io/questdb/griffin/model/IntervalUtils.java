@@ -1629,34 +1629,9 @@ public final class IntervalUtils {
         // A start past the end would extend the list over stale memory below
         assert startIndex <= out.size();
 
+        // Append the filtered intervals to the list, then move them over the unfiltered ones. This avoids
+        // overwriting data we haven't read yet
         int originalSize = out.size();
-
-        // Pass 1: Count total output intervals using strides (no day-by-day iteration)
-        int totalIntervals = 0;
-        for (int readIdx = startIndex; readIdx < originalSize; readIdx += 2) {
-            long lo = out.getQuick(readIdx);
-            long hi = out.getQuick(readIdx + 1);
-
-            long loDay = timestampDriver.startOfDay(lo, 0);
-            long hiDay = timestampDriver.startOfDay(hi, 0);
-
-            if (loDay == hiDay || ignoreMultiDay) {
-                // Single day OR precise date with duration - just check if start day matches
-                int dayOfWeek = timestampDriver.getDayOfWeek(lo) - 1; // 0-6
-                if ((dayFilterMask & (1 << dayOfWeek)) != 0) {
-                    totalIntervals++;
-                }
-            } else {
-                // Multi-day imprecise interval (year/month) - count matching days using strides
-                totalIntervals += countMatchingDays(timestampDriver, loDay, hiDay, dayFilterMask);
-            }
-        }
-
-        // Write expanded intervals at end of list, then copy back
-        // This avoids overwriting data we haven't read yet
-        out.setPos(originalSize + totalIntervals * 2);
-
-        int writeIdx = originalSize;
         for (int readIdx = startIndex; readIdx < originalSize; readIdx += 2) {
             long lo = out.getQuick(readIdx);
             long hi = out.getQuick(readIdx + 1);
@@ -1668,19 +1643,18 @@ public final class IntervalUtils {
                 // Single day OR precise date with duration - keep entire interval if start day matches
                 int dayOfWeek = timestampDriver.getDayOfWeek(lo) - 1; // 0-6
                 if ((dayFilterMask & (1 << dayOfWeek)) != 0) {
-                    out.setQuick(writeIdx++, lo);
-                    out.setQuick(writeIdx++, hi);
+                    out.add(lo, hi);
                 }
             } else {
                 // Multi-day imprecise interval (year/month) - expand using strides
                 // For imprecise dates: lo is at midnight, hi is at end of last day
-                // No clamping needed since currentDay is always within [loDay, hiDay]
+                // No clamping needed since currentDay is always within [loDay, hiDay]. A day before loDay is one
+                // past the largest timestamp, which wraps
                 int startDow = timestampDriver.getDayOfWeek(loDay) - 1; // 0-6
                 long currentDay = timestampDriver.addDays(loDay, daysToFirstMatch(startDow, dayFilterMask));
 
-                while (currentDay <= hiDay) {
-                    out.setQuick(writeIdx++, currentDay);
-                    out.setQuick(writeIdx++, timestampDriver.endOfDay(currentDay));
+                while (currentDay >= loDay && currentDay <= hiDay) {
+                    out.add(currentDay, timestampDriver.endOfDay(currentDay));
 
                     int currentDow = timestampDriver.getDayOfWeek(currentDay) - 1;
                     currentDay = timestampDriver.addDays(currentDay, nextMatchingDayStride(currentDow, dayFilterMask));
@@ -1688,11 +1662,11 @@ public final class IntervalUtils {
             }
         }
 
-        // Copy from temp area back to start
-        for (int i = 0; i < totalIntervals * 2; i++) {
+        int filteredSize = out.size() - originalSize;
+        for (int i = 0; i < filteredSize; i++) {
             out.setQuick(startIndex + i, out.getQuick(originalSize + i));
         }
-        out.setPos(startIndex + totalIntervals * 2);
+        out.setPos(startIndex + filteredSize);
     }
 
     /**
@@ -2567,55 +2541,6 @@ public final class IntervalUtils {
         } else {
             irList.add(CompiledTickExpression.TAG_SINGLE_VAR
                     | DateVariableExpr.parseEncoded(effectiveSeq, es, ee, position));
-        }
-    }
-
-    /**
-     * Counts matching days in a date range using O(1) mathematical computation.
-     * Both loDay and hiDay must be at start of day (midnight).
-     */
-    private static int countMatchingDays(
-            TimestampDriver timestampDriver,
-            long loDay,
-            long hiDay,
-            int dayFilterMask
-    ) {
-        // Total days in range (inclusive)
-        int totalDays = (int) ((hiDay - loDay) / timestampDriver.fromDays(1)) + 1;
-
-        // Full weeks contribute Integer.bitCount(mask) matching days each
-        int fullWeeks = totalDays / 7;
-        int matchingDaysPerWeek = Integer.bitCount(dayFilterMask);
-        int count = fullWeeks * matchingDaysPerWeek;
-
-        // Handle remainder days (partial week starting from same dow as loDay)
-        int remainderDays = totalDays % 7;
-        if (remainderDays > 0) {
-            int startDow = timestampDriver.getDayOfWeek(loDay) - 1; // 0-6
-            int remainderMask = createDayRangeMask(startDow, remainderDays);
-            count += Integer.bitCount(dayFilterMask & remainderMask);
-        }
-
-        return count;
-    }
-
-    /**
-     * Creates a bitmask for a contiguous range of days-of-week.
-     * Handles wrap-around from Sunday (6) back to Monday (0).
-     *
-     * @param startDow starting day of week (0=Monday, 6=Sunday)
-     * @param length   number of consecutive days
-     * @return bitmask with bits set for each day in the range
-     */
-    private static int createDayRangeMask(int startDow, int length) {
-        if (startDow + length <= 7) {
-            // No wrap: bits from startDow to startDow + length - 1
-            return ((1 << length) - 1) << startDow;
-        } else {
-            // Wrap around: bits from startDow to 6, plus bits from 0 to wrap point
-            int highBits = ((1 << (7 - startDow)) - 1) << startDow;
-            int lowBits = (1 << (startDow + length - 7)) - 1;
-            return highBits | lowBits;
         }
     }
 

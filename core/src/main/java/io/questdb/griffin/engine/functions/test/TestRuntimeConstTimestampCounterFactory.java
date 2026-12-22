@@ -29,19 +29,13 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.BatchExpressionCompiler;
-import io.questdb.griffin.batch.BatchKernel;
-import io.questdb.griffin.batch.BatchKernelFactory;
+import io.questdb.griffin.batch.HostFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
-import io.questdb.std.ReadOnlyObjList;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -56,19 +50,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * execution or once per row. Outside dev mode it folds to its constant argument, so it is inert
  * in production.
  */
-public class TestRuntimeConstTimestampCounterFactory implements BatchKernelFactory<BatchKernel> {
+public class TestRuntimeConstTimestampCounterFactory implements HostFunctionFactory {
     public static final AtomicLong COUNTER = new AtomicLong();
     private static final String NAME = "test_rt_const_ts_counter";
-
-    @Override
-    public BatchKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments,
-                                    boolean negated) throws SqlException {
-        if (!compiler.getConfiguration().isDevModeEnabled()) {
-            // newInstance returns the argument
-            return compiler.argumentValue(arguments.getQuick(0), input);
-        }
-        return compiler.function(Function::getTimestamp);
-    }
 
     @Override
     public @Nullable BoundExpression bindCall(

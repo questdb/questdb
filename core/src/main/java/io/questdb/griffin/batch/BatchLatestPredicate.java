@@ -27,27 +27,33 @@ package io.questdb.griffin.batch;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionInstantiator;
-import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
-import io.questdb.std.DirectIntList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 
+/**
+ * The candidate predicate of a latest read through the index as one driver evaluates it: over a batch of candidates at a
+ * time, or, for a predicate that shows which rows it evaluated, see {@link RowPredicate}, row by row up to the first row
+ * that passes.
+ */
 final class BatchLatestPredicate implements QuietCloseable {
     final IntHashSet columns = new IntHashSet();
-    private final BatchExpression expression;
+    private final BatchPredicate predicate;
     private int next;
-    private boolean resuming;
 
-    BatchLatestPredicate(BoundExpression predicate, OutputSchema input, RecordMetadata metadata,
-                         FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
-        expression = BatchExpression.compilePredicate(predicate, input, metadata, instantiator, context);
-        if (expression.observesInput) {
+    /**
+     * {@code observesInput}: the predicate calls a function that may read any column of the row.
+     */
+    private BatchLatestPredicate(BatchPredicate evaluated, BoundExpression predicate, boolean observesInput, OutputSchema input, RecordMetadata metadata) {
+        this.predicate = evaluated;
+        if (observesInput) {
             for (int i = 0; i < metadata.getColumnCount(); i++) {
                 columns.add(i);
             }
@@ -62,31 +68,20 @@ final class BatchLatestPredicate implements QuietCloseable {
 
     @Override
     public void close() {
-        expression.close();
+        predicate.close();
     }
 
+    /**
+     * The first row of {@code batch} that passes, or -1. A row that fails raises its error unless one before it passes. A
+     * wait leaves the search at the row that waits, which the next call evaluates again.
+     */
     int first(BatchView batch) {
-        if (!BoundExpression.isVolatile(expression.flags) && !expression.observesInput && expression.canReadAhead() && batch.getRowCount() > 1) {
-            final DirectIntList matches = batch.getIntList(1);
-            matches.clear();
-            expression.select(batch, matches);
-            return matches.size() > 0 ? matches.get(0) : -1;
-        }
-        expression.bind(batch);
-        for (; next < batch.getRowCount(); next++) {
-            if (!resuming) {
-                expression.clearSavedArguments();
-            }
-            resuming = false;
-            try {
-                if (expression.get(next) != 0) {
-                    final int winner = next;
-                    next = 0;
-                    return winner;
-                }
-            } catch (QueryPendingException pending) {
-                resuming = true;
-                throw pending;
+        predicate.prepare(batch);
+        for (int n = batch.getRowCount(); next < n; next++) {
+            if (predicate.holds(next)) {
+                final int winner = next;
+                next = 0;
+                return winner;
             }
         }
         next = 0;
@@ -94,37 +89,63 @@ final class BatchLatestPredicate implements QuietCloseable {
     }
 
     void open(SymbolTableSource input, SqlExecutionContext context) throws SqlException {
-        expression.open(input, context);
+        predicate.open(input, context);
         next = 0;
-        resuming = false;
     }
 
     Throwable release(Throwable failure) {
-        return expression.release(failure);
+        return predicate.release(failure);
     }
 
     /**
      * The description of the candidate predicate of a latest read through the index, which the source of each driver
-     * of the read's segment evaluates: each execution builds one for each driver, with the overloads the build of the
-     * plan's first execution selected. The scan declares the candidate predicate's sub-queries before the drivers build it.
+     * of the read's segment evaluates: each execution builds one for each driver. The scan declares the candidate
+     * predicate's sub-queries before the drivers build it.
      */
     static final class Descriptor extends Described<BatchLatestPredicate> {
         private final OutputSchema input;
+        private final boolean isByRow;
         private final RecordMetadata metadata;
+        // see BatchLatestPredicate
+        private final boolean observesInput;
         private final BoundExpression predicate;
 
-        /**
-         * The predicate over {@code input}, the columns of the rows of {@code metadata} the scan reads.
-         */
-        Descriptor(BoundExpression predicate, OutputSchema input, RecordMetadata metadata) {
+        private Descriptor(ExpressionPlanData planData, BoundExpression predicate, boolean observesInput, boolean isByRow, OutputSchema input,
+                           RecordMetadata metadata) {
+            super(planData);
             this.predicate = predicate;
+            this.observesInput = observesInput;
+            this.isByRow = isByRow;
             this.input = input;
             this.metadata = metadata;
         }
 
+        /**
+         * The predicate over {@code input}, the columns of the rows of {@code metadata} the scan reads, which the planner
+         * lowers in {@code scope}.
+         */
+        static Descriptor of(BoundExpression predicate, OutputSchema input, RecordMetadata metadata, ExecutionScope scope) throws SqlException {
+            final ExpressionPlanData planData = new ExpressionPlanData();
+            try {
+                if (SqlExecutionRequirements.requiresLiveWalProgress(predicate)) {
+                    // no program tells whether the predicate also calls a function that may read any column
+                    return new Descriptor(planData, predicate, true, true, input, metadata);
+                }
+                final boolean observesInput = scope.planProgram(planData, NativePredicate.expressions(predicate), null, input).getBindings().getHostCalls().size() > 0;
+                return new Descriptor(planData, predicate, observesInput, observesInput || predicate.isVolatile(), input, metadata);
+            } catch (Throwable th) {
+                Misc.free(planData, th);
+                throw th;
+            }
+        }
+
         @Override
         BatchLatestPredicate build(ExecutionScope scope, int driver) throws SqlException {
-            return new BatchLatestPredicate(predicate, input, metadata, scope.getFunctionInstantiator(), scope.getExecutionContext());
+            final FunctionInstantiator instantiator = scope.getFunctionInstantiator();
+            final SqlExecutionContext context = scope.getExecutionContext();
+            final BatchPredicate evaluated = isByRow ? RowPredicate.of(predicate, input, metadata, instantiator, context)
+                    : NativePredicate.of(predicate, input, instantiator, context);
+            return new BatchLatestPredicate(evaluated, predicate, observesInput, input, metadata);
         }
     }
 }

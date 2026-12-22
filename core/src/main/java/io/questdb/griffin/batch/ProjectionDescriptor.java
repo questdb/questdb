@@ -25,77 +25,174 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.std.BitSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import org.jetbrains.annotations.Nullable;
 
 /**
- * The description of a {@link BatchProjection} over rows of {@code base}: the projection, its output metadata, the input
- * column each output column passes on, and what lowering its computed columns decides, see
- * {@link BatchExpression.Facts}: whether the projection reads ahead and which casts to SYMBOL write their text. Each
- * execution builds the kernels of each driver's projection again.
+ * The description of a projection, a {@link NativeProjection} or, where it computes no column, a {@link BatchProjection}:
+ * its output metadata, the input column each output column passes on, and the expressions of the other columns, which one
+ * program computes, see {@link ExecutionScope#planProgram}.
  */
-final class ProjectionDescriptor extends OperatorDescriptor<BatchProjection> {
-    private final RecordMetadata base;
+final class ProjectionDescriptor extends OperatorDescriptor<BatchOperator> {
+    // the expressions of the computed columns, in the order of the columns, and the types they are computed as
+    private final ObjList<BoundExpression> computed;
+    private final IntList computedTypes;
+    private final OutputSchema input;
     // the input column each output column passes on, -1 for a computed column
     private final IntList inputIndexes;
-    // a call can see what an earlier call did, so the kernels are called row by row, see BatchProjection
-    private final boolean isRowByRow;
     private final RecordMetadata metadata;
-    private final ProjectPlan project;
-    // the casts to SYMBOL the projection writes the text of, see #of; null for none
-    private final @Nullable BitSet textColumns;
 
-    private ProjectionDescriptor(ExpressionPlanData planData, ProjectPlan project, RecordMetadata base, RecordMetadata metadata,
-                                 IntList inputIndexes, boolean canReadAhead, @Nullable BitSet textColumns) {
-        super(planData, BatchProjection.traits(metadata, inputIndexes, !inputIndexes.contains(-1), canReadAhead, textColumns));
-        this.project = project;
-        this.base = base;
+    private ProjectionDescriptor(ExpressionPlanData planData, BatchTraits traits, ObjList<BoundExpression> computed, IntList computedTypes,
+                                 OutputSchema input, RecordMetadata metadata, IntList inputIndexes) {
+        super(planData, traits);
+        this.computed = computed;
+        this.computedTypes = computedTypes;
+        this.input = input;
         this.metadata = metadata;
         this.inputIndexes = inputIndexes;
-        this.textColumns = textColumns;
-        this.isRowByRow = PlanRules.firstUnstable(project.getExpressions()) != null;
     }
 
     /**
-     * The projection of {@code project} over rows of {@code base}, whose computed columns the planner lowers in
-     * {@code scope}, see {@link ExecutionScope#planColumn}. With {@code isTextResult}, the result feeds a table writer,
-     * which reads the text of the casts to SYMBOL the projection computes: legacy's writer reads the text of a cast to
-     * SYMBOL, so its dictionary mints no key, and the projection writes the text.
+     * The projection of {@code project} over rows of {@code base}, which the planner lowers in {@code scope}. With
+     * {@code isTextResult}, the result feeds a table writer, which reads the text of the SYMBOL columns the projection
+     * computes, so the projection writes the text and its dictionaries mint no key.
      */
     static ProjectionDescriptor of(ProjectPlan project, RecordMetadata base, boolean isTextResult, ExecutionScope scope) throws SqlException {
         assert !BatchOperatorLowering.isReferencing(project);
-        final ObjList<BoundExpression> expressions = project.getExpressions();
-        final IntList inputIndexes = new IntList(expressions.size());
+        final IntList inputIndexes = new IntList(project.getExpressions().size());
         final RecordMetadata metadata = BatchOperatorLowering.projectionLayout(project, base, inputIndexes);
-        final ExpressionPlanData planData = new ExpressionPlanData();
-        final OutputSchema input = project.getChild().getOutput();
-        boolean canReadAhead = true;
+        return of(project.getExpressions(), project.getChild().getOutput(), metadata, inputIndexes, isTextResult, scope);
+    }
+
+    /**
+     * Adds to {@code operators} the projections that compute {@code project}, whose columns read one another, over rows
+     * of {@code base}, and returns its metadata. A stage computes the columns that read only columns of the input and of
+     * the stages below it, and passes those on; the last one puts the columns of {@code project} out. The columns read
+     * no clock or random value, so that nobody sees whether a value was computed that no reader reads.
+     * {@code isTextResult}: see {@link #of}.
+     */
+    static RecordMetadata addStages(ProjectPlan project, RecordMetadata base, boolean isTextResult, ExecutionScope scope,
+                                    ObjList<OperatorDescriptor<?>> operators) throws SqlException {
+        final ObjList<BoundExpression> expressions = project.getExpressions();
+        final OutputSchema output = project.getOutput();
+        final int count = expressions.size();
+        final IntList outputIndexes = new IntList(count);
+        final RecordMetadata metadata = BatchOperatorLowering.projectionLayout(project, base, outputIndexes);
+        final IntList stages = new IntList(count);
+        int last = 0;
+        for (int i = 0; i < count; i++) {
+            // a column the projection passes on is one of the input, which comes before every stage
+            final int stage = outputIndexes.getQuick(i) < 0 ? stageOf(expressions.getQuick(i), output, stages) : -1;
+            stages.add(stage);
+            last = Math.max(last, stage);
+        }
+        OutputSchema input = project.getChild().getOutput();
+        RecordMetadata row = base;
+        for (int stage = 0; stage < last; stage++) {
+            final OutputSchema stageOutput = new OutputSchema();
+            stageOutput.copyFrom(input);
+            final GenericRecordMetadata stageRow = GenericRecordMetadata.copyOfNew(row);
+            final ObjList<BoundExpression> stageExpressions = new ObjList<>();
+            final IntList stageIndexes = new IntList();
+            for (int i = 0, n = row.getColumnCount(); i < n; i++) {
+                stageExpressions.add(null);
+                stageIndexes.add(i);
+            }
+            passColumns(expressions, input, outputIndexes);
+            for (int i = 0; i < count; i++) {
+                if (stages.getQuick(i) == stage && outputIndexes.getQuick(i) < 0) {
+                    stageOutput.addColumnFrom(output, i);
+                    stageRow.add(PlanMetadata.computedColumn(PlanRules.uniqueName(stageRow, output.getColumnName(i)), output.getColumnType(i), output, i));
+                    stageExpressions.add(expressions.getQuick(i));
+                    stageIndexes.add(-1);
+                    // the later stages pass the column on
+                    outputIndexes.setQuick(i, stageRow.getColumnCount() - 1);
+                }
+            }
+            if (stageRow.getColumnCount() == row.getColumnCount()) {
+                // the stage only renames columns
+                continue;
+            }
+            // the executions of the plan read the schema concurrently
+            stageOutput.freeze();
+            operators.add(of(stageExpressions, input, stageRow, stageIndexes, false, scope));
+            input = stageOutput;
+            row = stageRow;
+        }
+        passColumns(expressions, input, outputIndexes);
+        operators.add(of(expressions, input, metadata, outputIndexes, isTextResult, scope));
+        return metadata;
+    }
+
+    /** Sets in {@code inputIndexes} the columns of {@code input} that {@code expressions} pass on. */
+    private static void passColumns(ObjList<BoundExpression> expressions, OutputSchema input, IntList inputIndexes) {
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            if (inputIndexes.getQuick(i) < 0 && expressions.getQuick(i) instanceof ColumnExpression column) {
+                inputIndexes.setQuick(i, input.getColumnIndexById(column.getColumnId()));
+            }
+        }
+    }
+
+    /**
+     * The projection of the columns of {@code metadata}: those {@code inputIndexes} passes on, and those one program
+     * computes from {@code expressions}, if any.
+     */
+    private static ProjectionDescriptor of(ObjList<BoundExpression> expressions, OutputSchema input, RecordMetadata metadata, IntList inputIndexes,
+                                           boolean isTextResult, ExecutionScope scope) throws SqlException {
+        final ObjList<BoundExpression> computed = new ObjList<>();
+        final IntList computedTypes = new IntList();
         BitSet textColumns = null;
         for (int i = 0, n = expressions.size(); i < n; i++) {
             if (inputIndexes.getQuick(i) < 0) {
-                final BoundExpression expression = expressions.getQuick(i);
-                final BatchExpression.Facts facts = scope.planColumn(planData, expression, input, base);
-                // a constant's kernel writes one row, which it can evaluate ahead
-                canReadAhead &= (expression.getFunctionFlags() & BoundExpression.CONSTANT) != 0 || facts.canReadAhead();
-                if (isTextResult && facts.isSymbolCast() && ColumnType.isSymbol(metadata.getColumnType(i))) {
-                    if (textColumns == null) {
-                        textColumns = new BitSet();
-                    }
+                final int type = metadata.getColumnType(i);
+                computed.add(expressions.getQuick(i));
+                if (isTextResult && ColumnType.isSymbol(type)) {
+                    textColumns = textColumns != null ? textColumns : new BitSet();
                     textColumns.set(i);
+                    computedTypes.add(ColumnType.STRING);
+                } else {
+                    computedTypes.add(type);
                 }
             }
         }
-        return new ProjectionDescriptor(planData, project, base, metadata, inputIndexes, canReadAhead, textColumns);
+        final ExpressionPlanData planData = new ExpressionPlanData();
+        try {
+            final boolean canReadAhead = computed.size() == 0 || scope.planProgram(planData, computed, computedTypes, input).canReadAhead();
+            return new ProjectionDescriptor(planData, BatchProjection.traits(metadata, inputIndexes, canReadAhead, textColumns), computed, computedTypes,
+                    input, metadata, inputIndexes);
+        } catch (Throwable th) {
+            Misc.free(planData, th);
+            throw th;
+        }
+    }
+
+    /**
+     * The stage that computes {@code expression}: the one after the last of the {@code stages} of the columns of
+     * {@code output} before it that it reads, or the first one.
+     */
+    private static int stageOf(BoundExpression expression, OutputSchema output, IntList stages) {
+        int stage = 0;
+        if (expression instanceof ColumnExpression column) {
+            final int index = output.getColumnIndexById(column.getColumnId());
+            if (index >= 0 && index < stages.size()) {
+                stage = stages.getQuick(index) + 1;
+            }
+        } else if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                stage = Math.max(stage, stageOf(call.argumentAt(i), output, stages));
+            }
+        }
+        return stage;
     }
 
     RecordMetadata getMetadata() {
@@ -103,24 +200,11 @@ final class ProjectionDescriptor extends OperatorDescriptor<BatchProjection> {
     }
 
     @Override
-    BatchProjection build(ExecutionScope scope, int driver) throws SqlException {
-        // a projection of input columns alone is a selection
-        if (!inputIndexes.contains(-1)) {
-            return new BatchProjection(metadata, inputIndexes);
+    BatchOperator build(ExecutionScope scope, int driver) throws SqlException {
+        if (computed.size() == 0) {
+            return new BatchProjection(inputIndexes, traits());
         }
-        final ObjList<BoundExpression> expressions = project.getExpressions();
-        final OutputSchema input = project.getChild().getOutput();
-        final FunctionInstantiator instantiator = scope.getFunctionInstantiator();
-        final SqlExecutionContext context = scope.getExecutionContext();
-        final ObjList<BatchExpression> kernels = new ObjList<>(expressions.size());
-        try {
-            for (int i = 0, n = expressions.size(); i < n; i++) {
-                kernels.add(inputIndexes.getQuick(i) < 0 ? BatchExpression.compileColumn(expressions.getQuick(i), input, base, instantiator, context) : null);
-            }
-            return new BatchProjection(metadata, inputIndexes, kernels, isRowByRow, textColumns);
-        } catch (Throwable th) {
-            Misc.freeObjList(kernels, th);
-            throw th;
-        }
+        return new NativeProjection(inputIndexes,
+                NativeExpression.newState(computed, computedTypes, input, scope.getFunctionInstantiator(), scope.getExecutionContext()), traits());
     }
 }

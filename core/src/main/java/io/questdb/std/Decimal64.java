@@ -450,8 +450,9 @@ public class Decimal64 implements Sinkable, Decimal {
         if (scaleAdjustment > 0) {
             dividend = scaleUpPositive(dividend, scaleAdjustment);
         } else if (scaleAdjustment < 0) {
-            // Scale down the dividend (equivalent to scaling up the divisor)
-            divisor = scaleUpPositive(divisor, -scaleAdjustment);
+            // Scale down the dividend (equivalent to scaling up the divisor). The divisor is no Decimal64: a rounding
+            // divides by powers of ten up to 10^18, which is one more than the largest of them.
+            divisor = divisor == 1 ? TEN_POWERS_TABLE[-scaleAdjustment] : scaleUpPositive(divisor, -scaleAdjustment);
         }
 
         long quotient = dividend / divisor;

@@ -39,7 +39,6 @@ import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
@@ -418,7 +417,7 @@ public final class LiveViewWindowKernels implements QuietCloseable {
                 final Layout layout = layoutOf(call, spec, input);
                 assert layout != null;
                 kernels.checkpoints.add(layout == Layout.CURRENT_VALUE ? null : layout.checkpoint(kernel));
-                final WindowRowValue rowValue = WindowRowValue.of(call, kernel, plan, input, scope);
+                final WindowRowValue rowValue = WindowRowValue.of(call, kernel, plan, schema, input, scope);
                 kernels.rowValues.add(rowValue);
                 if (kernel.readsTimestamps()) {
                     kernels.timestampIndex = input.getTimestampIndex();
@@ -441,8 +440,7 @@ public final class LiveViewWindowKernels implements QuietCloseable {
                 final ArrayColumnTypes types = new ArrayColumnTypes();
                 final BitSet symbolsAsText = new BitSet();
                 for (int k = 0, m = partitionBy.size(); k < m; k++) {
-                    final Function function = BatchExpression.recordFunction(partitionBy.getQuick(k), schema, input,
-                            scope.getFunctionInstantiator(), scope.getExecutionContext(), null);
+                    final Function function = scope.getFunctionInstantiator().instantiateBatchExpression(partitionBy.getQuick(k), schema, input, scope.getExecutionContext(), null);
                     functions.add(function);
                     if (ColumnType.isSymbol(function.getType())) {
                         symbolsAsText.set(k);
@@ -473,7 +471,7 @@ public final class LiveViewWindowKernels implements QuietCloseable {
                 }
             }
             if (hasArguments) {
-                kernels.arguments = new AggregateArguments(argumentExpressions, argumentTypes, schema, input, scope.getFunctionInstantiator(),
+                kernels.arguments = new AggregateArguments(argumentExpressions, argumentTypes, false, schema, input, scope.getFunctionInstantiator(),
                         scope.getExecutionContext());
             }
             return kernels;

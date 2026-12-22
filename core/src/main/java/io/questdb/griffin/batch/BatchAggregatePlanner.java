@@ -50,7 +50,6 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
-import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -157,8 +156,7 @@ final class BatchAggregatePlanner {
         if (expression == null) {
             return absent;
         }
-        final Function function = BatchExpression.recordFunction(expression, input, metadata, instantiator, executionContext,
-                isWaiting ? new ObjList<>() : null);
+        final Function function = instantiator.instantiateBatchExpression(expression, input, metadata, executionContext, isWaiting ? new ObjList<>() : null);
         functions.add(function);
         if (ColumnType.isUndefined(function.getType())) {
             function.assignType(type, executionContext.getBindVariableService());
@@ -434,31 +432,26 @@ final class BatchAggregatePlanner {
             throws SqlException {
         final int drivers = state.parallelism().getDrivers();
         final OutputSchema input = aggregate.getChild().getOutput();
-        // Keep the aggregate's logical key order and map layout. Only the physical input gains the computed columns.
-        final RecordMetadata argumentInput = metadata;
-        final ProjectPlan keyProjection = PartitionAggregateDescriptor.keyProjection(aggregate);
-        if (keyProjection != null) {
-            final ProjectionDescriptor projection = ProjectionDescriptor.of(keyProjection, metadata, false, state.scope());
-            add(operators, projection);
-            metadata = projection.getMetadata();
-        }
-        final PartitionAggregateDescriptor partition = new PartitionAggregateDescriptor(generator.mapConfiguration, aggregate, argumentInput, metadata, drivers);
+        final AggregateRows rows = AggregateRows.of(aggregate, metadata);
+        rows.addProjection(operators, state.scope());
+        final PartitionAggregateDescriptor partition = new PartitionAggregateDescriptor(generator.mapConfiguration, aggregate, rows, drivers);
         add(operators, partition);
         partition.show(new ExplainNode("Partitioned Group By").workers(drivers).output(input));
-        final AggregateDescriptor merging = AggregateDescriptor.mergingPartitions(generator.mapConfiguration, aggregate, metadata, partition);
+        final AggregateDescriptor merging = AggregateDescriptor.mergingPartitions(generator.mapConfiguration, aggregate, rows, partition);
         return mergeAggregate(aggregate, merging, operators, drivers, "finalizes group partitions");
     }
 
     /**
-     * Lowers the aggregate that merges the partial states the execution holds under {@code partials}, keeping the groups
+     * Lowers the aggregate that merges the partial states the execution holds under {@code partials} over {@code rows},
+     * the rows the partial states read, keeping the groups
      * in the order of their first rows with {@code preserveOrder}, which EXPLAIN shows on {@code workers} workers with
      * {@code note}. It reads the first rows of the groups the drivers found, for their keys alone, so it computes no
      * argument, ahead of it or itself.
      */
-    private RecordMetadata mergeAggregate(AggregatePlan aggregate, RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators,
+    private RecordMetadata mergeAggregate(AggregatePlan aggregate, AggregateRows rows, ObjList<OperatorDescriptor<?>> operators,
                                           Handle<ObjList<BatchPartialAggregate>> partials, boolean preserveOrder, int workers,
                                           @Nullable String note) throws SqlException {
-        return mergeAggregate(aggregate, AggregateDescriptor.merging(generator.mapConfiguration, aggregate, metadata, partials, preserveOrder), operators,
+        return mergeAggregate(aggregate, AggregateDescriptor.merging(generator.mapConfiguration, aggregate, rows, partials, preserveOrder), operators,
                 workers, note);
     }
 
@@ -467,7 +460,9 @@ final class BatchAggregatePlanner {
      * legacy does, and returns the aggregate's metadata. Grouping sets aggregate in one pass, a map per set.
      */
     RecordMetadata aggregate(AggregatePlan plan, RecordMetadata base, ObjList<OperatorDescriptor<?>> operators) throws SqlException {
-        final AggregateDescriptor descriptor = AggregateDescriptor.of(generator.mapConfiguration, plan, base);
+        final AggregateRows rows = AggregateRows.of(plan, base);
+        rows.addProjection(operators, state.scope());
+        final AggregateDescriptor descriptor = AggregateDescriptor.of(generator.mapConfiguration, plan, rows);
         add(operators, descriptor);
         return appendStreamOrderSort(plan, descriptor.getMetadata(), operators);
     }
@@ -522,7 +517,7 @@ final class BatchAggregatePlanner {
         final BoundExpression argument = call.argumentAt(index);
         final int source = argument.getDataType();
         final int target = AggregateArguments.valueType(BatchAggregateCompiler.argumentType(call, index), argument);
-        if (source == target || source == ColumnType.NULL || BatchConversions.convertsWithoutFailure(source)) {
+        if (source == target || source == ColumnType.NULL || BatchFallibility.convertsWithoutFailure(source)) {
             return false;
         }
         if (source == ColumnType.DATE || ColumnType.isTimestamp(source)) {
@@ -751,15 +746,23 @@ final class BatchAggregatePlanner {
             return new ExplainNode("Partial Group By").output(output);
         }
 
-        /** Adds the driver state described by this choice to the handle that its merge will read. */
-        void addPartial(BatchAggregatePlanner planner, RecordMetadata metadata, ObjList<OperatorDescriptor<?>> stages,
+        /**
+         * Adds the driver state described by this choice, over rows of {@code metadata}, to the handle that its merge
+         * will read, and returns the metadata of the rows it passes on, see {@link AggregateRows}.
+         */
+        RecordMetadata addPartial(BatchAggregatePlanner planner, RecordMetadata metadata, ObjList<OperatorDescriptor<?>> stages,
                         Handle<ObjList<BatchPartialAggregate>> partials, boolean emitKeys, boolean branchLane) throws SqlException {
             assert !isPartitioned();
-            final PartialAggregateDescriptor descriptor = new PartialAggregateDescriptor(planner.generator.mapConfiguration, plan, metadata,
-                    partials, emitKeys, isSharded(plan), branchLane);
-            add(stages, descriptor);
+            final AggregateRows rows = AggregateRows.of(plan, metadata);
+            rows.addProjection(stages, planner.state.scope());
+            add(stages, new PartialAggregateDescriptor(planner.generator.mapConfiguration, plan, rows, partials, emitKeys, isSharded(plan), branchLane));
+            return rows.metadata;
         }
 
+        /**
+         * Lowers the aggregate that finishes the groups of the partial states over rows of {@code metadata}, the rows
+         * {@link #addPartial} took.
+         */
         RecordMetadata finish(BatchAggregatePlanner planner, RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators,
                               @Nullable Handle<ObjList<BatchPartialAggregate>> partials, int lanes, boolean preserveOrder) throws SqlException {
             if (isPartitioned()) {
@@ -767,7 +770,7 @@ final class BatchAggregatePlanner {
                 return planner.partitionedAggregate(plan, metadata, operators);
             }
             assert partials != null;
-            return planner.mergeAggregate(plan, metadata, operators, partials, preserveOrder,
+            return planner.mergeAggregate(plan, AggregateRows.of(plan, metadata), operators, partials, preserveOrder,
                     plan.isSingleGroup() ? 1 : Math.min(lanes, planner.state.parallelism().getDrivers()), merge.note);
         }
 

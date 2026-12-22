@@ -691,6 +691,14 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     boolean isStreamGroupByEnabled();
 
+    /**
+     * Whether {@link #getMicrosecondTimestamp()} and {@link #getNanosecondTimestamp()} read the clock of the system, so
+     * that native code may read it instead.
+     */
+    default boolean isSystemClock() {
+        return false;
+    }
+
     boolean isTimestampRequired();
 
     default boolean isUninterruptible() {

@@ -64,6 +64,8 @@ public final class BatchView implements QuietCloseable {
     int deferredRowLo;
     private BatchView ownedDeferredBase;
     private MemoryTracker memoryTracker;
+    // the memory of the columns the Rust engine computes
+    private @Nullable NativeOutputs nativeOutputs;
     // the most rows a buffer the view takes from its pool first has room for
     private int pooledRowLimit = BatchRuntime.BATCH_ROW_COUNT;
     private int rowCount;
@@ -198,8 +200,33 @@ public final class BatchView implements QuietCloseable {
         return list;
     }
 
+    /**
+     * The memory for the columns of the view that the Rust engine computes, which one evaluation writes together. As a
+     * {@link #getBuffer buffer} of a view that publishes, it is other memory while a batch still reads the last.
+     */
+    NativeOutputs getNativeOutputs() {
+        NativeOutputs outputs = nativeOutputs;
+        if (pool == null) {
+            if (outputs == null) {
+                outputs = new NativeOutputs(null);
+                outputs.setMemoryTracker(memoryTracker);
+            }
+        } else if (outputs == null || outputs.allocation.isShared()) {
+            if (outputs != null) {
+                nativeOutputs = null;
+                CairoException.rethrowCleanupFailure(outputs.allocation.release(null));
+            }
+            outputs = pool.takeOutputs();
+        }
+        nativeOutputs = outputs;
+        return outputs;
+    }
+
     public long getOwnedSize() {
         long size = ownedDeferredBase == null ? 0 : ownedDeferredBase.getOwnedSize();
+        if (nativeOutputs != null) {
+            size += nativeOutputs.getCapacity();
+        }
         for (int i = 0, n = buffers.size(); i < n; i++) {
             final ColumnBuffer buffer = buffers.getQuick(i);
             if (buffer != null) {
@@ -442,6 +469,9 @@ public final class BatchView implements QuietCloseable {
                 list.setMemoryTracker(memoryTracker);
             }
         }
+        if (nativeOutputs != null) {
+            nativeOutputs.setMemoryTracker(memoryTracker);
+        }
     }
 
     public void release() {
@@ -514,6 +544,21 @@ public final class BatchView implements QuietCloseable {
                     list.clear();
                 } else {
                     list.close();
+                }
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        final NativeOutputs outputs = nativeOutputs;
+        if (outputs != null) {
+            try {
+                if (pool != null) {
+                    nativeOutputs = null;
+                    failure = outputs.allocation.release(failure);
+                } else if (keepFixedColumns && outputs.isFixedSize()) {
+                    outputs.clear();
+                } else {
+                    outputs.close();
                 }
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailure(failure, th);

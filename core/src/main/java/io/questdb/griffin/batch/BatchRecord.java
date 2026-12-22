@@ -443,8 +443,7 @@ public final class BatchRecord implements Record, QuietCloseable {
     }
 
     private long fixedAddress(int col, int shift) {
-        final ColumnView column = batch.getColumn(col);
-        return column.getLayout() == ColumnView.LAYOUT_ABSENT ? 0 : column.getDataAddress() + (column.physicalRow(row) << shift);
+        return batch.getColumn(col).fixedAddress(row, shift);
     }
 
     private int readInt(int col) {

@@ -616,10 +616,6 @@ public final class BatchLazyProjection implements BatchOperator {
             return functions;
         }
 
-        int getInputIndex(int columnIndex) {
-            return inputIndexes.getQuick(columnIndex);
-        }
-
         @Override
         public SymbolTable getSymbolTable(int columnIndex) {
             final int inputIndex = inputIndexes.getQuick(columnIndex);

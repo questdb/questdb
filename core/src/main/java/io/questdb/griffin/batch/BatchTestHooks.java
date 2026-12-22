@@ -284,9 +284,9 @@ public final class BatchTestHooks {
         }
 
         /**
-         * Told of each overload a batch kernel selects as it compiles, which a described expression records once.
+         * Told of each program of the Rust expression engine a plan creates, see {@link NativeExpression}.
          */
-        default void onOverloadSelection() {
+        default void onNativeProgram() {
         }
 
         /**
@@ -301,13 +301,6 @@ public final class BatchTestHooks {
          * it, with the path the scan reads in and the reason the policy chose it, see {@link ReadPathPolicy}.
          */
         default void onScanBuild(ReadPathPolicy.Path path, ReadPathPolicy.Reason reason) {
-        }
-
-        /**
-         * Told of each match of the symbol keys of a pattern that a filter computes as it opens; the filters of the
-         * drivers of one segment share the keys the first one matches.
-         */
-        default void onSymbolKeyMatch() {
         }
     }
 

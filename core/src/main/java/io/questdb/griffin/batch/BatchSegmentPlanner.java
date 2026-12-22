@@ -248,7 +248,7 @@ final class BatchSegmentPlanner {
         final LogicalPlan boundary = consumerTop < state.chain.size() - 1 ? state.chain.getQuick(consumerTop + 1) : leaf;
         final ObjList<OperatorDescriptor<?>> driverStages = new ObjList<>();
         final BatchLatestPredicate.Descriptor predicate = candidatePredicate != null
-                ? new BatchLatestPredicate.Descriptor(candidatePredicate, output, scanMetadata) : null;
+                ? BatchLatestPredicate.Descriptor.of(candidatePredicate, output, scanMetadata, state.scope()) : null;
         SegmentDescriptor segment = null;
         final BoundExpression firstPredicate = scan == null && consumerTop < state.chain.size() - 1 && state.chain.getLast() instanceof FilterPlan filter
                 ? filter.getPredicate() : residual;
@@ -270,7 +270,7 @@ final class BatchSegmentPlanner {
                     }
                 }
             }
-            metadata = scanStages(scan, scanMetadata, output, driverResidual, consumerTop, driverCount > 1, driverCount > 1, filterColumns, driverStages, true);
+            metadata = scanStages(scan, scanMetadata, output, driverResidual, consumerTop, driverCount > 1, filterColumns, driverStages, true);
             consumer = scanConsumer(described, scan, segmentOutput, metadata, driverStages, boundary, base, consumerTop, set, batchRows,
                     serialReason == null && gate == null && isResidualParallel, driverCount > 1, !sharesScalars,
                     isBuildInput && gate == null && !fetchIndexRows && isResidualParallel && consumerTop < base);
@@ -279,7 +279,7 @@ final class BatchSegmentPlanner {
             if (sample != null && sample.plan.getOffset() == null) {
                 // A second copy on the same snapshot finds the first observation that anchors all drivers' buckets.
                 preparation = new ObjList<>();
-                metadata = scanStages(scan, scanMetadata, output, driverResidual, consumerTop, false, false, null, preparation, false);
+                metadata = scanStages(scan, scanMetadata, output, driverResidual, consumerTop, false, null, preparation, false);
             }
             final ExplainNode scanNode = described.show(scan == null ? sourceNode : generator.explainer.explainScan(scan, residual != null
                     && isResidualParallel || candidatePredicate != null, state.context().isOverriddenIntrinsics(scan.getTableToken())));
@@ -324,11 +324,8 @@ final class BatchSegmentPlanner {
             try {
                 if (isFrameFilter) {
                     segment.getReadPath().require(ReadPathPolicy.Reason.SCAN_FRAMES);
-                    final FrameFilterDescriptor filter = new FrameFilterDescriptor(consumerResidual, segmentOutput, metadata);
-                    operators.add(filter);
-                } else {
-                    operators.add(generator.describeFilter(consumerResidual, gate != null ? scan.getResidualAlgorithm() : null, segmentOutput, metadata));
                 }
+                operators.add(generator.describeFilter(consumerResidual, gate != null ? scan.getResidualAlgorithm() : null, segmentOutput, metadata));
             } catch (Throwable th) {
                 Misc.freeObjList(operators, th);
                 Misc.free(segment, th);
@@ -351,20 +348,18 @@ final class BatchSegmentPlanner {
 
     /**
      * Describes the filters and projections common to the scan drivers and a SAMPLE BY preparation, which EXPLAIN shows
-     * with {@code isShown}. {@code sharesKeys}: the filters of the drivers share the symbol keys the first one matches;
-     * {@code sharesScalars}: they share the values of the scalar sub-queries the first one reads.
+     * with {@code isShown}. {@code sharesScalars}: the filters of the drivers share the values of the scalar sub-queries
+     * the first one reads.
      */
     private RecordMetadata scanStages(@Nullable ScanPlan scan, RecordMetadata metadata, OutputSchema output, @Nullable BoundExpression residual,
-                                      int top, boolean sharesKeys, boolean sharesScalars, @Nullable IntHashSet lateColumns,
-                                      ObjList<OperatorDescriptor<?>> stages, boolean isShown) throws SqlException {
+                                      int top, boolean sharesScalars, @Nullable IntHashSet lateColumns, ObjList<OperatorDescriptor<?>> stages, boolean isShown) throws SqlException {
         if (residual != null) {
-            addFilter(residual, null, output, metadata, stages, sharesKeys, sharesScalars, lateColumns);
+            addFilter(residual, null, output, metadata, stages, sharesScalars, lateColumns);
         }
         for (int i = state.chain.size() - 1; i > top; i--) {
             final LogicalPlan stage = state.chain.getQuick(i);
             if (stage instanceof FilterPlan filter && !isScanResidual(filter, scan)) {
-                addFilter(filter.getPredicate(), filter.getAlgorithm(), filter.getChild().getOutput(), metadata, stages, sharesKeys, sharesScalars,
-                        lateColumns);
+                addFilter(filter.getPredicate(), filter.getAlgorithm(), filter.getChild().getOutput(), metadata, stages, sharesScalars, lateColumns);
                 if (isShown) {
                     generator.lowering.explain(filter, null, stages.getLast());
                 }
@@ -824,7 +819,7 @@ final class BatchSegmentPlanner {
                 joinScan.show(sourceNode.workers(drivers));
                 // EXPLAIN shows the stages over the scan on the drivers of the join's segment, see JoinSegmentDescriptor#explain
                 final RecordMetadata metadata = scanStages(scan, joinScan.getMetadata(), scan != null ? scan.getOutput() : leaf.getOutput(), residual,
-                        base - 1, false, drivers > 1, null, stages, true);
+                        base - 1, drivers > 1, null, stages, true);
                 return new DrivingScan(joinScan, stages, metadata, stages.size() > 0);
             } catch (Throwable th) {
                 Misc.freeObjList(stages, th);
@@ -949,8 +944,7 @@ final class BatchSegmentPlanner {
 
         @Override
         RecordMetadata addStage(RecordMetadata input, ObjList<OperatorDescriptor<?>> stages) throws SqlException {
-            fusion.addPartial(generator.aggregates, input, stages, partials, !destination.isLocal(), false);
-            return input;
+            return fusion.addPartial(generator.aggregates, input, stages, partials, !destination.isLocal(), false);
         }
 
         @Override
@@ -1029,8 +1023,7 @@ final class BatchSegmentPlanner {
 
         @Override
         RecordMetadata addStage(RecordMetadata input, ObjList<OperatorDescriptor<?>> stages) throws SqlException {
-            set.aggregate().addLane(input, stages, set.building());
-            return input;
+            return set.aggregate().addLane(input, stages, set.building());
         }
 
         @Override
@@ -1098,13 +1091,11 @@ final class BatchSegmentPlanner {
     }
 
     private void addFilter(BoundExpression predicate, @Nullable FilterPlan.Algorithm algorithm, OutputSchema input, RecordMetadata metadata,
-                           ObjList<OperatorDescriptor<?>> operators, boolean sharesKeys, boolean sharesScalars,
-                           @Nullable IntHashSet lateColumns) throws SqlException {
-        final Handle<ObjList<BatchFilter>> keys = sharesKeys ? new Handle<>("filters of the drivers that share the first one's symbol keys") : null;
+                           ObjList<OperatorDescriptor<?>> operators, boolean sharesScalars, @Nullable IntHashSet lateColumns) throws SqlException {
         final Handle<ExpressionPlanData.ScalarResults> scalars = sharesScalars && isParallelScalarPredicate(predicate)
                 ? new Handle<>("scalar results of the filters of the drivers") : null;
         operators.add(generator.describeFilter(predicate, algorithm, input, metadata, metadata,
-                new FilterDescriptor.DriverReads(keys, scalars, operators.size() == 0 ? lateColumns : null)));
+                new FilterDescriptor.DriverReads(scalars, operators.size() == 0 ? lateColumns : null)));
     }
 
     /**

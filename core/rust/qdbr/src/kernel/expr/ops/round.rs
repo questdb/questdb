@@ -23,33 +23,31 @@
  ******************************************************************************/
 
 //! ROUND, ROUND_DOWN, ROUND_HALF_EVEN and ROUND_UP of a DOUBLE to a number
-//! of decimal places: ports of the `Numbers` rounding of the generated
-//! `ColumnKernels`, bit for bit.
+//! of decimal places, as the methods of `Numbers` round, bit for bit.
 //!
 //! A value that is not finite rounds to itself; a scale outside the range
-//! of the rounding rounds every value to NULL. A constant scale binds as
-//! `BatchArithmetic.rounding` binds it: a NULL scale, or one outside the
-//! range, makes the call the constant NULL, and ROUND to a constant 0 places
-//! rounds as `Math.round`.
+//! of the rounding rounds every value to NULL. A constant scale binds as Java
+//! binds it: a NULL scale, or one outside the range, makes the call the
+//! constant NULL, and ROUND to a constant 0 places rounds as `Math.round`.
+
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::num::SimdFloat;
+use std::simd::{Mask, Select, StdFloat};
 
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
-use crate::kernel::expr::ops::arith::{is_finite, ROUND_DOUBLE_ZERO_SCALE};
-use crate::kernel::expr::ops::convert_arg;
-use crate::kernel::expr::ops::kernels::{kernel2, per_lane2, V};
+use crate::kernel::expr::ops::arith::{LONG_END, ROUND_DOUBLE_ZERO_SCALE};
+use crate::kernel::expr::ops::kernels::{kernel2, per_lane1, splat, LANES, V};
+use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Conversion, Kernel, Mode, Op};
 use crate::kernel::expr::rows;
 use crate::kernel::expr::types::{nulls, tag, SqlType};
-use crate::kernel::expr::vector::{Sel, Vector};
-use crate::kernel::simd::Tier;
-use std::simd::num::SimdFloat;
 
 /// `Numbers.pow10max`.
-const POW10_MAX: i32 = 18;
+pub const POW10_MAX: i32 = 18;
 /// `Numbers.TOLERANCE`.
 const TOLERANCE: f64 = 1e-15;
-const SIGN_BIT: u64 = 1 << 63;
 /// `Numbers.pow10`, as far as a scale reaches.
 const POW10: [i64; 19] = {
     let mut table = [1i64; 19];
@@ -67,164 +65,151 @@ const POW10_NEG: [f64; 18] = [
     1e-15, 1e-16, 1e-17,
 ];
 
+/// What a value multiplies by to round at a scale from -17 to 17, and what
+/// the rounded number multiplies by, `Numbers.pow10` or `Numbers.pow10dNeg`
+/// of the scale each.
+const FACTORS: [[f64; 2]; 2 * POW10_MAX as usize - 1] = {
+    let mut table = [[1.0; 2]; 2 * POW10_MAX as usize - 1];
+    let zero = POW10_MAX as usize - 1;
+    let mut i = 1;
+    while i < POW10_MAX as usize {
+        let (power, inverse) = (POW10[i] as f64, POW10_NEG[i]);
+        table[zero + i] = [power, inverse];
+        table[zero - i] = [inverse, power];
+        i += 1;
+    }
+    table
+};
+
+/// The two factors of each scale, 1 for a scale out of range.
 #[inline(always)]
-fn pow10(scale: i32) -> f64 {
-    POW10[scale as usize] as f64
+fn factors(scale: V<i32>) -> [V<f64>; 2] {
+    let of = |scale: i32| {
+        let index = scale.wrapping_add(POW10_MAX - 1) as usize;
+        FACTORS.get(index).copied().unwrap_or([1.0; 2])
+    };
+    // most calls round every value to the same scale
+    let first = scale.as_array()[0];
+    if scale == splat(first) {
+        return of(first).map(splat);
+    }
+    let of = scale.to_array().map(of);
+    [
+        V::from_array(of.map(|[x, _]| x)),
+        V::from_array(of.map(|[_, x]| x)),
+    ]
 }
 
+/// The double of `value as i64`, for a value that is not negative.
 #[inline(always)]
-fn pow10_neg(scale: i32) -> f64 {
-    POW10_NEG[scale as usize]
+fn whole(value: V<f64>) -> V<f64> {
+    value.trunc().simd_min(splat(LONG_END))
 }
 
-/// Applies `f` to the magnitude of `value` and gives the result the sign
-/// of `value`.
+/// The last two decimal digits of `value as i64`, for a value that is not
+/// negative.
 #[inline(always)]
-fn signed(value: f64, f: impl Fn(f64) -> f64) -> f64 {
-    let bits = value.to_bits();
-    let sign = bits & SIGN_BIT;
-    f64::from_bits(f(f64::from_bits(bits & !SIGN_BIT)).to_bits() | sign)
-}
-
-#[inline(always)]
-fn round_down00_neg(value: f64, scale: i32) -> f64 {
-    (((value + TOLERANCE) * pow10_neg(scale)) as i64 as f64) * pow10(scale)
-}
-
-#[inline(always)]
-fn round_down00_pos(value: f64, scale: i32) -> f64 {
-    (((value + TOLERANCE) * pow10(scale)) as i64 as f64) * pow10_neg(scale)
-}
-
-#[inline(always)]
-fn round_up00_neg(value: f64, scale: i32) -> f64 {
-    ((value * pow10_neg(scale) + 1.0 - TOLERANCE) as i64 as f64) * pow10(scale)
-}
-
-#[inline(always)]
-fn round_up00_pos(value: f64, scale: i32) -> f64 {
-    ((value * pow10(scale) + 1.0 - TOLERANCE) as i64 as f64) * pow10_neg(scale)
-}
-
-fn round_half_up0_neg(value: f64, scale: i32) -> f64 {
-    let val = (value * pow10_neg(scale) * pow10(2) + TOLERANCE) as i64;
-    if val % 100 < 50 {
-        signed(value, |a| round_down00_neg(a, scale))
+fn last_digits(value: V<f64>) -> V<f64> {
+    let whole = value.trunc();
+    if whole.simd_lt(splat((1u64 << 52) as f64)).all() {
+        // the quotient truncates exactly, as in `ops::division`
+        whole - (whole / splat(100.0)).trunc() * splat(100.0)
     } else {
-        signed(value, |a| round_up00_neg(a, scale))
+        per_lane1(value, |value| (value as i64 % 100) as f64)
     }
 }
 
-fn round_half_up0_pos(value: f64, scale: i32) -> f64 {
-    let val = ((value + TOLERANCE) * pow10(scale + 2)) as i64;
-    if val % 100 < 50 {
-        round_down00_pos(value, scale)
-    } else {
-        round_up00_pos(value, scale)
-    }
+/// A rounding of the generated kernels: the magnitude that `magnitude` makes
+/// of a value's, its scale and the two factors of the scale, with the sign of
+/// `sign`. A value that is not finite rounds to itself, and a scale out of
+/// range makes NULL of the others.
+#[inline(always)]
+fn round(
+    value: V<f64>,
+    scale: V<i32>,
+    end: i32,
+    sign: V<f64>,
+    magnitude: impl Fn(V<f64>, [V<f64>; 2]) -> V<f64>,
+) -> V<f64> {
+    let is_in_range = scale.simd_gt(splat(-POW10_MAX)) & scale.simd_lt(splat(end));
+    let rounded = magnitude(value.abs(), factors(scale)).copysign(sign);
+    let rounded = is_in_range.cast::<i64>().select(rounded, splat(f64::NAN));
+    value.is_finite().select(rounded, value)
 }
 
-fn round_half_even0_neg(value: f64, scale: i32) -> f64 {
-    let val = (value * pow10_neg(scale) * pow10(2) + TOLERANCE) as i64;
-    let remainder = val % 100;
-    if remainder < 50 || remainder == 50 && ((value * pow10_neg(scale)) as i64) & 1 == 0 {
-        round_down00_neg(value, scale)
-    } else {
-        round_up00_neg(value, scale)
-    }
+/// `Numbers.roundDown00PosScale` and `roundDown00NegScale`.
+#[inline(always)]
+fn down(value: V<f64>, [factor, inverse]: [V<f64>; 2]) -> V<f64> {
+    whole((value + splat(TOLERANCE)) * factor) * inverse
 }
 
-fn round_half_even0_pos(value: f64, scale: i32) -> f64 {
-    let val = (value * pow10(scale) * pow10(2) + TOLERANCE) as i64;
-    let remainder = val % 100;
-    if remainder < 50 || remainder == 50 && ((value * pow10(scale)) as i64) & 1 == 0 {
-        round_down00_pos(value, scale)
-    } else {
-        round_up00_pos(value, scale)
-    }
+/// `Numbers.roundUp00PosScale` and `roundUp00NegScale`.
+#[inline(always)]
+fn up(value: V<f64>, [factor, inverse]: [V<f64>; 2]) -> V<f64> {
+    whole(value * factor + splat(1.0) - splat(TOLERANCE)) * inverse
 }
 
 /// `RoundDouble`: half up, for a scale in (-18, 16).
-fn round_half_up(a: f64, b: i32) -> f64 {
-    if !is_finite(a) {
-        a
-    } else if b <= -POW10_MAX || b >= POW10_MAX - 2 {
-        f64::NAN
-    } else if b > 0 {
-        signed(a, |x| round_half_up0_pos(x, b))
-    } else {
-        signed(a, |x| round_half_up0_neg(x, -b))
-    }
+#[inline(always)]
+pub fn half_up(a: V<f64>, scale: V<i32>) -> V<f64> {
+    half_up_where(a, scale, scale.simd_gt(splat(0)))
 }
 
-/// `RoundHalfEvenDouble`: half to even, for a scale in (-18, 16).
-fn round_half_even(a: f64, b: i32) -> f64 {
-    if !is_finite(a) {
-        a
-    } else if b <= -POW10_MAX || b >= POW10_MAX - 2 {
-        f64::NAN
-    } else if b > 0 {
-        if a > 0.0 {
-            round_half_even0_pos(a, b)
-        } else {
-            -round_half_even0_pos(-a, b)
-        }
-    } else if a > 0.0 {
-        round_half_even0_neg(a, -b)
-    } else {
-        -round_half_even0_neg(-a, -b)
-    }
+/// `Numbers.roundHalfUpPosScale`: half up, for a scale from 0 to 15. It
+/// differs from [`half_up`] at the scale 0, in the last bits.
+#[inline(always)]
+pub fn half_up_fraction(a: V<f64>, scale: V<i32>) -> V<f64> {
+    half_up_where(a, scale, scale.simd_ge(splat(0)))
 }
 
-/// `RoundDownDouble`: toward zero, for a scale in (-18, 18).
-fn round_down(a: f64, b: i32) -> f64 {
-    if !is_finite(a) {
-        a
-    } else if b <= -POW10_MAX || b >= POW10_MAX {
-        f64::NAN
-    } else if b >= 0 {
-        signed(a, |x| round_down00_pos(x, b))
-    } else {
-        signed(a, |x| round_down00_neg(x, -b))
-    }
-}
-
-/// `RoundUpDouble`: away from zero, for a scale in (-18, 18).
-fn round_up(a: f64, b: i32) -> f64 {
-    if !is_finite(a) {
-        a
-    } else if b <= -POW10_MAX || b >= POW10_MAX {
-        f64::NAN
-    } else if b >= 0 {
-        signed(a, |x| round_up00_pos(x, b))
-    } else {
-        signed(a, |x| round_up00_neg(x, -b))
-    }
-}
-
-// the roundings branch on the scale and convert to and from LONG, lane by lane
-kernel2!(ROUND_DOUBLE: f64, i32 => f64, |a, b| per_lane2(a, b, round_half_up));
-kernel2!(ROUND_HALF_EVEN_DOUBLE: f64, i32 => f64, |a, b| per_lane2(a, b, round_half_even));
-kernel2!(ROUND_DOWN_DOUBLE: f64, i32 => f64, |a, b| per_lane2(a, b, round_down));
-kernel2!(ROUND_UP_DOUBLE: f64, i32 => f64, |a, b| per_lane2(a, b, round_up));
-
-/// The rows of the selection whose value, a DOUBLE, is finite: the
-/// roundings read their scale only there.
-fn finite_value(
-    tier: Tier,
-    first: &Vector,
-    sel: Sel<'_>,
-    rows: &mut AcVec<u32>,
-) -> KernelResult<()> {
-    rows::split::<f64, _>(
-        tier,
-        first,
-        sel,
-        |a: V<f64>| a.is_finite().to_bitmask(),
-        rows,
-        None,
+/// Half up, as `Numbers.roundHalfUp0PosScale` at the scales of `is_fraction`
+/// and as `Numbers.roundHalfUp0NegScale` at the others.
+#[inline(always)]
+fn half_up_where(a: V<f64>, scale: V<i32>, is_fraction: Mask<i32, LANES>) -> V<f64> {
+    let is_fraction = is_fraction.cast::<i64>();
+    let [finer, _] = factors(scale + splat(2));
+    round(
+        a,
+        scale,
+        POW10_MAX - 2,
+        a,
+        #[inline(always)]
+        |x, by| {
+            let digits = last_digits(is_fraction.select(
+                (x + splat(TOLERANCE)) * finer,
+                x * by[0] * splat(100.0) + splat(TOLERANCE),
+            ));
+            digits.simd_lt(splat(50.0)).select(down(x, by), up(x, by))
+        },
     )
 }
+
+/// `RoundHalfEvenDouble`: half to even, for a scale in (-18, 16). A zero of
+/// either sign rounds to -0.0.
+#[inline(always)]
+fn half_even(a: V<f64>, scale: V<i32>) -> V<f64> {
+    let sign = a.simd_gt(splat(0.0)).select(splat(1.0), splat(-1.0));
+    round(
+        a,
+        scale,
+        POW10_MAX - 2,
+        sign,
+        #[inline(always)]
+        |x, by| {
+            let digits = last_digits(x * by[0] * splat(100.0) + splat(TOLERANCE));
+            let half = whole(x * by[0]) * splat(0.5);
+            // the largest long, which saturated, is odd
+            let is_even = half.trunc().simd_eq(half) & half.simd_lt(splat(LONG_END / 2.0));
+            let is_down = digits.simd_lt(splat(50.0)) | (digits.simd_eq(splat(50.0)) & is_even);
+            is_down.select(down(x, by), up(x, by))
+        },
+    )
+}
+
+kernel2!(slow ROUND_DOUBLE: f64, i32 => f64, |a, b| half_up(a, b));
+kernel2!(slow ROUND_HALF_EVEN_DOUBLE: f64, i32 => f64, |a, b| half_even(a, b));
+kernel2!(slow ROUND_DOWN_DOUBLE: f64, i32 => f64, |a, b| round(a, b, POW10_MAX, a, down));
+kernel2!(slow ROUND_UP_DOUBLE: f64, i32 => f64, |a, b| round(a, b, POW10_MAX, a, up));
 
 /// The value Java's `ConstantExpression.getLongValue` holds for a constant
 /// of a fixed-width integral type, or None for another argument.
@@ -249,7 +234,9 @@ fn constant_long(cx: &Context, raw: &RawInstr, index: usize) -> KernelResult<Opt
     })
 }
 
-pub fn resolve(
+pub(super) const FAMILY: Family = Family::new(resolve);
+
+fn resolve(
     raw: &RawInstr,
     cx: &Context,
     conversions: &mut AcVec<Option<Conversion>>,
@@ -282,14 +269,173 @@ pub fn resolve(
     Ok(Some(if is_zero_scale {
         Op::Kernel(ROUND_DOUBLE_ZERO_SCALE)
     } else {
-        // as Java's kernel, read the scale only where the value is finite
-        Op::Guarded { kernel, first: 0, guard: finite_value }
+        // as Java does, read the scale only where the value is finite
+        let guard = rows::keep_present::<{ SqlType::DOUBLE.code() }>;
+        Op::Guarded { kernel, first: 0, guard }
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::expr::ops::arith::is_finite;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    const SIGN_BIT: u64 = 1 << 63;
+
+    // The scalar ports of the `Numbers` methods, which specify the vector
+    // code.
+
+    #[inline(always)]
+    fn pow10(scale: i32) -> f64 {
+        POW10[scale as usize] as f64
+    }
+
+    #[inline(always)]
+    fn pow10_neg(scale: i32) -> f64 {
+        POW10_NEG[scale as usize]
+    }
+
+    /// Applies `f` to the magnitude of `value` and gives the result the sign
+    /// of `value`.
+    #[inline(always)]
+    fn signed(value: f64, f: impl Fn(f64) -> f64) -> f64 {
+        let bits = value.to_bits();
+        let sign = bits & SIGN_BIT;
+        f64::from_bits(f(f64::from_bits(bits & !SIGN_BIT)).to_bits() | sign)
+    }
+
+    #[inline(always)]
+    fn round_down00_neg(value: f64, scale: i32) -> f64 {
+        (((value + TOLERANCE) * pow10_neg(scale)) as i64 as f64) * pow10(scale)
+    }
+
+    #[inline(always)]
+    fn round_down00_pos(value: f64, scale: i32) -> f64 {
+        (((value + TOLERANCE) * pow10(scale)) as i64 as f64) * pow10_neg(scale)
+    }
+
+    #[inline(always)]
+    fn round_up00_neg(value: f64, scale: i32) -> f64 {
+        ((value * pow10_neg(scale) + 1.0 - TOLERANCE) as i64 as f64) * pow10(scale)
+    }
+
+    #[inline(always)]
+    fn round_up00_pos(value: f64, scale: i32) -> f64 {
+        ((value * pow10(scale) + 1.0 - TOLERANCE) as i64 as f64) * pow10_neg(scale)
+    }
+
+    fn round_half_up0_neg(value: f64, scale: i32) -> f64 {
+        let val = (value * pow10_neg(scale) * pow10(2) + TOLERANCE) as i64;
+        if val % 100 < 50 {
+            signed(value, |a| round_down00_neg(a, scale))
+        } else {
+            signed(value, |a| round_up00_neg(a, scale))
+        }
+    }
+
+    fn round_half_up0_pos(value: f64, scale: i32) -> f64 {
+        let val = ((value + TOLERANCE) * pow10(scale + 2)) as i64;
+        if val % 100 < 50 {
+            round_down00_pos(value, scale)
+        } else {
+            round_up00_pos(value, scale)
+        }
+    }
+
+    fn round_half_even0_neg(value: f64, scale: i32) -> f64 {
+        let val = (value * pow10_neg(scale) * pow10(2) + TOLERANCE) as i64;
+        let remainder = val % 100;
+        if remainder < 50 || remainder == 50 && ((value * pow10_neg(scale)) as i64) & 1 == 0 {
+            round_down00_neg(value, scale)
+        } else {
+            round_up00_neg(value, scale)
+        }
+    }
+
+    fn round_half_even0_pos(value: f64, scale: i32) -> f64 {
+        let val = (value * pow10(scale) * pow10(2) + TOLERANCE) as i64;
+        let remainder = val % 100;
+        if remainder < 50 || remainder == 50 && ((value * pow10(scale)) as i64) & 1 == 0 {
+            round_down00_pos(value, scale)
+        } else {
+            round_up00_pos(value, scale)
+        }
+    }
+
+    /// `Numbers.roundHalfUpPosScale`: half up, for a scale from 0 to 15, of a
+    /// finite value.
+    fn round_half_up_pos(a: f64, b: i32) -> f64 {
+        signed(a, |x| round_half_up0_pos(x, b))
+    }
+
+    /// [`round_half_up_pos`] at a scale from 0 to 15, else [`round_half_up`].
+    fn round_half_up_fraction(a: f64, b: i32) -> f64 {
+        if is_finite(a) && (0..POW10_MAX - 2).contains(&b) {
+            round_half_up_pos(a, b)
+        } else {
+            round_half_up(a, b)
+        }
+    }
+
+    /// `RoundDouble`: half up, for a scale in (-18, 16).
+    fn round_half_up(a: f64, b: i32) -> f64 {
+        if !is_finite(a) {
+            a
+        } else if b <= -POW10_MAX || b >= POW10_MAX - 2 {
+            f64::NAN
+        } else if b > 0 {
+            round_half_up_pos(a, b)
+        } else {
+            signed(a, |x| round_half_up0_neg(x, -b))
+        }
+    }
+
+    /// `RoundHalfEvenDouble`: half to even, for a scale in (-18, 16).
+    fn round_half_even(a: f64, b: i32) -> f64 {
+        if !is_finite(a) {
+            a
+        } else if b <= -POW10_MAX || b >= POW10_MAX - 2 {
+            f64::NAN
+        } else if b > 0 {
+            if a > 0.0 {
+                round_half_even0_pos(a, b)
+            } else {
+                -round_half_even0_pos(-a, b)
+            }
+        } else if a > 0.0 {
+            round_half_even0_neg(a, -b)
+        } else {
+            -round_half_even0_neg(-a, -b)
+        }
+    }
+
+    /// `RoundDownDouble`: toward zero, for a scale in (-18, 18).
+    fn round_down(a: f64, b: i32) -> f64 {
+        if !is_finite(a) {
+            a
+        } else if b <= -POW10_MAX || b >= POW10_MAX {
+            f64::NAN
+        } else if b >= 0 {
+            signed(a, |x| round_down00_pos(x, b))
+        } else {
+            signed(a, |x| round_down00_neg(x, -b))
+        }
+    }
+
+    /// `RoundUpDouble`: away from zero, for a scale in (-18, 18).
+    fn round_up(a: f64, b: i32) -> f64 {
+        if !is_finite(a) {
+            a
+        } else if b <= -POW10_MAX || b >= POW10_MAX {
+            f64::NAN
+        } else if b >= 0 {
+            signed(a, |x| round_up00_pos(x, b))
+        } else {
+            signed(a, |x| round_up00_neg(x, -b))
+        }
+    }
 
     #[test]
     fn rounds_as_numbers_does() {
@@ -310,5 +456,66 @@ mod tests {
         assert!(round_half_up(1.0, 16).is_nan());
         assert!(round_up(1.0, 18).is_nan());
         assert_eq!(round_half_up(f64::INFINITY, 1), f64::INFINITY);
+    }
+
+    #[test]
+    fn vectors_round_as_scalars() {
+        type Rounding = (
+            &'static str,
+            fn(f64, i32) -> f64,
+            fn(V<f64>, V<i32>) -> V<f64>,
+        );
+        let roundings: [Rounding; 5] = [
+            ("half up", round_half_up, |a, b| half_up(a, b)),
+            ("half up of a fraction", round_half_up_fraction, |a, b| {
+                half_up_fraction(a, b)
+            }),
+            ("half even", round_half_even, |a, b| half_even(a, b)),
+            ("down", round_down, |a, b| round(a, b, POW10_MAX, a, down)),
+            ("up", round_up, |a, b| round(a, b, POW10_MAX, a, up)),
+        ];
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        let special = [
+            0.0,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::MAX,
+            5e-324,
+            -1e17,
+            9.3e18,
+        ];
+        for _ in 0..100_000 {
+            let spread = rng.random_range(0..3);
+            let scale = rng.random_range(-19..20);
+            let (mut values, mut scales) = ([0.0; LANES], [scale; LANES]);
+            for (value, scale) in values.iter_mut().zip(&mut scales) {
+                // decimals of a few digits lie on the ties
+                *value = rng.random_range(-100_000..100_000) as f64
+                    / [1.0, 2.0, 10.0, 100.0, 1_000.0][rng.random_range(0..5)];
+                if spread > 0 {
+                    *value *= 10f64.powi(rng.random_range(-20..20));
+                    *scale = rng.random_range(-19..20);
+                }
+                if spread > 1 && rng.random_range(0..4) == 0 {
+                    *value = special[rng.random_range(0..special.len())];
+                    *scale = [i32::MIN, i32::MAX, *scale][rng.random_range(0..3)];
+                }
+            }
+            for (name, scalar, vector) in roundings {
+                let rounded = vector(V::from_array(values), V::from_array(scales));
+                for lane in 0..LANES {
+                    let expected = scalar(values[lane], scales[lane]);
+                    assert!(
+                        rounded[lane].to_bits() == expected.to_bits()
+                            || rounded[lane].is_nan() && expected.is_nan(),
+                        "{:e} rounds {name} at {} to {expected:e}, not {:e}",
+                        values[lane],
+                        scales[lane],
+                        rounded[lane]
+                    );
+                }
+            }
+        }
     }
 }

@@ -183,10 +183,10 @@ final class KeySetTable implements QuietCloseable {
         partitionCount = 0;
         final long rows = maxRows >= 0 ? maxRows : UNKNOWN_BUILD_KEYS;
         keySet = switch (content.getContent()) {
-            case KEYS -> NativeKeySet.create(allocator, width, keyKind, rows, laneCount);
-            case ROWS -> NativeKeySet.createRows(allocator, width, keyKind, rows, laneCount);
+            case KEYS -> NativeKeySet.create(allocator, width, keyKind, rows, laneCount, tracker);
+            case ROWS -> NativeKeySet.createRows(allocator, width, keyKind, rows, laneCount, tracker);
             case SUMMARY -> NativeKeySet.createSummary(allocator, width, keyKind, rows, laneCount, content.getKernelOperator(),
-                    content.getValueWidth(), content.hasValueNull());
+                    content.getValueWidth(), content.hasValueNull(), tracker);
         };
     }
 
@@ -252,7 +252,7 @@ final class KeySetTable implements QuietCloseable {
             return;
         }
         tasks.breaker(task).statefulThrowExceptionIfTrippedTimeThrottled();
-        NativeKeySet.finalizePartition(keySet, partition, laneAddresses.getAddress(), (int) laneAddresses.size());
+        NativeKeySet.finalizePartition(keySet, partition, laneAddresses.getAddress(), (int) laneAddresses.size(), context.getMemoryTracker());
     }
 
     private NativeKeyBatch newKeyBatch(RecordSink sink, int directColumn) {
@@ -272,6 +272,7 @@ final class KeySetTable implements QuietCloseable {
         private final @Nullable ColumnValues values;
         // the lane of the execution's set, 0 when none is open
         private long lane;
+        private @Nullable MemoryTracker tracker;
 
         private Lane(NativeKeyBatch keys) {
             this.keys = keys;
@@ -301,7 +302,7 @@ final class KeySetTable implements QuietCloseable {
             }
             final long keyBatch = keys.encode(input);
             switch (content.getContent()) {
-                case KEYS -> NativeKeySet.collect(lane, keyBatch);
+                case KEYS -> NativeKeySet.collect(lane, keyBatch, tracker);
                 case ROWS -> {
                     assert references != null && referenceBatch != null;
                     references.clear();
@@ -310,17 +311,18 @@ final class KeySetTable implements QuietCloseable {
                         references.add(rowReference(ordinal, firstRow + i));
                     }
                     referenceBatch.ofRows(references.getAddress(), 0, count, Long.BYTES);
-                    NativeKeySet.collectPayload(lane, keyBatch, referenceBatch.getAddress());
+                    NativeKeySet.collectPayload(lane, keyBatch, referenceBatch.getAddress(), tracker);
                 }
                 case SUMMARY -> {
                     assert values != null;
-                    NativeKeySet.collectPayload(lane, keyBatch, values.of(input));
+                    NativeKeySet.collectPayload(lane, keyBatch, values.of(input), tracker);
                 }
             }
         }
 
         void open(@Nullable MemoryTracker tracker) {
             assert lane == 0 && keySet != 0;
+            this.tracker = tracker;
             keys.open(tracker);
             if (references != null) {
                 references.setMemoryTracker(tracker);
@@ -328,11 +330,12 @@ final class KeySetTable implements QuietCloseable {
             if (values != null) {
                 values.open(tracker);
             }
-            lane = NativeKeySet.createLane(keySet);
+            lane = NativeKeySet.createLane(keySet, tracker);
         }
 
         @Nullable Throwable release(@Nullable Throwable failure) {
             destroyLane();
+            tracker = null;
             failure = Misc.freeBestEffort(failure, references);
             if (values != null) {
                 failure = values.release(failure);

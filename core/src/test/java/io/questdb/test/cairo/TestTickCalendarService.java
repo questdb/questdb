@@ -27,6 +27,7 @@ package io.questdb.test.cairo;
 import io.questdb.cairo.TickCalendarService;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -36,12 +37,18 @@ import org.jetbrains.annotations.Nullable;
 public class TestTickCalendarService implements TickCalendarService {
     public static final TestTickCalendarService INSTANCE = new TestTickCalendarService();
 
+    private final ObjList<String> exchanges = new ObjList<>("XNYS", "XHKG");
     private final LongList xhkg;
     private final LongList xnys;
 
     private TestTickCalendarService() {
         xnys = buildXnys();
         xhkg = buildXhkg();
+    }
+
+    @Override
+    public ObjList<String> getExchanges() {
+        return exchanges;
     }
 
     @Override

@@ -81,7 +81,7 @@ final class HashJoinDescriptor extends SourceDescriptor<HashJoinStep> {
     }
 
     @Override
-    public void close() {
+    void freeOwned() {
         final Throwable failure = Misc.freeBestEffort(null, master);
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, build));
     }
