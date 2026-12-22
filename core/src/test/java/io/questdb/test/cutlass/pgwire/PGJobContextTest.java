@@ -5232,7 +5232,8 @@ if __name__ == "__main__":
         assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
             execute("create table t1 as (select x % 3 k, x v from long_sequence(10));");
             try (final PreparedStatement statement = conn.prepareStatement("select k, sum(v) s from t1 group by k having sum(v) > ? and k <> ? order by k")) {
-                statement.setLong(1, 15);
+                // the sums are 18, 22 and 15 for k = 0, 1 and 2
+                statement.setLong(1, 10);
                 statement.setLong(2, 2);
                 try (ResultSet rs = statement.executeQuery()) {
                     sink.clear();
@@ -5242,13 +5243,13 @@ if __name__ == "__main__":
                             1,22
                             """, sink, rs);
                 }
-                statement.setLong(1, 18);
-                statement.setLong(2, 0);
+                statement.setLong(1, 15);
+                statement.setLong(2, 1);
                 try (ResultSet rs = statement.executeQuery()) {
                     sink.clear();
                     assertResultSet("""
                             k[BIGINT],s[BIGINT]
-                            1,22
+                            0,18
                             """, sink, rs);
                 }
             }

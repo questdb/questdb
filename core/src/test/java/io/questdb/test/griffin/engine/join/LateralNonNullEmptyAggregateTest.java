@@ -381,6 +381,102 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHaversineAntipodalStepKeepsItsDistance() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT)");
+            execute("INSERT INTO a VALUES (1), (2)");
+            execute("CREATE TABLE b (k INT, lat DOUBLE, lon DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO b VALUES (1, 12.0, 0.0, 1_000_000), (1, -12.0, 180.0, 2_000_000)");
+            assertQuery("SELECT a.k, l.h FROM a, LATERAL (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .withPlanContaining("functions: [a.k,coalesce(l.h,0.0)]")
+                    .returns("""
+                            k\th
+                            1\t20015.36325617409
+                            2\t0.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testHaversineRestoresZeroAsACountDoes() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String allRows = """
+                    k\th
+                    1\t155.94336875296912
+                    2\t0.0
+                    3\t0.0
+                    """;
+            assertQuery("SELECT a.k, l.h FROM a, LATERAL (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .withPlanContaining("functions: [a.k,coalesce(l.h,0.0)]")
+                    .returns(allRows);
+            assertQuery("""
+                    SELECT a.k, l.h, l.x FROM a LEFT JOIN LATERAL (
+                        SELECT s.h, y.x FROM (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) s
+                        CROSS JOIN long_sequence(1) y
+                    ) l ON true ORDER BY a.k
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            k\th\tx
+                            1\t155.94336875296912\t1
+                            2\t0.0\t1
+                            3\t0.0\t1
+                            """);
+            assertQuery("SELECT a.k, l.h FROM a, LATERAL (SELECT h FROM (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) WHERE h > 0) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\th
+                            1\t155.94336875296912
+                            """);
+            assertQuery("SELECT a.k, l.h FROM a, LATERAL (SELECT h FROM (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) WHERE h >= 0) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .returns(allRows);
+            assertQuery("SELECT a.k, l.h FROM a, LATERAL (SELECT h FROM (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) WHERE NOT h < 0) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .returns(allRows);
+        });
+    }
+
+    @Test
+    public void testHavingReadsOuterColumnOverAlias() throws Exception {
+        // a bare name reads the outer column in HAVING as it does in WHERE, whatever alias the select list gives it
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE o (k INT, x LONG)");
+            execute("INSERT INTO o VALUES (1, 0), (2, 5), (3, 5)");
+            final String expected = """
+                    k\tx
+                    2\t0
+                    3\t1
+                    """;
+            for (String name : new String[]{"x", "o.x"}) {
+                assertQuery("SELECT o.k, l.x FROM o, LATERAL (SELECT count() x FROM b WHERE b.k = o.k HAVING " + name + " > 1) l ORDER BY o.k")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
+            assertQuery("SELECT o.k, l.x FROM o, LATERAL (SELECT count() x FROM b WHERE b.k = o.k HAVING count() > 1) l ORDER BY o.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tx
+                            1\t2
+                            """);
+            // a column of the inner table hides the outer one, and one that is not grouped leaves the name to the alias
+            assertQuery("SELECT o.k, l.k k2 FROM o, LATERAL (SELECT count() k FROM b WHERE b.k = o.k HAVING k > 1) l ORDER BY o.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tk2
+                            1\t2
+                            """);
+        });
+    }
+
+    @Test
     public void testHavingReadsRestoredValues() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -456,66 +552,6 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                     "SELECT a.k, l.c FROM a, LATERAL (SELECT * FROM (SELECT count() c FROM (SELECT * FROM (SELECT count() c FROM b WHERE b.k = a.k) WHERE c = 0)) WHERE c = 1) l ORDER BY a.k",
                     "SELECT a.k, l.c FROM a, LATERAL (SELECT count() c FROM (SELECT count() c FROM b WHERE b.k = a.k HAVING count() = 0) HAVING count() = 1) l ORDER BY a.k"
             );
-        });
-    }
-
-    @Test
-    public void testHaversineAntipodalStepKeepsItsDistance() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE a (k INT)");
-            execute("INSERT INTO a VALUES (1), (2)");
-            execute("CREATE TABLE b (k INT, lat DOUBLE, lon DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO b VALUES (1, 12.0, 0.0, 1_000_000), (1, -12.0, 180.0, 2_000_000)");
-            assertQuery("SELECT a.k, l.h FROM a, LATERAL (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) l ORDER BY a.k")
-                    .noLeakCheck()
-                    .withPlanContaining("functions: [a.k,coalesce(l.h,0.0)]")
-                    .returns("""
-                            k\th
-                            1\t20015.36325617409
-                            2\t0.0
-                            """);
-        });
-    }
-
-    @Test
-    public void testHaversineRestoresZeroAsACountDoes() throws Exception {
-        assertMemoryLeak(() -> {
-            createTables();
-            final String allRows = """
-                    k\th
-                    1\t155.94336875296912
-                    2\t0.0
-                    3\t0.0
-                    """;
-            assertQuery("SELECT a.k, l.h FROM a, LATERAL (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) l ORDER BY a.k")
-                    .noLeakCheck()
-                    .withPlanContaining("functions: [a.k,coalesce(l.h,0.0)]")
-                    .returns(allRows);
-            assertQuery("""
-                    SELECT a.k, l.h, l.x FROM a LEFT JOIN LATERAL (
-                        SELECT s.h, y.x FROM (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) s
-                        CROSS JOIN long_sequence(1) y
-                    ) l ON true ORDER BY a.k
-                    """)
-                    .noLeakCheck()
-                    .returns("""
-                            k\th\tx
-                            1\t155.94336875296912\t1
-                            2\t0.0\t1
-                            3\t0.0\t1
-                            """);
-            assertQuery("SELECT a.k, l.h FROM a, LATERAL (SELECT h FROM (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) WHERE h > 0) l ORDER BY a.k")
-                    .noLeakCheck()
-                    .returns("""
-                            k\th
-                            1\t155.94336875296912
-                            """);
-            assertQuery("SELECT a.k, l.h FROM a, LATERAL (SELECT h FROM (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) WHERE h >= 0) l ORDER BY a.k")
-                    .noLeakCheck()
-                    .returns(allRows);
-            assertQuery("SELECT a.k, l.h FROM a, LATERAL (SELECT h FROM (SELECT haversine_dist_deg(lat, lon, ts) h FROM b WHERE b.k = a.k) WHERE NOT h < 0) l ORDER BY a.k")
-                    .noLeakCheck()
-                    .returns(allRows);
         });
     }
 

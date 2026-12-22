@@ -167,8 +167,9 @@ import java.util.regex.Pattern;
  *       same query with the single key. Catches keys that the code generator encodes wrongly
  *       when one column sits at two key positions. {@code GroupByClause} writes one for a
  *       query with HAVING: its grouping as a derived table that an outer WHERE filters. Catches
- *       a HAVING condition that reads the wrong aggregate or key, or that filter pushdown moves
- *       below the aggregation when it reads an aggregate.</li>
+ *       a HAVING condition that reads the wrong aggregate or key, that filter pushdown moves
+ *       below the aggregation when it reads an aggregate, or that does not compile while its
+ *       rewrite runs.</li>
  *   <li>the spelling axis runs a query's {@link GeneratedQuery#spellingSql()}, the same query
  *       with {@code CASE WHEN x = 1}, {@code extract('day', ts)} and {@code ::TYPE} in place of
  *       {@code CASE x WHEN 1}, {@code extract(day FROM ts)} and {@code cast(x AS TYPE)}, on the
@@ -2443,14 +2444,17 @@ public class QueryRunner {
      * Runs the query's reference rewrite on the primary at JIT-off into {@code rowsG} and
      * reconciles it against the pivot {@code bJ}. Returns null when either side failed: the
      * rewrite can reject a query that the original accepts, or the other way round, and neither
-     * says anything about the rows.
+     * says anything about the rows. A HAVING condition that does not compile while its rewrite runs
+     * is a failure instead: the rewrite filters the same grouping by the same condition.
      */
     private Result runReferenceVariant(GeneratedQuery query, Outcome bJ) {
         executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
         Outcome reference = runOnce(query.referenceSql(), rowsG, primaryHasAnyParquet, query.deterministic());
         try {
             if (bJ.failure != null || reference.failure != null) {
-                return null;
+                return query.shape() == QueryShape.GROUP_BY && bJ.failure instanceof SqlException && reference.failure == null
+                        ? Result.failed(query.sql(), divergence("having rejected, reference accepted", bJ, reference, rowsB, rowsG, "having", "where "))
+                        : null;
             }
             referenceAxisRuns[query.shape().ordinal()]++;
             return switch (query.shape()) {

@@ -8099,6 +8099,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testHavingClauseModel() throws Exception {
+        final TableModel t = modelOf("t").col("sym", ColumnType.SYMBOL).col("x", ColumnType.INT).timestamp("ts");
+        assertQuery("select-choose sym, count() count from (t group by sym having count() > 1)",
+                "select sym, count() from t group by sym having count() > 1", t);
+        assertQuery("select-choose sym from (t having count() > 1 and sym <> 'a')",
+                "select sym from t HAVING count() > 1 and sym <> 'a'", t);
+    }
+
+    @Test
     public void testHavingClauseOrder() throws Exception {
         final TableModel t = modelOf("t").col("sym", ColumnType.SYMBOL).col("x", ColumnType.INT).timestamp("ts");
         assertSyntaxError("select sym, count() from t group by sym having count() > 1 having count() > 2", 59, "duplicate HAVING clause", t);
@@ -8118,15 +8127,6 @@ public class SqlParserTest extends AbstractSqlParserTest {
                 "HAVING must be placed before the WINDOW, SUBSAMPLE, ORDER BY and LIMIT clauses", t);
         assertSyntaxError("select sym, count() from t group by sym window w as (order by ts) having count() > 1", 66,
                 "HAVING must be placed before the WINDOW, SUBSAMPLE, ORDER BY and LIMIT clauses", t);
-    }
-
-    @Test
-    public void testHavingClauseModel() throws Exception {
-        final TableModel t = modelOf("t").col("sym", ColumnType.SYMBOL).col("x", ColumnType.INT).timestamp("ts");
-        assertQuery("select-choose sym, count() count from (t group by sym having count() > 1)",
-                "select sym, count() from t group by sym having count() > 1", t);
-        assertQuery("select-choose sym from (t having count() > 1 and sym <> 'a')",
-                "select sym from t HAVING count() > 1 and sym <> 'a'", t);
     }
 
     @Test

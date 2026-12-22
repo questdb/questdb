@@ -5996,6 +5996,8 @@ public class SqlParser {
                 pivotModel.setSourcePosition(lexer.lastTokenPosition());
                 pivotModel.setNestedModel(model);
                 tok = parsePivot(lexer, pivotModel, sqlParserCallback);
+                // the clauses after PIVOT read the declared variables, which the PIVOT clause itself does not
+                pivotModel.copyDeclsFrom(model, false);
                 model = pivotModel;
             } finally {
                 pivotMode = isOuterPivotMode;
@@ -8619,8 +8621,9 @@ public class SqlParser {
      * one on every read, the first included, which would otherwise hand the clause a sub-query it
      * cannot run.
      */
-    private QueryModel pivotParent(QueryModel pivot) {
+    private QueryModel pivotParent(QueryModel pivot) throws SqlException {
         final QueryModel parent = queryModelPool.next();
+        parent.copyDeclsFrom(pivot, false);
         parent.setModelPosition(pivot.getModelPosition());
         parent.setSourcePosition(pivot.getSourcePosition());
         parent.setNestedModel(pivot);

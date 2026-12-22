@@ -529,6 +529,61 @@ public class PivotTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testPivotClausesAfterPivotSeeDeclaredVariables() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE data (grp INT, cat SYMBOL, val INT)");
+            execute("INSERT INTO data VALUES (1, 'in', 10), (1, 'out', 5), (2, 'in', 30), (2, 'out', 1), (3, 'in', 20), (3, 'out', 2)");
+            final String pivot = "SELECT * FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'out') GROUP BY grp) ";
+            assertQuery("DECLARE @m := -1 " + pivot + "ORDER BY in_s * @m")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            grp\tin_s\tout_s
+                            2\t30\t1
+                            3\t20\t2
+                            1\t10\t5
+                            """);
+            assertQuery("DECLARE @m := 2 " + pivot + "ORDER BY grp LIMIT @m")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            grp\tin_s\tout_s
+                            1\t10\t5
+                            2\t30\t1
+                            """);
+            final String large = """
+                    grp\tin_s\tout_s
+                    2\t30\t1
+                    3\t20\t2
+                    """;
+            assertQuery("DECLARE @m := 10 " + pivot + "HAVING max(in_s) > @m ORDER BY grp")
+                    .noLeakCheck()
+                    .returns(large);
+            assertQuery("DECLARE @m := (SELECT 10) " + pivot + "HAVING max(in_s) > @m ORDER BY grp")
+                    .noLeakCheck()
+                    .returns(large);
+            assertQuery("DECLARE @m := 2 SELECT grp % @m k, sum(in_s) FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'out') GROUP BY grp) GROUP BY grp % @m ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tsum
+                            0\t30
+                            1\t30
+                            """);
+            execute("CREATE VIEW v AS (DECLARE OVERRIDABLE @m := 10 " + pivot + "HAVING max(in_s) > @m)");
+            assertQuery("SELECT * FROM v ORDER BY grp")
+                    .noLeakCheck()
+                    .returns(large);
+            assertQuery("DECLARE @m := 20 SELECT * FROM v ORDER BY grp")
+                    .noLeakCheck()
+                    .returns("""
+                            grp\tin_s\tout_s
+                            2\t30\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testPivotClausesDoNotSeeDeclaredVariables() throws Exception {
         // SqlParser.parsePivot() parses the FOR expressions, the IN lists and sub-queries and the
         // aggregates without the declarations in scope, and GROUP BY with those of the pivot model,

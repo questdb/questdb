@@ -70,7 +70,7 @@ SELECT b, SUM(a) FROM test GROUP BY b HAVING SUM(a)>(SELECT SUM(t.a)*0.5 FROM te
 22	24
 
 # QuestDB difference: correlated sub-queries are not supported
-statement error
+statement error Invalid table name or alias
 SELECT test.b, SUM(a) FROM test GROUP BY test.b HAVING SUM(a)=(SELECT SUM(a) FROM test t WHERE test.b=t.b) ORDER BY test.b;
 
 # HAVING without GROUP BY filters the single group
@@ -93,10 +93,10 @@ SELECT b, COUNT(*) FROM test WHERE a > 100 GROUP BY b HAVING COUNT(*) = 0;
 ----
 
 # a column that is neither grouped nor aggregated
-statement error
+statement error column must appear in GROUP BY clause or aggregate function
 SELECT b, SUM(a) FROM test GROUP BY b HAVING a > 11;
 
-statement error
+statement error HAVING requires GROUP BY, SAMPLE BY or an aggregate function
 SELECT b FROM test HAVING b > 21;
 
 # QuestDB difference: without GROUP BY, the columns outside aggregates are the keys, which
@@ -119,14 +119,37 @@ SELECT b % 2 AS b, SUM(a) FROM test GROUP BY test.b HAVING b = 21;
 ----
 1	12
 
-# QuestDB difference: HAVING needs GROUP BY, SAMPLE BY or an aggregate function
-statement error
+# so does a grouping expression over a column that an alias names, as in PostgreSQL; DuckDB reads
+# the alias and returns no row
+query IR
+SELECT b % 2 AS k, SUM(a) AS b FROM test GROUP BY test.b % 2 HAVING b % 2 = 1;
+----
+1	12
+
+# a condition repeats a boolean grouping expression, also under NOT
+query TR
+SELECT b <> 21 AS k, SUM(a) FROM test GROUP BY b <> 21 HAVING b <> 21;
+----
+true	24
+
+query TR
+SELECT b = 21 AS k, SUM(a) FROM test GROUP BY b = 21 HAVING NOT (b = 21);
+----
+false	24
+
+# QuestDB difference: HAVING needs GROUP BY, SAMPLE BY or an aggregate function, where PostgreSQL
+# groups all rows
+statement error HAVING requires GROUP BY, SAMPLE BY or an aggregate function
+SELECT 42 FROM test HAVING 42 > 20;
+
+# QuestDB difference: without FROM, HAVING reads as the alias of the column before it
+statement error 'from' or 'over' expected
 SELECT 42 HAVING 42 > 20;
 
 # QuestDB difference: a NULL literal is not a boolean condition, as in WHERE
-statement error
+statement error boolean expression expected
 SELECT b, SUM(a) FROM test GROUP BY b HAVING NULL;
 
-# QuestDB difference: HAVING after ORDER BY is a syntax error, as in PostgreSQL
-statement error
+# HAVING after ORDER BY is a syntax error, as in PostgreSQL
+statement error HAVING must be placed before the WINDOW, SUBSAMPLE, ORDER BY and LIMIT clauses
 SELECT b, SUM(a) FROM test GROUP BY b ORDER BY b HAVING SUM(a) > 20;

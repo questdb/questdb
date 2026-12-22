@@ -32,6 +32,7 @@ import io.questdb.test.griffin.fuzz.FuzzTable;
 import io.questdb.test.griffin.fuzz.GeneratedQuery;
 import io.questdb.test.griffin.fuzz.PredicateGenerator;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
+import io.questdb.test.griffin.fuzz.expr.ComparisonExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.expr.FuzzExpr;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
@@ -50,8 +51,9 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  * <p>
  * A third of the queries filter their groups with {@code HAVING}, in one of three forms: an
  * aggregate that only HAVING reads, the select list's aggregate by alias or re-emitted, and a key
- * by alias next to an aggregate. Each carries a reference query that reads the same grouping as a
- * derived table and filters it with {@code WHERE}.
+ * by alias or re-emitted next to an aggregate. A BOOLEAN key, which is never NULL, is the condition
+ * itself, also under NOT. Each carries a reference query that reads the same grouping as a derived
+ * table and filters it with {@code WHERE}.
  */
 public final class GroupByClause {
 
@@ -66,6 +68,7 @@ public final class GroupByClause {
             ColumnKind.DECIMAL
     };
 
+    private static final String[] COMPARISON_OPERATORS = {"=", "<>", ">"};
     private static final int HAVING_AGGREGATE = 1;
     private static final int HAVING_COUNT = 0;
     // The fuzz tables hold up to 150 rows, so these sizes leave groups on both sides of the test.
@@ -89,7 +92,7 @@ public final class GroupByClause {
         if (rnd.nextBoolean()) {
             int nKeys = 1 + rnd.nextInt(2);
             for (int i = 0; i < nKeys; i++) {
-                keys.add(exprGen.generateOfKind(pickGroupableKind(rnd, exprGen)));
+                keys.add(rnd.nextInt(5) == 0 ? generateComparison(rnd, exprGen) : exprGen.generateOfKind(pickGroupableKind(rnd, exprGen)));
             }
         }
         Aggregate agg = pickAggregate(rnd, exprGen);
@@ -98,8 +101,11 @@ public final class GroupByClause {
         sql.put(source.getPrefixSql());
         sql.put("SELECT ");
         final int selectListLo = sql.length();
+        final ObjList<String> keySqls = new ObjList<>();
         for (int i = 0, n = keys.size(); i < n; i++) {
+            final int keyLo = sql.length();
             keys.getQuick(i).appendSql(sql, ctx);
+            keySqls.add(sql.subSequence(keyLo, sql.length()).toString());
             sql.put(" AS e").put(i);
             sql.put(", ");
         }
@@ -153,7 +159,7 @@ public final class GroupByClause {
 
         final StringSink reference = rnd.nextInt(3) == 0 ? new StringSink() : null;
         if (reference != null) {
-            appendHaving(sql, reference, rnd, ctx, keys.size(), agg, source.getPrefixSql(), selectListLo, selectListHi);
+            appendHaving(sql, reference, rnd, ctx, keys, keySqls, agg, source.getPrefixSql(), selectListLo, selectListHi);
         }
         final int tailLo = sql.length();
 
@@ -231,12 +237,14 @@ public final class GroupByClause {
             StringSink reference,
             Rnd rnd,
             BindContext ctx,
-            int keyCount,
+            ObjList<FuzzExpr> keys,
+            ObjList<String> keySqls,
             Aggregate agg,
             String prefixSql,
             int selectListLo,
             int selectListHi
     ) {
+        final int keyCount = keys.size();
         final int form = rnd.nextInt(keyCount > 0 ? 3 : 2);
         final int fromLo = sql.length();
         reference.put(prefixSql).put("SELECT ");
@@ -267,11 +275,26 @@ public final class GroupByClause {
                 reference.put(lo).put("a0").put(hi);
             }
             case HAVING_KEY -> {
-                final int key = rnd.nextInt(keyCount);
-                final String test = rnd.nextBoolean() ? " IS NULL" : " IS NOT NULL";
+                int key = rnd.nextInt(keyCount);
+                for (int i = 0; i < keyCount; i++) {
+                    if (keys.getQuick(i).getKind() == ColumnKind.BOOLEAN) {
+                        key = i;
+                    }
+                }
+                final boolean isCondition = keys.getQuick(key).getKind() == ColumnKind.BOOLEAN;
+                final boolean isNegated = rnd.nextBoolean();
+                final String lo = isCondition && isNegated ? "NOT " : "";
+                final String hi = isCondition ? "" : (isNegated ? " IS NULL" : " IS NOT NULL");
                 final String operator = rnd.nextBoolean() ? " AND " : " OR ";
-                sql.put('e').put(key).put(test).put(operator);
-                reference.put('e').put(key).put(test).put(operator);
+                sql.put(lo);
+                if (rnd.nextBoolean()) {
+                    sql.put('e').put(key);
+                } else {
+                    // the text of the select list, whose bind variables a second appendSql() would not repeat
+                    sql.put('(').put(keySqls.getQuick(key)).put(')');
+                }
+                sql.put(hi).put(operator);
+                reference.put(lo).put('e').put(key).put(hi).put(operator);
                 appendCountTest(sql, reference, rnd);
             }
         }
@@ -299,6 +322,18 @@ public final class GroupByClause {
             }
             SimpleClause.appendNullsPlacement(sink, rnd);
         }
+    }
+
+    /**
+     * A comparison of numbers as a BOOLEAN key: the binder rewrites one under NOT, so a HAVING that repeats the key
+     * under NOT matches it only when the key stays whole.
+     */
+    private static FuzzExpr generateComparison(Rnd rnd, ExpressionGenerator exprGen) {
+        return new ComparisonExpr(
+                exprGen.generateOfKind(ColumnKind.NUMERIC),
+                COMPARISON_OPERATORS[rnd.nextInt(COMPARISON_OPERATORS.length)],
+                exprGen.generateOfKind(ColumnKind.NUMERIC)
+        );
     }
 
     private static boolean isBareIntegerLiteral(CharSequence s) {

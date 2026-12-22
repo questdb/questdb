@@ -60,6 +60,7 @@ import io.questdb.std.IntObjHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
@@ -76,6 +77,7 @@ final class AggregateBinder implements Mutable {
     private final CharSequenceHashSet groupingSetForms = new CharSequenceHashSet();
     private final IntList groupingSetKeys = new IntList();
     private final ObjList<ExpressionNode> havingNodes = new ObjList<>();
+    private final ObjHashSet<ExpressionNode> havingValues = new ObjHashSet<>();
     private final ObjList<ExpressionNode> horizonGroupingKeys = new ObjList<>();
     private final OrderBinder orderBinder;
     private final SampleByBinder sampleByBinder;
@@ -95,6 +97,7 @@ final class AggregateBinder implements Mutable {
         groupingSetForms.clear();
         groupingSetKeys.clear();
         havingNodes.clear();
+        havingValues.clear();
         horizonGroupingKeys.clear();
     }
 
@@ -1040,30 +1043,34 @@ final class AggregateBinder implements Mutable {
     }
 
     /**
-     * Copies {@code having}, the HAVING clause of the block, for {@link #bindHaving}, with NOT pushed down as a WHERE
-     * clause has it, and each name outside an aggregate call or a sub-query that {@link #havingAlias} resolves replaced
-     * by the selected expression it names.
+     * Copies {@code having}, the HAVING clause of the block, for {@link #bindHaving}, with each name outside an
+     * aggregate call or a sub-query that {@link #havingAlias} resolves replaced by the selected expression it names, and
+     * then with NOT pushed down as a WHERE clause has it. The push-down keeps the grouping keys and the selected
+     * expressions whole, as it does the columns of a derived table: rewritten, {@code x <> 1} or {@code NOT (x = 1)}
+     * would no longer match the key it repeats.
      */
     private ExpressionNode copyHaving(ExpressionNode having, QueryModel model, QueryModel source, GroupingPlan aggregate) throws SqlException {
-        final ExpressionNode copy = SqlUtil.optimiseBooleanNot(ExpressionNode.deepClone(ctx.bindingExpressions, having), ctx.bindingExpressions);
+        final OutputSchema groupingScope = groupingScope(ctx, aggregate);
         havingNodes.clear();
+        havingValues.clear();
         try {
-            final ExpressionNode root = resolveHavingOperand(copy, model, source, aggregate);
+            final ExpressionNode root = resolveHavingOperand(ExpressionNode.deepClone(ctx.bindingExpressions, having), model, source, aggregate, groupingScope);
             while (havingNodes.size() > 0) {
                 final ExpressionNode node = havingNodes.popLast();
                 if (node.paramCount < 3) {
-                    node.lhs = resolveHavingOperand(node.lhs, model, source, aggregate);
-                    node.rhs = resolveHavingOperand(node.rhs, model, source, aggregate);
+                    node.lhs = resolveHavingOperand(node.lhs, model, source, aggregate, groupingScope);
+                    node.rhs = resolveHavingOperand(node.rhs, model, source, aggregate, groupingScope);
                 } else {
                     final ObjList<ExpressionNode> args = node.args;
                     for (int i = 0, n = args.size(); i < n; i++) {
-                        args.setQuick(i, resolveHavingOperand(args.getQuick(i), model, source, aggregate));
+                        args.setQuick(i, resolveHavingOperand(args.getQuick(i), model, source, aggregate, groupingScope));
                     }
                 }
             }
-            return root;
+            return SqlUtil.optimiseBooleanNot(root, ctx.bindingExpressions, havingValues);
         } finally {
             havingNodes.clear();
+            havingValues.clear();
         }
     }
 
@@ -1298,15 +1305,13 @@ final class AggregateBinder implements Mutable {
     }
 
     /**
-     * The selected expression a HAVING name reads: the expression of the select alias the unqualified name spells,
-     * unless the name reads a grouping key, which standard SQL reads, so that no alias changes what a query that
-     * standard SQL accepts means; null for any other node.
+     * The selected expression a HAVING name that is not a grouping key reads: the expression of the select alias the
+     * unqualified name spells, unless the name reads a column of an enclosing lateral scope, as it does in WHERE; null
+     * for any other node.
      */
-    private @Nullable ExpressionNode havingAlias(ExpressionNode node, QueryModel model, QueryModel source, GroupingPlan aggregate)
-            throws SqlException {
+    private @Nullable ExpressionNode havingAlias(ExpressionNode node, QueryModel model, QueryModel source, OutputSchema groupingScope) {
         if (node.type != ExpressionNode.LITERAL || FunctionBinder.qualifierEnd(node, null) >= 0
-                || FunctionBinder.findColumn(node, groupingScope(ctx, aggregate), sourceAlias(source)) >= 0
-                && findGroupingExpression(node, source, aggregate) >= 0) {
+                || ctx.functionBinder.isOuterColumn(node, groupingScope, sourceAlias(source))) {
             return null;
         }
         final CharSequence name = GenericLexer.unquote(node.token);
@@ -1643,18 +1648,29 @@ final class AggregateBinder implements Mutable {
     }
 
     /**
-     * {@code operand} of the HAVING clause the {@link #copyHaving} copy reads: the selected expression of the alias it
-     * names, see {@link #havingAlias}, otherwise itself, whose operands the copy then resolves unless it is an
-     * aggregate call or a sub-query, whose names read their own input.
+     * {@code operand} of the HAVING clause the {@link #copyHaving} copy reads. An operand that is a grouping key reads
+     * the key, as standard SQL has it, whatever alias a name in it spells. A name of a select alias, see
+     * {@link #havingAlias}, reads the selected expression, at the position of the name, where an error over it belongs.
+     * Any other operand is itself, and the copy then resolves its operands, unless it is an aggregate call or a
+     * sub-query, whose names read their own input.
      */
-    private ExpressionNode resolveHavingOperand(ExpressionNode operand, QueryModel model, QueryModel source, GroupingPlan aggregate)
-            throws SqlException {
+    private ExpressionNode resolveHavingOperand(
+            ExpressionNode operand, QueryModel model, QueryModel source, GroupingPlan aggregate, OutputSchema groupingScope
+    ) throws SqlException {
         if (operand == null) {
             return null;
         }
-        final ExpressionNode selected = havingAlias(operand, model, source, aggregate);
+        if ((operand.type != ExpressionNode.LITERAL || FunctionBinder.findColumn(operand, groupingScope, sourceAlias(source)) >= 0)
+                && findGroupingExpression(operand, source, aggregate, groupingScope) >= 0) {
+            havingValues.add(operand);
+            return operand;
+        }
+        final ExpressionNode selected = havingAlias(operand, model, source, groupingScope);
         if (selected != null) {
-            return selected;
+            final ExpressionNode value = ctx.bindingExpressions.next().copyFrom(selected);
+            value.position = operand.position;
+            havingValues.add(value);
+            return value;
         }
         if (operand.type != ExpressionNode.QUERY && !ctx.isAggregate(operand)) {
             havingNodes.add(operand);
