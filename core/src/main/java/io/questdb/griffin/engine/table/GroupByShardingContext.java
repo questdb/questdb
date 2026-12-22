@@ -322,11 +322,11 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
                 ? medianList.getQuick(Math.min(medianList.size() - 1, (medianList.size() / 2) + 1))
                 : 0;
         medianList.clear();
-        long maxHeapSize = -1;
+        long maxUsedHeapSize = -1;
         if (destMap.getUsedHeapSize() != -1) {
             for (int i = 0; i < perWorkerMapCount; i++) {
                 final Map srcMap = perWorkerFragments.getQuick(i).getMap();
-                maxHeapSize = Math.max(maxHeapSize, srcMap.getHeapSize());
+                maxUsedHeapSize = Math.max(maxUsedHeapSize, srcMap.getUsedHeapSize());
             }
         }
 
@@ -339,7 +339,7 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
 
         // Don't forget to update the stats.
         if (configuration.isGroupByPresizeEnabled()) {
-            stats.update(medianSize, maxHeapSize, destMap.size(), destMap.getHeapSize());
+            stats.update(medianSize, maxUsedHeapSize, destMap.size(), destMap.getUsedHeapSize());
         }
 
         updateShardedHint();
@@ -356,7 +356,6 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
         final LongList medianList = stats.medianList;
         medianList.clear();
         long maxSrcSize = 0;
-        long maxSrcHeapSize = -1;
         long maxSrcUsedHeapSize = -1;
         for (int i = 0; i < perWorkerMapCount; i++) {
             final GroupByMapFragment srcFragment = perWorkerFragments.getQuick(i);
@@ -369,7 +368,6 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
                 }
                 final long srcUsedHeap = srcMap.getUsedHeapSize();
                 if (srcUsedHeap != -1) {
-                    maxSrcHeapSize = Math.max(maxSrcHeapSize, srcMap.getHeapSize());
                     maxSrcUsedHeapSize = Math.max(maxSrcUsedHeapSize, srcUsedHeap);
                 }
             } else {
@@ -386,7 +384,6 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             }
             final long srcOwnerUsedHeap = srcOwnerMap.getUsedHeapSize();
             if (srcOwnerUsedHeap != -1) {
-                maxSrcHeapSize = Math.max(maxSrcHeapSize, srcOwnerMap.getHeapSize());
                 maxSrcUsedHeapSize = Math.max(maxSrcUsedHeapSize, srcOwnerUsedHeap);
             }
         } else {
@@ -416,9 +413,10 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             srcOwnerMap.close();
         }
 
-        // Don't forget to update the stats.
+        // Don't forget to update the stats. Record used heap rather than doubled allocated
+        // capacity so warm runs do not multiply power-of-2 growth overshoot across all shards.
         if (configuration.isGroupByPresizeEnabled()) {
-            stats.update(medianSize, maxSrcHeapSize, destMap.size(), destMap.getHeapSize());
+            stats.update(medianSize, maxSrcUsedHeapSize, destMap.size(), destMap.getUsedHeapSize());
         }
     }
 
@@ -492,20 +490,8 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
     }
 
     void finalizeShardStats() {
-        // Find max heap size and apply it to all shards.
-        if (configuration.isGroupByPresizeEnabled()) {
-            // First, calculate max heap size.
-            long maxHeapSize = 0;
-            for (int i = 0; i < NUM_SHARDS; i++) {
-                final GroupByMapStats stats = lastShardStats.getQuick(i);
-                maxHeapSize = Math.max(stats.maxHeapSize, maxHeapSize);
-            }
-            // Next, apply it to all shard stats.
-            for (int i = 0; i < NUM_SHARDS; i++) {
-                lastShardStats.getQuick(i).maxHeapSize = maxHeapSize;
-            }
-        }
-
+        // Keep each shard's own used-heap bound from mergeShard() rather than broadcasting the
+        // single largest shard across all 256 shards, which amplifies outlier heap sizes by W * 256.
         updateShardedHint();
     }
 
@@ -540,7 +526,7 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             }
         }
         if (nonEmptyCount == 0) {
-            shardedHint = false;
+            resetShardedHint();
             return null;
         }
         if (nonEmptyCount == 1) {
@@ -553,15 +539,32 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
 
     void recordSingleMapStats(Map soleMap) {
         final long soleSize = soleMap.size();
+        final boolean isAboveThreshold = soleSize > configuration.getGroupByShardingThreshold();
         if (configuration.isGroupByPresizeEnabled()) {
-            final long heapSize = soleMap.getUsedHeapSize() != -1 ? soleMap.getHeapSize() : -1;
-            lastOwnerStats.update(soleSize, heapSize, soleSize, heapSize);
+            if (isAboveThreshold) {
+                // Single-frame local scans stay unsharded past shardingThreshold. Clear lastOwnerStats
+                // instead of recording unbounded (K, H) that would later presize every worker's
+                // unsharded map on a smaller multi-frame run.
+                lastOwnerStats.update(0, 0, 0, 0);
+            } else {
+                final long usedHeapSize = soleMap.getUsedHeapSize();
+                lastOwnerStats.update(soleSize, usedHeapSize, soleSize, usedHeapSize);
+            }
         }
-        shardedHint = soleSize > configuration.getGroupByShardingThreshold();
+        shardedHint = isAboveThreshold;
+    }
+
+    void resetPresizeState() {
+        shardedHint = false;
+        lastOwnerStats.update(0, 0, 0, 0);
+        for (int i = 0; i < NUM_SHARDS; i++) {
+            lastShardStats.getQuick(i).update(0, 0, 0, 0);
+        }
     }
 
     void resetShardedHint() {
         shardedHint = false;
+        lastOwnerStats.update(0, 0, 0, 0);
     }
 
     void shardAll() {

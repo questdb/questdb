@@ -1090,6 +1090,104 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSingleFrameHighCardinalityDoesNotPoisonUnshardedPresize() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 32 * 1024);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1_000);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_sf_presize (s STRING, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // Day 1: single frame with 10,000 distinct STRING keys (well above shardingThreshold=1,000).
+            execute("INSERT INTO tab_sf_presize SELECT ('key_long_payload_' || x)::STRING, x,"
+                    + " timestamp_sequence('2024-01-01', 1_000L) FROM long_sequence(10_000)");
+            // Days 2..5: 4 frames of 200 rows each = 800 rows (> LOCAL_SCAN_ROW_THRESHOLD=512, <= shardingThreshold), 50 keys.
+            for (int day = 2; day <= 5; day++) {
+                execute("INSERT INTO tab_sf_presize SELECT ('small_' || (x % 50))::STRING, x,"
+                        + " timestamp_sequence('2024-01-0" + day + "', 1_000_000L) FROM long_sequence(200)");
+            }
+
+            withPool(ctx -> {
+                final BindVariableServiceImpl bvs = new BindVariableServiceImpl(configuration);
+                ctx.with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), bvs, null);
+                final String query = "SELECT * FROM tab_sf_presize WHERE ts >= :lo AND ts < :hi LATEST ON ts PARTITION BY s";
+                final long d1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+                final long d2 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+                final long d6 = MicrosFormatUtils.parseTimestamp("2024-01-06T00:00:00.000000Z");
+                final long d7 = MicrosFormatUtils.parseTimestamp("2024-01-07T00:00:00.000000Z");
+
+                bvs.setTimestamp("lo", d1);
+                bvs.setTimestamp("hi", d2);
+                try (RecordCursorFactory factory = select(query, ctx)) {
+                    assertAsync(factory, query);
+
+                    // Run 1: single-frame high-cardinality local scan (10,000 keys, ~1.5 MiB map).
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(10_000L, count);
+                    }
+
+                    // Run 2 (Path A): 800 rows / 50 keys across 4 frames (unsharded parallel dispatch).
+                    // If Run 1 poisoned lastOwnerStats with 10,000 keys / ~1 MiB heap, 4 workers + owner
+                    // would allocate > 5 MiB and breach a 1 MiB per-query memory limit.
+                    bvs.setTimestamp("lo", d2);
+                    bvs.setTimestamp("hi", d6);
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024 * 1024L);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(50L, count);
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                    }
+
+                    // Re-run Run 1, then Run 3 (Path B): empty range followed by multi-frame run under the same 1 MiB limit.
+                    bvs.setTimestamp("lo", d1);
+                    bvs.setTimestamp("hi", d2);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        while (cursor.hasNext()) {
+                            // drain
+                        }
+                    }
+                    bvs.setTimestamp("lo", d6);
+                    bvs.setTimestamp("hi", d7);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                    bvs.setTimestamp("lo", d2);
+                    bvs.setTimestamp("hi", d6);
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024 * 1024L);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(50L, count);
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                    }
+
+                    // Run 4: force an unsharded OOM, then verify retrying on the same cached factory succeeds cleanly.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16 * 1024L);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        while (cursor.hasNext()) {
+                            // expected OOM
+                        }
+                        Assert.fail("expected per-query OOM under 16 KiB limit");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isOutOfMemory());
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                    }
+                    assertFactoryMatchesSerial(factory, ctx, query);
+                }
+            });
+        });
+    }
+
+    @Test
     public void testSingleFrameParquetRetainsFullProjection() throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1_000);
         assertMemoryLeak(() -> {
@@ -1375,6 +1473,80 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                     pool.halt();
                 }
             }
+        });
+    }
+
+    @Test
+    public void testUnshardedRowsListGrowsBeyondInitialCapacity() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 10_000);
+        assertMemoryLeak(() -> {
+            // 1,500 distinct keys > default sqlLatestByRowCount (1,000) and <= shardingThreshold (10,000)
+            // across 2 partitions forces collectRowIds() on the unsharded path to grow rows via setCapacity().
+            final int distinctKeys = 1_500;
+            execute("CREATE TABLE tab_unsharded_grow AS (SELECT ('k' || (x % " + distinctKeys + "))::VARCHAR v, x,"
+                    + " timestamp_sequence('2024-01-01', 60_000_000L) ts FROM long_sequence(3_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            withPool(ctx -> {
+                final Sequence mergePubSeq = engine.getMessageBus().getGroupByMergeShardPubSeq();
+                final String query = "SELECT * FROM tab_unsharded_grow LATEST ON ts PARTITION BY v";
+                try (RecordCursorFactory factory = select(query, ctx)) {
+                    assertAsync(factory, query);
+                    final long mergeBefore = mergePubSeq.current();
+                    final long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_LATEST_BY_LONG_LIST);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals("expected unsharded execution", mergeBefore, mergePubSeq.current());
+                        Assert.assertEquals(distinctKeys, cursor.size());
+                        final long rowsMem = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_LATEST_BY_LONG_LIST) - memBefore;
+                        Assert.assertEquals((long) distinctKeys * Long.BYTES, rowsMem);
+                    }
+                    assertFactoryMatchesSerial(factory, ctx, query);
+                }
+            });
+        });
+    }
+
+    @Test
+    public void testWarmShardedOrderedMapDoesNotAmplifyHeapAcrossShards() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 32 * 1024);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1_000);
+        assertMemoryLeak(() -> {
+            // 20,000 recurring STRING keys (OrderedMap) across 4 partitions so all workers shard and merge.
+            execute("CREATE TABLE tab_warm_heap AS (SELECT ('dev_key_' || (x % 20_000))::STRING s, x,"
+                    + " timestamp_sequence('2024-01-01', 3_600_000L) ts FROM long_sequence(80_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            withPool(ctx -> {
+                final Sequence mergePubSeq = engine.getMessageBus().getGroupByMergeShardPubSeq();
+                final String query = "SELECT * FROM tab_warm_heap LATEST ON ts PARTITION BY s";
+                try (RecordCursorFactory factory = select(query, ctx)) {
+                    assertAsync(factory, query);
+
+                    // Run 1 (cold): discovers shard sizes and populates shard presize stats.
+                    final long mergeBefore = mergePubSeq.current();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(20_000L, count);
+                    }
+                    Assert.assertTrue("expected sharded merge on cold run", mergePubSeq.current() > mergeBefore);
+
+                    // Run 2 (warm): each shard presizes from its used heap (~3 KiB/shard -> ~5 MiB across 4 workers
+                    // + dest shards) rather than broadcasting the single largest doubled power-of-2 heap across all
+                    // 256 shards. An 8 MiB per-query limit accommodates used-heap presizing while catching
+                    // global max-allocated-heap broadcast blowups.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8 * 1024 * 1024L);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(20_000L, count);
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                    }
+                    assertFactoryMatchesSerial(factory, ctx, query);
+                }
+            });
         });
     }
 

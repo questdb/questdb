@@ -340,7 +340,10 @@ public class PropServerConfigurationTest {
 
         Assert.assertEquals(0.05, configuration.getCairoConfiguration().getSqlParallelFilterPreTouchThreshold(), 0.000001);
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelTopKEnabled());
-        Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelLatestByEnabled());
+        Assert.assertEquals(
+                configuration.getSharedWorkerPoolQueryConfiguration().getWorkerCount() >= 4,
+                configuration.getCairoConfiguration().isSqlParallelLatestByEnabled()
+        );
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelWindowJoinEnabled());
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelGroupByEnabled());
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelHashJoinGroupByEnabled());
@@ -2924,20 +2927,6 @@ public class PropServerConfigurationTest {
     }
 
     @Test
-    public void testParallelLatestByDefaultRequiresAtLeastTwoQueryWorkers() throws Exception {
-        Properties properties = new Properties();
-        properties.setProperty("shared.query.worker.count", "1");
-        Assert.assertFalse(newPropServerConfiguration(properties).getCairoConfiguration().isSqlParallelLatestByEnabled());
-
-        properties.setProperty("cairo.sql.parallel.latest.by.enabled", "true");
-        Assert.assertTrue(newPropServerConfiguration(properties).getCairoConfiguration().isSqlParallelLatestByEnabled());
-
-        properties.clear();
-        properties.setProperty("shared.query.worker.count", "2");
-        Assert.assertTrue(newPropServerConfiguration(properties).getCairoConfiguration().isSqlParallelLatestByEnabled());
-    }
-
-    @Test
     public void testParallelHashJoinGroupByBuild() throws Exception {
         Properties properties = new Properties();
         properties.setProperty("cairo.sql.parallel.hash.join.groupby.build.parallel.min.rows", "250000");
@@ -2984,6 +2973,51 @@ public class PropServerConfigurationTest {
         properties.setProperty("cairo.sql.parallel.hash.join.groupby.payload.copy.min.probe.ratio", "1.5");
         properties.setProperty("cairo.sql.parallel.hash.join.groupby.payload.copy.parallel.min.probe.ratio", "NaN");
         assertInvalidConfiguration(properties, PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_PARALLEL_MIN_PROBE_RATIO);
+    }
+
+    @Test
+    public void testParallelLatestByDefaultRequiresAtLeastFourQueryWorkers() throws Exception {
+        Properties properties = new Properties();
+        for (String workers : new String[]{"1", "2", "3"}) {
+            properties.clear();
+            properties.setProperty("shared.query.worker.count", workers);
+            Assert.assertFalse(
+                    "expected default false for shared.query.worker.count=" + workers,
+                    newPropServerConfiguration(properties).getCairoConfiguration().isSqlParallelLatestByEnabled()
+            );
+
+            properties.setProperty("cairo.sql.parallel.latest.by.enabled", "true");
+            Assert.assertTrue(
+                    "expected explicit override true for shared.query.worker.count=" + workers,
+                    newPropServerConfiguration(properties).getCairoConfiguration().isSqlParallelLatestByEnabled()
+            );
+        }
+
+        properties.clear();
+        properties.setProperty("shared.query.worker.count", "4");
+        Assert.assertTrue(newPropServerConfiguration(properties).getCairoConfiguration().isSqlParallelLatestByEnabled());
+    }
+
+    @Test
+    public void testParallelLatestByKeepsQueryPoolAliveWhenOnlyParallelFlag() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("shared.query.worker.count", "4");
+        properties.setProperty("cairo.sql.parallel.filter.enabled", "false");
+        properties.setProperty("cairo.sql.parallel.groupby.enabled", "false");
+        properties.setProperty("cairo.sql.parallel.horizon.join.enabled", "false");
+        properties.setProperty("cairo.sql.parallel.read.parquet.enabled", "false");
+        properties.setProperty("cairo.sql.parallel.topk.enabled", "false");
+        properties.setProperty("cairo.sql.parallel.window.join.enabled", "false");
+        properties.setProperty("cairo.sql.parallel.latest.by.enabled", "true");
+
+        PropServerConfiguration enabledConfig = newPropServerConfiguration(properties);
+        Assert.assertTrue(enabledConfig.getCairoConfiguration().isSqlParallelLatestByEnabled());
+        Assert.assertEquals(4, enabledConfig.getSharedWorkerPoolQueryConfiguration().getWorkerCount());
+
+        properties.setProperty("cairo.sql.parallel.latest.by.enabled", "false");
+        PropServerConfiguration disabledConfig = newPropServerConfiguration(properties);
+        Assert.assertFalse(disabledConfig.getCairoConfiguration().isSqlParallelLatestByEnabled());
+        Assert.assertEquals(0, disabledConfig.getSharedWorkerPoolQueryConfiguration().getWorkerCount());
     }
 
     @Test

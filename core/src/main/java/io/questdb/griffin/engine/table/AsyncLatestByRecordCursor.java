@@ -268,7 +268,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                 : !isLateMat0 && isCoveredByFullPass(atom.getScanColumnIndexes(), addressCache));
         // Retain the decoded frame when Pass 1 already covers the projection (or an extra fixed-width
         // column like ts) or when the frame is inexact (where row-filtered decode is ineligible).
-        final boolean retainSingleFrame = isSingleFrame
+        final boolean isSingleFrameRetained = isSingleFrame
                 && addressCache.hasDecodedFrames()
                 && (isAllColsInPass1 || (!isExact0 && !isLateMat0));
 
@@ -279,7 +279,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             for (int frameIndex = frameCount - 1; frameIndex >= 0; frameIndex--) {
                 final PageFrameMemory frameMemory;
                 final boolean isLateMaterialization;
-                if (retainSingleFrame) {
+                if (isSingleFrameRetained) {
                     isLateMaterialization = false;
                     frameMemory = frameMemoryPool.navigateTo(frameIndex);
                 } else if (hasFilter) {
@@ -352,7 +352,10 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             }
             isCompleted = true;
         } finally {
-            if (isCompleted && retainSingleFrame && rows.size() > 0) {
+            if (!isCompleted) {
+                shardingCtx.resetPresizeState();
+            }
+            if (isCompleted && isSingleFrameRetained && rows.size() > 0) {
                 // Keep the full-projection decoded frame warm for hasNext(), dropping only pins.
                 recordA.clear();
                 frameMemoryPool.unbindAll();
@@ -362,7 +365,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         }
         atom.releaseMaps();
         reverseRows();
-        return retainSingleFrame && rows.size() > 0;
+        return isSingleFrameRetained && rows.size() > 0;
     }
 
     private void buildRows() {
@@ -442,11 +445,9 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             }
             atom.releaseMaps();
         } catch (Throwable th) {
-            // If a sharded run aborts (e.g., per-query OOM during presized shard open), clear
-            // shardedHint so a cached factory does not stay poisoned on subsequent retries.
-            if (atom.isSharded()) {
-                shardingCtx.resetShardedHint();
-            }
+            // Clear shardedHint and presize stats on any abort (e.g., per-query OOM during presized
+            // map or shard open) so a cached factory does not stay poisoned on subsequent retries.
+            shardingCtx.resetPresizeState();
             throw th;
         }
 
