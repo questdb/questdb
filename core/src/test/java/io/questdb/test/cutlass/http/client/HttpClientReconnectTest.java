@@ -44,6 +44,7 @@ import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
+import io.questdb.test.tools.ConnectHookNetworkFacade;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -262,16 +263,8 @@ public class HttpClientReconnectTest {
             final AtomicBoolean isStopped = new AtomicBoolean();
             final AtomicBoolean stopAfterConnect = new AtomicBoolean();
             final AtomicInteger getAddrInfoCalls = new AtomicInteger();
-            final NetworkFacade facade = new NetworkFacadeImpl() {
-                @Override
-                public int connectAddrInfo(long fd, long lpAddrInfo) {
-                    final int rc = super.connectAddrInfo(fd, lpAddrInfo);
-                    if (stopAfterConnect.get()) {
-                        isStopped.set(true);
-                    }
-                    return rc;
-                }
-
+            final CountDownLatch postConnectStopAccepted = new CountDownLatch(1);
+            final NetworkFacade facade = new ConnectHookNetworkFacade() {
                 @Override
                 public long getAddrInfo(CharSequence host, int port) {
                     getAddrInfoCalls.incrementAndGet();
@@ -282,6 +275,19 @@ public class HttpClientReconnectTest {
                 public long getAddrInfo(LPSZ host, int port) {
                     getAddrInfoCalls.incrementAndGet();
                     return super.getAddrInfo(host, port);
+                }
+
+                @Override
+                protected void onConnect() {
+                    if (stopAfterConnect.get()) {
+                        // macOS completes a loopback connect asynchronously, and a client that closes its
+                        // socket first aborts it. Stop only once the fixture has accepted the connection.
+                        TestUtils.unchecked(() -> Assert.assertTrue(
+                                "fixture did not accept the connection",
+                                postConnectStopAccepted.await(10, TimeUnit.SECONDS)
+                        ));
+                        isStopped.set(true);
+                    }
                 }
             };
             final HttpClientConfiguration cfg = new DefaultHttpClientConfiguration() {
@@ -380,6 +386,7 @@ public class HttpClientReconnectTest {
                         }
                         try (Socket postConnectStop = server.accept()) {
                             accepted.incrementAndGet();
+                            postConnectStopAccepted.countDown();
                             while (postConnectStop.getInputStream().read() != -1) {
                             }
                         }
@@ -459,8 +466,7 @@ public class HttpClientReconnectTest {
                     } catch (HttpClientException expected) {
                         Assert.assertTrue(expected.isStopped());
                     }
-                    // The stopped connect completes in the accept backlog; wait for the fixture to accept it before closing the server.
-                    TestUtils.assertEventually(() -> Assert.assertEquals(8, accepted.get()), 10);
+                    Assert.assertEquals(8, accepted.get());
                     Assert.assertEquals(0, getAddrInfoCalls.get());
                 } finally {
                     Net.freeAddrInfo(addrInfo);
@@ -484,7 +490,8 @@ public class HttpClientReconnectTest {
             stopAfterConnect.set(false);
             try (HttpClient client = HttpClientFactory.newPlainTextInstance(cfg)) {
                 try {
-                    client.connect("localhost", closedPort, closedAddr, 2_000, 2_000);
+                    // Windows retries a refused connect for about 2 seconds before it reports the failure.
+                    client.connect("localhost", closedPort, closedAddr, 10_000, 2_000);
                     Assert.fail("expected connect refused");
                 } catch (HttpClientException expected) {
                     Assert.assertFalse(expected.isTimeout());

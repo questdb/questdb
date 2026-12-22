@@ -173,17 +173,19 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                 false
         ));
 
-        createDummyConfigurationWithTelemetryEnable(HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true, TEST_ENDPOINT);
+        // No host owns an address in 192.0.2.0/24 (RFC 5737), so the bind fails on every platform. An occupied
+        // port does not do: Windows lets the server bind 0.0.0.0 while another socket holds the port on 127.0.0.1.
+        createDummyConfigurationWithTelemetryEnable(
+                HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true,
+                TEST_ENDPOINT,
+                PropertyKey.HTTP_BIND_TO + "=192.0.2.1:" + HTTP_PORT
+        );
         assertMemoryLeak(() -> {
-            try (ServerSocket occupied = new ServerSocket()) {
-                occupied.setReuseAddress(true);
-                occupied.bind(new InetSocketAddress("127.0.0.1", HTTP_PORT));
-                try (ServerMain serverMain = new ServerMain(getServerMainArgs())) {
-                    final LifecycleStartupException startFailure = Assert.assertThrows(LifecycleStartupException.class, serverMain::start);
-                    TestUtils.assertContains(startFailure.getMessage(), "could not bind socket");
-                    Assert.assertNull(TestUtils.findThread(WORKER_THREAD));
-                    Assert.assertNull(TestUtils.findThread(DNS_THREAD));
-                }
+            try (ServerMain serverMain = new ServerMain(getServerMainArgs())) {
+                final LifecycleStartupException startFailure = Assert.assertThrows(LifecycleStartupException.class, serverMain::start);
+                TestUtils.assertContains(startFailure.getMessage(), "could not bind socket");
+                Assert.assertNull(TestUtils.findThread(WORKER_THREAD));
+                Assert.assertNull(TestUtils.findThread(DNS_THREAD));
             }
         });
 
