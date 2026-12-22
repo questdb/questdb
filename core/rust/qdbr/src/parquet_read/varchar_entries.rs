@@ -89,6 +89,24 @@ unsafe fn expand_groups(lengths: *mut i32, mut row: usize, mut next: usize, bits
     next
 }
 
+/// The bytes that strings of these lengths take together. NULLs take none.
+pub(super) fn total_length(lengths: &[i32]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        return unsafe { avx2::total_length(lengths) };
+    }
+    sum_lengths(lengths)
+}
+
+#[inline(always)]
+fn sum_lengths(lengths: &[i32]) -> usize {
+    let mut total = 0;
+    for &length in lengths {
+        total += length.max(0) as usize;
+    }
+    total
+}
+
 /// Writes the entries of rows whose strings lie one after the other from `value` on.
 ///
 /// # Safety
@@ -187,6 +205,12 @@ mod avx2 {
             row += GROUP_SIZE;
         }
         next
+    }
+
+    /// The compiler turns the loop into vectors.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn total_length(lengths: &[i32]) -> usize {
+        super::sum_lengths(lengths)
     }
 
     /// Writes the entries of as many rows as fill whole vectors. Returns their number and the
@@ -289,6 +313,22 @@ mod tests {
             assert_eq!(&lengths[row..row + count], expected, "round {round}");
             let unread: Vec<i32> = (0..rest).map(|i| (string_count + i) as i32 * 3).collect();
             assert_eq!(&lengths[end - rest..end], unread, "round {round}");
+        }
+    }
+
+    #[test]
+    fn totals_lengths_without_nulls() {
+        let longest = (1 << 28) - 1;
+        let lengths = [NULL_LENGTH, 0, 1, longest, NULL_LENGTH, longest, 7, 0];
+        for count in 0..lengths.len() * 5 {
+            let lengths: Vec<i32> = lengths.iter().copied().cycle().take(count).collect();
+            // By hand: 1 + 2 * longest + 7 in each round of eight.
+            let last_round = [0, 0, 0, 1, 1 + longest, 1 + longest, 1 + 2 * longest];
+            let last_round = last_round.get(count % 8).copied();
+            let last_round = last_round.unwrap_or(8 + 2 * longest) as usize;
+            let expected = count / 8 * (8 + 2 * longest as usize) + last_round;
+            assert_eq!(total_length(&lengths), expected, "{count} lengths");
+            assert_eq!(sum_lengths(&lengths), expected, "{count} lengths");
         }
     }
 

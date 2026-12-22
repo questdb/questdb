@@ -23,7 +23,7 @@ use crate::parquet_read::decoders::{decode_delta_pack, MiniblockIterator, PACK_S
 use crate::parquet_read::lz4_stream::{Lz4Stream, HISTORY_SIZE};
 use crate::parquet_read::page::{split_buffer, DataPage};
 use crate::parquet_read::varchar_entries::{
-    expand_lengths, not_enough_lengths, write_entries, write_entry, AUX_ENTRY_SIZE,
+    expand_lengths, not_enough_lengths, total_length, write_entries, write_entry, AUX_ENTRY_SIZE,
     LENGTHS_PADDING, NULL_LENGTH,
 };
 use crate::parquet_read::ColumnChunkBuffers;
@@ -134,11 +134,7 @@ impl VarcharWindowStream {
                 // after the lengths.
                 Ok(value_pos) if value_pos < prefix || is_whole => {
                     let value_size = page.uncompressed_size - value_pos;
-                    let mut total = 0usize;
-                    for &length in lengths.iter() {
-                        total += length.max(0) as usize;
-                    }
-                    if total > value_size {
+                    if total_length(&lengths) > value_size {
                         return Err(fmt_err!(Layout, "string data extends beyond page boundary"));
                     }
                     return Ok(Self {
@@ -203,10 +199,7 @@ impl VarcharWindowStream {
                 self.lengths.len()
             )
         })?;
-        let mut size = 0usize;
-        for &length in lengths {
-            size += length.max(0) as usize;
-        }
+        let size = total_length(lengths);
 
         let data = &mut bufs.data_vec;
         if self.value_pos + size > data.len() {
@@ -456,11 +449,8 @@ fn decode_string_lengths(
         return Ok(());
     };
     let mut length = first_length;
-    // All bits that any length has. The longest valid length has every bit that a valid one can.
-    let mut bits = length as u32;
     *first = length;
     let packs_per_miniblock = iterator.miniblock_size / PACK_SIZE;
-    let mut values = [0; PACK_SIZE];
     let mut packs = rest.chunks_mut(PACK_SIZE);
     'miniblocks: while packs.len() > 0 {
         let miniblock = iterator.next_miniblock()?.ok_or_else(not_enough_lengths)?;
@@ -489,15 +479,27 @@ fn decode_string_lengths(
                         "DELTA_LENGTH_BYTE_ARRAY pack exceeds miniblock size"
                     )
                 })?;
-            // SAFETY: `values` has room for a pack.
-            length = unsafe {
-                decode_delta_pack(data, num_bits, min_delta, length, values.as_mut_ptr())
-            };
-            for &value in &values[..pack.len()] {
-                bits |= value as u32;
+            if pack.len() == PACK_SIZE {
+                // SAFETY: `pack` has room for a pack.
+                length = unsafe {
+                    decode_delta_pack(data, num_bits, min_delta, length, pack.as_mut_ptr())
+                };
+            } else {
+                let mut values = [0; PACK_SIZE];
+                // SAFETY: `values` has room for a pack.
+                unsafe {
+                    decode_delta_pack(data, num_bits, min_delta, length, values.as_mut_ptr())
+                };
+                pack.copy_from_slice(&values[..pack.len()]);
             }
-            pack.copy_from_slice(&values[..pack.len()]);
         }
+    }
+    // All bits that any length has. The longest valid length has every bit that a valid one can.
+    // This is a pass of its own, because a vector load of lengths that the CPU has just stored one
+    // by one has to wait until they reach the cache.
+    let mut bits = 0;
+    for &length in lengths.iter() {
+        bits |= length as u32;
     }
     if bits > MAX_VARCHAR_LENGTH {
         // A negative length counts as more than any valid one.

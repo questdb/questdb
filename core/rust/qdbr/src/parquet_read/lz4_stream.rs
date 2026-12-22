@@ -289,8 +289,14 @@ impl Lz4Stream {
     ///
     /// Two hyperthreads that decode on one core compete for its execution slots, and a sequence is 8
     /// to 16 bytes long on average, so every instruction of this loop counts: the offset check alone
-    /// takes 15% of their throughput. The loop branches on the rare long lengths, because computing
-    /// them without a branch delays the address of the next token, which every sequence waits for.
+    /// takes 15% of their throughput.
+    ///
+    /// A thread that has the core to itself waits for latency instead: a token holds the address of
+    /// the next one, so a sequence takes at least as long as the way from token to token. That way
+    /// is a load, a shift and a load whose address is a sum, see [`read_next_token`]. The loop
+    /// branches on the rare long lengths, because computing them would make the way longer. It also
+    /// leaves the rare short offsets to the code after it, because with more code in the loop the
+    /// compiler runs out of registers and keeps the token on the stack.
     ///
     /// # Safety
     /// As for [`Self::decode`], and `pos >= HISTORY_SIZE` when `CHECK_OFFSET` is not set.
@@ -322,64 +328,71 @@ impl Lz4Stream {
                 let input_left = input_end.offset_from(input) as usize;
                 let output_left = output_end.offset_from(to) as usize;
                 let mut batch = input_left.min(output_left) / SHORT_SEQUENCE + 1;
+                let mut token = *input as usize;
                 loop {
-                    let token = *input as usize;
-                    let mut from = input.add(1);
-                    let mut literals = token >> 4;
-                    if literals == 15 {
-                        let extension = *from as usize;
-                        if extension == 255 {
-                            break 'batches;
-                        }
-                        from = from.add(1);
-                        literals += extension;
-                        copy_long(to, from, literals);
-                        batch = 1;
-                    } else {
-                        ptr::copy_nonoverlapping(from, to, STEP / 2);
+                    let literals = token >> 4;
+                    let match_code = token & 15;
+                    if literals == 15 || match_code == 15 {
+                        break;
                     }
-                    from = from.add(literals);
+                    ptr::copy_nonoverlapping(input.add(1), to, STEP / 2);
+                    let offset = read_u16(input.add(literals + 1));
+                    let next_token = read_next_token(input, literals);
+                    if offset < SHORT_MATCH {
+                        break;
+                    }
                     let match_to = to.add(literals);
-                    let offset = u16::from_le(ptr::read_unaligned(from.cast::<u16>())) as usize;
-                    from = from.add(2);
                     if CHECK_OFFSET && offset > match_to.offset_from(output) as usize {
                         return None;
                     }
-                    let mut match_len = token & 15;
-                    if match_len == 15 {
-                        let extension = *from as usize;
-                        if extension == 255 {
-                            break 'batches;
-                        }
-                        from = from.add(1);
-                        match_len += extension + MIN_MATCH;
-                        if offset >= STEP {
-                            copy_long(match_to, match_to.sub(offset), match_len);
-                        } else if offset > 0 {
-                            copy_overlapping(match_to, offset, match_len);
-                        } else {
-                            return None;
-                        }
-                        to = match_to.add(match_len);
-                        input = from;
-                        continue 'batches;
-                    }
-                    match_len += MIN_MATCH;
-                    if offset >= SHORT_MATCH {
-                        // The step may overlap its source, but only past the match.
-                        ptr::copy(match_to.sub(offset), match_to, STEP);
-                    } else if offset > 0 {
-                        copy_overlapping(match_to, offset, match_len);
-                    } else {
-                        return None;
-                    }
-                    to = match_to.add(match_len);
-                    input = from;
+                    // The step may overlap its source, but only past the match.
+                    ptr::copy(match_to.sub(offset), match_to, STEP);
+                    token = next_token;
+                    input = input.add(literals + 3);
+                    to = match_to.add(match_code + MIN_MATCH);
                     batch -= 1;
                     if batch == 0 {
-                        break;
+                        continue 'batches;
                     }
                 }
+
+                let mut from = input.add(1);
+                let mut literals = token >> 4;
+                if literals == 15 {
+                    let extension = *from as usize;
+                    if extension == 255 {
+                        break;
+                    }
+                    from = from.add(1);
+                    literals += extension;
+                }
+                copy_long(to, from, literals);
+                from = from.add(literals);
+                let match_to = to.add(literals);
+                let offset = read_u16(from);
+                from = from.add(2);
+                if CHECK_OFFSET && offset > match_to.offset_from(output) as usize {
+                    return None;
+                }
+                let mut match_len = token & 15;
+                if match_len == 15 {
+                    let extension = *from as usize;
+                    if extension == 255 {
+                        break;
+                    }
+                    from = from.add(1);
+                    match_len += extension;
+                }
+                match_len += MIN_MATCH;
+                if offset >= STEP {
+                    copy_long(match_to, match_to.sub(offset), match_len);
+                } else if offset > 0 {
+                    copy_overlapping(match_to, offset, match_len);
+                } else {
+                    return None;
+                }
+                to = match_to.add(match_len);
+                input = from;
             }
             self.input_pos = input.offset_from(input_start) as usize;
             Some(to.offset_from(output) as usize)
@@ -444,6 +457,46 @@ impl Lz4Stream {
     }
 }
 
+/// # Safety
+/// `from` must be valid for a read of two bytes.
+#[inline(always)]
+unsafe fn read_u16(from: *const u8) -> usize {
+    u16::from_le(unsafe { ptr::read_unaligned(from.cast::<u16>()) }) as usize
+}
+
+/// Reads the token after a short sequence with this number of literals, whose own token is at
+/// `input`: the literals and a two-byte offset lie between the two.
+///
+/// The compiler also needs the address for `input`, so it would add it up first and then load from
+/// there. The CPU adds it up as a part of the load for free, which saves up to two of the seven
+/// cycles from token to token.
+///
+/// # Safety
+/// `input + literals + 3` must be valid for a read.
+#[inline(always)]
+unsafe fn read_next_token(input: *const u8, literals: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let token: usize;
+        // SAFETY: only reads the byte that the caller vouches for. A write to a 32-bit register
+        // clears the upper half of the 64-bit one.
+        unsafe {
+            std::arch::asm!(
+                "movzx {token:e}, byte ptr [{input} + {literals} + 3]",
+                input = in(reg) input,
+                literals = in(reg) literals,
+                token = lateout(reg) token,
+                options(pure, readonly, nostack, preserves_flags),
+            )
+        };
+        token
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        *input.add(literals + 3) as usize
+    }
+}
+
 fn corrupt_block() -> ParquetError {
     fmt_err!(
         Layout,
@@ -465,9 +518,9 @@ fn read_length(block: &[u8], pos: &mut usize, mut length: usize) -> Option<usize
     }
 }
 
-/// Copies `count > 0` bytes as [`copy_steps`] does. The compiler would turn a plain loop into one
-/// that computes and unrolls its steps first, which takes longer than the one or two steps that
-/// nearly all lengths need.
+/// Copies `count` bytes as [`copy_steps`] does, and a whole step when `count` is zero. The compiler
+/// would turn a plain loop into one that computes and unrolls its steps first, which takes longer
+/// than the one or two steps that nearly all lengths need.
 #[inline(always)]
 unsafe fn copy_long(to: *mut u8, from: *const u8, count: usize) {
     unsafe {
@@ -769,6 +822,45 @@ mod tests {
         assert!(decode(&[0x14, b'a', 0, 0, 0], 1000).is_err());
         assert!(decode(&[0x14, b'a', 2, 0, 0], 1000).is_err());
         assert_eq!(decode(&[0x14, b'a', 1, 0, 0], 9).unwrap(), b"aaaaaaaaa");
+    }
+
+    #[test]
+    fn rejects_invalid_offsets_far_from_the_ends() {
+        // Sequences of a literal and a match: a short match, and one with a length byte.
+        for (tail, match_len) in [(&[][..], 8), (&[3][..], 22)] {
+            let sequence_len = 1 + match_len;
+            let token = if tail.is_empty() { 0x14 } else { 0x1f };
+            let decode = |index: usize, offset: usize| {
+                let mut block = vec![];
+                for i in 0..500 {
+                    let offset = if i == index { offset } else { 1 };
+                    block.extend([token, b'a', offset as u8, (offset >> 8) as u8]);
+                    block.extend(tail);
+                }
+                block.push(0);
+                let tas = TestAllocatorState::new();
+                let mut output = AcVec::new_in(tas.allocator());
+                Lz4Stream::default()
+                    .decode_append(&block, &mut output, 500 * sequence_len)
+                    .map(|_| output.to_vec())
+            };
+            for index in [0, 1, 5, 100] {
+                let farthest = index * sequence_len + 1;
+                for offset in [1, farthest] {
+                    let output = decode(index, offset).expect("valid");
+                    assert_eq!(output, vec![b'a'; 500 * sequence_len], "{index} {offset}");
+                }
+                for offset in [0, farthest + 1, farthest + 1_000] {
+                    let error = decode(index, offset).expect_err("invalid offset");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("could not decompress LZ4_RAW page: its data is corrupt"),
+                        "{index} {offset} {error}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
