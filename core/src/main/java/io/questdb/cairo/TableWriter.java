@@ -3948,8 +3948,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 releaseIndexerWriters(true);
                 txWriter.truncate(columnVersionWriter.getVersion(), denseSymbolMapWriters);
                 resetCompositePartitionTracking();
-                partitionTimestampHi = Long.MIN_VALUE;
-                lastPartitionTimestamp = Long.MIN_VALUE;
             }
 
             final boolean hasParquet = txWriter.hasParquetPartitions();
@@ -16247,7 +16245,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // columns[] stays closed, but every indexed column's ColumnIndexer still needs a configured
             // BitmapIndexWriter. finishO3Commit covers a partition that turns composite mid-run; a cold
             // open reaches here with it ALREADY composite, so the fixup has to run here too.
-            partitionTimestampHi = txWriter.getCurrentPartitionMaxTimestamp(ts);
             configureIndexersForClosedActivePartition();
             return;
         }

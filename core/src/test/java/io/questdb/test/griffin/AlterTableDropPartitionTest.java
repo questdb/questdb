@@ -92,6 +92,60 @@ public class AlterTableDropPartitionTest extends AbstractCairoTest {
     }
 
     /**
+     * The writer that removed every partition of a parquet table still names the last one as its append horizon. It must
+     * take a block commit into an earlier partition, and then a single-transaction commit, without suspending the table.
+     */
+    @Test
+    public void testForceDropEveryPartitionThenBlockCommitIntoEarlierPartition() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE p_horizon (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
+            execute("INSERT INTO p_horizon VALUES ('2020-01-02T10:00:00.000000Z', 1)");
+            drainWalQueue();
+            execute("ALTER TABLE p_horizon FORCE DROP PARTITION LIST '2020-01-02'");
+
+            // Drain once, so a single writer applies all of it: two INSERTs form a block that lands before the dropped
+            // partition, and a structural change ends the block, so the last INSERT applies on its own.
+            execute("INSERT INTO p_horizon VALUES ('2020-01-01T10:00:00.000000Z', 2)");
+            execute("INSERT INTO p_horizon VALUES ('2020-01-01T11:00:00.000000Z', 3)");
+            execute("ALTER TABLE p_horizon RENAME COLUMN v TO v2");
+            execute("INSERT INTO p_horizon VALUES ('2020-01-02T12:00:00.000000Z', 4)");
+            drainWalQueue();
+
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("p_horizon")));
+            assertQuery("p_horizon").noLeakCheck().expectSize().timestamp("ts").returns("""
+                    ts\tv2
+                    2020-01-01T10:00:00.000000Z\t2
+                    2020-01-01T11:00:00.000000Z\t3
+                    2020-01-02T12:00:00.000000Z\t4
+                    """);
+        });
+    }
+
+    /**
+     * TRUNCATE writes the column version of the FORCE DROP before it to {@code _txn}; the writer's own copy has to
+     * follow, or the next commit publishes an older one that no reader can load.
+     */
+    @Test
+    public void testForceDropEveryPartitionThenTruncate() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE p_truncate (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO p_truncate VALUES (1, '2020-01-01T01:00:00.000000Z')");
+            drainWalQueue();
+            // Gives the column a version for FORCE DROP to clear.
+            execute("ALTER TABLE p_truncate ALTER COLUMN v TYPE LONG");
+            drainWalQueue();
+            execute("ALTER TABLE p_truncate FORCE DROP PARTITION LIST '2020-01-01'");
+            execute("TRUNCATE TABLE p_truncate");
+            drainWalQueue();
+            assertQuery("p_truncate").noLeakCheck().expectSize().timestamp("ts").returns("v\tts\n");
+
+            execute("INSERT INTO p_truncate VALUES (2, '2020-01-01T02:00:00.000000Z')");
+            drainWalQueue();
+            assertQuery("p_truncate").noLeakCheck().expectSize().timestamp("ts").returns("v\tts\n2\t2020-01-01T02:00:00.000000Z\n");
+        });
+    }
+
+    /**
      * FORCE DROP of a table's last Parquet partition (both partial and all-partitions-removed,
      * including on a freshly opened writer) must refresh {@code MetadataCache.hasParquetPartitions}
      * so subsequent GROUP BY queries over type-altered columns resume using vectorized plans.
@@ -157,7 +211,7 @@ public class AlterTableDropPartitionTest extends AbstractCairoTest {
                     .withPlanContaining("GroupBy vectorized: true")
                     .returns("k\ts\nb\t5\n");
 
-            // 3. Removing every partition also clears hasParquetPartitions and resets the append horizon.
+            // 3. Removing every partition also clears hasParquetPartitions.
             execute("ALTER TABLE p_reopen CONVERT PARTITION TO PARQUET LIST '2020-01-02'");
             drainWalQueue();
             execute("ALTER TABLE p_reopen FORCE DROP PARTITION LIST '2020-01-02'");
