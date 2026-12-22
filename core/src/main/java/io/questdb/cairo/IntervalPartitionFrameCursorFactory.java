@@ -32,6 +32,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
 
@@ -53,6 +54,16 @@ public class IntervalPartitionFrameCursorFactory extends AbstractPartitionFrameC
         super(tableToken, metadataVersion, table, viewRead, updateQuery);
         this.intervalModel = intervalModel;
         this.baseOrder = baseOrder;
+    }
+
+    @Override
+    public boolean canReachTimestamp(long minTimestamp, SqlExecutionContext executionContext) throws SqlException {
+        if (intervalModel.isNonDeterministic()) {
+            return true;
+        }
+        final LongList intervals = intervalModel.calculateIntervals(executionContext);
+        final int size = intervals.size();
+        return size > 0 && intervals.getQuick(size - 1) >= minTimestamp;
     }
 
     @Override

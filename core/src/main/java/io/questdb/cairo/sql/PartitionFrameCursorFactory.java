@@ -72,6 +72,14 @@ public interface PartitionFrameCursorFactory extends Sinkable, Closeable, Planna
      */
     void authorizeSelect(SqlExecutionContext executionContext) throws SqlException;
 
+    /**
+     * Whether this scan can yield frames with rows at or after {@code minTimestamp}.
+     * Fail-safe: returns {@code true} unless deterministic interval bounds prove otherwise.
+     */
+    default boolean canReachTimestamp(long minTimestamp, SqlExecutionContext executionContext) throws SqlException {
+        return true;
+    }
+
     @Override
     void close();
 

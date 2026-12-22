@@ -27,9 +27,11 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TxReader;
@@ -70,6 +72,7 @@ import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.File;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -730,6 +733,290 @@ public class UpdateTest extends AbstractCairoTest {
                             2024-01-01T00:00:00.000000Z\t20
                             2024-01-02T00:00:00.000000Z\t20
                             """);
+        });
+    }
+
+    @Test
+    public void testUpdateBeforeTrailingParquetSkipsPreScanForBoundedInterval() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_SQL_ALL_PARTITION_OPERATIONS_ALLOWED, true);
+        final AtomicBoolean counting = new AtomicBoolean();
+        final AtomicInteger p0ReadOpens = new AtomicInteger();
+        final AtomicInteger p1ParquetOpens = new AtomicInteger();
+        assertMemoryLeak(() -> {
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (counting.get()) {
+                        if (Utf8s.containsAscii(name, "2024-01-02") && Utf8s.endsWithAscii(name, "data.parquet")) {
+                            p1ParquetOpens.incrementAndGet();
+                        } else if (Utf8s.containsAscii(name, "2024-01-01") && Utf8s.containsAscii(name, "x.d")) {
+                            p0ReadOpens.incrementAndGet();
+                        }
+                    }
+                    return super.openRO(name);
+                }
+            };
+            execute("CREATE TABLE up (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO up VALUES ('2024-01-01T00:00:00', 1), ('2024-01-01T01:00:00', 2), ('2024-01-02T00:00:00', 3)");
+            execute("ALTER TABLE up CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            drainWalQueue();
+
+            // Close readers so openRO counts reflect the UPDATE pass itself.
+            engine.releaseInactive();
+            counting.set(true);
+            try {
+                update("UPDATE up SET x = 10 WHERE ts IN '2024-01-01' AND x = 1");
+                drainWalQueue();
+            } finally {
+                counting.set(false);
+            }
+
+            Assert.assertEquals("bounded interval ending before P1 must never open P1", 0, p1ParquetOpens.get());
+            // 1 open by TableReader for the single write pass + 1 open by UpdateOperatorImpl srcColumns (not 2x reader scans).
+            Assert.assertTrue("bounded interval must not double-scan P0, got " + p0ReadOpens.get(), p0ReadOpens.get() <= 2);
+            final TableToken tt = engine.verifyTableName("up");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tt));
+            try (TableReader reader = getReader(tt)) {
+                Assert.assertFalse(reader.getTxFile().isPartitionParquet(0));
+                Assert.assertTrue(reader.getTxFile().isPartitionParquet(1));
+            }
+            assertQuery("up")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tx
+                            2024-01-01T00:00:00.000000Z\t10
+                            2024-01-01T01:00:00.000000Z\t2
+                            2024-01-02T00:00:00.000000Z\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testUpdateBeforeTrailingParquetCapsPass2AtPreScanLastRowId() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_SQL_ALL_PARTITION_OPERATIONS_ALLOWED, true);
+        final AtomicBoolean counting = new AtomicBoolean();
+        final AtomicInteger p1ParquetOpens = new AtomicInteger();
+        assertMemoryLeak(() -> {
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (counting.get() && Utf8s.containsAscii(name, "2024-01-02") && Utf8s.endsWithAscii(name, "data.parquet")) {
+                        p1ParquetOpens.incrementAndGet();
+                    }
+                    return super.openRO(name);
+                }
+            };
+            execute("CREATE TABLE up (ts TIMESTAMP, x INT, tag VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO up VALUES ('2024-01-01T00:00:00', 1, 'p0_only'), ('2024-01-01T01:00:00', 2, 'other'), ('2024-01-02T00:00:00', 3, 'p1_only')");
+            execute("ALTER TABLE up CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            drainWalQueue();
+
+            engine.releaseInactive();
+            counting.set(true);
+            try {
+                update("UPDATE up SET x = 99 WHERE tag = 'p0_only'");
+                drainWalQueue();
+            } finally {
+                counting.set(false);
+            }
+
+            Assert.assertEquals("Pass 2 must stop at Pass 1's lastRowId and not reopen trailing Parquet P1", 1, p1ParquetOpens.get());
+            final TableToken tt = engine.verifyTableName("up");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tt));
+            try (TableReader reader = getReader(tt)) {
+                Assert.assertFalse(reader.getTxFile().isPartitionParquet(0));
+                Assert.assertTrue(reader.getTxFile().isPartitionParquet(1));
+            }
+            assertQuery("up")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tx\ttag
+                            2024-01-01T00:00:00.000000Z\t99\tp0_only
+                            2024-01-01T01:00:00.000000Z\t2\tother
+                            2024-01-02T00:00:00.000000Z\t3\tp1_only
+                            """);
+        });
+    }
+
+    @Test
+    public void testUpdateWalRndSetAndWherePass2RollbackLeavesNoOrphanedFiles() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_SQL_ALL_PARTITION_OPERATIONS_ALLOWED, true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE up (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO up VALUES ('2024-01-01T00:00:00', 1), ('2024-01-02T00:00:00', 2)");
+            execute("ALTER TABLE up CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            drainWalQueue();
+
+            // Find a seed where Pass 1 (rnd_boolean() alone -> false) misses P1 while Pass 2
+            // (rnd_long() on P0 followed by rnd_boolean() -> true) hits P1 and triggers Pass-2 rollback.
+            long seed0 = 0;
+            long seed1 = 0;
+            for (long s = 1; s < 10_000; s++) {
+                long s0 = s * 0x9E3779B97F4A7C15L;
+                long s1 = (s + 1) * 0xBF58476D1CE4E5B9L;
+                Rnd r1 = new Rnd(s0, s1);
+                boolean pass1MatchesP1 = r1.nextBoolean();
+                Rnd r2 = new Rnd(s0, s1);
+                r2.nextLong(); // SET x = rnd_long() on P0
+                boolean pass2MatchesP1 = r2.nextBoolean();
+                if (!pass1MatchesP1 && pass2MatchesP1) {
+                    seed0 = s0;
+                    seed1 = s1;
+                    break;
+                }
+            }
+            Assert.assertNotEquals("must find divergent Rnd seed", 0L, seed0);
+
+            sqlExecutionContext.getRandom().reset(seed0, seed1);
+            execute("UPDATE up SET x = rnd_long() WHERE ts < '2024-01-02' OR (ts < '2024-01-03' AND rnd_boolean())");
+            drainWalQueue();
+
+            final TableToken tt = engine.verifyTableName("up");
+            Assert.assertFalse("WAL table must not suspend on Pass-2 rollback", engine.getTableSequencerAPI().isSuspended(tt));
+
+            final long p0NameTxn;
+            try (TableReader reader = getReader(tt)) {
+                Assert.assertFalse("P1 must be converted back to native", reader.getTxFile().isPartitionParquet(1));
+                p0NameTxn = reader.getTxFile().getPartitionNameTxn(0);
+            }
+
+            // Verify P0 has no orphaned x.d.<T> files left from the rolled-back Pass 2.
+            // Pass 2 wrote version 2 (unlinked on rollback), Pass 3 committed version 3 (x.d.3),
+            // and the original committed x.d may still await ColumnPurgeJob.
+            try (Path p0Path = new Path()) {
+                p0Path.of(configuration.getDbRoot()).concat(tt);
+                TableUtils.setPathForNativePartition(p0Path, ColumnType.TIMESTAMP, PartitionBy.DAY, MicrosTimestampDriver.floor("2024-01-01"), p0NameTxn);
+                File dir = new File(p0Path.toString());
+                String[] xFiles = dir.list((d, name) -> name.startsWith("x.d."));
+                Assert.assertNotNull(xFiles);
+                Assert.assertEquals("expected only the committed x.d.3 version in P0 (no orphaned x.d.2), found: " + java.util.Arrays.toString(xFiles), 1, xFiles.length);
+            }
+
+            // convertPartitionParquetToNativeForUpdate must skip an absent partition without throwing.
+            try (TableWriter writer = getWriter(tt)) {
+                writer.convertPartitionParquetToNativeForUpdate(MicrosTimestampDriver.floor("2099-01-01"));
+            }
+        });
+    }
+
+    @Test
+    public void testUpdateNonWalPass2RollbackLeavesNoOrphansAndPreservesParquetTimestamps() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean hookArmed = new AtomicBoolean();
+            final AtomicBoolean insertedOther = new AtomicBoolean();
+            final AtomicInteger p0WriteOpens = new AtomicInteger();
+            final AtomicReference<Throwable> hookError = new AtomicReference<>();
+            final AtomicReference<OperationFuture> queuedUpdateFuture = new AtomicReference<>();
+            final SCSequence queuedSubSeq = new SCSequence();
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (hookArmed.get()
+                            && Utf8s.containsAscii(name, "2024-01-02")
+                            && Utf8s.endsWithAscii(name, "data.parquet")
+                            && insertedOther.compareAndSet(false, true)) {
+                        // Pass 1 (pre-scan) is reading P1 after building its join over `other` (which only
+                        // contains 2024-01-01). Commit a row for 2024-01-02 into `other` now so Pass 2's
+                        // cursor sees P1 after already writing P0, triggering Pass-2 rollback.
+                        try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
+                            engine.execute("INSERT INTO other VALUES ('2024-01-02T00:00:00', 200)", ctx);
+                        } catch (Throwable th) {
+                            hookError.set(th);
+                        }
+                    }
+                    return super.openRO(name);
+                }
+
+                @Override
+                public long openRW(LPSZ name, int opts) {
+                    if (hookArmed.get() && Utf8s.containsAscii(name, "2024-01-01") && Utf8s.containsAscii(name, "x.d.")) {
+                        if (p0WriteOpens.incrementAndGet() == 1) {
+                            // Pass 2 just started writing P0. Enqueue a second UPDATE onto
+                            // TableWriter.commandQueue to verify Pass-2 rollback does not drain
+                            // commandQueue re-entrantly and clobber parquetPartitionTimestamps.
+                            try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine);
+                                 SqlCompiler compiler = engine.getSqlCompiler()) {
+                                CompiledQuery cq = compiler.compile("UPDATE up SET x = x + 1 WHERE ts = '2024-01-01T00:00:00'", ctx);
+                                OperationFuture fut = cq.execute(queuedSubSeq);
+                                queuedUpdateFuture.set(fut);
+                            } catch (Throwable th) {
+                                hookError.set(th);
+                            }
+                        }
+                    }
+                    return super.openRW(name, opts);
+                }
+            };
+
+            execute("CREATE TABLE up (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            // Include a 3rd partition so 2024-01-02 is non-active and CONVERT PARTITION TO PARQUET converts it.
+            execute("INSERT INTO up VALUES ('2024-01-01T00:00:00', 1), ('2024-01-02T00:00:00', 2), ('2024-01-03T00:00:00', 3)");
+            execute("ALTER TABLE up CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            final TableToken tt = engine.verifyTableName("up");
+            // License P1 so non-WAL UPDATE converts it back to native on reach.
+            try (TableWriter writer = getWriter(tt)) {
+                Assert.assertTrue("fixture: P1 must be parquet", writer.getTxWriter().isPartitionParquet(1));
+                writer.getTxWriter().setPartitionConversionLicensed(1, true);
+                writer.commit();
+            }
+
+            execute("CREATE TABLE other (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO other VALUES ('2024-01-01T00:00:00', 100)");
+            engine.releaseAllReaders();
+
+            hookArmed.set(true);
+            try {
+                execute("UPDATE up SET x = o.v FROM other o WHERE up.ts = o.ts");
+            } finally {
+                hookArmed.set(false);
+            }
+            if (hookError.get() != null) {
+                throw new AssertionError("hook failed", hookError.get());
+            }
+
+            // Drain the queued second UPDATE now that the first UPDATE has completed.
+            try (OperationFuture fut = queuedUpdateFuture.get()) {
+                Assert.assertNotNull("second UPDATE must have been queued", fut);
+                try (TableWriter writer = getWriter(tt)) {
+                    writer.tick();
+                }
+                fut.await(10 * Micros.SECOND_MILLIS);
+            }
+
+            // 1 open for rolled-back Pass 2 + 1 for Pass 3 + 1 for the queued second UPDATE drained on closeWriter
+            // (with the bug, re-entrant drain clobbered parquetPartitionTimestamps and caused a 4th open).
+            Assert.assertEquals("Pass-2 rollback must not clobber parquetPartitionTimestamps and force a Pass-3 rollback",
+                    3, p0WriteOpens.get());
+
+            assertQuery("up")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tx
+                            2024-01-01T00:00:00.000000Z\t101
+                            2024-01-02T00:00:00.000000Z\t200
+                            2024-01-03T00:00:00.000000Z\t3
+                            """);
+
+            // P0 must have no orphaned x.d.<T> files from the rolled-back Pass 2.
+            final long p0NameTxn;
+            try (TableReader reader = getReader(tt)) {
+                Assert.assertFalse(reader.getTxFile().isPartitionParquet(1));
+                p0NameTxn = reader.getTxFile().getPartitionNameTxn(0);
+            }
+            try (Path p0Path = new Path()) {
+                p0Path.of(configuration.getDbRoot()).concat(tt);
+                TableUtils.setPathForNativePartition(p0Path, ColumnType.TIMESTAMP, PartitionBy.DAY, MicrosTimestampDriver.floor("2024-01-01"), p0NameTxn);
+                File dir = new File(p0Path.toString());
+                String[] xFiles = dir.list((d, name) -> name.startsWith("x.d"));
+                Assert.assertNotNull(xFiles);
+                Assert.assertEquals("expected only the single committed x.d file in P0, found: " + java.util.Arrays.toString(xFiles), 1, xFiles.length);
+            }
         });
     }
 

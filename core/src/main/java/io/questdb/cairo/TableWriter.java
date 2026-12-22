@@ -2369,11 +2369,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     public void commitSeqTxn() {
+        final boolean hasDataActivity = txWriter.inTransaction() && maxTimestampSinceLastCommit != Long.MIN_VALUE;
         if (txWriter.inTransaction()) {
             tableWriterMetrics().incrementCommits();
             syncColumns(effectiveCommitMode);
         }
+        if (hasDataActivity) {
+            prepareDataCommit(configuration.getMicrosecondClock().getTicks());
+        }
         commitTxWriterAndPublishPendingPostingSealPurges(effectiveCommitMode);
+        if (hasDataActivity) {
+            dataCommitSucceeded();
+        }
     }
 
     public void commitWalInsertTransactions(
@@ -3258,6 +3265,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * stops before the UPDATE's own commit.
      */
     public void convertPartitionParquetToNativeForUpdate(long partitionTimestamp) {
+        if (txWriter.getLogicalPartitionFirstIndex(txWriter.getLogicalPartitionTimestamp(partitionTimestamp)) < 0) {
+            return;
+        }
         final long updateSeqTxn = walApplySeqTxn;
         if (updateSeqTxn > 0) {
             // Unset, so the conversion stamps the native partition with the seqTxn it commits under.
@@ -5532,6 +5542,113 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return dropped;
     }
 
+    /**
+     * Removes all attached physical partitions named in {@code partitionTimestamps} in a single
+     * {@code _cv} + {@code _txn} commit, updating {@code MetadataCache} once.
+     */
+    public int removePartitions(LongList partitionTimestamps) {
+        partitionRemoveCandidates.clear();
+        if (!PartitionBy.isPartitioned(partitionBy) || partitionTimestamps.size() == 0) {
+            return 0;
+        }
+
+        // commit changes, there may be uncommitted rows of any partition
+        commit();
+
+        if (txWriter.getPartitionCount() == 0) {
+            return 0;
+        }
+
+        long minTimestamp = txWriter.getMinTimestamp();
+        long maxTimestamp = txWriter.getMaxTimestamp();
+        final long initialFirstPartitionTimestamp = txWriter.getPartitionTimestampByIndex(0);
+        final long activePartitionTimestamp = txWriter.getLastPartitionTimestamp();
+        boolean firstPartitionDropped = false;
+        boolean activePartitionDropped = false;
+
+        txWriter.beginPartitionSizeUpdate();
+
+        int removedCount = 0;
+        for (int i = 0, n = partitionTimestamps.size(); i < n; i++) {
+            final long timestamp = partitionTimestamps.getQuick(i);
+            final int index = txWriter.getPartitionIndex(timestamp);
+            if (index < 0) {
+                LOG.debug().$("partition is already removed [path=").$substr(pathRootSize, path)
+                        .$(", partitionTimestamp=").$ts(timestampDriver, timestamp).I$();
+                continue;
+            }
+
+            removedCount++;
+            final long partitionNameTxn = txWriter.getPartitionNameTxn(index);
+            if (!activePartitionDropped && timestamp == activePartitionTimestamp) {
+                activePartitionDropped = true;
+                closeActivePartition(false);
+            }
+            firstPartitionDropped |= timestamp == initialFirstPartitionTimestamp;
+            columnVersionWriter.removePartition(timestamp);
+            removeAttachedPartitionsTracked(timestamp);
+            partitionRemoveCandidates.add(timestamp, partitionNameTxn);
+        }
+
+        if (removedCount == 0) {
+            return 0;
+        }
+
+        if (txWriter.getPartitionCount() > 0) {
+            if (firstPartitionDropped) {
+                minTimestamp = readMinTimestamp(0);
+                txWriter.setMinTimestamp(minTimestamp);
+            }
+
+            if (activePartitionDropped) {
+                final int partitionIndex = txWriter.getPartitionCount() - 1;
+                if (txWriter.isPartitionComposite(partitionIndex)) {
+                    final PartitionGeometry geometry = getGeometry();
+                    maxTimestamp = geometry.getPieceTimestampHi(partitionIndex, geometry.getPieceCount(partitionIndex) - 1);
+                } else {
+                    final long activePartitionTs = txWriter.getPartitionTimestampByIndex(partitionIndex);
+                    final long activePartitionRows = txWriter.getPartitionSize(partitionIndex);
+                    final boolean isParquet = txWriter.isPartitionParquet(partitionIndex);
+                    final long parquetFileSize = isParquet ? txWriter.getPartitionParquetFileSize(partitionIndex) : -1L;
+                    final long txn = txWriter.getPartitionNameTxn(partitionIndex);
+                    setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, activePartitionTs, txn);
+                    try {
+                        if (!readDeltaParquetBaseMinMaxTimestamps(partitionIndex)) {
+                            readPartitionMinMaxTimestamps(activePartitionTs, path, metadata.getColumnName(metadata.getTimestampIndex()), isParquet, parquetFileSize, activePartitionRows);
+                        }
+                        includeDeltaTimestampBounds(partitionIndex);
+                        maxTimestamp = attachMaxTimestamp;
+                    } finally {
+                        path.trimTo(pathSize);
+                    }
+                }
+            }
+
+            txWriter.finishPartitionSizeUpdate(minTimestamp, maxTimestamp);
+            if (activePartitionDropped) {
+                columnVersionWriter.replaceInitialPartitionRecords(
+                        txWriter.getLastPartitionTimestamp(),
+                        getPartitionFileRowCountByTimestamp(txWriter.getLastPartitionTimestamp())
+                );
+                openLastPartition();
+                if (isLastPartitionAppendBlocked()) {
+                    partitionTimestampHi = txWriter.getCurrentPartitionMaxTimestamp(maxTimestamp);
+                }
+            }
+        } else {
+            txWriter.finishPartitionSizeUpdate(Long.MAX_VALUE, Long.MIN_VALUE);
+            columnVersionWriter.replaceInitialPartitionRecords(
+                    txWriter.getLastPartitionTimestamp(),
+                    getPartitionFileRowCountByTimestamp(txWriter.getLastPartitionTimestamp())
+            );
+            rowAction = ROW_ACTION_OPEN_PARTITION;
+        }
+
+        txWriter.bumpTruncateVersion();
+        commitRemovePartitionOperation(true);
+        return removedCount;
+    }
+
     @Override
     public void renameColumn(
             @NotNull CharSequence name,
@@ -5692,6 +5809,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     @Override
     public void rollback() {
+        rollback0(true);
+    }
+
+    /**
+     * Rolls back uncommitted changes without draining {@code commandQueue}. Used by intermediate
+     * rollbacks inside {@link io.questdb.griffin.UpdateOperatorImpl} so queued commands (e.g.
+     * another {@code UPDATE} or {@code DROP LOCAL}) cannot execute re-entrantly mid-UPDATE.
+     */
+    public void rollbackNoCommands() {
+        rollback0(false);
+    }
+
+    private void rollback0(boolean processCommands) {
         // a failed commit leaves the files it grew without a _txn change, also when the writer is distressed
         if (distressed || o3InError || inTransaction()) {
             engine.getTableDiskSizeCache().evict(tableToken);
@@ -5738,7 +5868,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 // when we rolled transaction back, hasO3() has to be false
                 o3MasterRef = -1;
                 LOG.info().$("tx rollback complete [table=").$(tableToken).I$();
-                processCommandQueue(false, Long.MAX_VALUE);
+                if (processCommands) {
+                    processCommandQueue(false, Long.MAX_VALUE);
+                }
                 tableWriterMetrics().incrementRollbacks();
             } catch (Throwable e) {
                 LOG.critical().$("could not perform rollback [table=").$(tableToken).$(", msg=").$(e).I$();
@@ -7587,6 +7719,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         txWriter.setLagRowCount(txWriter.getLagRowCount() - lagRowCount);
         txWriter.setMaxTimestamp(maxTimestamp);
+        maxTimestampSinceLastCommit = Math.max(maxTimestampSinceLastCommit, maxTimestamp);
         if (indexCount > 0) {
             // To index correctly, we need to set append offset of symbol columns first.
             // So that re-indexing can read symbol values to the correct limits.

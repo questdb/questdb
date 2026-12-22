@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CairoTable;
 import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnVersionReader;
@@ -38,6 +39,7 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SymbolMapReader;
@@ -73,6 +75,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -334,6 +337,124 @@ public class TableWriterTest extends AbstractCairoTest {
             } finally {
                 setCurrentMicros(-1);
             }
+        });
+    }
+
+    @Test
+    public void testFastLagCommitSeqTxnUpdatesActivePartitionLastCommitMicros() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
+        node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 1);
+        assertMemoryLeak(() -> {
+            final long t0 = MicrosTimestampDriver.floor("2024-01-01T01:00:00.000000Z");
+            final long t1 = t0 + 2 * Micros.HOUR_MICROS;
+            setCurrentMicros(t0);
+            try {
+                execute("CREATE TABLE t_fast_lag_stamp (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO t_fast_lag_stamp VALUES (1, '2024-01-01T00:01:00.000000Z')");
+                drainWalQueue();
+                final TableToken token = engine.verifyTableName("t_fast_lag_stamp");
+                assertActivityStamp(token, t0);
+
+                // Advance clock past IDLE and enqueue two small in-order WAL transactions into the active partition.
+                setCurrentMicros(t1);
+                execute("INSERT INTO t_fast_lag_stamp VALUES (2, '2024-01-01T00:02:00.000000Z'), (3, '2024-01-01T00:03:00.000000Z'), (4, '2024-01-01T00:04:00.000000Z')");
+                execute("INSERT INTO t_fast_lag_stamp VALUES (5, '2024-01-01T00:05:00.000000Z')");
+
+                // Force ApplyWal2TableJob to exit right after applying seqTxn=2 via fast-lag,
+                // committing seqTxn=2 through writer.commitSeqTxn().
+                final AtomicInteger terminationChecks = new AtomicInteger();
+                try (io.questdb.cairo.wal.ApplyWal2TableJob applyJob = createWalApplyJob()) {
+                    applyJob.run(new io.questdb.mp.Job.WorkerContext() {
+                        @Override
+                        public int carrierId() {
+                            return -1;
+                        }
+
+                        @Override
+                        public boolean isTerminating() {
+                            return terminationChecks.incrementAndGet() >= 2;
+                        }
+                    });
+                }
+
+                try (TableReader reader = engine.getReader(token)) {
+                    Assert.assertEquals("time quota must stop after applying seqTxn=2", 2, reader.getSeqTxn());
+                    Assert.assertEquals(4, reader.size());
+                    Assert.assertEquals("commitSeqTxn() after fast-lag must stamp activePartitionLastCommitMicros",
+                            t1, reader.getTxFile().getActivePartitionLastCommitMicros());
+                }
+
+                // Skipping seqTxn=3 via SUSPEND + RESUME WAL FROM TRANSACTION 4 must preserve the fresh stamp.
+                engine.getTableSequencerAPI().suspendTable(token, io.questdb.cairo.ErrorTag.NONE, "test skip");
+                execute("ALTER TABLE t_fast_lag_stamp RESUME WAL FROM TRANSACTION 4");
+                drainWalQueue();
+                try (TableReader reader = engine.getReader(token)) {
+                    Assert.assertEquals(3, reader.getSeqTxn());
+                    Assert.assertEquals(t1, reader.getTxFile().getActivePartitionLastCommitMicros());
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testRemovePartitionsBatchesIntoSingleCommit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_batch_drop (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t_batch_drop VALUES
+                    (1, '2024-01-01T01:00:00.000000Z'),
+                    (2, '2024-01-02T01:00:00.000000Z'),
+                    (3, '2024-01-03T01:00:00.000000Z'),
+                    (4, '2024-01-04T01:00:00.000000Z'),
+                    (5, '2024-01-05T01:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE t_batch_drop CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+
+            final TableToken token = engine.verifyTableName("t_batch_drop");
+            final LongList toDrop = new LongList();
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-01"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-02"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-03"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-04"));
+
+            final long txnBefore;
+            try (TableWriter writer = getWriter(token)) {
+                txnBefore = writer.getTxn();
+                Assert.assertEquals(4, writer.removePartitions(toDrop));
+                Assert.assertEquals("all 4 partitions must drop in one _txn commit", txnBefore + 1, writer.getTxn());
+                Assert.assertEquals(1, writer.getPartitionCount());
+                Assert.assertEquals(MicrosTimestampDriver.floor("2024-01-05T01:00:00.000000Z"), writer.getMinTimestamp());
+                Assert.assertEquals(MicrosTimestampDriver.floor("2024-01-05T01:00:00.000000Z"), writer.getMaxTimestamp());
+            }
+
+            engine.getMetadataCache().hydrateTableOnDemand(token);
+            try (MetadataCacheReader ro = engine.getMetadataCache().readLock()) {
+                final CairoTable table = ro.getTable(token);
+                Assert.assertNotNull(table);
+                Assert.assertFalse("MetadataCache must reflect that no parquet partitions remain", table.hasParquetPartitions());
+            }
+
+            // Dropping the last remaining (active) partition empties the table in one commit and leaves it writable.
+            toDrop.clear();
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-05"));
+            try (TableWriter writer = getWriter(token)) {
+                Assert.assertEquals(1, writer.removePartitions(toDrop));
+                Assert.assertEquals(txnBefore + 2, writer.getTxn());
+                Assert.assertEquals(0, writer.getPartitionCount());
+                Assert.assertEquals(0, writer.size());
+            }
+
+            execute("INSERT INTO t_batch_drop VALUES (6, '2024-01-06T01:00:00.000000Z')");
+            assertQuery("t_batch_drop")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            x\tts
+                            6\t2024-01-06T01:00:00.000000Z
+                            """);
         });
     }
 

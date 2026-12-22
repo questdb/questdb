@@ -85,11 +85,17 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
     private final LongList parquetPartitionTimestamps = new LongList();
     private final Path path;
     private final PurgingOperator purgingOperator;
+    // Covering sidecar links created by moveIndexedColumnToNewVersion() during an uncommitted pass:
+    // tuples of (columnIndex, partitionTimestamp, partitionNameTxn, newColumnNameTxn).
+    private final LongList rollbackCoveringLinks = new LongList();
+    // Uncommitted version-T column and index files created during the current pass, unlinked on rollback.
+    private final PurgingOperator rollbackPurgingOperator;
     private final int rootLen;
     private final ObjList<MemoryCMR> srcColumns = new ObjList<>();
     private final TableWriter tableWriter;
     private final IntList updateColumnIndexes = new IntList();
     private IndexBuilder indexBuilder;
+    private long preScanLastRowId = Long.MIN_VALUE;
 
     public UpdateOperatorImpl(
             CairoConfiguration configuration,
@@ -101,6 +107,7 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
         this.tableWriter = tableWriter;
         this.rootLen = rootLen;
         this.purgingOperator = purgingOperator;
+        this.rollbackPurgingOperator = new PurgingOperator(LOG, configuration, null);
         // The builder keeps its default NOSYNC commit mode: the update rebuilds its indexes under new column name
         // txns, and under SYNC finishPartitionUpdate() fsyncs the partition directory before the commit that names
         // them.
@@ -148,9 +155,10 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(tableWriter.getTimestampType());
             final boolean prevPartitionFormatChangeTolerated = sqlExecutionContext.isPartitionFormatChangeTolerated();
             boolean allowPreScan = true;
+            long stopAfterRowId = Long.MIN_VALUE;
             long rowsUpdated;
             try {
-                while ((rowsUpdated = updateRows(sqlExecutionContext, op, tableToken, allowPreScan)) < 0) {
+                while ((rowsUpdated = updateRows(sqlExecutionContext, op, tableToken, allowPreScan, stopAfterRowId)) < 0) {
                     if (rowsUpdated == UPDATE_PRE_SCAN_FOUND_PARQUET) {
                         for (int i = 0, n = parquetPartitionTimestamps.size(); i < n; i++) {
                             final long partitionTimestamp = parquetPartitionTimestamps.getQuick(i);
@@ -169,10 +177,14 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                         // UPDATE reached; execute the write pass directly instead of pre-scanning again when
                         // an untouched parquet partition still trails the updated native partitions.
                         allowPreScan = false;
+                        stopAfterRowId = Long.MIN_VALUE;
                     } else {
                         assert rowsUpdated == UPDATE_PRE_SCAN_NO_PARQUET;
                         // Pre-scan confirmed this UPDATE touches no parquet partitions; execute the write pass.
+                        // For deterministic scans, cap Pass 2 at Pass 1's last matched row so trailing
+                        // parquet partitions are not re-scanned or re-decompressed.
                         allowPreScan = false;
+                        stopAfterRowId = !op.getFactory().isNonDeterministic() ? preScanLastRowId : Long.MIN_VALUE;
                     }
                     rnd.reset(rndSeed0, rndSeed1);
                 }
@@ -622,26 +634,40 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
 
     /**
      * Returns the index of the latest convertible parquet partition if at least one native partition
-     * precedes it, or {@code -1} otherwise. All-native tables, all-parquet tables, and standard
-     * oldest-first archival layouts (all parquet partitions preceding all native partitions) return
-     * {@code -1} so they pay zero pre-scan overhead.
+     * precedes it and the cursor factory can reach the first such convertible parquet partition, or
+     * {@code -1} otherwise. All-native tables, all-parquet tables, standard oldest-first archival
+     * layouts, and interval-bounded updates that end before the first trailing convertible parquet
+     * partition return {@code -1} so they pay zero pre-scan overhead.
      */
-    private int findLastConvertibleParquetIndexWithPrecedingNative(TableToken tableToken) {
+    private int findLastConvertibleParquetIndexWithPrecedingNative(
+            TableToken tableToken,
+            RecordCursorFactory factory,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
         final boolean isWal = tableToken.isWal();
+        boolean seenNative = false;
+        int firstConvertibleParquetIndex = -1;
         int lastConvertibleParquetIndex = -1;
-        for (int i = tableWriter.getPartitionCount() - 1; i > -1; i--) {
+        for (int i = 0, n = tableWriter.getPartitionCount(); i < n; i++) {
             if (tableWriter.isPartitionParquet(i)) {
-                if (lastConvertibleParquetIndex == -1
+                if (seenNative
                         && !tableWriter.isPartitionReadOnly(i)
                         && !tableWriter.isPartitionDeltaActive(i)
                         && (isWal || tableWriter.isPartitionConversionLicensed(i))) {
+                    if (firstConvertibleParquetIndex == -1) {
+                        firstConvertibleParquetIndex = i;
+                    }
                     lastConvertibleParquetIndex = i;
                 }
-            } else if (lastConvertibleParquetIndex > -1) {
-                return lastConvertibleParquetIndex;
+            } else {
+                seenNative = true;
             }
         }
-        return -1;
+        if (firstConvertibleParquetIndex > -1
+                && !factory.canReachTimestamp(tableWriter.getPartitionTimestamp(firstConvertibleParquetIndex), sqlExecutionContext)) {
+            return -1;
+        }
+        return lastConvertibleParquetIndex;
     }
 
     private void finishPartitionUpdate(
@@ -737,6 +763,18 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                         .put(", hardLink=").put(newDataFile)
                         .put(']');
             }
+            if (newColumnNameTxn != columnNameTxn) {
+                rollbackPurgingOperator.add(
+                        columnIndex,
+                        columnName,
+                        ColumnType.SYMBOL,
+                        tableMetadata.getColumnIndexType(columnIndex),
+                        newColumnNameTxn,
+                        partitionTimestamp,
+                        partitionNameTxn
+                );
+                rollbackCoveringLinks.add(columnIndex, partitionTimestamp, partitionNameTxn, newColumnNameTxn);
+            }
             tableWriter.linkCoveringSidecars(columnIndex, partitionTimestamp, partitionNameTxn, columnNameTxn, newColumnNameTxn);
             purgingOperator.add(
                     columnIndex,
@@ -793,6 +831,7 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                         if (isVarSize(columnType)) {
                             removeStaleFile(iFile(path.trimTo(pathTrimToLen), columnName, newVersion));
                         }
+                        rollbackPurgingOperator.add(columnIndex, columnName, columnType, indexType, newVersion, partitionTimestamp, partitionNameTxn);
                     }
                 }
 
@@ -910,17 +949,28 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
      * when it reached one or more parquet partitions that go back to native first (see {@link #checkPartitionCanUpdate}),
      * or {@link #UPDATE_PRE_SCAN_NO_PARQUET} when a read-only pre-scan found no parquet partitions.
      */
-    private long updateRows(SqlExecutionContext sqlExecutionContext, UpdateOperation op, TableToken tableToken, boolean allowPreScan) throws SqlException {
+    private long updateRows(
+            SqlExecutionContext sqlExecutionContext,
+            UpdateOperation op,
+            TableToken tableToken,
+            boolean allowPreScan,
+            long stopAfterRowId
+    ) throws SqlException {
         final int tableId = op.getTableId();
         final long tableVersion = op.getTableVersion();
         final RecordCursorFactory factory = op.getFactory();
 
         // The old column versions of a pass that rolled back stay live.
         purgingOperator.clear();
+        rollbackPurgingOperator.clear();
+        rollbackCoveringLinks.clear();
         parquetPartitionTimestamps.clear();
+        preScanLastRowId = Long.MIN_VALUE;
 
         // Partition to update
         int partitionIndex = -1;
+        boolean hasUncommittedWrites = false;
+        boolean committed = false;
         // The timestamps of the first and the last partition the update rewrites. The cursor returns rows in
         // ascending row id order, so the partitions come in ascending timestamp order.
         long rewrittenPartitionTimestampLo = Numbers.LONG_NULL;
@@ -957,7 +1007,7 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             // Update may be queued and requester already disconnected, force check someone still waits for it
             op.forceTestTimeout();
             final int lastConvertibleParquetIndex = allowPreScan
-                    ? findLastConvertibleParquetIndexWithPrecedingNative(tableToken)
+                    ? findLastConvertibleParquetIndexWithPrecedingNative(tableToken, factory, sqlExecutionContext)
                     : -1;
             boolean preScanOnly = false;
             // Row by row updates for now
@@ -1027,6 +1077,7 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                             finishPartitionUpdate(partitionIndex, affectedColumnCount, prevRow, minRow, tableMetadata);
                         }
 
+                        hasUncommittedWrites = true;
                         // A composite (multi-piece) partition has no row where "live position" and "physical file
                         // position" coincide in general, which this row-by-row streaming rewrite assumes
                         tableWriter.compactPartitionNoCommit(rowPartitionIndex);
@@ -1054,12 +1105,16 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                     rowsUpdated++;
 
                     op.testTimeout();
+                    if (rowId == stopAfterRowId) {
+                        break;
+                    }
                 }
 
                 if (parquetPartitionTimestamps.size() > 0) {
                     return UPDATE_PRE_SCAN_FOUND_PARQUET;
                 }
                 if (preScanOnly) {
+                    preScanLastRowId = lastRowId;
                     return UPDATE_PRE_SCAN_NO_PARQUET;
                 }
                 if (partitionIndex > -1) {
@@ -1081,8 +1136,10 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                 final long committedTxnBefore = tableWriter.getCommittedTxn();
                 try {
                     tableWriter.commit();
+                    committed = true;
                 } finally {
                     if (tableWriter.getCommittedTxn() != committedTxnBefore) {
+                        committed = true;
                         tableWriter.recordCommittedChangedPartitionTimestamps(
                                 rewrittenPartitionTimestampLo,
                                 rewrittenPartitionTimestampHi
@@ -1118,12 +1175,29 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             }
             throw th;
         } finally {
-            if (partitionIndex > -1 && !isFatalFlushFailure) {
-                // Rollback here.
-                // Some exceptions can be proceeded without rollback
-                // but update has to be rolled back in case of the caller does not
-                // return the writer to the pool after the error.
-                tableWriter.rollback();
+            try {
+                if ((partitionIndex > -1 || hasUncommittedWrites) && !committed && !isFatalFlushFailure) {
+                    for (int i = 0, n = rollbackCoveringLinks.size(); i < n; i += 4) {
+                        tableWriter.unlinkCoveringSidecars(
+                                (int) rollbackCoveringLinks.getQuick(i),
+                                rollbackCoveringLinks.getQuick(i + 1),
+                                rollbackCoveringLinks.getQuick(i + 2),
+                                rollbackCoveringLinks.getQuick(i + 3)
+                        );
+                    }
+                    // Rollback without draining commandQueue so queued commands (another UPDATE or
+                    // DROP LOCAL) cannot run re-entrantly mid-UPDATE and clobber singleton state or
+                    // drop a partition this UPDATE is about to convert.
+                    tableWriter.rollbackNoCommands();
+                    rollbackPurgingOperator.removeFiles(
+                            path.trimTo(rootLen),
+                            tableWriter.getMetadata().getTimestampType(),
+                            tableWriter.getPartitionBy()
+                    );
+                }
+            } finally {
+                rollbackCoveringLinks.clear();
+                rollbackPurgingOperator.clear();
             }
         }
     }
