@@ -462,6 +462,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // removePartitionDirAfterSavePoint().
     private final LongList partitionRemovalsAfterSavePoint = new LongList();
     private final LongList partitionRemoveCandidates = new LongList();
+    private final LongList removePartitionTimestamps = new LongList();
     private final PostingIndexUtils.SealedFileTxns postingSealedFileTxns = new PostingIndexUtils.SealedFileTxns();
     private final PostingSupersededFileRemover postingSupersededFileRemover = new PostingSupersededFileRemover();
     // indexed columns a FORCE REINDEX rebuilds in a partition
@@ -1008,7 +1009,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             recoverSpilledPostingSealPurges();
             // The last statement of the try: from here on the columns, symbol maps and indexers are fully
             // populated. Anything that throws above reaches doClose(false) with them only partly built.
-            publishHasReadOnlyPartitions();
+            publishMaxReadOnlyPartitionCeil();
             this.fullyConstructed = true;
         } catch (Throwable e) {
             doClose(false);
@@ -1875,7 +1876,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 attachablesAfterSavePoint.add(timestamp, getTxn());
             }
             if (isSoftLink) {
-                publishHasReadOnlyPartitions();
+                publishMaxReadOnlyPartitionCeil();
             }
 
             if (parquetFileSize > -1) {
@@ -2375,7 +2376,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     public void commitSeqTxn(long seqTxn) {
         txWriter.setSeqTxn(seqTxn);
         commitTxWriter();
-        publishHasReadOnlyPartitions();
+        publishMaxReadOnlyPartitionCeil();
     }
 
     public void commitSeqTxn() {
@@ -4041,6 +4042,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 columnVersionWriter.commit();
                 txWriter.setColumnVersion(columnVersionWriter.getVersion());
                 commitTxWriter();
+                publishMaxReadOnlyPartitionCeil();
             } else {
                 // all partitions are deleted, effectively the same as truncating the table
                 rowAction = ROW_ACTION_OPEN_PARTITION;
@@ -5406,6 +5408,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         columnVersionWriter.commit();
         txWriter.setColumnVersion(columnVersionWriter.getVersion());
         commitTxWriter();
+        publishMaxReadOnlyPartitionCeil();
         rowAction = ROW_ACTION_OPEN_PARTITION;
         // No partition is left, so reset the append horizon like a replace commit that truncates
         // the table does. A stale value survives the Math.max in the O3 path of the next block
@@ -5585,29 +5588,93 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         txWriter.beginPartitionSizeUpdate();
 
         int removedCount = 0;
-        for (int i = 0, n = partitionTimestamps.size(); i < n; i++) {
-            final long timestamp = partitionTimestamps.getQuick(i);
+        final int requestCount = partitionTimestamps.size();
+        if (requestCount == 1) {
+            final long timestamp = partitionTimestamps.getQuick(0);
             final int index = txWriter.getPartitionIndex(timestamp);
             if (index < 0) {
                 LOG.debug().$("partition is already removed [path=").$substr(pathRootSize, path)
                         .$(", partitionTimestamp=").$ts(timestampDriver, timestamp).I$();
-                continue;
+                return 0;
             }
-
-            removedCount++;
+            removedCount = 1;
             final long partitionNameTxn = txWriter.getPartitionNameTxn(index);
-            if (!activePartitionDropped && timestamp == activePartitionTimestamp) {
+            if (timestamp == activePartitionTimestamp) {
                 activePartitionDropped = true;
                 closeActivePartition(false);
             }
-            firstPartitionDropped |= timestamp == initialFirstPartitionTimestamp;
+            firstPartitionDropped = timestamp == initialFirstPartitionTimestamp;
             columnVersionWriter.removePartition(timestamp);
             removeAttachedPartitionsTracked(timestamp);
             partitionRemoveCandidates.add(timestamp, partitionNameTxn);
-        }
+        } else {
+            removePartitionTimestamps.clear();
+            boolean strictlyAscending = true;
+            long prevTs = Long.MIN_VALUE;
+            for (int i = 0; i < requestCount; i++) {
+                final long ts = partitionTimestamps.getQuick(i);
+                if (i > 0 && ts <= prevTs) {
+                    strictlyAscending = false;
+                }
+                prevTs = ts;
+                removePartitionTimestamps.add(ts);
+            }
+            if (!strictlyAscending) {
+                removePartitionTimestamps.sort();
+                // Deduplicate in place after sorting.
+                int uniqueCount = 1;
+                long lastTs = removePartitionTimestamps.getQuick(0);
+                for (int i = 1; i < requestCount; i++) {
+                    final long ts = removePartitionTimestamps.getQuick(i);
+                    if (ts != lastTs) {
+                        removePartitionTimestamps.setQuick(uniqueCount++, ts);
+                        lastTs = ts;
+                    }
+                }
+                removePartitionTimestamps.setPos(uniqueCount);
+            }
 
-        if (removedCount == 0) {
-            return 0;
+            final int dropCount = removePartitionTimestamps.size();
+            final int partitionCount = txWriter.getPartitionCount();
+            int dropIdx = 0;
+            int matchedCount = 0;
+            for (int idx = 0; idx < partitionCount && dropIdx < dropCount; idx++) {
+                final long partTs = txWriter.getPartitionTimestampByIndex(idx);
+                while (dropIdx < dropCount && removePartitionTimestamps.getQuick(dropIdx) < partTs) {
+                    LOG.debug().$("partition is already removed [path=").$substr(pathRootSize, path)
+                            .$(", partitionTimestamp=").$ts(timestampDriver, removePartitionTimestamps.getQuick(dropIdx)).I$();
+                    dropIdx++;
+                }
+                if (dropIdx < dropCount && removePartitionTimestamps.getQuick(dropIdx) == partTs) {
+                    removedCount++;
+                    final long partitionNameTxn = txWriter.getPartitionNameTxn(idx);
+                    if (!activePartitionDropped && partTs == activePartitionTimestamp) {
+                        activePartitionDropped = true;
+                        closeActivePartition(false);
+                    }
+                    firstPartitionDropped |= partTs == initialFirstPartitionTimestamp;
+                    if (txWriter.isPartitionComposite(idx) && --compositePartitionCount == 0) {
+                        minCompositePartitionTimestamp = Long.MAX_VALUE;
+                    }
+                    if (partitionCompactionPolicy != null) {
+                        partitionCompactionPolicy.onPartitionRemoved(partTs);
+                    }
+                    partitionRemoveCandidates.add(partTs, partitionNameTxn);
+                    removePartitionTimestamps.setQuick(matchedCount++, partTs);
+                    dropIdx++;
+                }
+            }
+            while (dropIdx < dropCount) {
+                LOG.debug().$("partition is already removed [path=").$substr(pathRootSize, path)
+                        .$(", partitionTimestamp=").$ts(timestampDriver, removePartitionTimestamps.getQuick(dropIdx)).I$();
+                dropIdx++;
+            }
+            removePartitionTimestamps.setPos(matchedCount);
+            if (removedCount == 0) {
+                return 0;
+            }
+            columnVersionWriter.removePartitions(removePartitionTimestamps);
+            txWriter.removeAttachedPartitions(removePartitionTimestamps);
         }
 
         if (txWriter.getPartitionCount() > 0) {
@@ -9173,7 +9240,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
             metadataRW.setHasParquetPartitions(tableToken, txWriter.hasParquetPartitions());
         }
-        publishHasReadOnlyPartitions();
+        publishMaxReadOnlyPartitionCeil();
     }
 
     /**
@@ -19754,11 +19821,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     /**
      * Refreshes the metadata cache's has-parquet-partitions flag only on a flip: its write lock is global.
      */
-    private void publishHasReadOnlyPartitions() {
+    private void publishMaxReadOnlyPartitionCeil() {
         if (tableToken.isWal()) {
             final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken);
             if (tracker != null) {
-                tracker.setHasReadOnlyPartitions(txWriter.hasReadOnlyPartitions());
+                tracker.setMaxReadOnlyPartitionCeil(txWriter.getMaxReadOnlyPartitionCeil());
             }
         }
     }
@@ -25095,7 +25162,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private void truncateTxWriter(ObjList<? extends SymbolCountProvider> symbolCountProviders) {
         txWriter.truncate(columnVersionWriter.getVersion(), symbolCountProviders);
         committedActivePartitionFloor = Long.MIN_VALUE;
-        publishHasReadOnlyPartitions();
+        publishMaxReadOnlyPartitionCeil();
     }
 
     /**

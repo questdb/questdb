@@ -27,6 +27,7 @@ package io.questdb.cairo;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMR;
 import io.questdb.cairo.vm.api.MemoryW;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
@@ -753,13 +754,22 @@ public class TxReader implements Closeable, Mutable {
         return false;
     }
 
-    public boolean hasReadOnlyPartitions() {
-        for (int i = 0, n = attachedPartitions.size(); i < n; i += LONGS_PER_TX_ATTACHED_PARTITION) {
+    /**
+     * Exclusive upper timestamp bound of the highest attached read-only partition, or
+     * {@link SeqTxnTracker#READ_ONLY_PARTITION_CEIL_NONE} when no attached partition is read-only.
+     * Any timestamp {@code >= ceil} lands strictly past every read-only partition.
+     */
+    public long getMaxReadOnlyPartitionCeil() {
+        for (int i = attachedPartitions.size() - LONGS_PER_TX_ATTACHED_PARTITION; i >= 0; i -= LONGS_PER_TX_ATTACHED_PARTITION) {
             if (isPartitionReadOnlyByRawIndex(i)) {
-                return true;
+                return getNextLogicalPartitionTimestamp(attachedPartitions.getQuick(i + PARTITION_TS_OFFSET));
             }
         }
-        return false;
+        return SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE;
+    }
+
+    public boolean hasReadOnlyPartitions() {
+        return getMaxReadOnlyPartitionCeil() != SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE;
     }
 
     /**

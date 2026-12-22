@@ -181,10 +181,12 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                     } else {
                         assert rowsUpdated == UPDATE_PRE_SCAN_NO_PARQUET;
                         // Pre-scan confirmed this UPDATE touches no parquet partitions; execute the write pass.
-                        // For deterministic scans, cap Pass 2 at Pass 1's last matched row so trailing
-                        // parquet partitions are not re-scanned or re-decompressed.
+                        // For deterministic scans without cursor functions or subqueries, cap Pass 2 at Pass 1's
+                        // last matched row so trailing parquet partitions are not re-scanned or re-decompressed.
                         allowPreScan = false;
-                        stopAfterRowId = !op.getFactory().isNonDeterministic() ? preScanLastRowId : Long.MIN_VALUE;
+                        stopAfterRowId = !op.getFactory().isNonDeterministic() && !op.hasCursorOrSubquery()
+                                ? preScanLastRowId
+                                : Long.MIN_VALUE;
                     }
                     rnd.reset(rndSeed0, rndSeed1);
                 }
@@ -1177,6 +1179,12 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
         } finally {
             try {
                 if ((partitionIndex > -1 || hasUncommittedWrites) && !committed && !isFatalFlushFailure) {
+                    // Rollback without draining commandQueue BEFORE unlinking covering sidecars so
+                    // columnVersionWriter reverts every moved column (including chained covering
+                    // indexes) back to its committed version. Otherwise unlinkCoveringSidecars
+                    // reads uncommitted .pk.<T> files (which may throw and skip rollback) and
+                    // unlinks the wrong version path, leaving committed-version sidecar links behind.
+                    tableWriter.rollbackNoCommands();
                     for (int i = 0, n = rollbackCoveringLinks.size(); i < n; i += 4) {
                         tableWriter.unlinkCoveringSidecars(
                                 (int) rollbackCoveringLinks.getQuick(i),
@@ -1185,10 +1193,6 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                                 rollbackCoveringLinks.getQuick(i + 3)
                         );
                     }
-                    // Rollback without draining commandQueue so queued commands (another UPDATE or
-                    // DROP LOCAL) cannot run re-entrantly mid-UPDATE and clobber singleton state or
-                    // drop a partition this UPDATE is about to convert.
-                    tableWriter.rollbackNoCommands();
                     rollbackPurgingOperator.removeFiles(
                             path.trimTo(rootLen),
                             tableWriter.getMetadata().getTimestampType(),

@@ -5389,15 +5389,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     // than to generateUpdate() where the WAL join rejection lives: optimising an
                     // UPDATE rewrites its model into fresh instances that no longer carry the
                     // parser's record of which sub-queries the statement contains.
+                    // Opens the window generateUpdate() closes. It has to start here rather than
+                    // at code generation because optimiseUpdate() already instantiates cursor
+                    // functions and subqueries (e.g. a FROM source or pruning bound). Everything
+                    // instantiated between here and generateUpdate() belongs to this statement.
+                    functionParser.resetCursorFunctionInstantiated();
                     if (metadata.isWalEnabled() && !executionContext.isWalApplication()) {
                         rejectWalUpdateAcrossTables(queryModel, tableToken);
-                        // Opens the window generateUpdate() closes. It has to start here rather than
-                        // at code generation because optimiseUpdate() already instantiates the
-                        // cursor function of a FROM source and caches it on the model
-                        // (SqlOptimiser#parseFunctionAndEnumerateColumns), so by code generation time
-                        // that one is never instantiated again. Everything instantiated between here
-                        // and there belongs to this statement.
-                        functionParser.resetCursorFunctionInstantiated();
                     }
                     optimiser.optimiseUpdate(queryModel, executionContext, metadata, this);
                     // After optimiseUpdate(), which authorizes the statement, so an unauthorized
@@ -7997,7 +7995,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
 
         if (!metadata.isWalEnabled() || executionContext.isWalApplication()) {
-            return new UpdateOperation(
+            final UpdateOperation op = new UpdateOperation(
                     updateTableToken,
                     selectQueryModel.getTableId(),
                     selectQueryModel.getMetadataVersion(),
@@ -8005,6 +8003,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     recordCursorFactory,
                     updateColumnNames
             );
+            op.setHasCursorOrSubquery(functionParser.isCursorFunctionInstantiated() || functionParser.isSubqueryInstantiated());
+            return op;
         } else {
             recordCursorFactory.close();
 

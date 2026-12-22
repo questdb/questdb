@@ -28,6 +28,7 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongHashSet;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
@@ -698,6 +699,51 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
             assert false;
             return -1;
         }
+    }
+
+    /**
+     * Removes all attached partitions whose timestamps appear in {@code sortedUniqueTimestamps} in
+     * a single O(P) compaction pass. Every timestamp in {@code sortedUniqueTimestamps} must be
+     * strictly ascending and currently attached.
+     */
+    public void removeAttachedPartitions(LongList sortedUniqueTimestamps) {
+        final int dropCount = sortedUniqueTimestamps.size();
+        if (dropCount == 0) {
+            return;
+        }
+        recordStructureVersion++;
+        final int size = attachedPartitions.size();
+        int writePos = 0;
+        int dropIdx = 0;
+        long dropTs = sortedUniqueTimestamps.getQuick(0);
+        for (int readPos = 0; readPos < size; readPos += LONGS_PER_TX_ATTACHED_PARTITION) {
+            final long partTs = attachedPartitions.getQuick(readPos + PARTITION_TS_OFFSET);
+            if (partTs == dropTs) {
+                partitionDeltaCount -= getPartitionHasDeltaByRawIndex(readPos) ? 1 : 0;
+                partitionDeltaActiveCount -= isPartitionDeltaActiveByRawIndex(readPos) ? 1 : 0;
+                if (++dropIdx == dropCount) {
+                    final int nextReadPos = readPos + LONGS_PER_TX_ATTACHED_PARTITION;
+                    if (nextReadPos < size) {
+                        attachedPartitions.arrayCopy(nextReadPos, writePos, size - nextReadPos);
+                        writePos += size - nextReadPos;
+                    }
+                    attachedPartitions.setPos(writePos);
+                    partitionTableVersion++;
+                    return;
+                }
+                dropTs = sortedUniqueTimestamps.getQuick(dropIdx);
+                continue;
+            }
+            if (writePos != readPos) {
+                for (int k = 0; k < LONGS_PER_TX_ATTACHED_PARTITION; k++) {
+                    attachedPartitions.setQuick(writePos + k, attachedPartitions.getQuick(readPos + k));
+                }
+            }
+            writePos += LONGS_PER_TX_ATTACHED_PARTITION;
+        }
+        assert dropIdx == dropCount;
+        attachedPartitions.setPos(writePos);
+        partitionTableVersion++;
     }
 
     public void reset(

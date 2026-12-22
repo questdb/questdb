@@ -459,6 +459,217 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRemovePartitionsActiveDropPreservesSurvivingNativeCompositeAndParquet() throws Exception {
+        // Covers TableWriter.removePartitions(LongList) when activePartitionDropped && partitionCount > 0
+        // across native (with columnTop > 0, uncommitted row, duplicates, absent timestamps),
+        // multi-piece composite, and local Parquet surviving partitions.
+        assertMemoryLeak(() -> {
+            // 1. Native surviving partition with columnTop > 0, uncommitted row, unsorted/duplicate input.
+            execute("CREATE TABLE t_active_native (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t_active_native VALUES
+                    (1, '2024-01-01T01:00:00.000000Z'),
+                    (2, '2024-01-02T01:00:00.000000Z'),
+                    (3, '2024-01-02T02:00:00.000000Z'),
+                    (4, '2024-01-03T01:00:00.000000Z'),
+                    (5, '2024-01-04T01:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE t_active_native ADD COLUMN y LONG");
+            execute("ALTER TABLE t_active_native ADD COLUMN s VARCHAR");
+            execute("INSERT INTO t_active_native (x, ts, y, s) VALUES (6, '2024-01-04T02:00:00.000000Z', 60, 'p4')");
+
+            final TableToken nativeToken = engine.verifyTableName("t_active_native");
+            final LongList toDrop = new LongList();
+            // Unsorted + duplicate + absent + first + active.
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-04"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-01"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-03"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-04"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-09"));
+
+            try (TableWriter writer = getWriter(nativeToken)) {
+                // Append an uncommitted row into the active partition before dropping it.
+                TableWriter.Row row = writer.newRow(MicrosTimestampDriver.floor("2024-01-04T03:00:00.000000Z"));
+                row.putLong(0, 7);
+                row.putLong(2, 70);
+                row.putVarchar(3, new Utf8String("uncommitted"));
+                row.append();
+
+                final long txnBefore = writer.getTxn();
+                Assert.assertEquals(3, writer.removePartitions(toDrop));
+                // 1 commit for uncommitted row + 1 commit for batched drop.
+                Assert.assertEquals(txnBefore + 2, writer.getTxn());
+                Assert.assertEquals(1, writer.getPartitionCount());
+                Assert.assertEquals(2L, writer.size());
+                Assert.assertEquals(MicrosTimestampDriver.floor("2024-01-02T01:00:00.000000Z"), writer.getMinTimestamp());
+                Assert.assertEquals(MicrosTimestampDriver.floor("2024-01-02T02:00:00.000000Z"), writer.getMaxTimestamp());
+
+                // Reuse the same writer immediately: append to surviving P2, add column, open P5.
+                TableWriter.Row r2 = writer.newRow(MicrosTimestampDriver.floor("2024-01-02T03:00:00.000000Z"));
+                r2.putLong(0, 8);
+                r2.putLong(2, 80);
+                r2.putVarchar(3, new Utf8String("p2_new"));
+                r2.append();
+                writer.commit();
+                writer.addColumn("z", ColumnType.INT, AllowAllSecurityContext.INSTANCE);
+                TableWriter.Row r5 = writer.newRow(MicrosTimestampDriver.floor("2024-01-05T01:00:00.000000Z"));
+                r5.putLong(0, 9);
+                r5.putLong(2, 90);
+                r5.putVarchar(3, new Utf8String("p5"));
+                r5.putInt(4, 900);
+                r5.append();
+                writer.commit();
+            }
+
+            assertQuery("t_active_native")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            x\tts\ty\ts\tz
+                            2\t2024-01-02T01:00:00.000000Z\tnull\t\tnull
+                            3\t2024-01-02T02:00:00.000000Z\tnull\t\tnull
+                            8\t2024-01-02T03:00:00.000000Z\t80\tp2_new\tnull
+                            9\t2024-01-05T01:00:00.000000Z\t90\tp5\t900
+                            """);
+
+            // 2. Local Parquet surviving partition with columnTop > 0: dropping active partition lowers
+            // partitionTimestampHi and keeps the Parquet partition readable and writable via O3.
+            execute("CREATE TABLE t_active_pq (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t_active_pq VALUES
+                    (1, '2024-01-01T01:00:00.000000Z'),
+                    (2, '2024-01-01T02:00:00.000000Z'),
+                    (3, '2024-01-02T01:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE t_active_pq CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            execute("ALTER TABLE t_active_pq ADD COLUMN y LONG");
+            execute("INSERT INTO t_active_pq VALUES (4, '2024-01-02T02:00:00.000000Z', 40)");
+
+            final TableToken pqToken = engine.verifyTableName("t_active_pq");
+            toDrop.clear();
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-02"));
+            try (TableWriter writer = getWriter(pqToken)) {
+                Assert.assertEquals(1, writer.removePartitions(toDrop));
+                Assert.assertEquals(1, writer.getPartitionCount());
+                Assert.assertTrue(writer.getTxWriter().isPartitionParquet(0));
+                Assert.assertEquals(MicrosTimestampDriver.floor("2024-01-01T02:00:00.000000Z"), writer.getMaxTimestamp());
+
+                // Append into a new later day on the same writer (validates partitionTimestampHi was lowered).
+                writer.addColumn("z", ColumnType.INT, AllowAllSecurityContext.INSTANCE);
+                TableWriter.Row r3 = writer.newRow(MicrosTimestampDriver.floor("2024-01-03T01:00:00.000000Z"));
+                r3.putLong(0, 5);
+                r3.putLong(2, 50);
+                r3.putInt(3, 500);
+                r3.append();
+                writer.commit();
+            }
+
+            assertQuery("t_active_pq")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            x\tts\ty\tz
+                            1\t2024-01-01T01:00:00.000000Z\tnull\tnull
+                            2\t2024-01-01T02:00:00.000000Z\tnull\tnull
+                            5\t2024-01-03T01:00:00.000000Z\t50\t500
+                            """);
+
+            // 3. Multi-piece composite surviving partition with columnTop > 0.
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, true);
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1024);
+            execute("CREATE TABLE t_active_comp (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_active_comp SELECT x, timestamp_sequence('2024-01-01T00:00:00', 10_000_000L) FROM long_sequence(1000)");
+            drainWalQueue();
+            execute("INSERT INTO t_active_comp VALUES (9001, '2024-01-01T00:00:05.000000Z'), (9002, '2024-01-02T01:00:00.000000Z')");
+            drainWalQueue();
+            execute("ALTER TABLE t_active_comp ADD COLUMN y LONG");
+            execute("INSERT INTO t_active_comp VALUES (9003, '2024-01-02T02:00:00.000000Z', 30)");
+            drainWalQueue();
+
+            final TableToken compToken = engine.verifyTableName("t_active_comp");
+            toDrop.clear();
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-02"));
+            try (TableWriter writer = getWriter(compToken)) {
+                Assert.assertTrue("fixture: day 1 must be composite", writer.getTxWriter().isPartitionComposite(0));
+                Assert.assertEquals(1, writer.removePartitions(toDrop));
+                Assert.assertEquals(1, writer.getPartitionCount());
+                Assert.assertEquals(1001L, writer.size());
+                Assert.assertEquals(MicrosTimestampDriver.floor("2024-01-01T00:00:00.000000Z") + 999L * 10_000_000L, writer.getMaxTimestamp());
+            }
+
+            // Subsequent WAL insert into surviving composite day 1 and new day 3 must succeed cleanly.
+            execute("INSERT INTO t_active_comp VALUES (9004, '2024-01-01T23:00:00.000000Z', 40), (9005, '2024-01-03T01:00:00.000000Z', 50)");
+            drainWalQueue();
+            assertQuery("SELECT count(), max(y) FROM t_active_comp")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count\tmax
+                            1003\t50
+                            """);
+        });
+    }
+
+    @Test
+    public void testRemovePartitionsSinglePassCompactionPrefixAndSparseSubset() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_compact (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final long baseTs = MicrosTimestampDriver.floor("2024-01-01");
+            // Create 40 hourly partitions, then add column y and insert an O3 row in every partition so
+            // _cv holds per-partition columnTop entries alongside COL_TOP_DEFAULT_PARTITION.
+            try (TableWriter writer = getWriter("t_compact")) {
+                for (int h = 0; h < 40; h++) {
+                    TableWriter.Row r = writer.newRow(baseTs + h * Micros.HOUR_MICROS + 1_000_000L);
+                    r.putLong(0, h);
+                    r.append();
+                }
+                writer.commit();
+                writer.addColumn("y", ColumnType.LONG, AllowAllSecurityContext.INSTANCE);
+                for (int h = 0; h < 40; h++) {
+                    TableWriter.Row r = writer.newRow(baseTs + h * Micros.HOUR_MICROS + 2_000_000L);
+                    r.putLong(0, 1000 + h);
+                    r.putLong(2, 100 + h);
+                    r.append();
+                }
+                writer.commit();
+            }
+
+            final TableToken token = engine.verifyTableName("t_compact");
+            final LongList toDrop = new LongList();
+            // Drop first 20 partitions (prefix) plus every odd partition from 21..37 (sparse), leaving
+            // even partitions 20, 22, ..., 38 plus 39 (11 partitions = 22 rows).
+            for (int h = 0; h < 20; h++) {
+                toDrop.add(baseTs + h * Micros.HOUR_MICROS);
+            }
+            for (int h = 21; h < 39; h += 2) {
+                toDrop.add(baseTs + h * Micros.HOUR_MICROS);
+            }
+
+            try (TableWriter writer = getWriter(token)) {
+                final long txnBefore = writer.getTxn();
+                Assert.assertEquals(29, writer.removePartitions(toDrop));
+                Assert.assertEquals(txnBefore + 1, writer.getTxn());
+                Assert.assertEquals(11, writer.getPartitionCount());
+                Assert.assertEquals(22L, writer.size());
+                Assert.assertEquals(baseTs + 20L * Micros.HOUR_MICROS + 1_000_000L, writer.getMinTimestamp());
+                Assert.assertEquals(baseTs + 39L * Micros.HOUR_MICROS + 2_000_000L, writer.getMaxTimestamp());
+            }
+
+            assertQuery("SELECT count(), count(y), min(y), max(y) FROM t_compact")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count\tcount1\tmin\tmax
+                            22\t11\t120\t139
+                            """);
+        });
+    }
+
+    @Test
     public void testActivityStampIgnoresReadOnlyLiveDayAboveWritableDay() throws Exception {
         // Rows aimed at a read-only live day restart nothing, whether it is the newest day or a day ahead of it holds
         // rows. The floor range check walks down from the live day, which is the newest partition or one that a binary

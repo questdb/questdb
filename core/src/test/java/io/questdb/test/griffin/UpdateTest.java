@@ -1021,6 +1021,252 @@ public class UpdateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUpdateNonWalSubqueryBeforeLicensedParquetDoesNotCommitTornUpdate() throws Exception {
+        // Subqueries compile through CursorFunction, which deliberately returns isNonDeterministic() == false
+        // for materialized-view guards. UpdateOperatorImpl must not cap Pass 2 at preScanLastRowId when an
+        // UPDATE contains a subquery or cursor function, otherwise an expanding subquery between Pass 1 and
+        // Pass 2 commits a torn partial update matching neither snapshot.
+        assertMemoryLeak(() -> {
+            final AtomicBoolean hookArmed = new AtomicBoolean();
+            final AtomicBoolean mutatedOther = new AtomicBoolean();
+            final AtomicReference<Throwable> hookError = new AtomicReference<>();
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (hookArmed.get()
+                            && Utf8s.containsAscii(name, "2024-01-02")
+                            && Utf8s.endsWithAscii(name, "data.parquet")
+                            && mutatedOther.compareAndSet(false, true)) {
+                        try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine)) {
+                            engine.execute("INSERT INTO other VALUES (100)", ctx);
+                            engine.execute("INSERT INTO other_sym VALUES ('b')", ctx);
+                        } catch (Throwable th) {
+                            hookError.set(th);
+                        }
+                    }
+                    return super.openRO(name);
+                }
+            };
+
+            // 1. Scalar subquery (x <= (SELECT max(v) FROM other)).
+            execute("CREATE TABLE up_sub (ts TIMESTAMP, x LONG, tag SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO up_sub VALUES
+                    ('2024-01-01T00:00:00', 5, 'b'),
+                    ('2024-01-01T01:00:00', 2, 'a'),
+                    ('2024-01-01T02:00:00', 10, 'b'),
+                    ('2024-01-02T00:00:00', 20, 'b'),
+                    ('2024-01-03T00:00:00', 30, 'c')
+                    """);
+            execute("ALTER TABLE up_sub CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            final TableToken subToken = engine.verifyTableName("up_sub");
+            try (TableWriter writer = getWriter(subToken)) {
+                writer.getTxWriter().setPartitionConversionLicensed(1, true);
+                writer.commit();
+            }
+
+            execute("CREATE TABLE other (v LONG)");
+            execute("INSERT INTO other VALUES (1)");
+            execute("CREATE TABLE other_sym (s SYMBOL)");
+            execute("INSERT INTO other_sym VALUES ('a')");
+            engine.releaseAllReaders();
+
+            hookArmed.set(true);
+            try {
+                execute("UPDATE up_sub SET x = 999 WHERE x = 2 OR x <= (SELECT max(v) FROM other)");
+            } finally {
+                hookArmed.set(false);
+            }
+            if (hookError.get() != null) {
+                throw new AssertionError("hook failed", hookError.get());
+            }
+
+            // Pass 2 must see the full Pass-2 snapshot (all 5 rows updated, P1 converted to native), never torn.
+            try (TableReader reader = getReader(subToken)) {
+                Assert.assertFalse("P1 must be converted back to native", reader.getTxFile().isPartitionParquet(1));
+            }
+            assertQuery("SELECT ts, x FROM up_sub")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tx
+                            2024-01-01T00:00:00.000000Z\t999
+                            2024-01-01T01:00:00.000000Z\t999
+                            2024-01-01T02:00:00.000000Z\t999
+                            2024-01-02T00:00:00.000000Z\t999
+                            2024-01-03T00:00:00.000000Z\t999
+                            """);
+
+            // 2. SYMBOL IN (SELECT ...) subquery.
+            execute("CREATE TABLE up_in (ts TIMESTAMP, x LONG, tag SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO up_in VALUES
+                    ('2024-01-01T00:00:00', 5, 'b'),
+                    ('2024-01-01T01:00:00', 2, 'a'),
+                    ('2024-01-01T02:00:00', 10, 'b'),
+                    ('2024-01-02T00:00:00', 20, 'b'),
+                    ('2024-01-03T00:00:00', 30, 'c')
+                    """);
+            execute("ALTER TABLE up_in CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            execute("TRUNCATE TABLE other_sym");
+            execute("INSERT INTO other_sym VALUES ('a')");
+            final TableToken inToken = engine.verifyTableName("up_in");
+            try (TableWriter writer = getWriter(inToken)) {
+                writer.getTxWriter().setPartitionConversionLicensed(1, true);
+                writer.commit();
+            }
+            engine.releaseAllReaders();
+
+            mutatedOther.set(false);
+            hookArmed.set(true);
+            try {
+                execute("UPDATE up_in SET x = 999 WHERE tag = 'a' OR tag IN (SELECT s FROM other_sym)");
+            } finally {
+                hookArmed.set(false);
+            }
+            if (hookError.get() != null) {
+                throw new AssertionError("hook failed", hookError.get());
+            }
+
+            assertQuery("SELECT ts, x FROM up_in")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tx
+                            2024-01-01T00:00:00.000000Z\t999
+                            2024-01-01T01:00:00.000000Z\t999
+                            2024-01-01T02:00:00.000000Z\t999
+                            2024-01-02T00:00:00.000000Z\t999
+                            2024-01-03T00:00:00.000000Z\t30
+                            """);
+        });
+    }
+
+    @Test
+    public void testUpdateRollbackCleansUpVarSizeBitmapPostingAndChainedCoveringIndexes() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_SQL_ALL_PARTITION_OPERATIONS_ALLOWED, true);
+        assertMemoryLeak(() -> {
+            // 1. WAL Pass-2 rollback across VARCHAR, STRING, BITMAP, POSTING, and covering POSTING indexes
+            // (exercises PurgingOperator.removeFiles across all column and index types).
+            execute("""
+                    CREATE TABLE up_all_idx (
+                        ts TIMESTAMP,
+                        vc VARCHAR,
+                        str STRING,
+                        sb SYMBOL INDEX TYPE BITMAP,
+                        sp SYMBOL INDEX TYPE POSTING,
+                        v LONG,
+                        sc SYMBOL INDEX TYPE POSTING INCLUDE (v, sb),
+                        sc2 SYMBOL INDEX TYPE POSTING INCLUDE (sc)
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("""
+                    INSERT INTO up_all_idx VALUES
+                    ('2024-01-01T00:00:00', 'v0', 's0', 'b0', 'p0', 10, 'c0', 'd0'),
+                    ('2024-01-02T00:00:00', 'v1', 's1', 'b1', 'p1', 20, 'c1', 'd1'),
+                    ('2024-01-03T00:00:00', 'v2', 's2', 'b2', 'p2', 30, 'c2', 'd2')
+                    """);
+            execute("ALTER TABLE up_all_idx CONVERT PARTITION TO PARQUET LIST '2024-01-03'");
+            drainWalQueue();
+
+            long seed0 = 0;
+            long seed1 = 0;
+            for (long s = 1; s < 10_000; s++) {
+                long s0 = s * 0x9E3779B97F4A7C15L;
+                long s1 = (s + 1) * 0xBF58476D1CE4E5B9L;
+                Rnd r1 = new Rnd(s0, s1);
+                boolean p1Hits = r1.nextBoolean();
+                Rnd r2 = new Rnd(s0, s1);
+                r2.nextLong(); // P0
+                r2.nextLong(); // P1
+                boolean p2Hits = r2.nextBoolean();
+                if (!p1Hits && p2Hits) {
+                    seed0 = s0;
+                    seed1 = s1;
+                    break;
+                }
+            }
+            Assert.assertNotEquals(0L, seed0);
+
+            sqlExecutionContext.getRandom().reset(seed0, seed1);
+            execute("UPDATE up_all_idx SET vc = 'nv', str = 'ns', sb = 'nb', sp = 'np', v = rnd_long(), sc = 'nc' "
+                    + "WHERE ts < '2024-01-03' OR (ts < '2024-01-04' AND rnd_boolean())");
+            drainWalQueue();
+
+            final TableToken allIdxToken = engine.verifyTableName("up_all_idx");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(allIdxToken));
+            final long p0NameTxn;
+            try (TableReader reader = getReader(allIdxToken)) {
+                Assert.assertFalse(reader.getTxFile().isPartitionParquet(2));
+                p0NameTxn = reader.getTxFile().getPartitionNameTxn(0);
+            }
+            try (Path p0Path = new Path()) {
+                p0Path.of(configuration.getDbRoot()).concat(allIdxToken);
+                TableUtils.setPathForNativePartition(p0Path, ColumnType.TIMESTAMP, PartitionBy.DAY, MicrosTimestampDriver.floor("2024-01-01"), p0NameTxn);
+                File dir = new File(p0Path.toString());
+                // Pass-2 rolled-back version (txn 2) must leave zero orphaned files of any type.
+                String[] leaked = dir.list((d, name) -> name.endsWith(".2") || name.contains(".2."));
+                Assert.assertNotNull(leaked);
+                Assert.assertEquals("unexpected Pass-2 rollback orphans: " + java.util.Arrays.toString(leaked), 0, leaked.length);
+            }
+
+            // 2. Chained covering posting indexes (s1 INCLUDE (v), s2 INCLUDE (v, s1)) on BYPASS WAL:
+            // rollbackNoCommands() must run BEFORE unlinkCoveringSidecars() so s2 reverts to its
+            // committed version and s2.pc1.<s2_old>.<T>.<seal> is unlinked cleanly.
+            execute("""
+                    CREATE TABLE up_chained (
+                        ts TIMESTAMP,
+                        s1 SYMBOL INDEX TYPE POSTING INCLUDE (v),
+                        s2 SYMBOL INDEX TYPE POSTING INCLUDE (v, s1),
+                        v LONG
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """);
+            execute("""
+                    INSERT INTO up_chained VALUES
+                    ('2024-01-01T00:00:00', 'a1', 'b1', 10),
+                    ('2024-01-02T00:00:00', 'a2', 'b2', 20),
+                    ('2024-01-03T00:00:00', 'a3', 'b3', 30),
+                    ('2024-01-04T00:00:00', 'a4', 'b4', 40)
+                    """);
+            execute("ALTER TABLE up_chained CONVERT PARTITION TO PARQUET LIST '2024-01-03'");
+
+            final TableToken chainedToken = engine.verifyTableName("up_chained");
+            final long chainedP0NameTxn;
+            try (TableReader reader = getReader(chainedToken)) {
+                chainedP0NameTxn = reader.getTxFile().getPartitionNameTxn(0);
+            }
+            final java.util.Set<String> beforeFiles = new java.util.TreeSet<>();
+            try (Path p0Path = new Path()) {
+                p0Path.of(configuration.getDbRoot()).concat(chainedToken);
+                TableUtils.setPathForNativePartition(p0Path, ColumnType.TIMESTAMP, PartitionBy.DAY, MicrosTimestampDriver.floor("2024-01-01"), chainedP0NameTxn);
+                String[] list = new File(p0Path.toString()).list();
+                Assert.assertNotNull(list);
+                java.util.Collections.addAll(beforeFiles, list);
+            }
+
+            try {
+                execute("UPDATE up_chained SET v = 999 WHERE ts >= '2024-01-01'");
+                Assert.fail("expected parquet update rejection on unlicensed P2");
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "cannot update parquet-format partition");
+            }
+
+            try (Path p0Path = new Path()) {
+                p0Path.of(configuration.getDbRoot()).concat(chainedToken);
+                TableUtils.setPathForNativePartition(p0Path, ColumnType.TIMESTAMP, PartitionBy.DAY, MicrosTimestampDriver.floor("2024-01-01"), chainedP0NameTxn);
+                String[] list = new File(p0Path.toString()).list();
+                Assert.assertNotNull(list);
+                final java.util.Set<String> afterFiles = new java.util.TreeSet<>();
+                java.util.Collections.addAll(afterFiles, list);
+                afterFiles.removeAll(beforeFiles);
+                Assert.assertEquals("expected zero leaked covering sidecars in P0 after rollback", java.util.Collections.emptySet(), afterFiles);
+            }
+        });
+    }
+
+    @Test
     public void testUpdateAsyncMode() throws Exception {
         // this test makes sense for non-WAL tables only, UPDATE cannot go async in TableWriter for WAL tables
         Assume.assumeFalse(walEnabled);
