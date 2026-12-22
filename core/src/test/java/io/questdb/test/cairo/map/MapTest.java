@@ -892,6 +892,51 @@ public class MapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testProbeBatchFilteredOrderedMapLongDirectKey() throws Exception {
+        Assume.assumeTrue(mapType == MapType.ORDERED_MAP);
+        TestUtils.assertMemoryLeak(() -> {
+            // Some keys differ only in their upper 32 bits, so reading half a key merges them.
+            final long[] keys = {42, 7, 7 + (1L << 32), 0, Numbers.LONG_NULL, 7};
+            // The filter drops row 0, so row ids differ from batch positions.
+            final long[] selectedRowIds = {1, 2, 3, 4, 5};
+            final boolean[] expectedIsNew = {true, true, true, true, false};
+            final long[] expectedKeys = {7, 7 + (1L << 32), 0, Numbers.LONG_NULL};
+            final int batchRows = selectedRowIds.length;
+
+            try (
+                    Map map = createMap(new SingleColumnType(ColumnType.LONG), new SingleColumnType(ColumnType.LONG), 64, 0.8, 24);
+                    DirectLongList rowIds = new DirectLongList(batchRows, MemoryTag.NATIVE_DEFAULT);
+                    DirectLongList batch = new DirectLongList(batchRows, MemoryTag.NATIVE_DEFAULT);
+                    TestPageFrameRecord testRecord = new TestPageFrameRecord(keys)
+            ) {
+                for (long rowId : selectedRowIds) {
+                    rowIds.add(rowId);
+                }
+                batch.setPos(batchRows);
+                final RecordSink sink = new TestRecordSink(ColumnType.LONG, 0);
+
+                map.reserveCapacity(batchRows);
+                map.probeBatchFiltered(testRecord, sink, rowIds.getAddress(), 0, batchRows, batch.getAddress());
+
+                for (int i = 0; i < batchRows; i++) {
+                    Assert.assertEquals(selectedRowIds[i], Map.decodeBatchRowIndex(batch.get(i)));
+                    Assert.assertEquals(expectedIsNew[i], Map.isNewBatchEntry(batch.get(i)));
+                }
+
+                Assert.assertEquals(expectedKeys.length, map.size());
+                try (RecordCursor cursor = map.getCursor()) {
+                    final Record record = cursor.getRecord();
+                    for (long expectedKey : expectedKeys) {
+                        Assert.assertTrue(cursor.hasNext());
+                        // Value column is at index 0, key column is at index 1.
+                        Assert.assertEquals(expectedKey, record.getLong(1));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testProbeBatchFilteredOrderedMapVarSizeKey() throws Exception {
         // Exercises OrderedMap.probeBatchFilteredVarSize (keySize == -1).
         Assume.assumeTrue(mapType == MapType.ORDERED_MAP);
@@ -950,8 +995,6 @@ public class MapTest extends AbstractCairoTest {
 
     @Test
     public void testProbeBatchFilteredWithDirectColumnIndex() throws Exception {
-        // Exercises the direct-column fast path in Unordered4Map/Unordered8Map/UnorderedVarcharMap.
-        Assume.assumeTrue(mapType != MapType.ORDERED_MAP);
         TestUtils.assertMemoryLeak(() -> {
             final int[] logicalKeys = {7, 14, 21, 28, 7, 14, 35};
             final long[] selectedRowIds = {0, 2, 4, 5};
@@ -1044,9 +1087,6 @@ public class MapTest extends AbstractCairoTest {
 
     @Test
     public void testProbeBatchWithDirectColumnIndex() throws Exception {
-        // OrderedMap never uses the direct-column fast path (it ignores getDirectColumnIndex
-        // and always dispatches to the keySize-based paths), so there's nothing extra to verify here.
-        Assume.assumeTrue(mapType != MapType.ORDERED_MAP);
         TestUtils.assertMemoryLeak(() -> {
             final int[] logicalKeys = {7, 14, 21, 7, 14};
             final boolean[] expectedIsNew = {true, true, true, false, false};
@@ -1689,6 +1729,15 @@ public class MapTest extends AbstractCairoTest {
                         Unsafe.putInt(bufferAddr + (long) i * Integer.BYTES, logicalKeys[i]);
                     }
                 }
+            }
+        }
+
+        TestPageFrameRecord(long[] keys) {
+            this.varcharKeys = null;
+            this.bufferSize = (long) keys.length * Long.BYTES;
+            this.bufferAddr = Unsafe.malloc(bufferSize, MemoryTag.NATIVE_DEFAULT);
+            for (int i = 0; i < keys.length; i++) {
+                Unsafe.putLong(bufferAddr + (long) i * Long.BYTES, keys[i]);
             }
         }
 
